@@ -21,6 +21,7 @@
 
 import { CodecError } from '../codec/errors.ts';
 import { ApplicationFailure, classifyFailure } from '../failure.ts';
+import { phpTrim } from '../php-trim.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle } from './durable-promise.ts';
 import {
   ActivityFailure,
@@ -662,11 +663,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** PHP's `trim`, which Native applies to a local activity's message and failure type before it records them. */
-function phpTrim(value: string): string {
-  return value.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, '');
-}
-
 /** Whether a recorded `ActivityScheduled` is a local activity's. */
 function isLocalRecord(payload: Record<string, unknown>): boolean {
   return payload['local_activity'] === true || payload['execution_mode'] === 'local';
@@ -1104,12 +1100,11 @@ class RunCore {
   #start(): void {
     const definition = this.#definition as WorkflowDefinition<readonly unknown[], unknown>;
     const ctx = new WorkflowContext(this, this.rootScope);
-    let promise: Promise<unknown>;
-    try {
-      promise = Promise.resolve(definition.run(ctx, ...(this.#options.input ?? [])));
-    } catch (error) {
-      promise = Promise.reject(error);
-    }
+    // The executor turns a synchronous throw from a non-async workflow
+    // function into a rejection, so both end in #finish as a failure.
+    const promise = new Promise<unknown>((resolve) => {
+      resolve(definition.run(ctx, ...(this.#options.input ?? [])));
+    });
     promise.then(
       (result) => this.#finish({ kind: 'completed', result: result === undefined ? null : result }),
       (error: unknown) => this.#finish({ kind: 'failed', error }),
@@ -1182,7 +1177,7 @@ class RunCore {
     }
     const hops = Math.floor(chaos.random() * 6);
     for (let hop = 0; hop < hops; hop++) {
-      await null;
+      await Promise.resolve();
     }
   }
 

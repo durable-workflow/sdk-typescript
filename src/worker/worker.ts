@@ -11,6 +11,8 @@
 // envelopes here, and the replay engine only sees values.
 
 import { CodecError } from '../codec/errors.ts';
+import { phpTrim } from '../php-trim.ts';
+import { randomUUID } from '../random.ts';
 import { SDK_IDENTITY } from '../version.ts';
 import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
@@ -225,14 +227,6 @@ const VARIADIC_PARAMETERS = [
 const MAX_BACKOFF_MS = 30_000;
 const MIN_HEARTBEAT_SECONDS = 1;
 
-function randomId(): string {
-  const random = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID;
-  if (typeof random === 'function') {
-    return random.call((globalThis as { crypto: unknown }).crypto);
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-}
-
 function positiveInteger(name: string, value: number | undefined, fallback: number, minimum = 1): number {
   if (value === undefined) {
     return fallback;
@@ -262,7 +256,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function backoff(attempt: number): number {
   const base = Math.min(MAX_BACKOFF_MS, 250 * 2 ** Math.min(attempt, 10));
-  return base / 2 + Math.random() * (base / 2);
+  // Jitter only spreads retries out; it identifies nothing and need not be unpredictable.
+  return base / 2 + Math.random() * (base / 2); // NOSONAR: retry jitter, not a security value
 }
 
 /** Whether a request failure is worth retrying (network, 5xx, 429). */
@@ -404,11 +399,6 @@ const MAX_LOCAL_FAILURE_DETAILS_BYTES = 65_536;
 /** The protocol version from which Native accepts `local_activities`. */
 const LOCAL_ACTIVITIES_PROTOCOL_VERSION = '1.18';
 
-/** PHP's `trim`, which Native applies to a local attempt's message and type. */
-function phpTrim(value: string): string {
-  return value.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, '');
-}
-
 /** The backoff after attempt `number` (from one): the policy's entry, the last one repeating, or none. */
 function localBackoff(policy: LocalActivityRequest['retry_policy'], number: number): number {
   const list = policy?.backoff_seconds ?? [];
@@ -430,26 +420,38 @@ async function localAttemptId(taskId: string, taskAttempt: number, sequence: num
   return [...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Resolves with the promise's value, or null once `ms` pass or `signal` aborts. Never rejects. */
+/**
+ * Resolves with the promise's value, or null once `ms` pass or `signal`
+ * aborts; rejects with the promise's error if it rejects first. The
+ * promise always has a rejection handler, so it never goes unhandled.
+ */
 function within<T>(promise: Promise<T>, ms: number, signal: AbortSignal): Promise<{ value: T } | null> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (signal.aborted) {
+      promise.catch(() => undefined);
       resolve(null);
       return;
     }
-    const finish = (value: { value: T } | null): void => {
+    const stop = (): void => {
       clearTimeout(timer);
       signal.removeEventListener('abort', aborted);
-      resolve(value);
     };
     const aborted = (): void => {
-      finish(null);
+      stop();
+      resolve(null);
     };
     const timer = setTimeout(aborted, Math.max(0, ms));
     signal.addEventListener('abort', aborted, { once: true });
-    promise.then((value) => {
-      finish({ value });
-    });
+    promise.then(
+      (value) => {
+        stop();
+        resolve({ value });
+      },
+      (error: unknown) => {
+        stop();
+        reject(error);
+      },
+    );
   });
 }
 
@@ -501,7 +503,7 @@ export class Worker {
       throw new TypeError('a worker needs a task queue');
     }
     this.taskQueue = options.taskQueue;
-    this.workerId = options.workerId ?? `ts-${randomId()}`;
+    this.workerId = options.workerId ?? `ts-${randomUUID()}`;
     this.#logger = options.logger ?? NOOP_LOGGER;
     for (const definition of options.workflows ?? []) {
       if (definition === null || typeof definition !== 'object' || definition.kind !== 'workflow') {

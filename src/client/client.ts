@@ -7,6 +7,7 @@
 // are fetched and verified before they are decoded, and large inputs are
 // stored by reference when `externalPayloads` turns offloading on.
 
+import { randomUUID } from '../random.ts';
 import { ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, type TransportOptions } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding } from '../transport/payload.ts';
@@ -336,10 +337,9 @@ function startFields(workflow: { readonly name: string } | string, options: Star
   return body;
 }
 
+/** A request id the Server deduplicates retries on, so it must not collide. */
 function randomRequestId(): string {
-  const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
-  const id = typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-  return `sdk-typescript-${id}`;
+  return `sdk-typescript-${randomUUID()}`;
 }
 
 /** A client for one Server and namespace. */
