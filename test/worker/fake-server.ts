@@ -13,6 +13,7 @@ export class FakeServer {
   readonly received: Received[] = [];
   readonly workflowTasks: Record<string, unknown>[] = [];
   readonly activityTasks: Record<string, unknown>[] = [];
+  readonly validationTasks: Record<string, unknown>[] = [];
   readonly handlers = new Map<string, Handler>();
   token = 'a'.repeat(32);
   capabilities: Record<string, unknown> = {
@@ -35,8 +36,8 @@ export class FakeServer {
     if (path === '/worker/register') {
       return this.#json({ worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: this.capabilities });
     }
-    if (path === '/worker/workflow-tasks/poll' || path === '/worker/activity-tasks/poll') {
-      const queue = path.includes('workflow') ? this.workflowTasks : this.activityTasks;
+    if (path === '/worker/workflow-tasks/poll' || path === '/worker/activity-tasks/poll' || path === '/worker/update-validation-tasks/poll') {
+      const queue = path.includes('workflow') ? this.workflowTasks : path.includes('activity') ? this.activityTasks : this.validationTasks;
       const task = queue.shift() ?? (await this.#wait(init.signal, queue));
       return this.#json({ task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased', server_capabilities: this.capabilities });
     }
