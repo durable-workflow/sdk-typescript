@@ -6,7 +6,7 @@ choices as the Go and Rust SDKs.
 
 ## Portability
 
-`src/transport` and `src/worker` use only global `fetch`,
+`src/transport`, `src/worker` and `src/client` use only global `fetch`,
 `AbortController`, `AbortSignal`, `setTimeout`, `TextDecoder`,
 `URLSearchParams` and `crypto.randomUUID`. Nothing under `src/` imports a
 `node:` module, so the client can be bundled for edge runtimes and the worker

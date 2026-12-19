@@ -1,0 +1,17 @@
+export {
+  Client,
+  type ClientOptions,
+  type DuplicatePolicy,
+  type ResultOptions,
+  type SignalReceipt,
+  type StartWorkflowOptions,
+  type UpdateOptions,
+  WorkflowClosedError,
+  WorkflowContinuedAsNewError,
+  type WorkflowDescription,
+  WorkflowFailedError,
+  WorkflowHandle,
+  WorkflowQueryFailedError,
+  type WorkflowStatus,
+  WorkflowUpdateFailedError,
+} from './client.ts';

@@ -12,7 +12,8 @@ Node.js type stripping, with no bundler, sandbox, native addon or decorators:
 [docs/design/authoring-model.md](docs/design/authoring-model.md) covers the
 ordering rules, the combinators, refusals and lifetime guarantees.
 [docs/design/worker.md](docs/design/worker.md) covers the worker protocol,
-the codec boundary and shutdown.
+the codec boundary and shutdown, and [docs/design/client.md](docs/design/client.md)
+the control-plane client.
 
 ## Running a worker
 
@@ -51,6 +52,20 @@ decodes every payload with the Avro codec at the wire boundary, and on
 shutdown drains running work before it deregisters. Throw
 `ApplicationFailure` from an activity or workflow to report a portable
 failure type, a non-retryable flag and details.
+
+## Starting and calling workflows
+
+```ts
+import { Client } from '@durable-workflow/sdk';
+
+const client = new Client({ endpoint: 'http://localhost:8080', token: process.env.DW_OPERATOR_TOKEN });
+const handle = await client.start(fulfil, { workflowId: 'order-42', taskQueue: 'orders', args: ['order-42', 1999] });
+console.log(await handle.result()); // { orderId: 'order-42', receipt: 'receipt-order-42-1999' }
+```
+
+A `WorkflowHandle` also sends signals, queries and updates, describes,
+cancels and terminates the run, and reads its history.
+[docs/design/client.md](docs/design/client.md) lists the routes and errors.
 
 ## Payload codec
 

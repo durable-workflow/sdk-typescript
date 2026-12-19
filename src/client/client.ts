@@ -1,0 +1,483 @@
+// The control-plane client: start a workflow, then signal, query, update,
+// describe, cancel, terminate and await it through a handle.
+//
+// It uses only the global `fetch` (through HttpTransport) and Web APIs, so it
+// can be bundled for edge runtimes. Arguments are encoded and results decoded
+// with the Avro codec; callers only see values.
+
+import { HttpTransport, segment, ServerError, type TransportOptions } from '../transport/http.ts';
+import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding } from '../transport/payload.ts';
+import type { HistoryEvent } from '../workflow/protocol.ts';
+import {
+  type QueryReference,
+  type SignalReference,
+  type UpdateReference,
+  type WorkflowDefinition,
+  wireName,
+} from '../workflow/references.ts';
+
+export interface ClientOptions extends TransportOptions {
+  /** How `LongValue`s in results decode (default `number`). */
+  longs?: LongDecoding;
+}
+
+export type DuplicatePolicy = 'fail' | 'use-existing';
+
+export interface StartWorkflowOptions<Args extends readonly unknown[]> {
+  workflowId: string;
+  taskQueue: string;
+  args?: Args;
+  executionTimeoutSeconds?: number;
+  runTimeoutSeconds?: number;
+  /** What to do when the workflow id has an open run (the Server's default is `use-existing`). */
+  duplicatePolicy?: DuplicatePolicy;
+  businessKey?: string;
+  signal?: AbortSignal;
+}
+
+export type WorkflowStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'terminated' | (string & {});
+
+/** A run as describe reports it. `raw` holds the whole answer. */
+export interface WorkflowDescription {
+  readonly workflowId: string;
+  readonly runId: string;
+  readonly workflowType: string;
+  readonly status: WorkflowStatus;
+  readonly closedReason: string | null;
+  readonly isTerminal: boolean;
+  readonly runNumber: number | null;
+  readonly continuedFromRunId: string | null;
+  readonly taskQueue: string | null;
+  readonly raw: Record<string, unknown>;
+}
+
+/** A workflow failed. `failureType` is the recorded exception type. */
+export class WorkflowFailedError extends Error {
+  readonly workflowId: string;
+  readonly runId: string;
+  readonly failureType: string | null;
+  readonly nonRetryable: boolean;
+  readonly failure: Record<string, unknown> | null;
+
+  constructor(workflowId: string, runId: string, message: string, failure: Record<string, unknown> | null) {
+    super(message);
+    this.name = 'WorkflowFailedError';
+    this.workflowId = workflowId;
+    this.runId = runId;
+    this.failure = failure;
+    const type = failure?.['exception_type'] ?? (failure?.['exception'] as Record<string, unknown> | undefined)?.['type'];
+    this.failureType = typeof type === 'string' ? type : null;
+    this.nonRetryable = failure?.['non_retryable'] === true;
+  }
+}
+
+/** A workflow closed without a result: cancelled, terminated or timed out. */
+export class WorkflowClosedError extends Error {
+  readonly workflowId: string;
+  readonly runId: string;
+  readonly status: string;
+  readonly closedReason: string | null;
+
+  constructor(workflowId: string, runId: string, status: string, closedReason: string | null, message: string) {
+    super(message);
+    this.name = 'WorkflowClosedError';
+    this.workflowId = workflowId;
+    this.runId = runId;
+    this.status = status;
+    this.closedReason = closedReason;
+  }
+}
+
+/** The run continued as new, and `result({ followContinueAsNew: false })` does not follow it. */
+export class WorkflowContinuedAsNewError extends Error {
+  readonly workflowId: string;
+  readonly runId: string;
+
+  constructor(workflowId: string, runId: string) {
+    super(`workflow ${workflowId} run ${runId} continued as new`);
+    this.name = 'WorkflowContinuedAsNewError';
+    this.workflowId = workflowId;
+    this.runId = runId;
+  }
+}
+
+/** An update was admitted but its handler failed, or the Server rejected it. */
+export class WorkflowUpdateFailedError extends Error {
+  readonly workflowId: string;
+  readonly updateId: string | null;
+  readonly reason: string | null;
+
+  constructor(workflowId: string, updateId: string | null, message: string, reason: string | null) {
+    super(message);
+    this.name = 'WorkflowUpdateFailedError';
+    this.workflowId = workflowId;
+    this.updateId = updateId;
+    this.reason = reason;
+  }
+}
+
+/** A query was refused: no handler for the name, or the handler threw. */
+export class WorkflowQueryFailedError extends Error {
+  readonly workflowId: string;
+  readonly queryName: string;
+  readonly reason: string;
+
+  constructor(workflowId: string, queryName: string, reason: string, message: string) {
+    super(message);
+    this.name = 'WorkflowQueryFailedError';
+    this.workflowId = workflowId;
+    this.queryName = queryName;
+    this.reason = reason;
+  }
+}
+
+export interface ResultOptions {
+  signal?: AbortSignal;
+  /** How often to read the run while it is open (default 250 ms). */
+  pollIntervalMs?: number;
+  /** Follow a continue-as-new chain to the final run (default true). */
+  followContinueAsNew?: boolean;
+}
+
+export interface SignalReceipt {
+  readonly commandId: string | null;
+  readonly runId: string | null;
+}
+
+export interface UpdateOptions {
+  /** An idempotency key; a random one by default. Resending the same key returns the original outcome. */
+  requestId?: string;
+  signal?: AbortSignal;
+}
+
+type Name<R> = R | string;
+
+/** How long one update request or outcome read waits on the Server. */
+const UPDATE_WAIT_SECONDS = 30;
+
+function nameOf(kind: string, reference: { readonly name: string } | string): string {
+  return wireName(kind, typeof reference === 'string' ? reference : reference?.name);
+}
+
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', aborted);
+      resolve();
+    }, ms);
+    function aborted(): void {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    signal?.addEventListener('abort', aborted, { once: true });
+  });
+}
+
+function randomRequestId(): string {
+  const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  const id = typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return `sdk-typescript-${id}`;
+}
+
+/** A client for one Server and namespace. */
+export class Client {
+  readonly transport: HttpTransport;
+  readonly #longs: LongDecoding;
+
+  constructor(options: ClientOptions) {
+    this.transport = new HttpTransport(options);
+    this.#longs = options.longs ?? 'number';
+  }
+
+  /** Starts a workflow and returns a handle bound to the new (or reused) run. */
+  async start<Args extends readonly unknown[], Result>(
+    workflow: WorkflowDefinition<Args, Result> | string,
+    options: StartWorkflowOptions<Args>,
+  ): Promise<WorkflowHandle<Result>> {
+    const workflowType = nameOf('workflow', workflow);
+    const body: Record<string, unknown> = {
+      workflow_id: options.workflowId,
+      workflow_type: workflowType,
+      task_queue: options.taskQueue,
+      input: encodeArguments(options.args ?? []),
+    };
+    if (options.executionTimeoutSeconds !== undefined) {
+      body['execution_timeout_seconds'] = options.executionTimeoutSeconds;
+    }
+    if (options.runTimeoutSeconds !== undefined) {
+      body['run_timeout_seconds'] = options.runTimeoutSeconds;
+    }
+    if (options.duplicatePolicy !== undefined) {
+      body['duplicate_policy'] = options.duplicatePolicy;
+    }
+    if (options.businessKey !== undefined) {
+      body['business_key'] = options.businessKey;
+    }
+    const request: { plane: 'control'; body: unknown; signal?: AbortSignal } = { plane: 'control', body };
+    if (options.signal !== undefined) {
+      request.signal = options.signal;
+    }
+    const answer = await this.transport.request<Record<string, unknown>>('start workflow', '/workflows', request);
+    const runId = text(answer['run_id']);
+    if (runId === null || answer['workflow_id'] !== options.workflowId) {
+      throw new ServerError('start workflow', 200, 'invalid_start_receipt', 'the start answer names another workflow or no run', answer, null);
+    }
+    return new WorkflowHandle<Result>(this, options.workflowId, runId, text(answer['outcome']));
+  }
+
+  /** A handle for an existing workflow. Without `runId` it targets the current run. */
+  handle<Result = unknown>(workflowId: string, runId?: string): WorkflowHandle<Result> {
+    return new WorkflowHandle<Result>(this, workflowId, runId ?? null, null);
+  }
+
+  /** @internal Decodes a result envelope with the client's long mode. */
+  decode(value: unknown): unknown {
+    return fromEnvelope(value, { longs: this.#longs });
+  }
+
+  /** @internal */
+  decodeArguments(value: unknown): unknown[] {
+    return decodeArguments(value, { longs: this.#longs });
+  }
+}
+
+function describeAnswer(answer: Record<string, unknown>): WorkflowDescription {
+  return Object.freeze({
+    workflowId: String(answer['workflow_id'] ?? ''),
+    runId: String(answer['run_id'] ?? ''),
+    workflowType: String(answer['workflow_type'] ?? ''),
+    status: String(answer['status'] ?? ''),
+    closedReason: text(answer['closed_reason']),
+    isTerminal: answer['is_terminal'] === true,
+    runNumber: typeof answer['run_number'] === 'number' ? answer['run_number'] : null,
+    continuedFromRunId: text(answer['continued_from_run_id']),
+    taskQueue: text(answer['task_queue']),
+    raw: answer,
+  });
+}
+
+/** A workflow, or one run of it. */
+export class WorkflowHandle<Result = unknown> {
+  readonly client: Client;
+  readonly workflowId: string;
+  /** The run this handle targets, or null for the current run. */
+  readonly runId: string | null;
+  /** The start outcome (`started_new`, `returned_existing_active`, …) when this handle came from `start`. */
+  readonly startOutcome: string | null;
+
+  constructor(client: Client, workflowId: string, runId: string | null, startOutcome: string | null) {
+    if (typeof workflowId !== 'string' || workflowId === '') {
+      throw new TypeError('a workflow handle needs a workflow id');
+    }
+    this.client = client;
+    this.workflowId = workflowId;
+    this.runId = runId;
+    this.startOutcome = startOutcome;
+  }
+
+  #path(suffix = ''): string {
+    const base = `/workflows/${segment(this.workflowId)}`;
+    return this.runId === null ? `${base}${suffix}` : `${base}/runs/${segment(this.runId)}${suffix}`;
+  }
+
+  #request<T = Record<string, unknown>>(operation: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    const options: { plane: 'control'; body?: unknown; signal?: AbortSignal } = { plane: 'control' };
+    if (body !== undefined) {
+      options.body = body;
+    }
+    if (signal !== undefined) {
+      options.signal = signal;
+    }
+    return this.client.transport.request<T>(operation, path, options);
+  }
+
+  /** Describes the targeted run (or the current run). */
+  async describe(signal?: AbortSignal): Promise<WorkflowDescription> {
+    return describeAnswer(await this.#request('describe workflow', this.#path(), undefined, signal));
+  }
+
+  /**
+   * Waits for the run to close and returns its decoded result. A failed run
+   * throws `WorkflowFailedError`; a cancelled, terminated or timed-out run
+   * throws `WorkflowClosedError`. A continue-as-new chain is followed to its
+   * final run unless `followContinueAsNew` is false.
+   */
+  async result(options: ResultOptions = {}): Promise<Result> {
+    const interval = options.pollIntervalMs ?? 250;
+    let runId = this.runId;
+    for (;;) {
+      const path = runId === null ? `/workflows/${segment(this.workflowId)}` : `/workflows/${segment(this.workflowId)}/runs/${segment(runId)}`;
+      const answer = await this.#request('read workflow result', path, undefined, options.signal);
+      const description = describeAnswer(answer);
+      if (!description.isTerminal) {
+        await wait(interval, options.signal);
+        continue;
+      }
+      if (description.status === 'completed' && description.closedReason === 'continued') {
+        if (options.followContinueAsNew === false) {
+          throw new WorkflowContinuedAsNewError(this.workflowId, description.runId);
+        }
+        const current = describeAnswer(await this.#request('describe workflow', `/workflows/${segment(this.workflowId)}`, undefined, options.signal));
+        runId = current.runId !== description.runId ? current.runId : null;
+        if (runId === null) {
+          await wait(interval, options.signal);
+        }
+        continue;
+      }
+      if (description.status === 'completed') {
+        return this.client.decode(answer['output_envelope'] ?? null) as Result;
+      }
+      if (description.status === 'failed') {
+        const failure = answer['failure'];
+        const record = failure !== null && typeof failure === 'object' ? (failure as Record<string, unknown>) : null;
+        const message = text(record?.['message']) ?? text(answer['error']) ?? `workflow ${this.workflowId} failed`;
+        throw new WorkflowFailedError(this.workflowId, description.runId, message, record);
+      }
+      throw new WorkflowClosedError(
+        this.workflowId,
+        description.runId,
+        description.status,
+        description.closedReason,
+        `workflow ${this.workflowId} closed as ${description.status}${description.closedReason === null ? '' : ` (${description.closedReason})`}`,
+      );
+    }
+  }
+
+  /** Sends a signal with its arguments. */
+  async signal<Args extends readonly unknown[]>(signal: Name<SignalReference<Args>>, ...args: Args): Promise<SignalReceipt> {
+    const name = nameOf('signal', signal);
+    const answer = await this.#request('signal workflow', this.#path(`/signal/${segment(name)}`), { input: encodeArguments(args) });
+    return Object.freeze({ commandId: text(answer['command_id']), runId: text(answer['run_id']) });
+  }
+
+  /** Runs a query on a worker and returns its decoded result. */
+  async query<Args extends readonly unknown[], R>(query: Name<QueryReference<Args, R>>, ...args: Args): Promise<R> {
+    const name = nameOf('query', query);
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.#request('query workflow', this.#path(`/query/${segment(name)}`), { input: encodeArguments(args) });
+    } catch (error) {
+      if (error instanceof ServerError && (error.reason === 'query_rejected' || error.reason === 'rejected_unknown_query')) {
+        throw new WorkflowQueryFailedError(this.workflowId, name, error.reason, error.body !== null ? text(error.body['message']) ?? error.message : error.message);
+      }
+      throw error;
+    }
+    return this.client.decode(answer['result_envelope'] ?? null) as R;
+  }
+
+  /**
+   * Sends an update and waits for its outcome. The handler's result is
+   * returned; a failed handler or a rejected update throws
+   * `WorkflowUpdateFailedError`.
+   */
+  async update<Args extends readonly unknown[], R>(
+    update: Name<UpdateReference<Args, R>>,
+    args: Args,
+    options: UpdateOptions = {},
+  ): Promise<R> {
+    const name = nameOf('update', update);
+    const requestId = options.requestId ?? randomRequestId();
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.#request(
+        'update workflow',
+        this.#path(`/update/${segment(name)}`),
+        { request_id: requestId, input: encodeArguments(args), wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS },
+        options.signal,
+      );
+    } catch (error) {
+      if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'rejected' || error.body['update_status'] === 'failed')) {
+        throw this.#updateFailure(error.body);
+      }
+      throw error;
+    }
+    const updateId = text(answer['update_id']);
+    for (;;) {
+      const outcome = this.#updateOutcome(answer);
+      if (outcome.done) {
+        return outcome.value as R;
+      }
+      if (updateId === null) {
+        throw new WorkflowUpdateFailedError(this.workflowId, null, 'the Server accepted the update without an update id', null);
+      }
+      // The outcome read waits on the Server for up to UPDATE_WAIT_SECONDS.
+      const read: { plane: 'control'; query: Record<string, string | number>; signal?: AbortSignal } = {
+        plane: 'control',
+        query: { wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS },
+      };
+      if (options.signal !== undefined) {
+        read.signal = options.signal;
+      }
+      try {
+        answer = await this.client.transport.request('read workflow update', `/workflows/${segment(this.workflowId)}/updates/${segment(updateId)}`, read);
+      } catch (error) {
+        if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'failed' || error.body['update_status'] === 'rejected')) {
+          throw this.#updateFailure(error.body);
+        }
+        throw error;
+      }
+    }
+  }
+
+  #updateOutcome(answer: Record<string, unknown>): { done: false } | { done: true; value: unknown } {
+    const status = answer['update_status'];
+    if (status === 'completed') {
+      return { done: true, value: this.client.decode(answer['result_envelope'] ?? null) };
+    }
+    if (status === 'failed' || status === 'rejected') {
+      throw this.#updateFailure(answer);
+    }
+    return { done: false };
+  }
+
+  #updateFailure(answer: Record<string, unknown>): WorkflowUpdateFailedError {
+    const reason = text(answer['rejection_reason']) ?? text(answer['reason']);
+    const message = text(answer['failure_message']) ?? text(answer['message']) ?? reason ?? 'the update failed';
+    return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason);
+  }
+
+  /** Cancels the run. Native closes it as cancelled and cancels its open activities and timers. */
+  async cancel(reason?: string): Promise<void> {
+    await this.#request('cancel workflow', this.#path('/cancel'), reason === undefined ? {} : { reason });
+  }
+
+  /** Terminates the run immediately. */
+  async terminate(reason?: string): Promise<void> {
+    await this.#request('terminate workflow', this.#path('/terminate'), reason === undefined ? {} : { reason });
+  }
+
+  /** The run's whole history, page by page. Needs a run id; the current run's id is read first when the handle has none. */
+  async history(signal?: AbortSignal): Promise<HistoryEvent[]> {
+    const runId = this.runId ?? (await this.describe(signal)).runId;
+    const events: HistoryEvent[] = [];
+    let pageToken: string | null = null;
+    do {
+      const options: { plane: 'control'; query?: Record<string, string>; signal?: AbortSignal } = { plane: 'control' };
+      if (pageToken !== null) {
+        options.query = { page_token: pageToken };
+      }
+      if (signal !== undefined) {
+        options.signal = signal;
+      }
+      const page: Record<string, unknown> = await this.client.transport.request(
+        'read workflow history',
+        `/workflows/${segment(this.workflowId)}/runs/${segment(runId)}/history`,
+        options,
+      );
+      const batch = page['events'];
+      if (Array.isArray(batch)) {
+        events.push(...(batch as HistoryEvent[]));
+      }
+      pageToken = text(page['next_page_token']);
+    } while (pageToken !== null);
+    return events;
+  }
+}
