@@ -402,6 +402,11 @@ class RunCore {
       if (error instanceof WorkflowShapeError) {
         this.#refuse(error);
       } else {
+        // An engine or payload-decoding error fails the task. The run may
+        // have applied part of the history, so it is never reused: the next
+        // task replays cold.
+        this.#active = false;
+        this.dispose();
         throw error;
       }
     } finally {

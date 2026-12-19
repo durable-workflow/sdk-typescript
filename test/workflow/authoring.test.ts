@@ -4,6 +4,9 @@ import { describe, test } from 'node:test';
 import {
   type ActivationResult,
   CancelledError,
+  CodecError,
+  decodePayload,
+  encodePayload,
   defineActivity,
   defineQuery,
   defineSignal,
@@ -502,6 +505,38 @@ describe('outcomes', () => {
       [() => undefined],
     );
     assert.equal(refusal(results[1] as ActivationResult), 'unsupported_delivery_boundary');
+  });
+});
+
+describe('payload codec', () => {
+  const value = defineActivity<[], unknown>('test.value');
+  const definition = workflow(async (ctx) => ctx.activity(value));
+
+  async function complete(result: string, decode: (payload: unknown) => unknown) {
+    const run = new WorkflowRun(definition, options({ decodePayload: decode }));
+    const history = new History();
+    history.record((await run.activate(history.events)).steps).complete(1, result);
+    return { run, outcome: run.activate(history.events) };
+  }
+
+  test('activity results recorded as Avro Value payloads are decoded before workflow code sees them', async () => {
+    const blob = encodePayload({ id: 42, tags: ['a', 'b'], nested: { ok: true } });
+    const { run, outcome } = await complete(blob, (payload) => decodePayload(payload as string));
+    const result = await outcome;
+    run.dispose();
+    assert.equal(result.outcome, 'completed');
+    assert.deepEqual(result.outcome === 'completed' ? result.result : null, { id: 42, tags: ['a', 'b'], nested: { ok: true } });
+  });
+
+  test('an unsafe integer fails the task and discards the run; bigint mode decodes it', async () => {
+    const blob = encodePayload({ n: 2n ** 60n });
+    const refused = await complete(blob, (payload) => decodePayload(payload as string));
+    await assert.rejects(refused.outcome, (error: unknown) => error instanceof CodecError && error.code === 'unsafe_integer');
+    assert.equal(refused.run.disposed, true);
+    const wide = await complete(blob, (payload) => decodePayload(payload as string, { longs: 'bigint' }));
+    const result = await wide.outcome;
+    wide.run.dispose();
+    assert.deepEqual(result.outcome === 'completed' ? result.result : null, { n: 2n ** 60n });
   });
 });
 
