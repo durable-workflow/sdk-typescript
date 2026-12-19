@@ -6,7 +6,9 @@
 // oversized answer is refused before it is parsed.
 
 import { readBodyWithLimit } from '../codec/body.ts';
+import { CodecError } from '../codec/errors.ts';
 import { DEFAULT_MAX_RESPONSE_BYTES } from '../codec/limits.ts';
+import { AVRO_JSON_RESPONSES_V2, AvroJsonState, avroJsonBody, avroJsonRoute, binaryEnvelopes, unsupportedPayloadCodec } from './avro-json-wire.ts';
 
 /** The worker protocol version this SDK speaks. */
 export const WORKER_PROTOCOL_VERSION = '1.20';
@@ -33,6 +35,21 @@ export interface TransportOptions {
   fetch?: FetchFunction;
   /** The largest response body accepted, default 32 MiB. */
   maxResponseBytes?: number;
+  /**
+   * Send and receive payloads as Avro JSON where the Server admits it
+   * (default false, which keeps every payload binary). Each inline payload
+   * of a request whose route the Server advertises in `GET /api/cluster/info`
+   * is sent as `{"codec":"avro-json","value":…}`: keyed signals,
+   * signal-with-start signal input, keyed updates, activity results, failure
+   * and heartbeat details, workflow command payloads and query results. A
+   * worker with workflows also asks for workflow-task responses in Avro
+   * JSON. Answers are turned back into binary envelopes of the same bytes
+   * before anything reads them, so workflow code, replay and history checks
+   * see what a binary worker sees. A route the answering instance refuses is
+   * resent as binary. Used only with a Server newer than Native 3.56.0,
+   * which stores maps in the order they were sent.
+   */
+  avroJson?: boolean;
 }
 
 /** Which API a request goes to: the worker protocol or the control plane. Each sends its own version header. */
@@ -143,6 +160,7 @@ export class HttpTransport {
   readonly #token: string | undefined;
   readonly #fetch: FetchFunction;
   readonly #maxResponseBytes: number;
+  readonly #avroJson: AvroJsonState | null;
 
   constructor(options: TransportOptions) {
     this.endpoint = checkEndpoint(options.endpoint);
@@ -157,17 +175,61 @@ export class HttpTransport {
     }
     this.#fetch = fetchFunction;
     this.#maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    this.#avroJson = options.avroJson === true ? new AvroJsonState() : null;
+  }
+
+  /**
+   * @internal The workflow-task responses flag a worker lists at
+   * registration: the version 2 flag when Avro JSON is on and the Server
+   * advertises it, otherwise `null`.
+   */
+  async avroJsonResponsesFlag(): Promise<string | null> {
+    if (this.#avroJson === null) {
+      return null;
+    }
+    const discovery = await this.#avroJson.discovery(() => this.#discover());
+    return discovery.responses ? AVRO_JSON_RESPONSES_V2 : null;
+  }
+
+  #discover(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('discover Avro JSON payloads', '/cluster/info', { plane: 'control' });
   }
 
   /** Sends one request and returns the parsed JSON answer. */
   async request<T = Record<string, unknown>>(operation: string, path: string, options: RequestOptions): Promise<T> {
     const method = options.method ?? (options.body === undefined ? 'GET' : 'POST');
+    const body = options.body;
+    if (this.#avroJson !== null && method === 'POST' && body !== null && typeof body === 'object' && !Array.isArray(body)) {
+      const route = avroJsonRoute(path, body as Record<string, unknown>);
+      if (route !== null && route.slots.length > 0) {
+        const discovery = await this.#avroJson.discovery(() => this.#discover());
+        if (this.#avroJson.available(discovery, route.member)) {
+          const text = avroJsonBody(body as Record<string, unknown>, route, discovery.payloadBytes, route.completion ? discovery.completionBytes : discovery.payloadBytes);
+          if (text !== null) {
+            try {
+              return await this.#requestJson<T>(operation, path, method, text, options);
+            } catch (error) {
+              if (!(error instanceof ServerError && unsupportedPayloadCodec(error.status, error.body))) {
+                throw error;
+              }
+              // The answering instance has the switch off and wrote nothing:
+              // resend as binary, and stay binary until the next discovery read.
+              this.#avroJson.refuse(route.member);
+            }
+          }
+        }
+      }
+    }
+    return this.#requestJson<T>(operation, path, method, body === undefined ? undefined : JSON.stringify(body), options);
+  }
+
+  async #requestJson<T>(operation: string, path: string, method: string, body: string | undefined, options: RequestOptions): Promise<T> {
     const headers = this.#headers(options.plane);
     headers['Accept'] = 'application/json';
     const init: RequestInit = { method, headers, redirect: 'manual' };
-    if (options.body !== undefined) {
+    if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(options.body);
+      init.body = body;
     }
     let url = `${this.endpoint}/api${path}`;
     if (options.query !== undefined) {
@@ -183,7 +245,17 @@ export class HttpTransport {
       }
     }
     const { bytes } = await this.#send(operation, url, init, options.signal, this.#maxResponseBytes);
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    let text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    if (this.#avroJson !== null) {
+      try {
+        text = binaryEnvelopes(text);
+      } catch (error) {
+        if (error instanceof CodecError) {
+          throw new TransportError(operation, 'invalid_response', `the Server sent an Avro JSON payload that is not one valid Value: ${error.message}`, error);
+        }
+        throw error;
+      }
+    }
     let parsed: unknown = null;
     if (text.trim() !== '') {
       try {

@@ -34,6 +34,10 @@ the packed tarball; see [packaging.md](packaging.md).
 - `exchange` sends a byte body and returns the raw answer, with the same
   headers, redirect rule and refusals. The external payload upload and fetch
   routes use it.
+- `avroJson: true` sends the payloads of the routes the Server advertises
+  as Avro JSON and turns Avro JSON in every answer back into binary
+  envelopes on the raw text, before parsing. A route refused with
+  `unsupported_payload_codec` is resent binary. Off by default.
 
 ## The codec at the wire boundary
 
@@ -66,6 +70,16 @@ policy and are uploaded and sent as references. An activity result whose
 upload meets a draining refusal is retried once under the advertised
 completion context of its live claim. [Payloads](payloads.md) has the
 rules, the payloads each side stores, and what stays inline.
+
+With `avroJson: true`, a worker with workflows lists
+`avro_json_workflow_task_responses_v2` at registration when the Server
+advertises that descriptor, and receives workflow-task payloads as Avro
+JSON; the transport turns them back into binary before the worker reads
+them. Activity results, failure and heartbeat details, workflow command
+payloads and query results go out as Avro JSON where the Server advertises
+the worker routes. The activity-arguments projection needs provisional
+activity delivery, which this worker does not declare.
+[Payloads](payloads.md#avro-json-payloads) has the rules.
 
 Decoding failures:
 
@@ -375,7 +389,8 @@ their work here:
   capabilities, which a scoped or grouped local activity needs; those
   shapes are refused instead (see
   [authoring-model.md](authoring-model.md#local-activities));
-- the Avro JSON payload transport;
+- provisional activity delivery (`activity_delivery_release_v1`), and with
+  it the Avro JSON activity-arguments projection;
 - activity-workflow continuations and carried polls.
 
 ## Tests
@@ -386,6 +401,9 @@ their work here:
   `test/worker/external-payloads.test.ts` and
   `test/integration/external-payloads.integration.ts`: external payloads
   (see [Payloads](payloads.md#tests)).
+- `test/transport/avro-json.test.ts`, `test/worker/avro-json.test.ts` and
+  `test/integration/avro-json.integration.ts`: Avro JSON payloads (see
+  [Payloads](payloads.md#tests)).
 - `test/workflow/messages.test.ts`: signals, conditions, updates, queries,
   children, side effects, versions and continue-as-new against the scripted
   Server in `test/workflow/support.ts`, warm and cold, each followed by a

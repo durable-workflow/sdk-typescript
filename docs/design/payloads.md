@@ -216,6 +216,90 @@ by status. The SDK adds `external_payload_completion_unsupported`,
   reference in a local activity's history events is resolved like any
   other before replay.
 
+## Avro JSON payloads
+
+Native can also take and give payloads as Avro JSON
+(`{"codec":"avro-json","value":<datum>}`, server#1598): the same Value
+schema written as JSON instead of base64 Avro. Native turns it off by
+default and enables each route with its own startup switch
+(`DW_AVRO_JSON_*_ENABLED`). The default `GET /api/cluster/info` advertises
+none of them, so a Server with the default configuration only ever sees
+binary from this SDK.
+
+The `avroJson: true` option of the client and the worker (on
+`HttpTransport`) opts in, as Go and Rust do. It is off by default.
+
+### Discovery
+
+The transport reads `GET /api/cluster/info` before the first request it
+could convert and again after a minute. A route converts only when:
+
+- the Server is newer than Native 3.56.0, which stored Avro JSON maps in
+  UTF-8 key order rather than in the order sent, so a map could replay in
+  another order than workflow code first saw;
+- its ingress member under the top-level `capabilities` is exactly
+  `{"supported": true, "version": 1}`.
+
+A worker with workflows also lists `avro_json_workflow_task_responses_v2` at
+registration when `worker_protocol.server_capabilities` advertises it
+exactly as `{"supported": true, "version": 2}` (the descriptor that
+promises maps in stored order). A Server with only the version 1 descriptor
+gets binary workflow-task responses.
+
+### What converts
+
+| Route | Member | Payloads sent as Avro JSON |
+| --- | --- | --- |
+| signal, selected-run signal | `avro_json_signal_input_v1`, `avro_json_selected_run_signal_input_v1` | `input`, only with a `request_id` |
+| signal-with-start | `avro_json_signal_with_start_input_v1` | `signal_input`, with a `request_id`; the start `input` stays binary |
+| update | `avro_json_update_input_v1` | `input`, with a `request_id` |
+| message stream append | `avro_json_message_stream_input_v1` | `input`, with a `message_id` |
+| activity complete, fail, heartbeat | `avro_json_activity_worker_input_v1` | `result`, `failure.details`, `details` |
+| workflow-task complete and scope checkpoint | `avro_json_workflow_worker_input_v1` | the payload members of `complete_workflow`, `schedule_activity`, `start_child_workflow`, `continue_as_new`, `complete_update`, `record_side_effect`, `record_local_activity`, `start_service_operation`, `upsert_memo` and `signal_external_workflow` |
+| query-task complete | `avro_json_workflow_worker_input_v1` | `result_envelope` |
+
+Only an exact inline binary envelope converts. An external reference, a
+frame the codec refuses and a datum longer than the Server's
+`max_payload_bytes` stay binary, and a converted body longer than the
+Server's limit (the workflow-task completion limit for workflow commands)
+is sent binary unless the binary body was already over it. A key is
+required on signals and updates so that a retry in either encoding returns
+the first receipt.
+
+Native answers `422` `unsupported_payload_codec` (or a `validation_failed`
+whose message starts with it) when the answering instance has the switch
+off. It wrote nothing, so the transport resends the same request as binary
+and keeps that route binary until the next discovery read.
+
+### Answers
+
+Every answer is read as JSON text, and each `{"codec":"avro-json",…}`
+envelope in it is turned back into the binary envelope of the same bytes
+before anything parses it. The rest of the SDK, the engine, replay and
+history checks only ever see binary. The conversion works on the text
+rather than on parsed objects because `JSON.parse` moves integer-like keys
+to the front, and each map must keep the order the Server stored. A datum
+that is not one valid Value makes the answer a `TransportError`
+`invalid_response`.
+
+External payloads and Avro JSON work together: the offload plan runs on the
+binary body first, references stay references, and only the inline
+envelopes left are converted.
+
+### Left out
+
+- The activity-arguments projection (`avro_json_activity_arguments_v1` and
+  `v2`). Native gives it only to a worker that declares provisional
+  activity delivery (`activity_delivery_release_v1`), which this SDK does
+  not. Activity tasks arrive binary; an Avro JSON envelope in any answer
+  is still read.
+- Signals sent with `handle.signal` carry no `request_id`, so they stay
+  binary. Signal-with-start and updates carry one and convert.
+- The start input, query inputs and schedule inputs have no Avro JSON
+  route on the Server and stay binary.
+- A strict mode that refuses instead of falling back to binary is not
+  exposed.
+
 ## Tests
 
 - `test/transport/external-payload.test.ts`: reference and envelope
@@ -236,3 +320,22 @@ by status. The SDK adds `external_payload_completion_unsupported`,
   result go over the threshold and are recorded by reference; the client
   reads them back, a cold worker replays them, and the recorded history
   replays offline after `resolveExternalPayloads`.
+- `test/transport/avro-json.test.ts`: the routes and their keys, request
+  bodies (map order, copies, what stays binary, the payload limit and the
+  budget), answers turned back into binary on raw text (integer-like keys,
+  member order, strings and lookalikes, malformed text, nesting, an invalid
+  datum), the `422` refusals, discovery gating by version and descriptor,
+  its cache and refusals, and the transport end to end with the fallback.
+- `test/worker/avro-json.test.ts`: the registration flag (and when it is
+  not sent), Avro JSON task payloads decoded, commands and activity results
+  sent as Avro JSON, and a refused completion resent binary.
+- `test/integration/avro-json.integration.ts`: against a Native Server
+  started with the `DW_AVRO_JSON_*` switches (`DW_AVRO_JSON_SERVER_URL`,
+  skipped when the members are not advertised), a client and a worker
+  opted in run a workflow with a signal-with-start, an update, a query, a
+  side effect and an activity, with maps that have integer-like keys and
+  non-ASCII text. A fetch spy shows Avro JSON in the signal input, the
+  update input, the activity result, the workflow commands, the query
+  result and the workflow-task responses, and binary in the start input; a
+  binary client reads the same result, the stored history has no Avro JSON,
+  and it replays offline unchanged.
