@@ -1,0 +1,26 @@
+{
+  "schema": "durable-workflow.sdk-typescript-fixtures/v1",
+  "fixtures": [
+    {
+      "path": "fixtures/async-ordering/scenarios-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "bca755bfd4c7d281c5ad094085d8c8e429768f6a",
+      "source": "conformance/async-ordering/scenarios-v1.json",
+      "sha256": "b47095cdc040545f4b452ec770ac271de372d824f90ce2255161ff24dc0d39a8"
+    },
+    {
+      "path": "fixtures/codec/avro-value-v1-golden.json",
+      "repository": "durable-workflow/workflow",
+      "commit": "351c7b7d9629cae65deaf45aa21ab33742ca7254",
+      "source": "resources/protocol/avro-value-v1-golden.json",
+      "sha256": "7d4f883976129306125e71025093ddc0b8581fae24204b05c5a669b27d27f751"
+    },
+    {
+      "path": "fixtures/codec/avro-json-value-v2.json",
+      "repository": "durable-workflow/server",
+      "commit": "0de97bfffe3d7c7f061fc0a3aaf3d3e64a670b2e",
+      "source": "tests/Fixtures/Codec/avro-json-value-v2.json",
+      "sha256": "974c20d169f5c5927df2ef8f7da0d8cb62e35c403a589b6d3329d467e5361626"
+    }
+  ]
+}
