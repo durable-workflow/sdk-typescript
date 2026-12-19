@@ -189,6 +189,8 @@ interface ConditionState {
   deadline: number | null;
   /** The opening history has not closed yet. */
   current: OpState | null;
+  /** The first opening, whose frame a combinator member's reopenings repeat. */
+  origin: OpState | null;
   done: boolean;
 }
 
@@ -204,6 +206,10 @@ interface MemberState {
   readonly index: number;
   readonly key: string | null;
   op: OpState | null;
+  /** A condition that already held when the combinator was made; it sends nothing. */
+  held: boolean;
+  /** A selection member that is a child all-group. */
+  group: CombinatorState | null;
   settled: boolean;
   fulfilled: boolean;
   value: unknown;
@@ -376,6 +382,12 @@ export interface SelectionResult<T = unknown> {
 export interface AllOptions {
   /** `cancel_remaining` asks the Server to cancel the open siblings when a member fails. */
   onFailure?: 'propagate' | 'cancel_remaining';
+}
+
+/** Options for `ctx.waitForSignal()`. */
+export interface SignalWaitOptions {
+  /** Whole seconds to wait before resolving with `null`. */
+  timeout?: number;
 }
 
 /** Options for `ctx.condition()`. */
@@ -615,6 +627,10 @@ class RunCore {
   #queryHandlers = new Map<string, HandlerFunction>();
   #updateHandlers = new Map<string, HandlerFunction>();
   #messageWaits = new Set<OpState>();
+  /** Conditions that already held when created: they settled at once and sent nothing. */
+  #heldConditions = new WeakSet<DurablePromise<unknown>>();
+  /** Each all-group by its handle, so a race can take a child group as a member. */
+  #groupsByHandle = new WeakMap<DurablePromise<unknown>, CombinatorState>();
   #conditionOrdinal = 0;
   #versions = new Map<string, DurablePromise<unknown>>();
   #resettle = false;
@@ -1051,6 +1067,7 @@ class RunCore {
     this.#slots.push({ type: 'combinator', combinator });
     scope.combinators.add(combinator);
     this.#waitables.add({ promise: combinator.handle, label: combinator.label });
+    this.#groupsByHandle.set(handle, combinator);
     members.forEach((member, index) => {
       this.#attachMember(combinator, index, null, member);
     });
@@ -1104,17 +1121,28 @@ class RunCore {
     entries.forEach(([key, member], index) => {
       this.#attachMember(combinator, index, key, member);
     });
-    if (combinator.members.every((member) => member.op !== null)) {
+    if (combinator.members.every((member) => member.op !== null || member.group !== null)) {
       this.#checkPair(combinator);
     }
     return handle;
   }
 
   #attachMember(combinator: CombinatorState, index: number, key: string | null, member: unknown): void {
-    const state: MemberState = { index, key, op: null, settled: false, fulfilled: false, value: undefined };
+    const state: MemberState = { index, key, op: null, held: false, group: null, settled: false, fulfilled: false, value: undefined };
     combinator.members.push(state);
     if (member instanceof DurablePromise) {
       const op = this.#opsByPromise.get(member as DurablePromise<unknown>);
+      const group = this.#groupsByHandle.get(member as DurablePromise<unknown>);
+      if (op === undefined && group !== undefined && combinator.type === 'selection') {
+        this.#attachGroupMember(combinator, state, group);
+        return;
+      }
+      if (op === undefined && this.#heldConditions.has(member as DurablePromise<unknown>)) {
+        // The condition already held: it settles at once and sends nothing.
+        state.held = true;
+        this.#memberSettled(combinator, state, true, true);
+        return;
+      }
       if (op === undefined) {
         throw this.#poison(
           new WorkflowShapeError(
@@ -1123,11 +1151,19 @@ class RunCore {
           ),
         );
       }
-      if (op.kind === 'signal' || op.kind === 'condition') {
+      if (op.kind === 'signal' && op.fields['timeout_seconds'] !== undefined) {
         throw this.#poison(
           new WorkflowShapeError(
             'unsupported_group_member',
-            `${combinator.label} member ${index} is ${op.label}; signal and condition waits are not combinator members in this SDK`,
+            `${combinator.label} member ${index} is ${op.label} with a timeout; a timed signal wait is not a combinator member (race an untimed wait instead)`,
+          ),
+        );
+      }
+      if (op.kind === 'signal' && combinator.type === 'group') {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'unsupported_group_member',
+            `${combinator.label} member ${index} is ${op.label}; Native does not admit a signal wait in an all-group (a race can take one)`,
           ),
         );
       }
@@ -1190,8 +1226,62 @@ class RunCore {
     );
   }
 
+  /**
+   * A child all-group as a selection member: Native sends its children as
+   * the member's leaves and resolves the member when the last child
+   * completes, or at the first failure.
+   */
+  #attachGroupMember(combinator: CombinatorState, state: MemberState, group: CombinatorState): void {
+    const slot = this.#slots.findIndex((candidate) => candidate.type === 'combinator' && candidate.combinator === group);
+    if (slot < 0 || group.base !== null || group.done) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'group_member_already_started',
+          `${combinator.label} member ${state.index} (${group.label}) was already sent or settled; create it in the activation that calls the race`,
+        ),
+      );
+    }
+    if (group.policy !== 'propagate') {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_group_member',
+          `${combinator.label} member ${state.index} is ${group.label} with policy ${String(group.policy)}; a group member of a selection resolves at its first failure, as ctx.all() does`,
+        ),
+      );
+    }
+    if (group.scope !== combinator.scope) {
+      throw this.#poison(
+        new WorkflowShapeError('group_member_scope_mismatch', `${combinator.label} member ${state.index} (${group.label}) belongs to another cancellation scope`),
+      );
+    }
+    this.#slots.splice(slot, 1);
+    for (const waitable of this.#waitables) {
+      if (!('kind' in waitable) && waitable.promise === group.handle) {
+        this.#waitables.delete(waitable);
+      }
+    }
+    group.scope.combinators.delete(group);
+    state.group = group;
+    listen(group.handle, (fulfilled, value) => this.#memberSettled(combinator, state, fulfilled, value));
+  }
+
+  /** A group member's children, checked when the selection commits. */
+  #checkGroupMember(combinator: CombinatorState, member: MemberState): void {
+    const group = member.group as CombinatorState;
+    for (const leaf of group.members) {
+      if (leaf.op === null || leaf.op.kind !== 'child') {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'unsupported_group_member',
+            `${combinator.label} member ${member.index} is a group of ${leaf.op?.label ?? 'a branch with no durable call'}; a group member of a selection is a group of child workflows`,
+          ),
+        );
+      }
+    }
+  }
+
   #checkPair(combinator: CombinatorState): void {
-    const [first, second] = combinator.members.map((member) => (member.op as OpState).kind);
+    const [first, second] = combinator.members.map((member) => (member.held ? 'condition' : member.group !== null ? 'group' : (member.op as OpState).kind));
     if (!this.#pairs.has(`${String(first)}+${String(second)}`)) {
       throw this.#poison(
         new WorkflowShapeError(
@@ -1210,8 +1300,19 @@ class RunCore {
     }
     for (const member of combinator.members) {
       const op = member.op;
+      if (member.group !== null && member.index !== combinator.winner && !member.settled) {
+        throw new TypeError(`${combinator.label}.cancelLosers() cancels activity and timer losers; Native does not cancel a losing child group`);
+      }
       if (member.index === combinator.winner || op === null || op.cancelRequested || inspect(op.promise).settled) {
         continue;
+      }
+      if (op.kind !== 'activity' && op.kind !== 'timer') {
+        if (op.kind === 'condition' || (op.kind === 'signal' && combinator.done)) {
+          // A losing condition is never evaluated again, and a losing signal
+          // wait stays open for the next signal of its name.
+          continue;
+        }
+        throw new TypeError(`${combinator.label}.cancelLosers() cancels activity and timer losers; Native does not cancel a losing ${op.label}`);
       }
       op.cancelRequested = true;
       this.#slots.push({ type: 'cancel-selection', combinator, member });
@@ -1311,23 +1412,7 @@ class RunCore {
 
   // ------------------------------------------------------------ messages
 
-  #assertNoOpenMessageWait(label: string): void {
-    for (const op of this.#messageWaits) {
-      const open = op.condition !== null ? !op.condition.done : !inspect(op.promise).settled;
-      if (!open) {
-        this.#messageWaits.delete(op);
-        continue;
-      }
-      throw this.#poison(
-        new WorkflowShapeError(
-          'concurrent_message_wait',
-          `${label} was opened while ${op.label} is still open; Native applies a signal to one open wait at a time`,
-        ),
-      );
-    }
-  }
-
-  createSignalWait(scope: ScopeState, name: string): DurablePromise<unknown> {
+  createSignalWait(scope: ScopeState, name: string, timeout: number | null = null): DurablePromise<unknown> {
     this.#assertCanSchedule();
     const buffered = this.#signalBuffer.get(name);
     if (buffered !== undefined && buffered.length > 0) {
@@ -1336,8 +1421,8 @@ class RunCore {
       settle(promise, true, buffered.shift());
       return promise;
     }
-    this.#assertNoOpenMessageWait(`the wait for signal ${name}`);
-    const promise = this.createOp(scope, null, 'signal', { signal_name: name }, `the wait for signal ${name}`);
+    const fields: Record<string, unknown> = timeout === null ? { signal_name: name } : { signal_name: name, timeout_seconds: timeout };
+    const promise = this.createOp(scope, null, 'signal', fields, `the wait for signal ${name}`);
     const op = this.#opsByPromise.get(promise);
     if (op !== undefined) {
       this.#messageWaits.add(op);
@@ -1389,12 +1474,37 @@ class RunCore {
       buffered.push(args);
       this.#signalBuffer.set(name, buffered);
     }
-    // Native closes an open condition wait on each signal it applies this way.
+    this.#wakeConditions(at);
+  }
+
+  /** Native closes each open condition wait whenever it applies a signal, bound to a wait or not. */
+  #wakeConditions(at: number | null): void {
     for (const op of this.#messageWaits) {
       if (op.condition !== null) {
-        this.#wakeCondition(op.condition, at, false);
+        if (op.condition.done) {
+          this.#messageWaits.delete(op);
+        } else {
+          this.#wakeCondition(op.condition, at, false);
+        }
+      } else if (inspect(op.promise).settled) {
+        this.#messageWaits.delete(op);
       }
     }
+  }
+
+  /**
+   * A signal Native bound to the wait `op`. A selection member that lost
+   * keeps its wait open, so a signal it takes goes on like one applied
+   * outside a wait: to the handler, or to the next `waitForSignal`.
+   */
+  #applyBoundSignal(op: OpState, name: string, args: unknown[], at: number | null): void {
+    const combinator = op.combinator;
+    if (op.role === 'member' && combinator !== null && combinator.type === 'selection' && combinator.winner !== null && combinator.members[combinator.winner]?.op !== op) {
+      this.#deliverSignal(name, args, at);
+      return;
+    }
+    settle(op.promise, true, args);
+    this.#wakeConditions(at);
   }
 
   createCondition(scope: ScopeState, key: string, predicate: () => boolean, options: ConditionOptions): DurablePromise<unknown> {
@@ -1403,9 +1513,9 @@ class RunCore {
     const promise = this.#track(new DurablePromise<unknown>());
     if (predicate()) {
       settle(promise, true, true);
+      this.#heldConditions.add(promise);
       return promise;
     }
-    this.#assertNoOpenMessageWait(`condition ${key}`);
     const timeout = options.timeout ?? null;
     const fields: Record<string, unknown> = {
       condition_key: key,
@@ -1421,6 +1531,7 @@ class RunCore {
       timeout,
       deadline: null,
       current: null,
+      origin: null,
       done: false,
     };
     this.createOp(scope, null, 'condition', timeout === null ? fields : { ...fields, timeout_seconds: timeout }, condition.label, promise);
@@ -1428,6 +1539,7 @@ class RunCore {
     if (op !== undefined) {
       op.condition = condition;
       condition.current = op;
+      condition.origin = op;
       this.#messageWaits.add(op);
     }
     return promise;
@@ -1467,7 +1579,9 @@ class RunCore {
       this.#resettle = true;
       return;
     }
-    // A false wake: reopen the same logical wait at the next sequence.
+    // A false wake: reopen the same logical wait at the next sequence. A
+    // combinator member's reopening keeps the member's original frame.
+    const origin = condition.origin;
     const op: OpState = {
       kind: 'condition',
       promise: condition.promise,
@@ -1475,9 +1589,9 @@ class RunCore {
       fields: timeout === null ? condition.fields : { ...condition.fields, timeout_seconds: timeout },
       label: condition.label,
       seq: null,
-      frame: null,
-      role: 'standalone',
-      combinator: null,
+      frame: origin?.role === 'member' ? origin.frame : null,
+      role: origin?.role ?? 'standalone',
+      combinator: origin?.combinator ?? null,
       identity: null,
       cancelRequested: false,
       condition,
@@ -1738,7 +1852,7 @@ class RunCore {
         this.#nondeterministic(`SignalApplied resolves sequence ${sequence}, which this workflow did not open as a wait for signal ${name}`, sequence, 'SignalApplied');
         return;
       }
-      settle(op.promise, true, args);
+      this.#applyBoundSignal(op, name, args, recordedTime(received ?? event));
       return;
     }
     this.#deliverSignal(name, args, recordedTime(received ?? event));
@@ -1748,6 +1862,13 @@ class RunCore {
     const sequence = event.payload['sequence'];
     const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
     const condition = op?.condition ?? null;
+    if (op !== undefined && op.kind === 'signal') {
+      // A timed signal wait resolves with null when its timeout fires first.
+      if (event.event_type === 'TimerFired' && !inspect(op.promise).settled) {
+        settle(op.promise, true, null);
+      }
+      return;
+    }
     if (op === undefined || condition === null) {
       return;
     }
@@ -1780,7 +1901,7 @@ class RunCore {
         const waitId = received.payload['signal_wait_id'];
         for (const op of this.#messageWaits) {
           if (op.kind === 'signal' && op.identity !== null && op.identity === waitId && !inspect(op.promise).settled) {
-            settle(op.promise, true, args);
+            this.#applyBoundSignal(op, String(received.payload['signal_name']), args, recordedTime(received));
             return true;
           }
         }
@@ -1852,11 +1973,16 @@ class RunCore {
     member.settled = true;
     member.fulfilled = fulfilled;
     member.value = value;
-    if (member.op === null) {
+    if (member.op === null && !member.held && member.group === null) {
       // The branch settled before its durable call; the commit refuses the combinator.
       return;
     }
     if (combinator.type === 'selection') {
+      if (combinator.winner === null && (member.held || member.op?.kind === 'signal' || member.op?.kind === 'condition')) {
+        // A wait member wins in the task that settles it; Native records
+        // that SelectionResolved when the task completes.
+        this.#selectWinner(combinator, member.index);
+      }
       this.#finishSelection(combinator);
       return;
     }
@@ -1878,6 +2004,17 @@ class RunCore {
             )
           : combinator.members.map((candidate) => candidate.value),
       );
+    }
+  }
+
+  /** Records the selection's winner. A losing condition is not evaluated again. */
+  #selectWinner(combinator: CombinatorState, index: number): void {
+    combinator.winner = index;
+    for (const member of combinator.members) {
+      const condition = member.op?.condition ?? null;
+      if (member.index !== index && condition !== null && !condition.done) {
+        condition.done = true;
+      }
     }
   }
 
@@ -1958,7 +2095,15 @@ class RunCore {
         );
         return;
       }
-      combinator.winner = index;
+      if (combinator.winner !== null && combinator.winner !== index) {
+        this.#nondeterministic(
+          `SelectionResolved names ${String(payload['selection_group_id'])} member ${String(payload['member_key'])}, where this workflow's member ${String(combinator.members[combinator.winner]?.key)} already won`,
+          null,
+          type,
+        );
+        return;
+      }
+      this.#selectWinner(combinator, index);
       this.#finishSelection(combinator);
       return;
     }
@@ -2158,7 +2303,11 @@ class RunCore {
           continue;
         }
         for (const member of slot.combinator.members) {
-          if (member.op === null) {
+          if (member.group !== null) {
+            this.#checkGroupMember(slot.combinator, member);
+            continue;
+          }
+          if (member.op === null && !member.held) {
             throw this.#poison(
               new WorkflowShapeError(
                 'group_member_not_ready',
@@ -2404,6 +2553,9 @@ class RunCore {
       if (op.kind === 'signal' && payload['signal_name'] !== op.fields['signal_name']) {
         return `the workflow opened ${op.label}, where history records a wait for signal ${String(payload['signal_name'])}`;
       }
+      if (op.kind === 'signal' && (payload['timeout_seconds'] ?? null) !== (op.fields['timeout_seconds'] ?? null)) {
+        return `the workflow opened ${op.label} with a ${String(op.fields['timeout_seconds'] ?? 'no')} second timeout, where history records ${String(payload['timeout_seconds'] ?? 'none')}`;
+      }
       if (op.kind === 'condition') {
         for (const field of ['condition_key', 'condition_definition_fingerprint', 'condition_wait_occurrence_id']) {
           if (payload[field] !== op.fields[field]) {
@@ -2434,10 +2586,16 @@ class RunCore {
   }
 
   #commitCombinator(combinator: CombinatorState): void {
+    const sent = combinator.members.filter((member) => !member.held);
+    if (sent.length === 0 || (combinator.type === 'selection' && sent.length < combinator.members.length)) {
+      // A condition that already held settled the selection (or the whole
+      // group) without a command; the other members are never sent.
+      return;
+    }
     const base = this.#allocate();
-    const size = combinator.members.length;
+    const size = sent.length;
     combinator.base = base;
-    const ops = combinator.members.map((member) => member.op as OpState);
+    const ops = sent.map((member) => member.op as OpState);
     if (combinator.type === 'group') {
       const kinds = new Set(ops.map((op) => op.kind));
       const kind = kinds.size === 1 ? (ops[0] as OpState).kind : 'mixed';
@@ -2454,24 +2612,49 @@ class RunCore {
         op.frame = { ...frame, parallel_group_path: [frame] };
       });
     } else {
-      const kind = selectionKind((ops[0] as OpState).kind, (ops[1] as OpState).kind);
+      const kinds = combinator.members.map((member) => (member.group !== null ? 'group' : (member.op as OpState).kind));
+      const kind = selectionKind(kinds[0] as string, kinds[1] as string);
+      const size = combinator.members.reduce((total, member) => total + (member.group?.members.length ?? 1), 0);
       combinator.id = `select-calls:${base}:${size}`;
       this.#selections.set(combinator.id, combinator);
-      ops.forEach((op, index) => {
-        const frame: Record<string, unknown> = {
-          parallel_group_id: combinator.id,
-          parallel_group_kind: kind,
-          parallel_group_mode: 'select',
-          parallel_group_base_sequence: base,
-          parallel_group_size: size,
-          parallel_group_index: index,
-          selection_member_key: combinator.members[index]?.key,
-          selection_member_index: index,
-          selection_member_base_sequence: base + index,
-          selection_member_size: 1,
-          selection_member_kind: op.kind,
-        };
-        op.frame = { ...frame, parallel_group_path: [frame] };
+      ops.length = 0;
+      let memberBase = base;
+      combinator.members.forEach((member, index) => {
+        const width = member.group?.members.length ?? 1;
+        const leaves = member.group !== null ? member.group.members.map((leaf) => leaf.op as OpState) : [member.op as OpState];
+        if (member.group !== null) {
+          member.group.base = memberBase;
+          member.group.id = `${groupPrefix('child')}:${memberBase}:${width}`;
+        }
+        leaves.forEach((op, offset) => {
+          const frame: Record<string, unknown> = {
+            parallel_group_id: combinator.id,
+            parallel_group_kind: kind,
+            parallel_group_mode: 'select',
+            parallel_group_base_sequence: base,
+            parallel_group_size: size,
+            parallel_group_index: ops.length,
+            selection_member_key: member.key,
+            selection_member_index: index,
+            selection_member_base_sequence: memberBase,
+            selection_member_size: width,
+            selection_member_kind: kinds[index],
+          };
+          if (member.group !== null) {
+            const inner: Record<string, unknown> = {
+              parallel_group_id: member.group.id,
+              parallel_group_kind: 'child',
+              parallel_group_base_sequence: memberBase,
+              parallel_group_size: width,
+              parallel_group_index: offset,
+            };
+            op.frame = { ...inner, parallel_group_path: [frame, inner] };
+          } else {
+            op.frame = { ...frame, parallel_group_path: [frame] };
+          }
+          ops.push(op);
+        });
+        memberBase += width;
       });
     }
     ops.forEach((op, index) => {
@@ -3361,16 +3544,34 @@ export class WorkflowContext {
   /**
    * Waits for the next signal of this name and resolves with its arguments.
    * A signal Native applied earlier, while no wait could take it and no
-   * handler was set, is taken first without opening a wait.
+   * handler was set, is taken first without opening a wait. Several waits
+   * may be open at once; Native gives a signal to the newest open wait of
+   * its name. With `timeout` (whole seconds) the wait resolves with `null`
+   * if no signal arrives in time.
    */
-  waitForSignal<Payload extends readonly unknown[]>(signal: SignalReference<Payload> | string): DurablePromise<Payload> {
+  waitForSignal<Payload extends readonly unknown[]>(signal: SignalReference<Payload> | string): DurablePromise<Payload>;
+  waitForSignal<Payload extends readonly unknown[]>(
+    signal: SignalReference<Payload> | string,
+    options: SignalWaitOptions & { timeout: number },
+  ): DurablePromise<Payload | null>;
+  waitForSignal<Payload extends readonly unknown[]>(
+    signal: SignalReference<Payload> | string,
+    options?: SignalWaitOptions,
+  ): DurablePromise<Payload | null>;
+  waitForSignal<Payload extends readonly unknown[]>(
+    signal: SignalReference<Payload> | string,
+    options: SignalWaitOptions = {},
+  ): DurablePromise<Payload | null> {
     const name = messageName('signal', signal);
+    if (options.timeout !== undefined && (!Number.isSafeInteger(options.timeout) || options.timeout < 1)) {
+      throw new TypeError('a signal wait timeout is a whole, positive number of seconds');
+    }
     const run = core(this);
     return guarded(
       run,
-      () => run.createSignalWait(scopeOf.get(this) as ScopeState, name),
+      () => run.createSignalWait(scopeOf.get(this) as ScopeState, name, options.timeout ?? null),
       () => run.inert(),
-    ) as DurablePromise<Payload>;
+    ) as DurablePromise<Payload | null>;
   }
 
   /**

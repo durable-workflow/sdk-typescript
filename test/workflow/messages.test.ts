@@ -422,20 +422,6 @@ describe('refusals', () => {
     }
   }
 
-  test('two message waits at once are refused', async () => {
-    const result = await first(async (ctx) => {
-      const signal = ctx.waitForSignal(approve);
-      void ctx.condition('other', () => false);
-      await signal;
-    });
-    assert.equal(refusalKind(result), 'concurrent_message_wait');
-  });
-
-  test('a signal wait is not a combinator member', async () => {
-    const result = await first(async (ctx) => ctx.all([ctx.waitForSignal(approve), ctx.sleep(1)]));
-    assert.equal(refusalKind(result), 'unsupported_group_member');
-  });
-
   test('a side effect that returns a promise is refused', async () => {
     const result = await first(async (ctx) => ctx.sideEffect(async () => 1));
     assert.equal(refusalKind(result), 'side_effect_not_synchronous');

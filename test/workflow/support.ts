@@ -62,7 +62,8 @@ export class History {
   /** The test clock, in ms. */
   now = EPOCH;
   #ids = 0;
-  #signalWaits = new Map<number, { name: string; waitId: string; applied: boolean }>();
+  #signalWaits = new Map<number, { name: string; waitId: string; applied: boolean; timed: boolean }>();
+  #resolved = new Set<string>();
   #received: Received[] = [];
   #conditions = new Map<number, { waitId: string; timed: boolean; open: boolean }>();
   #applications: Array<() => void> = [];
@@ -144,6 +145,9 @@ export class History {
       if (wait.waitId === received.waitId && !wait.applied) {
         wait.applied = true;
         bound = sequence;
+        if (wait.timed) {
+          this.add('TimerCancelled', { sequence, timer_kind: 'signal_timeout', signal_wait_id: wait.waitId });
+        }
       }
     }
     const value = received.args.length === 1 ? received.args[0] : received.args.length === 0 ? true : received.args;
@@ -154,12 +158,28 @@ export class History {
       value,
       ...(bound === undefined ? {} : { sequence: bound }),
     });
-    if (bound === undefined) {
-      const open = this.#openCondition();
-      if (open !== undefined) {
-        this.#closeCondition(open, { workflow_signal_id: signalId });
+    if (bound !== undefined) {
+      const command = this.#commands.get(bound) ?? {};
+      if (command['parallel_group_mode'] === 'select' && !this.#resolved.has(String(command['parallel_group_id']))) {
+        this.resolve(bound);
       }
     }
+    // Native satisfies every open condition wait on each signal it applies.
+    for (const [sequence, condition] of this.#conditions) {
+      if (condition.open) {
+        this.#closeCondition(sequence, { workflow_signal_id: signalId });
+      }
+    }
+  }
+
+  /** A timed signal wait's timeout fires first. */
+  signalTimeout(sequence: number): this {
+    const wait = this.#signalWaits.get(sequence);
+    if (wait === undefined || !wait.timed) {
+      throw new Error(`no timed signal wait at sequence ${sequence}`);
+    }
+    wait.applied = true;
+    return this.add('TimerFired', { sequence, timer_kind: 'signal_timeout', signal_wait_id: wait.waitId, signal_name: wait.name });
   }
 
   /** An update arrives. Returns the claim of the task Native leases for it. */
@@ -312,14 +332,34 @@ export class History {
           if (buffered !== undefined) {
             waitId = buffered.waitId;
           }
-          this.#signalWaits.set(sequence as number, { name: String(command['signal_name']), waitId, applied: false });
-          this.add('SignalWaitOpened', { sequence, signal_name: command['signal_name'], signal_wait_id: waitId, ...scoped(command) });
+          const timeout = command['timeout_seconds'];
+          this.#signalWaits.set(sequence as number, { name: String(command['signal_name']), waitId, applied: false, timed: timeout !== undefined });
+          this.#commands.set(sequence as number, command);
+          this.add('SignalWaitOpened', {
+            sequence,
+            signal_name: command['signal_name'],
+            signal_wait_id: waitId,
+            ...(timeout === undefined ? {} : { timeout_seconds: timeout }),
+            ...frame(command),
+            ...scoped(command),
+          });
+          if (typeof timeout === 'number') {
+            this.add('TimerScheduled', {
+              sequence,
+              timer_kind: 'signal_timeout',
+              signal_wait_id: waitId,
+              signal_name: command['signal_name'],
+              delay_seconds: timeout,
+              fire_at: new Date(this.now + timeout * 1000).toISOString(),
+            });
+          }
           break;
         }
         case 'open_condition_wait': {
           const waitId = `condition-${String(sequence)}`;
           const timeout = command['timeout_seconds'];
           this.#conditions.set(sequence as number, { waitId, timed: timeout !== undefined, open: true });
+          this.#commands.set(sequence as number, command);
           this.add('ConditionWaitOpened', {
             sequence,
             condition_wait_id: waitId,
@@ -327,6 +367,7 @@ export class History {
             condition_definition_fingerprint: command['condition_definition_fingerprint'],
             condition_wait_occurrence_id: command['condition_wait_occurrence_id'],
             ...(timeout === undefined ? {} : { timeout_seconds: timeout }),
+            ...frame(command),
             ...scoped(command),
           });
           if (typeof timeout === 'number') {
@@ -466,13 +507,19 @@ export class History {
   /** Records SelectionResolved for the member scheduled at `sequence`. */
   resolve(sequence: number, outcome: 'completed' | 'failed' = 'completed'): this {
     const command = this.#scheduled(sequence);
+    // A child-group member's leaf names its selection in the first path frame.
+    const path = command['parallel_group_path'];
+    const selection = command['parallel_group_mode'] === 'select' || !Array.isArray(path) ? command : (path[0] as Record<string, unknown>);
+    this.#resolved.add(String(selection['parallel_group_id']));
     return this.add('SelectionResolved', {
-      selection_group_id: command['parallel_group_id'],
-      member_key: command['selection_member_key'],
-      member_index: command['selection_member_index'],
+      selection_group_id: selection['parallel_group_id'],
+      member_key: selection['selection_member_key'],
+      member_index: selection['selection_member_index'],
+      operation_kind: selection['selection_member_kind'],
       outcome,
     });
   }
+
 }
 
 export function options(extra: WorkflowRunOptions = {}): WorkflowRunOptions {
