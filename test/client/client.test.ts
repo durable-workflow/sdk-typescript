@@ -110,6 +110,29 @@ describe('Client', () => {
     await assert.rejects(cancelled.client.handle('w').result(), (error: unknown) => error instanceof WorkflowClosedError && error.status === 'cancelled');
   });
 
+  test('a timed-out run, which Native reports as failed with closed_reason timed_out, throws WorkflowClosedError with the timeout kind', async () => {
+    const timedOut = server({
+      'GET /workflows/w': () => ({
+        body: {
+          workflow_id: 'w',
+          run_id: 'r',
+          status: 'failed',
+          closed_reason: 'timed_out',
+          is_terminal: true,
+          failure: { message: 'Workflow run deadline expired.', reason: 'run_timeout', failure_category: 'timeout', non_retryable: false },
+        },
+      }),
+    });
+    await assert.rejects(timedOut.client.handle('w').result(), (error: unknown) => {
+      assert.ok(error instanceof WorkflowClosedError);
+      assert.equal(error.status, 'failed');
+      assert.equal(error.closedReason, 'timed_out');
+      assert.equal(error.timeoutKind, 'run_timeout');
+      assert.equal(error.message, 'workflow w timed out (run_timeout)');
+      return true;
+    });
+  });
+
   test('signal, query and update use run-scoped routes and Avro arguments', async () => {
     const approve = defineSignal<[string]>('approve');
     const status = defineQuery<[], string>('status');

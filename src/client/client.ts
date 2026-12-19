@@ -153,24 +153,31 @@ export class WorkflowFailedError extends Error {
   }
 }
 
-/** A workflow closed without a result: cancelled, terminated or timed out. */
+/**
+ * A workflow closed without a result: cancelled, terminated or timed out.
+ * Native reports a timed-out run with status `failed` and closed reason
+ * `timed_out`; `timeoutKind` then names the deadline that expired.
+ */
 export class WorkflowClosedError extends Error {
   /** The workflow id. */
   readonly workflowId: string;
   /** The id of the run that closed. */
   readonly runId: string;
-  /** The run's final status, for example `cancelled` or `terminated`. */
+  /** The run's final status as the Server reports it, for example `cancelled`, `terminated`, or `failed` for a timed-out run. */
   readonly status: string;
-  /** Why the run closed, when the Server reported it. */
+  /** Why the run closed, for example `cancelled` or `timed_out`, when the Server reported it. */
   readonly closedReason: string | null;
+  /** For a timed-out run, the deadline that expired (`execution_timeout` or `run_timeout`), when the Server reported it. */
+  readonly timeoutKind: string | null;
 
-  constructor(workflowId: string, runId: string, status: string, closedReason: string | null, message: string) {
+  constructor(workflowId: string, runId: string, status: string, closedReason: string | null, message: string, timeoutKind: string | null = null) {
     super(message);
     this.name = 'WorkflowClosedError';
     this.workflowId = workflowId;
     this.runId = runId;
     this.status = status;
     this.closedReason = closedReason;
+    this.timeoutKind = timeoutKind;
   }
 }
 
@@ -571,9 +578,22 @@ export class WorkflowHandle<Result = unknown> {
       if (description.status === 'completed') {
         return (await this.client.read(answer['output_envelope'] ?? null)) as Result;
       }
+      const failure = answer['failure'];
+      const record = failure !== null && typeof failure === 'object' ? (failure as Record<string, unknown>) : null;
+      if (description.status === 'failed' && description.closedReason === 'timed_out') {
+        // Native closes a run whose deadline expired as failed, with the
+        // timeout kind as the failure's reason.
+        const kind = text(record?.['timeout_kind']) ?? text(record?.['reason']);
+        throw new WorkflowClosedError(
+          this.workflowId,
+          description.runId,
+          description.status,
+          description.closedReason,
+          `workflow ${this.workflowId} timed out${kind === null ? '' : ` (${kind})`}`,
+          kind,
+        );
+      }
       if (description.status === 'failed') {
-        const failure = answer['failure'];
-        const record = failure !== null && typeof failure === 'object' ? (failure as Record<string, unknown>) : null;
         const message = text(record?.['message']) ?? text(answer['error']) ?? `workflow ${this.workflowId} failed`;
         throw new WorkflowFailedError(this.workflowId, description.runId, message, record);
       }

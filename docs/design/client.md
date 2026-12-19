@@ -48,7 +48,10 @@ routes. A handle with one uses the run routes, which Native refuses with
   (the workflow's `ApplicationFailure` type or error name), `nonRetryable`
   and the raw `failure` object.
 - `cancelled`, `terminated` or timed out: `WorkflowClosedError` with
-  `status` and `closedReason`.
+  `status` and `closedReason`. Native reports a timed-out run as `failed`
+  with `closed_reason: timed_out` and the timeout kind as `failure.reason`;
+  the client throws `WorkflowClosedError` for it, not `WorkflowFailedError`,
+  with `timeoutKind` set to `execution_timeout` or `run_timeout`.
 - A query with no handler (`rejected_unknown_query`) or a throwing handler
   (`query_rejected`): `WorkflowQueryFailedError`.
 - An update whose handler failed, or that the Server rejected (for example
