@@ -14,9 +14,56 @@
     "node": ">=22.18.0"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "edge-light": "./dist/index.js",
+      "workerd": "./dist/index.js",
+      "browser": "./dist/index.js",
+      "node": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "edge-light": "./dist/client/index.js",
+      "workerd": "./dist/client/index.js",
+      "browser": "./dist/client/index.js",
+      "node": "./dist/client/index.js",
+      "default": "./dist/client/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker/index.d.ts",
+      "edge-light": "./dist/worker/index.js",
+      "workerd": "./dist/worker/index.js",
+      "browser": "./dist/worker/index.js",
+      "node": "./dist/worker/index.js",
+      "default": "./dist/worker/index.js"
+    },
+    "./workflow": {
+      "types": "./dist/workflow/index.d.ts",
+      "edge-light": "./dist/workflow/index.js",
+      "workerd": "./dist/workflow/index.js",
+      "browser": "./dist/workflow/index.js",
+      "node": "./dist/workflow/index.js",
+      "default": "./dist/workflow/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "edge-light": "./dist/testing/index.js",
+      "workerd": "./dist/testing/index.js",
+      "browser": "./dist/testing/index.js",
+      "node": "./dist/testing/index.js",
+      "default": "./dist/testing/index.js"
+    },
+    "./package.json": "./package.json"
   },
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "check:edge": "node scripts/check-edge-imports.ts",
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "fixtures:verify": "node scripts/refresh-fixtures.ts --verify",

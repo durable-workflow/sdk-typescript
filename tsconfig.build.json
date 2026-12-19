@@ -1,0 +1,18 @@
+{
+  // The published build: tsc only, no bundler. Each src/**/*.ts file becomes
+  // one ESM .js file with its .d.ts and declaration map, and relative `.ts`
+  // imports are rewritten to `.js`. The sources stay runnable under Node's
+  // type stripping, which is how the repository's own tests run them.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "declarationMap": true,
+    "rewriteRelativeImportExtensions": true,
+    "removeComments": false,
+    "newLine": "lf"
+  },
+  "include": ["src"]
+}

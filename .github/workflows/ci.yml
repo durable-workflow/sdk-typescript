@@ -99,17 +99,207 @@ jobs:
           SERVER_CONTAINER: ${{ job.services.server.id }}
         run: docker logs --tail 300 "$SERVER_CONTAINER"
 
+  pack:
+    name: Packed tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build with tsc and pack
+        run: test/consumers/pack.sh
+      - name: Check that no Edge entry reaches a Node.js built-in (build)
+        run: npm run check:edge
+      - name: Check that no Edge entry reaches a Node.js built-in (tarball)
+        run: node scripts/check-edge-imports.ts test/consumers/.pack/package
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack/durable-workflow-sdk.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  consumer-node:
+    name: Consumer Node ${{ matrix.node }}
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.18.0", "22", "24", "26"]
+    defaults:
+      run:
+        working-directory: test/consumers/node
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: test/consumers/node/package-lock.json
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack
+      - name: Report the runtime
+        run: node --version
+      - name: Install the fixture tools and the packed SDK
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
+      - name: ESM, require(esm), type stripping, node:test and tsc
+        run: timeout 300 npm test
+
+  consumer-bundlers:
+    name: Consumer Next.js and Vite
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            test/consumers/next/package-lock.json
+            test/consumers/vite/package-lock.json
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack
+      - name: Next.js production build, served
+        working-directory: test/consumers/next
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
+          npm run build
+          timeout 180 npm test
+      - name: Vite SSR and browser builds
+        working-directory: test/consumers/vite
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
+          npm run build
+          timeout 120 npm test
+
+  consumer-test-runners:
+    name: Consumer Vitest and Jest
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            test/consumers/vitest/package-lock.json
+            test/consumers/jest/package-lock.json
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack
+      - name: Vitest
+        working-directory: test/consumers/vitest
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
+          timeout 120 npm test
+      - name: Jest (ES modules, and require(esm) from CommonJS)
+        working-directory: test/consumers/jest
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
+          timeout 180 npm test
+
+  # Tier 2: Bun and Deno run in their official images, pinned by digest.
+  consumer-bun:
+    name: Consumer Bun (tier 2)
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # oven/bun:1.5.0
+      BUN_IMAGE: oven/bun@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack
+      - name: bun install, ESM, require(), TypeScript and bun test
+        run: >-
+          docker run --rm -v "$GITHUB_WORKSPACE/test/consumers:/consumers" -w /consumers/bun "$BUN_IMAGE"
+          sh -c 'bun --version && bun install --no-save && timeout 60 bun esm.mjs && timeout 60 bun cjs.cjs && timeout 120 bun test'
+
+  consumer-deno:
+    name: Consumer Deno (tier 2)
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # denoland/deno:2.9.9
+      DENO_IMAGE: denoland/deno@sha256:e67caa938875cd44bfa65eb1eca61b5a3f8468da63180d0bdbec293523af3458
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack
+      # deno install links a file: tarball instead of unpacking it, so npm
+      # installs the tarball into node_modules for Deno to load.
+      - name: Install the packed SDK into node_modules
+        working-directory: test/consumers/deno
+        run: npm install --no-package-lock --ignore-scripts --no-audit --no-fund
+      - name: deno run and deno check
+        run: >-
+          docker run --rm -v "$GITHUB_WORKSPACE/test/consumers:/consumers" -w /consumers/deno "$DENO_IMAGE"
+          sh -c 'deno --version && timeout 60 deno run --allow-net=127.0.0.1 --allow-read --allow-env esm.ts && timeout 120 deno check esm.ts'
+
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [test, typecheck]
+    needs: [test, typecheck, pack, consumer-node, consumer-bundlers, consumer-test-runners]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require every Node cell and the typecheck
+      # Bun and Deno are tier 2 and do not gate the branch.
+      - name: Require every Node cell, the typecheck and the tier-1 consumers
         env:
           TEST_RESULT: ${{ needs.test.result }}
           TYPECHECK_RESULT: ${{ needs.typecheck.result }}
+          PACK_RESULT: ${{ needs.pack.result }}
+          CONSUMER_NODE_RESULT: ${{ needs.consumer-node.result }}
+          CONSUMER_BUNDLERS_RESULT: ${{ needs.consumer-bundlers.result }}
+          CONSUMER_TEST_RUNNERS_RESULT: ${{ needs.consumer-test-runners.result }}
         run: |
           test "$TEST_RESULT" = success
           test "$TYPECHECK_RESULT" = success
+          test "$PACK_RESULT" = success
+          test "$CONSUMER_NODE_RESULT" = success
+          test "$CONSUMER_BUNDLERS_RESULT" = success
+          test "$CONSUMER_TEST_RUNNERS_RESULT" = success

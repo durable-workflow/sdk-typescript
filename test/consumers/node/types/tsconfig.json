@@ -1,0 +1,17 @@
+{
+  // A Node.js consumer type-checking against the installed declarations,
+  // with library checking on, so the shipped .d.ts files are checked too.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2024"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": false,
+    "noEmit": true
+  },
+  "files": ["esm.ts", "require.cts"]
+}

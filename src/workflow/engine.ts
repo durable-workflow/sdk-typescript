@@ -2994,8 +2994,9 @@ export class SelectionHandle<T> extends DurablePromise<SelectionResult<T>> {
 export class WorkflowRun {
   readonly #core: RunCore;
 
-  constructor(definition: WorkflowDefinition<readonly unknown[], unknown>, options: WorkflowRunOptions = {}) {
-    this.#core = new RunCore(definition, options);
+  constructor(definition: WorkflowDefinition<readonly never[], unknown>, options: WorkflowRunOptions = {}) {
+    // Any typed definition is accepted, as Worker's `workflows` option does.
+    this.#core = new RunCore(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, options);
   }
 
   /**
@@ -3030,7 +3031,7 @@ export class WorkflowRun {
 
 /** Replays a complete history offline and disposes the run. */
 export async function replay(
-  definition: WorkflowDefinition<readonly unknown[], unknown>,
+  definition: WorkflowDefinition<readonly never[], unknown>,
   history: readonly HistoryEvent[],
   options: WorkflowRunOptions = {},
 ): Promise<ActivationResult> {
