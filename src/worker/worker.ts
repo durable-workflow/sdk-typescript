@@ -1036,8 +1036,9 @@ export class Worker {
         await this.#reportValidation(task, { reason: 'update_validation_worker_failed', type: 'UpdateValidatorError', message: verdict.fault });
       } else if ('rejection' in verdict) {
         const error = verdict.rejection;
-        const message = (error instanceof Error ? error.message : String(error)) || `the validator rejected update ${name}`;
         const classified = classifyFailure(error);
+        const reported = classified === null ? error : classified.failure;
+        const message = (reported instanceof Error ? reported.message : String(reported)) || `the validator rejected update ${name}`;
         const type = classified !== null ? classified.failure.type : error instanceof Error ? error.name : undefined;
         await this.#reportValidation(task, { message: message.slice(0, 4096), ...(type === undefined ? {} : { type }) });
       } else {

@@ -457,6 +457,29 @@ describe('Worker update validation tasks', () => {
     });
   });
 
+  test('a rejection that wraps an ApplicationFailure reports the innermost failure type and message', async () => {
+    const guarded = defineWorkflow(
+      'test.wallet',
+      async (ctx) => {
+        ctx.setUpdateHandler(spend, (amount) => amount, {
+          validator: (amount) => {
+            const inner = new ApplicationFailure(`cannot spend ${amount}`, { type: 'InsufficientFunds' });
+            throw new Error('validation failed', { cause: inner });
+          },
+        });
+        await ctx.waitForSignal(deposit);
+        return 0;
+      },
+      { signals: [deposit], updates: [spend], updateValidators: [spend] },
+    );
+    const server = new FakeServer();
+    server.validationTasks.push(validationTask('v-wrapped', 6));
+    await running(worker(server, { workflows: [guarded], activities: [] }), async () => {
+      const [reject] = await server.until('/worker/update-validation-tasks/v-wrapped/reject');
+      assert.deepEqual(reject?.body['failure'], { message: 'cannot spend 6', type: 'InsufficientFunds' });
+    });
+  });
+
   test('a worker without validators neither advertises nor polls for validation tasks', async () => {
     const server = new FakeServer();
     await running(worker(server), async () => {
