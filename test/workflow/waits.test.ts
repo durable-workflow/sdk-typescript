@@ -1,0 +1,358 @@
+// Signal and condition waits: several open at once, timed signal waits,
+// waits as selection and all-group members, condition reopenings that keep
+// their member frame, and the pairs Native does not admit. Each driven
+// history is replayed cold afterwards.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  type ActivationResult,
+  defineActivity,
+  defineSignal,
+  defineWorkflow,
+  replay,
+  type Step,
+  type WorkflowContext,
+  type WorkflowDefinition,
+} from '../../src/index.ts';
+import { capabilities } from '../corpus/harness.ts';
+import { drive, type History } from './support.ts';
+
+const a = defineActivity<[], string>('test.a');
+const first = defineSignal<[string]>('test.first');
+const second = defineSignal<[string]>('test.second');
+const poke = defineSignal<[]>('test.poke');
+const child = defineWorkflow('test.child', async () => 'child');
+
+function workflow(run: (ctx: WorkflowContext) => Promise<unknown>) {
+  return defineWorkflow('test.waits', run, { signals: [first, second, poke] }) as WorkflowDefinition<readonly unknown[], unknown>;
+}
+
+function commands(result: ActivationResult | undefined): Array<Record<string, unknown>> {
+  return (result?.steps ?? []).filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => step.command);
+}
+
+function value(result: ActivationResult | undefined): unknown {
+  assert.ok(result !== undefined);
+  assert.equal(result.outcome, 'completed', JSON.stringify(result));
+  return result.outcome === 'completed' ? result.result : undefined;
+}
+
+function refusal(result: ActivationResult | undefined): string {
+  assert.equal(result?.outcome, 'refused', JSON.stringify(result));
+  assert.deepEqual(result?.steps, []);
+  return result?.outcome === 'refused' ? result.refusal.kind : '';
+}
+
+async function replaysClean(definition: WorkflowDefinition<readonly unknown[], unknown>, history: History): Promise<void> {
+  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
+  assert.notEqual(replayed.outcome, 'refused', JSON.stringify(replayed));
+  assert.deepEqual(replayed.steps, []);
+}
+
+async function both(
+  definition: WorkflowDefinition<readonly unknown[], unknown>,
+  script: Parameters<typeof drive>[1],
+  check: (results: ActivationResult[], history: History) => void | Promise<void>,
+): Promise<void> {
+  for (const mode of ['warm', 'cold'] as const) {
+    const { results, history } = await drive(definition, script, undefined, mode);
+    await check(results, history);
+    await replaysClean(definition, history);
+  }
+}
+
+describe('several waits at once', () => {
+  test('two signal waits and a condition are open together; every applied signal wakes the condition', async () => {
+    const definition = workflow(async (ctx) => {
+      let pokes = 0;
+      ctx.setSignalHandler(poke, () => {
+        pokes++;
+      });
+      const one = ctx.waitForSignal(first);
+      const two = ctx.waitForSignal(second);
+      const enough = ctx.condition('two-pokes', () => pokes >= 1);
+      const [b] = await two;
+      const [x] = await one;
+      await enough;
+      return { x, b, pokes };
+    });
+    await both(
+      definition,
+      [(h) => h.signal('test.second', ['B']), (h) => h.signal('test.first', ['A']), (h) => h.signal('test.poke')],
+      (results) => {
+        assert.deepEqual(
+          commands(results[0]).map((command) => command['type']),
+          ['open_signal_wait', 'open_signal_wait', 'open_condition_wait'],
+        );
+        // Each bound signal closed the condition, so it reopened after each.
+        assert.deepEqual(commands(results[1]).map((command) => command['type']), ['open_condition_wait']);
+        assert.deepEqual(commands(results[2]).map((command) => command['type']), ['open_condition_wait']);
+        assert.deepEqual(value(results[3]), { x: 'A', b: 'B', pokes: 1 });
+      },
+    );
+  });
+});
+
+describe('timed signal waits', () => {
+  const definition = workflow(async (ctx) => {
+    const got = await ctx.waitForSignal(first, { timeout: 30 });
+    return got === null ? 'timed out' : got[0];
+  });
+
+  test('resolve with null when the timeout fires first', async () => {
+    await both(definition, [(h) => h.signalTimeout(1)], (results) => {
+      assert.deepEqual(commands(results[0]), [{ type: 'open_signal_wait', signal_name: 'test.first', timeout_seconds: 30 }]);
+      assert.equal(value(results[1]), 'timed out');
+    });
+  });
+
+  test('resolve with the signal when it arrives in time', async () => {
+    await both(definition, [(h) => h.signal('test.first', ['in time'])], (results) => {
+      assert.equal(value(results[1]), 'in time');
+    });
+  });
+
+  test('a timeout that is not a whole positive number is a usage error', async () => {
+    const { results } = await drive(
+      workflow(async (ctx) => {
+        try {
+          await ctx.waitForSignal(first, { timeout: 1.5 });
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return null;
+      }),
+      [],
+    );
+    assert.match(String(value(results[0])), /whole, positive/);
+  });
+});
+
+describe('waits as selection members', () => {
+  test('two signals race; the loser keeps its wait and hands its next signal to the next waitForSignal', async () => {
+    const definition = workflow(async (ctx) => {
+      const won = await ctx.race({ one: ctx.waitForSignal(first), two: ctx.waitForSignal(second) });
+      const [late] = await ctx.waitForSignal(first);
+      return { winner: won.key, value: won.value, late };
+    });
+    await both(definition, [(h) => h.signal('test.second', ['B']), (h) => h.signal('test.first', ['A'])], (results) => {
+      const opened = commands(results[0]);
+      assert.deepEqual(
+        opened.map((command) => [command['type'], command['parallel_group_kind'], command['selection_member_kind'], command['parallel_group_mode']]),
+        [
+          ['open_signal_wait', 'signal', 'signal', 'select'],
+          ['open_signal_wait', 'signal', 'signal', 'select'],
+        ],
+      );
+      // The race resolved; the next wait for test.first reuses nothing yet, so it is opened.
+      assert.deepEqual(commands(results[1]).map((command) => command['type']), ['open_signal_wait']);
+      assert.deepEqual(value(results[2]), { winner: 'two', value: ['B'], late: 'A' });
+    });
+  });
+
+  test('a child and a signal race; the signal wins', async () => {
+    const definition = workflow(async (ctx) => {
+      const won = await ctx.race({ work: ctx.child(child), go: ctx.waitForSignal(first) });
+      return won.key;
+    });
+    await both(definition, [(h) => h.signal('test.first', ['now'])], (results) => {
+      assert.deepEqual(commands(results[0]).map((command) => [command['type'], command['parallel_group_kind']]), [
+        ['start_child_workflow', 'mixed'],
+        ['open_signal_wait', 'mixed'],
+      ]);
+      assert.equal(value(results[1]), 'go');
+    });
+  });
+
+  test('a child and a signal race; the child wins and the losing wait stays open', async () => {
+    const definition = workflow(async (ctx) => {
+      const won = await ctx.race({ work: ctx.child(child), go: ctx.waitForSignal(first) });
+      return won.key;
+    });
+    await both(definition, [(h) => h.childCompleted(1, 'done').resolve(1)], (results) => {
+      assert.equal(value(results[1]), 'work');
+    });
+  });
+
+  test('a timer and a condition race; a signal handler makes the condition win', async () => {
+    const definition = workflow(async (ctx) => {
+      let approved = false;
+      ctx.setSignalHandler(first, (_value) => {
+        approved = true;
+      });
+      const won = await ctx.race({ late: ctx.sleep(600), ok: ctx.condition('approved', () => approved) });
+      return [won.key, won.value];
+    });
+    await both(definition, [(h) => h.signal('test.first', ['x']), (h) => h.resolve(2)], (results) => {
+      assert.deepEqual(commands(results[0]).map((command) => [command['type'], command['selection_member_kind']]), [
+        ['start_timer', 'timer'],
+        ['open_condition_wait', 'condition'],
+      ]);
+      assert.deepEqual(value(results[1]), ['ok', true]);
+    });
+  });
+
+  test("a condition member's false wake reopens it with the member's original frame", async () => {
+    const definition = workflow(async (ctx) => {
+      let count = 0;
+      ctx.setSignalHandler(poke, () => {
+        count++;
+      });
+      const won = await ctx.race({ late: ctx.sleep(600), ok: ctx.condition('two', () => count >= 2) });
+      return won.key;
+    });
+    await both(definition, [(h) => h.signal('test.poke'), (h) => h.signal('test.poke'), (h) => h.resolve(2)], (results) => {
+      const original = commands(results[0])[1] as Record<string, unknown>;
+      const reopened = commands(results[1])[0] as Record<string, unknown>;
+      assert.equal(reopened['type'], 'open_condition_wait');
+      for (const field of ['parallel_group_id', 'parallel_group_index', 'selection_member_base_sequence', 'selection_member_kind', 'parallel_group_path']) {
+        assert.deepEqual(reopened[field], original[field], field);
+      }
+      assert.equal(value(results[2]), 'ok');
+    });
+  });
+
+  test('a losing condition is not evaluated again', async () => {
+    const definition = workflow(async (ctx) => {
+      let approved = false;
+      ctx.setSignalHandler(first, (_value) => {
+        approved = true;
+      });
+      const won = await ctx.race({ late: ctx.sleep(5), ok: ctx.condition('approved', () => approved) });
+      await ctx.waitForSignal(second);
+      return won.key;
+    });
+    await both(definition, [(h) => h.fire(1).resolve(1), (h) => h.signal('test.first', ['x']), (h) => h.signal('test.second', ['y'])], (results) => {
+      // After the timer won, test.first runs its handler but opens no condition wait.
+      assert.deepEqual(commands(results[2]), []);
+      assert.equal(value(results[3]), 'late');
+    });
+  });
+
+  test('a condition that already holds wins at once and nothing is sent', async () => {
+    const { results } = await drive(
+      workflow(async (ctx) => {
+        const won = await ctx.race({ late: ctx.sleep(600), ok: ctx.condition('always', () => true) });
+        return won.key;
+      }),
+      [],
+    );
+    assert.deepEqual(commands(results[0]), [{ type: 'complete_workflow', result: 'ok' }]);
+  });
+});
+
+describe('waits as all-group members', () => {
+  test('a condition is an all-group member', async () => {
+    const definition = workflow(async (ctx) => {
+      let approved = false;
+      ctx.setSignalHandler(first, (_value) => {
+        approved = true;
+      });
+      return ctx.all([ctx.activity(a), ctx.condition('approved', () => approved)]);
+    });
+    await both(definition, [(h) => h.complete(1, 'A'), (h) => h.signal('test.first', ['x'])], (results) => {
+      assert.deepEqual(commands(results[0]).map((command) => [command['type'], command['parallel_group_kind'], command['parallel_group_id']]), [
+        ['schedule_activity', 'mixed', 'parallel-calls:1:2'],
+        ['open_condition_wait', 'mixed', 'parallel-calls:1:2'],
+      ]);
+      assert.deepEqual(value(results[2]), ['A', true]);
+    });
+  });
+});
+
+describe('refused wait shapes', () => {
+  test('a signal wait is not an all-group member', async () => {
+    const { results } = await drive(workflow(async (ctx) => ctx.all([ctx.waitForSignal(first), ctx.sleep(1)])), []);
+    assert.equal(refusal(results[0]), 'unsupported_group_member');
+  });
+
+  test('a timed signal wait is not a selection member', async () => {
+    const { results } = await drive(workflow(async (ctx) => ctx.race({ x: ctx.waitForSignal(first, { timeout: 5 }), y: ctx.waitForSignal(second) })), []);
+    assert.equal(refusal(results[0]), 'unsupported_group_member');
+  });
+
+  test('pairs the Server does not admit are refused before anything is sent', async () => {
+    for (const shape of [
+      (ctx: WorkflowContext) => ctx.race({ x: ctx.waitForSignal(first), y: ctx.sleep(5) }),
+      (ctx: WorkflowContext) => ctx.race({ x: ctx.activity(a), y: ctx.waitForSignal(first) }),
+      (ctx: WorkflowContext) => ctx.race({ x: ctx.activity(a), y: ctx.condition('c', () => false) }),
+    ]) {
+      const { results } = await drive(workflow(async (ctx) => shape(ctx)), []);
+      assert.equal(refusal(results[0]), 'unsupported_selection_shape');
+    }
+  });
+
+  test('cancelLosers() refuses a losing child, which Native does not cancel', async () => {
+    const { results } = await drive(
+      workflow(async (ctx) => {
+        const won = await ctx.race({ work: ctx.child(child), go: ctx.waitForSignal(first) });
+        try {
+          won.cancelLosers();
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return 'no error';
+      }),
+      [(h) => h.signal('test.first', ['now'])],
+    );
+    assert.match(String(value(results[1])), /activity and timer losers/);
+  });
+});
+
+describe('a child group as a selection member', () => {
+  const definition = workflow(async (ctx) => {
+    const won = await ctx.race({
+      kids: ctx.all([(m) => m.child(child), (m) => m.child(child)]),
+      go: ctx.waitForSignal(first),
+    });
+    return won.key;
+  });
+
+  test("sends the children as the member's leaves under the selection frame", async () => {
+    await both(definition, [(h) => h.childCompleted(1, 'one'), (h) => h.childCompleted(2, 'two').resolve(1)], (results) => {
+      const sent = commands(results[0]);
+      assert.deepEqual(
+        sent.map((command) => [command['type'], command['parallel_group_id'], command['parallel_group_index']]),
+        [
+          ['start_child_workflow', 'parallel-children:1:2', 0],
+          ['start_child_workflow', 'parallel-children:1:2', 1],
+          ['open_signal_wait', 'select-calls:1:3', 2],
+        ],
+      );
+      const path = sent[1]?.['parallel_group_path'] as Array<Record<string, unknown>>;
+      assert.deepEqual(path[0], {
+        parallel_group_id: 'select-calls:1:3',
+        parallel_group_kind: 'mixed',
+        parallel_group_mode: 'select',
+        parallel_group_base_sequence: 1,
+        parallel_group_size: 3,
+        parallel_group_index: 1,
+        selection_member_key: 'kids',
+        selection_member_index: 0,
+        selection_member_base_sequence: 1,
+        selection_member_size: 2,
+        selection_member_kind: 'group',
+      });
+      assert.deepEqual(path[1], { parallel_group_id: 'parallel-children:1:2', parallel_group_kind: 'child', parallel_group_base_sequence: 1, parallel_group_size: 2, parallel_group_index: 1 });
+      assert.equal(sent[2]?.['selection_member_base_sequence'], 3);
+      assert.equal(value(results.at(-1)), 'kids');
+    });
+  });
+
+  test('the signal wins over the group', async () => {
+    await both(definition, [(h) => h.signal('test.first', ['now'])], (results) => {
+      assert.equal(value(results[1]), 'go');
+    });
+  });
+
+  test('a group of activities is not a selection member', async () => {
+    const { results } = await drive(
+      workflow(async (ctx) => ctx.race({ work: ctx.all([ctx.activity(a), ctx.activity(a)]), go: ctx.waitForSignal(first) })),
+      [],
+    );
+    assert.equal(refusal(results[0]), 'unsupported_group_member');
+  });
+});

@@ -28,6 +28,7 @@ export {
   ScopeContext,
   SelectionHandle,
   type SelectionResult,
+  type SignalWaitOptions,
   WorkflowContext,
   WorkflowRun,
   type WorkflowRunOptions,

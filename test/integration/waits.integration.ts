@@ -1,0 +1,257 @@
+// Signal and condition waits against a real Native Server: several waits
+// open at once, timed signal waits, waits racing children, a child group, a
+// timer and each other, a condition reopened inside a race, and a condition
+// in an all-group. Each recorded history is replayed offline, cold.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  defineActivity,
+  defineSignal,
+  defineWorkflow,
+  fromEnvelope,
+  type HistoryEvent,
+  implementActivity,
+  replay,
+  type ServerCapabilities,
+  type WorkflowDefinition,
+} from '../../src/index.ts';
+import { client, control, eventually, registered, skip, unique, withWorker } from './support.ts';
+
+const first = defineSignal<[string]>('it.waits.first');
+const second = defineSignal<[string]>('it.waits.second');
+const poke = defineSignal<[]>('it.waits.poke');
+const signals = { signals: [first, second, poke] };
+const echo = defineActivity<[string], string>('it.waits.echo');
+const activities = [implementActivity(echo, async (_context, text) => `echo:${text}`)];
+
+const child = defineWorkflow('it.waits.child', async (ctx, ms: number) => {
+  await ctx.sleep(ms);
+  return `slept:${ms}`;
+});
+
+const several = defineWorkflow(
+  'it.waits.several',
+  async (ctx) => {
+    let pokes = 0;
+    ctx.setSignalHandler(poke, () => {
+      pokes++;
+    });
+    const one = ctx.waitForSignal(first);
+    const two = ctx.waitForSignal(second);
+    const poked = ctx.condition('poked', () => pokes >= 1, { timeout: 120 });
+    const [b] = await two;
+    const [x] = await one;
+    const held = await poked;
+    return { x, b, held, pokes };
+  },
+  signals,
+);
+
+const timed = defineWorkflow(
+  'it.waits.timed',
+  async (ctx) => {
+    const missed = await ctx.waitForSignal(first, { timeout: 1 });
+    const caught = await ctx.waitForSignal(second, { timeout: 120 });
+    return { missed, caught };
+  },
+  signals,
+);
+
+const twoSignals = defineWorkflow(
+  'it.waits.two-signals',
+  async (ctx) => {
+    const won = await ctx.race({ one: ctx.waitForSignal(first), two: ctx.waitForSignal(second) });
+    const [late] = await ctx.waitForSignal(first);
+    return { winner: won.key, value: won.value, late };
+  },
+  signals,
+);
+
+const childOrSignal = defineWorkflow(
+  'it.waits.child-or-signal',
+  async (ctx) => {
+    const won = await ctx.race({ work: ctx.child(child, { args: [600] }), go: ctx.waitForSignal(first) });
+    return won.key;
+  },
+  signals,
+);
+
+const groupOrSignal = defineWorkflow(
+  'it.waits.group-or-signal',
+  async (ctx) => {
+    const won = await ctx.race({
+      kids: ctx.all([(m) => m.child(child, { args: [1] }), (m) => m.child(child, { args: [1] })]),
+      go: ctx.waitForSignal(first),
+    });
+    return { winner: won.key, value: won.value };
+  },
+  { signals: [first, second, poke] },
+);
+
+const timerOrCondition = defineWorkflow(
+  'it.waits.timer-or-condition',
+  async (ctx) => {
+    let pokes = 0;
+    ctx.setSignalHandler(poke, () => {
+      pokes++;
+    });
+    const won = await ctx.race({ late: ctx.sleep(600), ok: ctx.condition('two-pokes', () => pokes >= 2) });
+    return { winner: won.key, pokes };
+  },
+  signals,
+);
+
+const timerBeatsCondition = defineWorkflow(
+  'it.waits.timer-beats-condition',
+  async (ctx) => {
+    let pokes = 0;
+    ctx.setSignalHandler(poke, () => {
+      pokes++;
+    });
+    const won = await ctx.race({ soon: ctx.sleep(1), never: ctx.condition('never', () => pokes >= 100) });
+    const [after] = await ctx.waitForSignal(second);
+    return { winner: won.key, pokes, after };
+  },
+  signals,
+);
+
+const groupWithCondition = defineWorkflow(
+  'it.waits.group-condition',
+  async (ctx) => {
+    let approved = false;
+    ctx.setSignalHandler(first, (_value) => {
+      approved = true;
+    });
+    return ctx.all([ctx.activity(echo, 'x'), ctx.condition('approved', () => approved)]);
+  },
+  signals,
+);
+
+let serverCapabilities: ServerCapabilities | undefined;
+
+async function capabilities(): Promise<ServerCapabilities> {
+  if (serverCapabilities === undefined) {
+    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
+    serverCapabilities = (info['worker_protocol'] as Record<string, unknown>)['server_capabilities'] as ServerCapabilities;
+  }
+  return serverCapabilities;
+}
+
+async function replayRecorded(definition: WorkflowDefinition<readonly unknown[], unknown>, events: readonly HistoryEvent[]): Promise<void> {
+  const result = await replay(definition, events, { capabilities: await capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
+  assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
+  assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
+  assert.deepEqual(result.steps, [], 'replaying the recorded history sends nothing new');
+}
+
+type Handle = Awaited<ReturnType<ReturnType<typeof client>['start']>>;
+
+async function count(handle: Handle, type: string): Promise<number> {
+  return ((await handle.history()) as unknown as HistoryEvent[]).filter((event) => event.event_type === type).length;
+}
+
+/** Runs `definition`, lets `drive` signal it, and replays the recorded history. */
+async function run(
+  definition: WorkflowDefinition<readonly unknown[], unknown>,
+  drive: (handle: Handle) => Promise<void>,
+  extra: WorkflowDefinition<readonly unknown[], unknown>[] = [],
+): Promise<{ result: unknown; events: HistoryEvent[] }> {
+  const taskQueue = unique('ts-it-waits');
+  return withWorker({ taskQueue, workflows: [definition, ...extra], activities }, async () => {
+    await registered(taskQueue);
+    const handle = await client().start(definition, { workflowId: unique('waits'), taskQueue });
+    await drive(handle);
+    const result = await handle.result({ signal: AbortSignal.timeout(60_000) });
+    const events = (await handle.history()) as unknown as HistoryEvent[];
+    await replayRecorded(definition, events);
+    return { result, events };
+  });
+}
+
+async function opened(handle: Handle, type: string, atLeast: number): Promise<void> {
+  await eventually(async () => ((await count(handle, type)) >= atLeast ? true : undefined));
+}
+
+describe('signal and condition waits against a real Native Server', { skip }, () => {
+  test('two signal waits and a condition open at once', async () => {
+    const { result } = await run(several as never, async (handle) => {
+      await opened(handle, 'ConditionWaitOpened', 1);
+      await handle.signal(second, 'B');
+      await opened(handle, 'ConditionWaitOpened', 2);
+      await handle.signal(first, 'A');
+      await opened(handle, 'ConditionWaitOpened', 3);
+      await handle.signal(poke);
+    });
+    assert.deepEqual(result, { x: 'A', b: 'B', held: true, pokes: 1 });
+  });
+
+  test('a timed signal wait resolves with null on timeout, and with the signal in time', async () => {
+    const { result, events } = await run(timed as never, async (handle) => {
+      await opened(handle, 'SignalWaitOpened', 2);
+      await handle.signal(second, 'in time');
+    });
+    assert.deepEqual(result, { missed: null, caught: ['in time'] });
+    const timers = events.filter((event) => event.payload['timer_kind'] === 'signal_timeout').map((event) => event.event_type);
+    assert.deepEqual(timers, ['TimerScheduled', 'TimerFired', 'TimerScheduled', 'TimerCancelled']);
+  });
+
+  test("two signals race; the loser's wait takes a later signal for the next wait", async () => {
+    const { result, events } = await run(twoSignals as never, async (handle) => {
+      await opened(handle, 'SignalWaitOpened', 2);
+      await handle.signal(second, 'B');
+      await opened(handle, 'SignalWaitOpened', 3);
+      await handle.signal(first, 'A');
+    });
+    assert.deepEqual(result, { winner: 'two', value: ['B'], late: 'A' });
+    assert.equal(events.find((event) => event.event_type === 'SelectionResolved')?.payload['operation_kind'], 'signal');
+  });
+
+  test('a signal wins a race against a child', async () => {
+    const { result } = await run(
+      childOrSignal as never,
+      async (handle) => {
+        await opened(handle, 'ChildRunStarted', 1);
+        await handle.signal(first, 'go');
+      },
+      [child as never],
+    );
+    assert.equal(result, 'go');
+  });
+
+  test('a child group wins a race against a signal', async () => {
+    const { result, events } = await run(groupOrSignal as never, async () => undefined, [child as never]);
+    assert.deepEqual(result, { winner: 'kids', value: ['slept:1', 'slept:1'] });
+    const resolved = events.find((event) => event.event_type === 'SelectionResolved');
+    assert.equal(resolved?.payload['operation_kind'], 'group');
+    assert.equal(resolved?.payload['member_size'], 2);
+  });
+
+  test('a condition reopened after a false wake wins a race against a timer', async () => {
+    const { result } = await run(timerOrCondition as never, async (handle) => {
+      await opened(handle, 'ConditionWaitOpened', 1);
+      await handle.signal(poke);
+      await opened(handle, 'ConditionWaitOpened', 2);
+      await handle.signal(poke);
+    });
+    assert.deepEqual(result, { winner: 'ok', pokes: 2 });
+  });
+
+  test('a losing condition is not evaluated again after a timer wins', async () => {
+    const { result } = await run(timerBeatsCondition as never, async (handle) => {
+      await opened(handle, 'SelectionResolved', 1);
+      await handle.signal(poke);
+      await handle.signal(second, 'after');
+    });
+    assert.deepEqual(result, { winner: 'soon', pokes: 1, after: 'after' });
+  });
+
+  test('a condition is an all-group member', async () => {
+    const { result } = await run(groupWithCondition as never, async (handle) => {
+      await opened(handle, 'ActivityCompleted', 1);
+      await handle.signal(first, 'yes');
+    });
+    assert.deepEqual(result, ['echo:x', true]);
+  });
+});

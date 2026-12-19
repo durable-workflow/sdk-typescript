@@ -81,9 +81,9 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 
 | API | Protocol form |
 | --- | --- |
-| `ctx.waitForSignal(ref)` | `open_signal_wait` with `signal_name`, resolved by the `SignalApplied` that carries its sequence. Resolves with the signal's argument list. A signal Native applied earlier with no wait open and no handler set is taken without a command. |
+| `ctx.waitForSignal(ref, { timeout })` | `open_signal_wait` with `signal_name`, resolved by the `SignalApplied` that carries its sequence. Resolves with the signal's argument list. A signal Native applied earlier with no wait open and no handler set is taken without a command. With `timeout` (whole seconds) the command carries `timeout_seconds`; Native schedules a `signal_timeout` timer, and its `TimerFired` resolves the wait with `null`. Several signal and condition waits may be open at once; Native binds a signal to the newest open wait of its name. |
 | `ctx.setSignalHandler(ref, handler)` | No command. Runs for each signal Native applies outside a signal wait (`SignalApplied` without a sequence). Signals delivered before the handler was set are passed to it when it is set. A throwing handler fails the workflow. |
-| `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Re-checked when Native wakes it; a false wake reopens the same logical wait with the remaining timeout. Resolves `true`, or `false` on timeout. |
+| `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Re-checked when Native wakes it, which it does for every signal it applies, bound to a wait or not; a false wake reopens the same logical wait with the remaining timeout. Resolves `true`, or `false` on timeout. |
 | `ctx.setUpdateHandler(ref, handler)` | `complete_update` with the handler's result, or `fail_update` with its failure. When an update makes an open condition's predicate hold, `resolve_condition_wait` in the condition-input task. |
 | `ctx.setQueryHandler(ref, handler)` | No command. A query task replays the history and calls the handler. |
 | `ctx.child(workflow, { args, workflowId, taskQueue, parentClosePolicy, ... })` | `start_child_workflow`. Settles on `ChildRunCompleted`, or rejects with a `ChildWorkflowFailure` on `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated`. A member context's `m.child()` makes a child an all-group member (`parallel_group_kind: child`). |
@@ -104,9 +104,9 @@ how signals, updates and condition wakes are applied live and on replay.
 | `ctx.all(members)` | All-group, `parallel_group_policy: propagate`. Rejects with the first recorded failure. |
 | `ctx.all(members, { onFailure: 'cancel_remaining' })` | All-group, `cancel_remaining`. |
 | `ctx.allSettled(members)` | All-group, `settle`. Resolves to `PromiseSettledResult`s in member order. |
-| `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:2`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. |
+| `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:<size>`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. Members may be activities, timers, children, signal waits, conditions, or a `ctx.all()` of children; the pair must be one the Server lists in `selection_member_pairs` (on Native 3.68.0: activity+timer, child+signal, child+condition, group+signal, group+condition, signal+signal, child+timer, group+timer, timer+condition), and any other pair is refused with `unsupported_selection_shape` before anything is sent. See [Waits as combinator members](#waits-as-combinator-members). |
 | `ctx.any({ a, b })` | Selection that settles on the first success. When every member fails it rejects with an `AggregateError` in member order. |
-| `handle.cancelLosers()` | `cancel_selection_operation` for each open loser. Valid only after the selection resolves. |
+| `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition and a losing signal wait need no cancellation; an open losing child or child group throws a `TypeError`, because Native cancels only activity and timer losers. |
 | `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason)` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
 | `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). |
 | `ctx.child(workflow, { cancellationPolicy })` | `cancellation_policy` on `start_child_workflow`: what a scope cancellation does to the child. |
@@ -339,17 +339,50 @@ workflow closes with is recorded as `WorkflowCancelled` with
 false`), the result is `outcome: 'released'` and the worker reports nothing.
 `handle.cancel()` is unchanged: Native closes the run at once.
 
+## Waits as combinator members
+
+Signal waits and conditions follow the Go and Rust SDKs and Native's
+recorded shapes:
+
+- **Signal member.** The wait carries the full selection frame
+  (`selection_member_kind: signal`, size 1). When the signal that wins is
+  applied, Native records `SignalApplied` with the member's sequence and then
+  `SelectionResolved` (`operation_kind: signal`). A losing signal wait stays
+  open on Native. The next signal of that name goes to a newer wait if one is
+  open; otherwise Native binds it to the loser, and the SDK passes it on like
+  an unbound signal: to the next `waitForSignal` of that name, or to the
+  handler.
+- **Condition member.** A false wake reopens the condition with the member's
+  original frame (same group id, index and member base) at a new sequence.
+  When the predicate holds, or the timeout fires, Native records
+  `SelectionResolved` (`operation_kind: condition`). A losing condition is
+  not evaluated again.
+- **Already-true condition.** A condition whose predicate holds when the race
+  is made wins at once, and nothing for that race is sent; the other member
+  never starts. In an all-group it is a member that has already settled, and
+  only the other members are sent.
+- **Child group member.** `ctx.race({ kids: ctx.all([...children]), ... })`
+  sends the children as the member's leaves: each carries the selection
+  frame (`selection_member_kind: group`, `selection_member_size` = the child
+  count) and the inner `parallel-children:<base>:<n>` frame, with
+  `parallel_group_path` holding both. Only `ctx.all()` with the default
+  `propagate` policy, made in the same activation and holding only children,
+  can be a member.
+- **All-groups.** A condition can be an all-group member. A signal wait cannot,
+  because Native refuses it (`unsupported_group_member`).
+- **Timed signal waits** are not combinator members
+  (`unsupported_group_member`); race an untimed wait against a timer instead.
+
+The winner of a race between waits is the member that settles first in the
+task that receives the signal or wakes the condition; replay checks it
+against the recorded `SelectionResolved` and reports nondeterminism if they
+differ.
+
 ## Known limits
 
-- **One message wait at a time.** A signal or condition wait opened while
-  another is open is refused with `concurrent_message_wait`, and signal and
-  condition waits are not combinator members. The `child+signal`,
-  `child+condition`, `group+signal`, `group+condition` and `signal+signal`
-  selection pairs are therefore not available.
 - **Handlers.** Update handlers cannot await durable calls
   (`update_handler_not_settled`); there are no update validators. Query
-  handlers answer synchronously. Signal waits have no timeout; use a
-  condition with a timeout.
+  handlers answer synchronously.
 - **Member branches make exactly one durable call.** Multi-step branches are
   refused with `group_member_extra_call`.
 - **Scopes in the same task as a wait.** A scope cannot open after a signal

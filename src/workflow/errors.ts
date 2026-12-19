@@ -32,8 +32,6 @@ export type RefusalKind =
   | 'unsupported_operation'
   /** History holds an event type this SDK does not understand. */
   | 'unsupported_history_event'
-  /** A signal or condition wait was opened while another one was open. */
-  | 'concurrent_message_wait'
   /** An update handler did not settle before the workflow went quiet, or awaited a durable call. */
   | 'update_handler_not_settled'
   /** A side effect function returned a promise; it must return its value synchronously. */

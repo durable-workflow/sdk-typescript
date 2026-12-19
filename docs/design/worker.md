@@ -258,8 +258,7 @@ These worker-side contracts are not declared, so the Server never routes
 their work here:
 
 - local activities, worker sessions and the sticky history suffix;
-- update validators (`update_validation_tasks`), timed signal waits, and
-  signal or condition waits as combinator members;
+- update validators (`update_validation_tasks`);
 - the Avro JSON payload transport and external payload references;
 - activity-workflow continuations and carried polls.
 
@@ -275,6 +274,11 @@ their work here:
   activity, a group, a selection handle and a signal wait, held and released
   deliveries, member admission, and the run's cooperative cancellation, warm
   and cold, each followed by a cold replay of the recorded history.
+- `test/workflow/waits.test.ts`: several signal and condition waits open at
+  once, timed signal waits, signal waits, conditions and a child group as
+  race members, condition reopenings in a race, conditions in all-groups,
+  and the refused wait shapes, warm and cold, each followed by a cold
+  replay.
 - `test/worker/worker.test.ts`: the worker against a scripted fake Server
   (`test/worker/fake-server.ts`): registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,
@@ -287,7 +291,9 @@ their work here:
   versions and continue-as-new, cancellation scopes (a checkpointed
   opening; delivery at an activity, a group, a selection handle, a signal
   wait and a scoped child; abandon; a stop acknowledgement) and the run's
-  cooperative cancellation, and the async-ordering corpus scenarios,
+  cooperative cancellation, signal and condition waits (several at once,
+  timed signal waits, races between waits, children, a child group and a
+  timer, and a condition in an all-group), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
   3.68.0 (SQLite, pinned by digest) as a service container on every pull
