@@ -65,7 +65,7 @@
     "prepack": "npm run build",
     "check:edge": "node scripts/check-edge-imports.ts",
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p site/snippets/tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p site/snippets/tsconfig.json && tsc --noEmit -p scripts/conformance/tsconfig.json",
     "fixtures:verify": "node scripts/refresh-fixtures.ts --verify",
     "fixtures:refresh": "node scripts/refresh-fixtures.ts",
     "test:integration": "node --test --test-reporter=spec --test-concurrency=1 \"test/integration/**/*.integration.ts\"",

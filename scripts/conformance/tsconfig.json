@@ -1,0 +1,15 @@
+{
+  // Type-checks the live conformance adapters and drivers against the SDK
+  // sources. At run time they import the tarball install.sh installs into
+  // node_modules here; `paths` stands in for it so `npm run typecheck`
+  // needs no build.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@durable-workflow/sdk": ["../../src/index.ts"],
+      "@durable-workflow/sdk/*": ["../../src/*/index.ts"]
+    }
+  },
+  "include": ["**/*.ts"],
+  "exclude": ["node_modules"]
+}

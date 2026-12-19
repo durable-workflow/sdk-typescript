@@ -1,0 +1,9 @@
+{
+  "name": "durable-workflow-sdk-conformance",
+  "private": true,
+  "type": "module",
+  "description": "Live conformance adapters and drivers. install.sh installs a packed SDK tarball into node_modules here, and every script below imports @durable-workflow/sdk from it.",
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

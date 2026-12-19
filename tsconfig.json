@@ -20,6 +20,7 @@
     "skipLibCheck": false
   },
   "include": ["src", "test", "scripts"],
-  // Consumer fixtures install the packed tarball and type-check themselves.
-  "exclude": ["test/consumers"]
+  // Consumer fixtures install the packed tarball and type-check themselves;
+  // the live conformance scripts have their own tsconfig.json.
+  "exclude": ["test/consumers", "scripts/conformance"]
 }
