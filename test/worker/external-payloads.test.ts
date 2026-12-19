@@ -138,6 +138,33 @@ describe('Worker external payloads', () => {
     }
   });
 
+  test('a history payload whose stored bytes fail verification fails the task as payload_type_mismatch at its event', async () => {
+    const { server, storage, worker } = setup({ activities: [] });
+    const result = storage.store(encodePayload('the recorded result'));
+    storage.tamper = (object) => (object.reference['reference_id'] === result.external_payload['reference_id'] ? { bytes: new TextEncoder().encode(encodePayload('the altered result')).subarray(0, object.bytes.byteLength) } : {});
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r-tampered',
+        type: 'test.relay',
+        arguments: encodeArguments(['x']),
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.echo' }],
+          ['ActivityStarted', { sequence: 1 }],
+          ['ActivityCompleted', { sequence: 1, result }],
+        ],
+      }),
+    );
+    await running(worker, async () => {
+      const [failure] = await server.until('/fail');
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'ExternalPayloadFailure');
+      assert.equal(report['reason'], 'payload_type_mismatch');
+      assert.equal(report['sequence'], 4);
+      assert.match(String(report['message']), /external_payload_integrity_mismatch in ActivityCompleted at history sequence 4/);
+    });
+  });
+
   test('large command arguments and workflow results are stored by reference on Native 3.58.0 and later', async () => {
     const passthrough = defineWorkflow('test.passthrough', async (ctx, text: string) => {
       const echoed = await ctx.activity(echo, text);

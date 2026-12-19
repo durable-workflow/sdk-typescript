@@ -235,7 +235,80 @@ describe('Workflow tasks', () => {
     );
     await running(worker(server, { activities: [] }), async () => {
       const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'PayloadDecodeFailure');
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'PayloadDecodeFailure');
+      assert.equal(report['reason'], 'payload_type_mismatch');
+      assert.equal(report['sequence'], undefined);
+    });
+  });
+
+  test('a history payload this worker cannot decode fails the task as payload_type_mismatch at its event, without the value', async () => {
+    const longMax = 2n ** 63n - 1n;
+    const events: Array<[string, Record<string, unknown>]> = [
+      ['StartAccepted', { outcome: 'started_new' }],
+      ['WorkflowStarted', {}],
+      ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet' }],
+      ['ActivityStarted', { sequence: 1 }],
+      ['ActivityCompleted', { sequence: 1, result: toEnvelope(longMax) }],
+    ];
+    const server = new FakeServer();
+    server.workflowTasks.push(workflowTask({ run: 'r6b', type: 'test.workflow', arguments: encodeArguments(['x']), events }));
+    await running(worker(server, { activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal(failure?.body['lease_owner'], 'worker-1');
+      assert.equal(failure?.body['workflow_task_attempt'], 1);
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'PayloadDecodeFailure');
+      assert.equal(report['reason'], 'payload_type_mismatch');
+      assert.equal(report['sequence'], 5);
+      assert.match(String(report['message']), /unsafe_integer in ActivityCompleted at history sequence 5/);
+      assert.doesNotMatch(String(report['message']), /9223372036854775807/);
+    });
+    // A worker that decodes longs as bigints binds the same value.
+    const compatible = new FakeServer();
+    compatible.workflowTasks.push(workflowTask({ run: 'r6c', type: 'test.workflow', arguments: encodeArguments(['x']), events }));
+    await running(worker(compatible, { activities: [], longs: 'bigint' }), async () => {
+      const [completion] = await compatible.until('/complete');
+      const [terminal] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual(fromEnvelope(terminal?.['result'], { longs: 'bigint' }), { greeting: longMax });
+    });
+  });
+
+  test('details recorded with an activity failure reach workflow code decoded', async () => {
+    const observer = defineWorkflow('test.observer', async (ctx) => {
+      try {
+        await ctx.activity(greet, 'x');
+        return null;
+      } catch (error) {
+        const failure = error as { failureType: string; nonRetryable: boolean; details: unknown };
+        return { type: failure.failureType, nonRetryable: failure.nonRetryable, details: failure.details };
+      }
+    });
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r6d',
+        type: 'test.observer',
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet' }],
+          [
+            'ActivityFailed',
+            {
+              sequence: 1,
+              message: 'The ledger period is closed',
+              exception_type: 'ledger.period_closed',
+              non_retryable: true,
+              exception: { type: 'ledger.period_closed', message: 'The ledger period is closed', details: { codec: 'avro', blob: 'wwHioz3/VYAiNwQO' } },
+            },
+          ],
+        ],
+      }),
+    );
+    await running(worker(server, { workflows: [observer], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [terminal] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual(fromEnvelope(terminal?.['result']), { type: 'ledger.period_closed', nonRetryable: true, details: 7 });
     });
   });
 

@@ -83,14 +83,28 @@ activity delivery, which this worker does not declare.
 
 Decoding failures:
 
-- in a workflow task, they fail the task (`PayloadDecodeFailure`) and discard
-  the warm run, so a fixed worker resumes the run;
+- in a workflow task, they fail the task (`PayloadDecodeFailure`, reason
+  `payload_type_mismatch`) and discard the warm run, so a compatible worker
+  resumes the run. For a payload history records (an activity or child
+  result, signal or update arguments, failure details, a side effect), the
+  engine throws `HistoryPayloadError` and the failure carries `sequence`,
+  the position of the event that carries the payload; for an update it is
+  the update's `UpdateAccepted`. The message names the codec code and the
+  event, never the value, as Go reports it;
+- a live update whose arguments the worker cannot decode, or a replayed
+  update history records as failed, fails as `update_argument_decode_failed`
+  before its handler runs; replaying an update history records as applied
+  fails the task at its `UpdateAccepted` instead;
 - in an activity, they fail the attempt as non-retryable `ActivityCodecError`
   with `kind: decode_failure`, as Go does;
 - an external payload that cannot be fetched or verified fails a workflow
   task (`ExternalPayloadFailure`, retried by the Server) or an activity
   attempt (`ExternalPayloadFailure`, retryable when the Server's outcome
-  is), and a query or validation task is answered as failed.
+  is), and a query or validation task is answered as failed. When the
+  stored bytes of a history payload fail verification, the workflow task
+  failure carries reason `payload_type_mismatch` and the `sequence` of the
+  event whose reference they belong to, so restoring the object lets the
+  retried task resume the run.
 
 Encoding failures:
 

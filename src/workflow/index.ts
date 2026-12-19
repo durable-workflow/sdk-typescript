@@ -40,6 +40,7 @@ export {
   ActivityFailure,
   CancelledError,
   ChildWorkflowFailure,
+  HistoryPayloadError,
   NondeterminismError,
   type Refusal,
   type RefusalKind,

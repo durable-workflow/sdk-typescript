@@ -272,7 +272,10 @@ That is where the Avro Value codec (`src/codec`) plugs in, for example
 `decodePayload: (p) => decodePayload(p as string)`. A test decodes recorded
 Avro results this way. A decoding error, such as `unsafe_integer` for a
 `LongValue` past ±(2^53−1), fails the task, not the workflow, and disposes
-the run so it is never reused half-applied. Decoding with `{ longs: 'bigint' }`
+the run so it is never reused half-applied. For a payload history records,
+`activate` throws `HistoryPayloadError`, a `CodecError` that names the event
+type and history position, which the worker reports as
+`payload_type_mismatch` (see [worker.md](worker.md#the-codec-at-the-wire-boundary)). Decoding with `{ longs: 'bigint' }`
 accepts such values. A decoding error never rejects the activity's promise
 inside workflow code.
 
@@ -435,7 +438,7 @@ task.
 `decodePayload` in the task that runs the activity too, so workflow code gets
 the value replay returns. A failure is built from the fields Native records
 on the terminal event, with the message and type trimmed as Native trims
-them, so the `ActivityFailure` (`message`, `failureType`, `nonRetryable`,
+them, so the `ActivityFailure` (`message`, `failureType`, `nonRetryable`, `details`,
 `timeoutKind`) is the same live and on replay.
 
 **Replay.** A recorded `ActivityScheduled` with the local marker is matched
