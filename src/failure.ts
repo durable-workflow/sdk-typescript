@@ -107,27 +107,32 @@ function boundedMessage(message: string, fallback: string): string {
   return trimmed.length > MAX_MESSAGE_LENGTH ? `${trimmed.slice(0, MAX_MESSAGE_LENGTH - 1)}…` : trimmed;
 }
 
+/** The report of an application failure, with its details when the codec accepts them. */
+function applicationReport(classified: NonNullable<ReturnType<typeof classifyFailure>>): FailureReport {
+  const { failure } = classified;
+  const report: FailureReport = {
+    type: failure.type === '' ? 'ApplicationFailure' : failure.type,
+    message: boundedMessage(failure.message, failure.type),
+    non_retryable: classified.nonRetryable,
+  };
+  if (failure.details !== undefined) {
+    try {
+      report.details = toEnvelope(failure.details);
+    } catch (codecError) {
+      if (!(codecError instanceof CodecError)) {
+        throw codecError;
+      }
+      // Details the codec refuses are dropped; the failure itself still reports.
+    }
+  }
+  return report;
+}
+
 /** Builds the portable failure report for a thrown value. */
 export function failureReport(error: unknown, fallbackType = 'TypeScriptFailure'): FailureReport {
   const classified = classifyFailure(error);
   if (classified !== null) {
-    const { failure } = classified;
-    const report: FailureReport = {
-      type: failure.type === '' ? 'ApplicationFailure' : failure.type,
-      message: boundedMessage(failure.message, failure.type),
-      non_retryable: classified.nonRetryable,
-    };
-    if (failure.details !== undefined) {
-      try {
-        report.details = toEnvelope(failure.details);
-      } catch (codecError) {
-        if (!(codecError instanceof CodecError)) {
-          throw codecError;
-        }
-        // Details the codec refuses are dropped; the failure itself still reports.
-      }
-    }
-    return report;
+    return applicationReport(classified);
   }
   if (error instanceof Error) {
     const type = typeof error.name === 'string' && error.name !== '' ? error.name : fallbackType;
