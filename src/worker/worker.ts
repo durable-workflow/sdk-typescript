@@ -114,6 +114,33 @@ interface QueryTask {
   lease_owner?: string;
 }
 
+interface UpdateValidationTask {
+  task_kind?: string;
+  update_validation_task_id: string;
+  update_validation_attempt: number;
+  update_id?: string;
+  workflow_type: string;
+  update_name?: string;
+  update_arguments?: unknown;
+  workflow_arguments?: unknown;
+  history_events?: HistoryEvent[];
+  lease_owner?: string;
+  signal_name?: string;
+  protected_update?: unknown;
+  protected_signal?: unknown;
+}
+
+/** Validation completion refusals that mean another attempt or worker owns the task now. */
+const VALIDATION_FENCED = new Set([
+  'update_validation_task_not_found',
+  'duplicate_update_validation_completion',
+  'update_validation_task_not_leased',
+  'update_validation_lease_owner_mismatch',
+  'stale_update_validation_completion',
+  'update_validation_lease_expired',
+  'update_validator_worker_lost',
+]);
+
 /** The signal, update or condition input a workflow task was leased for. */
 export function taskClaim(task: {
   resume_source_kind?: string | null;
@@ -424,6 +451,17 @@ export class Worker {
           ),
         );
       }
+      if (this.#validates()) {
+        loops.push(
+          this.#pollLoop(
+            'update validation',
+            2,
+            stop.signal,
+            (signal) => this.#pollValidationTask(signal),
+            (task) => this.#handleValidationTask(task),
+          ),
+        );
+      }
       if (this.#activities.size > 0) {
         loops.push(
           this.#pollLoop(
@@ -517,10 +555,18 @@ export class Worker {
         parallel_group_policies: { supported: true, version: 1, policies: ['propagate', 'cancel_remaining', 'settle'] },
       },
     };
+    if (this.#validates()) {
+      (body['capabilities'] as string[]).push('update_validation_tasks');
+    }
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
     }
     return body;
+  }
+
+  /** Whether any workflow type declares an update validator. */
+  #validates(): boolean {
+    return [...this.#workflows.values()].some((definition) => definition.updateValidators.length > 0);
   }
 
   /** The signals, queries and updates each workflow type declares. Native refuses undeclared ones. */
@@ -533,7 +579,7 @@ export class Worker {
         query_contracts: definition.queries.map((query) => ({ name: query, parameters: VARIADIC_PARAMETERS })),
         updates: [...definition.updates],
         update_contracts: definition.updates.map((update) => ({ name: update, parameters: VARIADIC_PARAMETERS })),
-        update_validators: [],
+        update_validators: [...definition.updateValidators],
       };
     }
     return contracts;
@@ -772,6 +818,117 @@ export class Worker {
       await fail('query_rejected', error instanceof Error ? error.message : String(error));
     } finally {
       run?.dispose();
+    }
+  }
+
+  async #pollValidationTask(signal: AbortSignal): Promise<UpdateValidationTask | null> {
+    const token = this.#token();
+    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
+    if (this.#options.pollTimeoutSeconds !== undefined) {
+      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
+    }
+    const answer = await this.#transport.request<Record<string, unknown>>('poll update validation tasks', '/worker/update-validation-tasks/poll', {
+      plane: 'worker',
+      body,
+      signal,
+    });
+    if (answer['poll_status'] === 'stale_worker_registration') {
+      await this.#reregister(signal, token);
+      return null;
+    }
+    const task = answer['task'];
+    return task !== null && typeof task === 'object' ? (task as UpdateValidationTask) : null;
+  }
+
+  /**
+   * Replays the run's history into a fresh run and runs the update's
+   * validator, which approves the update or rejects it before Native accepts
+   * it. The handler never runs, and nothing the validator changes is kept.
+   */
+  async #handleValidationTask(task: UpdateValidationTask): Promise<void> {
+    const failed = (message: string): Promise<void> =>
+      this.#reportValidation(task, { reason: 'update_validation_worker_failed', message: message.slice(0, 4096) });
+    if (task.signal_name !== undefined && task.signal_name !== null) {
+      // Protected signal validation is not advertised, so this is not ours.
+      await this.#reportValidation(task, { reason: 'protected_signal_validation_failed', message: 'this worker does not validate protected signals' });
+      return;
+    }
+    const name = typeof task.update_name === 'string' ? task.update_name : '';
+    const definition = this.#workflows.get(task.workflow_type);
+    if (definition === undefined || !definition.updateValidators.includes(name)) {
+      await failed(`workflow type ${task.workflow_type} declares no validator for update ${name}`);
+      return;
+    }
+    if (task.protected_update !== undefined && task.protected_update !== null) {
+      await failed('this worker does not read protected update arguments');
+      return;
+    }
+    const longs = this.#options.longs ?? 'number';
+    let run: WorkflowRun | undefined;
+    try {
+      run = new WorkflowRun(definition, {
+        input: decodeArguments(task.workflow_arguments, { longs }),
+        capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
+        decodePayload: (payload) => fromEnvelope(payload, { longs }),
+      });
+      const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : []);
+      if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
+        const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
+        await failed(`the run could not be replayed for the validator: ${message}`);
+        return;
+      }
+      let args: unknown[];
+      try {
+        args = decodeArguments(task.update_arguments, { longs });
+      } catch (error) {
+        await this.#reportValidation(task, {
+          message: `the update arguments could not be decoded: ${error instanceof Error ? error.message : String(error)}`.slice(0, 4096),
+        });
+        return;
+      }
+      const verdict = run.validateUpdate(name, args);
+      if (!verdict.found) {
+        await failed(`the workflow set no validator for update ${name}`);
+      } else if (verdict.fault !== undefined) {
+        await this.#reportValidation(task, { reason: 'update_validation_worker_failed', type: 'UpdateValidatorError', message: verdict.fault });
+      } else if ('rejection' in verdict) {
+        const error = verdict.rejection;
+        const message = (error instanceof Error ? error.message : String(error)) || `the validator rejected update ${name}`;
+        const type = error instanceof Error ? (error instanceof ApplicationFailure && error.type !== undefined ? error.type : error.name) : undefined;
+        await this.#reportValidation(task, { message: message.slice(0, 4096), ...(type === undefined ? {} : { type }) });
+      } else {
+        await this.#reportValidation(task, null);
+      }
+    } catch (error) {
+      await failed(error instanceof Error ? error.message : String(error));
+    } finally {
+      run?.dispose();
+    }
+  }
+
+  /** Approves the update (`failure` null) or rejects it. */
+  async #reportValidation(task: UpdateValidationTask, failure: Record<string, unknown> | null): Promise<void> {
+    const action = failure === null ? 'approve' : 'reject';
+    try {
+      await this.#transport.request(
+        `${action} update validation task`,
+        `/worker/update-validation-tasks/${segment(task.update_validation_task_id)}/${action}`,
+        {
+          plane: 'worker',
+          body: {
+            lease_owner: task.lease_owner ?? this.workerId,
+            update_validation_attempt: task.update_validation_attempt,
+            registration_token: this.#token(),
+            ...(failure === null ? {} : { failure }),
+          },
+        },
+      );
+    } catch (error) {
+      if (error instanceof ServerError && (error.status === 409 || error.status === 404) && VALIDATION_FENCED.has(error.reason)) {
+        this.#logger.debug?.('update validation task was no longer leased', { taskId: task.update_validation_task_id, reason: error.reason });
+        return;
+      }
+      throw error;
     }
   }
 

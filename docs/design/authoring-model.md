@@ -84,7 +84,7 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | `ctx.waitForSignal(ref, { timeout })` | `open_signal_wait` with `signal_name`, resolved by the `SignalApplied` that carries its sequence. Resolves with the signal's argument list. A signal Native applied earlier with no wait open and no handler set is taken without a command. With `timeout` (whole seconds) the command carries `timeout_seconds`; Native schedules a `signal_timeout` timer, and its `TimerFired` resolves the wait with `null`. Several signal and condition waits may be open at once; Native binds a signal to the newest open wait of its name. |
 | `ctx.setSignalHandler(ref, handler)` | No command. Runs for each signal Native applies outside a signal wait (`SignalApplied` without a sequence). Signals delivered before the handler was set are passed to it when it is set. A throwing handler fails the workflow. |
 | `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Re-checked when Native wakes it, which it does for every signal it applies, bound to a wait or not; a false wake reopens the same logical wait with the remaining timeout. Resolves `true`, or `false` on timeout. |
-| `ctx.setUpdateHandler(ref, handler)` | `complete_update` with the handler's result, or `fail_update` with its failure. When an update makes an open condition's predicate hold, `resolve_condition_wait` in the condition-input task. |
+| `ctx.setUpdateHandler(ref, handler, { validator })` | `complete_update` with the handler's result, or `fail_update` with its failure. When an update makes an open condition's predicate hold, `resolve_condition_wait` in the condition-input task. A `validator` for an update listed in `defineWorkflow(..., { updateValidators })` runs in an update validation task before Native accepts the update; see [worker.md](worker.md#update-validation-tasks). |
 | `ctx.setQueryHandler(ref, handler)` | No command. A query task replays the history and calls the handler. |
 | `ctx.child(workflow, { args, workflowId, taskQueue, parentClosePolicy, ... })` | `start_child_workflow`. Settles on `ChildRunCompleted`, or rejects with a `ChildWorkflowFailure` on `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated`. A member context's `m.child()` makes a child an all-group member (`parallel_group_kind: child`). |
 | `ctx.sideEffect(fn)` | `record_side_effect` with `fn()`'s value. Replay returns the recorded value and does not call `fn`. |
@@ -406,9 +406,17 @@ differ.
 
 ## Known limits
 
-- **Handlers.** Update handlers cannot await durable calls
-  (`update_handler_not_settled`); there are no update validators. Query
-  handlers answer synchronously.
+- **Update handlers cannot await durable calls**
+  (`update_handler_not_settled`), and neither the Go nor the Rust SDK allows
+  it. Native expects an update task to answer its own update: after every
+  workflow task completion it creates a new task for the earliest accepted
+  update that has no `complete_update` or `fail_update` yet, and an update
+  task may only answer its own update. A handler still waiting on an
+  activity or timer would therefore receive a fresh update task after every
+  completion until its call finishes. Checked against Native 3.68.0: an
+  update task completed with only `schedule_activity` makes Native create the
+  activity task and, at once, another update task for the same update. Query
+  handlers and update validators answer synchronously.
 - **Member branches make exactly one durable call.** Multi-step branches are
   refused with `group_member_extra_call`; see
   [Why a member branch makes one durable call](#why-a-member-branch-makes-one-durable-call).

@@ -78,12 +78,14 @@ Encoding failures:
 - the flat capabilities `lease_registration_token`,
   `parallel_group_policies`, `query_tasks`, `workflow_updates`,
   `condition_wait_update_settlement`, `cooperative_cancellation` and
-  `activity_cancellation_acknowledgement`;
+  `activity_cancellation_acknowledgement`, plus `update_validation_tasks`
+  when a workflow type declares an update validator;
 - `workflow_command_contracts`: for each workflow type, the signal, query
   and update names its definition declares
-  (`defineWorkflow(name, run, { signals, queries, updates })`), each query
-  and update with one optional variadic parameter. Native refuses a signal,
-  query or update the worker did not declare.
+  (`defineWorkflow(name, run, { signals, queries, updates, updateValidators })`),
+  each query and update with one optional variadic parameter, and the
+  validated updates in `update_validators`. Native refuses a signal, query
+  or update the worker did not declare.
 
 Every lease request (polls, completions, failures, heartbeats, history pages)
 carries the returned `registration_token`. The fleet heartbeat runs every
@@ -97,7 +99,8 @@ run cache. Registration retries transient failures with jittered backoff.
 Workflow and activity tasks each have one long-poll loop with a slot limit
 (`maxConcurrentWorkflowTasks`, default 4; `maxConcurrentActivityTasks`,
 default 8). Query tasks have a loop with two slots when any registered
-workflow declares a query. A loop polls only when it has a free slot. Poll failures back off
+workflow declares a query, and update validation tasks another when any
+declares an update validator. A loop polls only when it has a free slot. Poll failures back off
 from 250 ms to 30 s with jitter; 401, 403 and `unsupported_protocol_version`
 stop the worker, because retrying cannot fix them.
 
@@ -183,6 +186,34 @@ handler fails it with reason `rejected_unknown_query`; a handler that throws,
 or a history that cannot be replayed, fails it with `query_rejected`. Query
 handlers answer synchronously and must not change state.
 
+## Update validation tasks
+
+When the Server advertises `synchronous_update_validation`, it holds each
+update named in a run's `update_validators` until a worker approves it. The
+worker polls `/worker/update-validation-tasks/poll`. A task carries the run's
+history, the workflow's arguments, the update name and its arguments. The
+worker replays the history into a fresh run, as for a query, and calls the
+`validator` passed to `setUpdateHandler`; the handler never runs, and the
+run is discarded.
+
+- The validator returns: `POST .../{taskId}/approve` with `lease_owner`,
+  `update_validation_attempt` and the registration token. Native then
+  accepts the update and delivers it in a workflow task as usual.
+- The validator throws: `.../reject` with `failure.message` and
+  `failure.type` (an `ApplicationFailure`'s type, else the error's name).
+  Native records `UpdateRejected` with reason `update_validator_rejected`,
+  the client gets that reason, and the workflow never sees the update.
+  Replay passes over `UpdateRejected`.
+- The validator is async, makes a durable call, or is missing, or the
+  history cannot be replayed: `.../reject` with reason
+  `update_validation_worker_failed`.
+- A completion refused because the task is no longer this attempt's
+  (`update_validation_task_not_found`, `stale_update_validation_completion`
+  and the other fenced reasons) is dropped.
+
+Protected update and signal validation are not advertised; a task carrying
+either is answered as a worker failure.
+
 ## Cancellation routes
 
 While the engine holds a workflow task it calls these routes on the task's
@@ -258,7 +289,6 @@ These worker-side contracts are not declared, so the Server never routes
 their work here:
 
 - local activities, worker sessions and the sticky history suffix;
-- update validators (`update_validation_tasks`);
 - the Avro JSON payload transport and external payload references;
 - activity-workflow continuations and carried polls.
 
@@ -274,6 +304,9 @@ their work here:
   activity, a group, a selection handle and a signal wait, held and released
   deliveries, member admission, and the run's cooperative cancellation, warm
   and cold, each followed by a cold replay of the recorded history.
+- `test/workflow/validators.test.ts`: update validators declared on the
+  definition, approving and rejecting against replayed state, and the
+  faults (an async validator, a durable call).
 - `test/workflow/waits.test.ts`: several signal and condition waits open at
   once, timed signal waits, signal waits, conditions and a child group as
   race members, condition reopenings in a race, conditions in all-groups,
@@ -282,8 +315,8 @@ their work here:
 - `test/worker/worker.test.ts`: the worker against a scripted fake Server
   (`test/worker/fake-server.ts`): registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,
-  nondeterminism, decode failures, heartbeat cancellation and the shutdown
-  grace period.
+  nondeterminism, decode failures, heartbeat cancellation, update
+  validation tasks and the shutdown grace period.
 - `test/integration/*.integration.ts`: the same worker against a real Native
   Server, run with `npm run test:integration` when `DW_SERVER_URL` is set.
   They cover activities, groups, races, timers, failures, shutdown, the
@@ -293,7 +326,8 @@ their work here:
   wait and a scoped child; abandon; a stop acknowledgement) and the run's
   cooperative cancellation, signal and condition waits (several at once,
   timed signal waits, races between waits, children, a child group and a
-  timer, and a condition in an all-group), and the async-ordering corpus scenarios,
+  timer, and a condition in an all-group), update validators (an approval
+  and a rejection against replayed state), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
   3.68.0 (SQLite, pinned by digest) as a service container on every pull

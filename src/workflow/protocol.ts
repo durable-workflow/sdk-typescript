@@ -330,6 +330,10 @@ export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   // task that handles it completes; the application is what replay follows.
   'SignalReceived',
   'UpdateAccepted',
+  // An update a validator rejected, or a message Native refused at
+  // admission, is recorded and never delivered to workflow code.
+  'UpdateRejected',
+  'SignalRejected',
   'MessageCursorAdvanced',
   'ChildRunStarted',
 ]);
