@@ -125,6 +125,39 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  publish-dry-run:
+    name: Publish dry run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      # 0.0.0 is the published placeholder, and npm refuses a dry run over a
+      # published version, so the dry run packs an unpublishable prerelease.
+      - name: Give the dry run a version that is not on the registry
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: npm version --no-git-tag-version "0.0.0-dry-run.$RUN_ID.$RUN_ATTEMPT"
+      - name: Build with tsc and pack
+        run: test/consumers/pack.sh
+      - name: The release check refuses the tarball while the package is private
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./test/consumers/.pack/package/package.json").version')
+          if node scripts/check-release.ts "refs/tags/v$version" test/consumers/.pack/package/package.json; then
+            echo "check-release accepted a private package" >&2
+            exit 1
+          fi
+      - name: npm publish --dry-run on the packed tarball
+        run: npm publish --dry-run --access public --tag dry-run test/consumers/.pack/durable-workflow-sdk.tgz
+
   consumer-node:
     name: Consumer Node ${{ matrix.node }}
     needs: [pack]
@@ -303,17 +336,18 @@ jobs:
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [test, typecheck, docs, pack, consumer-node, consumer-bundlers, consumer-test-runners]
+    needs: [test, typecheck, docs, pack, publish-dry-run, consumer-node, consumer-bundlers, consumer-test-runners]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       # Bun and Deno are tier 2 and do not gate the branch.
-      - name: Require every Node cell, the typecheck, the API reference and the tier-1 consumers
+      - name: Require every Node cell, the typecheck, the API reference, the publish dry run and the tier-1 consumers
         env:
           TEST_RESULT: ${{ needs.test.result }}
           TYPECHECK_RESULT: ${{ needs.typecheck.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
           PACK_RESULT: ${{ needs.pack.result }}
+          PUBLISH_DRY_RUN_RESULT: ${{ needs.publish-dry-run.result }}
           CONSUMER_NODE_RESULT: ${{ needs.consumer-node.result }}
           CONSUMER_BUNDLERS_RESULT: ${{ needs.consumer-bundlers.result }}
           CONSUMER_TEST_RUNNERS_RESULT: ${{ needs.consumer-test-runners.result }}
@@ -322,6 +356,7 @@ jobs:
           test "$TYPECHECK_RESULT" = success
           test "$DOCS_RESULT" = success
           test "$PACK_RESULT" = success
+          test "$PUBLISH_DRY_RUN_RESULT" = success
           test "$CONSUMER_NODE_RESULT" = success
           test "$CONSUMER_BUNDLERS_RESULT" = success
           test "$CONSUMER_TEST_RUNNERS_RESULT" = success

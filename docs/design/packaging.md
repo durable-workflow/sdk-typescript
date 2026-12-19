@@ -33,7 +33,7 @@ through the `prepack` script, so a tarball always holds a fresh build.
 | `engines.node` | `>=22.18.0` | The first Node.js 22 release that strips types by default, which the repository's tests rely on. |
 | `files` | `dist`, `src` | The build, plus the sources that the declaration maps point into. `npm pack` adds `package.json`, `README.md` and `LICENSE`. |
 | `dependencies` | none | The SDK has no runtime dependencies. |
-| `private` | `true` | Guards against an accidental `npm publish` from a checkout. |
+| `private` | `true` | Guards against an accidental `npm publish` from a checkout. A release flips it (see [Releasing](#releasing)). |
 
 No module uses top-level `await`, so the whole graph loads synchronously and
 `require(esm)` works.
@@ -158,3 +158,40 @@ not gate the branch. Each fixture's npm downloads are cached by
   `bundler`, which read the `exports` map. The declarations use only types
   from the ES and DOM libraries, so Edge and browser projects need no
   Node.js types.
+
+## Releasing
+
+`.github/workflows/release.yml` publishes the package when a `v*` tag is
+pushed. It has no manual trigger and holds no npm token:
+
+1. **Build, test and pack** (`contents: read`). `scripts/check-release.ts`
+   checks the tag against `package.json`: the tag must be `v` plus the exact
+   SemVer `version`, the name must be `@durable-workflow/sdk`, the version
+   must not be the `0.0.0` placeholder, and `private` must be `false` or
+   absent. The job then verifies the vendored fixtures, type-checks, runs
+   the tests, packs with `test/consumers/pack.sh`, runs the Edge import
+   check on the unpacked tarball, checks the packed manifest the same way and
+   runs `npm publish --dry-run`. It uploads the tarball as one unzipped file.
+2. **Publish to npm** (`environment: npm`, `id-token: write`). The `npm`
+   environment deploys only `v*` tags. The job downloads the tarball by
+   artifact ID, checks its SHA-256 against the build job's digest with the
+   organization's reviewed handoff validator, requires Node.js 22.14 or later
+   and npm 11.5.1 or later, checks the tarball's own `package.json` against
+   the tag again, and runs `npm publish --provenance`. npm trusted
+   publishing authenticates the job through GitHub's OIDC token, so the
+   release carries a provenance statement for this repository, workflow and
+   commit. A version with a prerelease part (`1.0.0-rc.1`) is published
+   under the `next` dist-tag; any other under `latest`.
+3. **GitHub release** (`contents: write`). The same validated tarball is
+   attached to a release for the tag, with generated notes.
+
+The package stays `"private": true` between releases. A release is one
+change that sets `version` and flips `private` to `false`; the tag is pushed
+after it merges. A tag pushed while `private` is `true` stops at the first
+step, before anything is built.
+
+On every change, the CI `Publish dry run` job packs the package with an
+unpublishable prerelease version (npm refuses a dry run over the published
+`0.0.0` placeholder), checks that `scripts/check-release.ts` refuses the
+tarball because it is private, and runs `npm publish --dry-run` on it.
+`Target branch qualification` requires that job.
