@@ -6,15 +6,20 @@ import { decodePayload, type DecodeOptions } from '../codec/decode.ts';
 import { encodePayload } from '../codec/encode.ts';
 import { CodecError } from '../codec/errors.ts';
 
+/** A payload on the wire: an inline Avro envelope. */
 export interface PayloadEnvelope {
+  /** Always `avro`. */
   codec: 'avro';
+  /** The base64-encoded Avro single-object frame. */
   blob: string;
 }
 
 /** How `LongValue`s decode: `number` (refusing unsafe integers) or `bigint`. */
 export type LongDecoding = 'number' | 'bigint';
 
+/** Options for decoding envelopes. */
 export interface PayloadOptions {
+  /** How `LongValue`s decode (default `number`). */
   longs?: LongDecoding;
 }
 

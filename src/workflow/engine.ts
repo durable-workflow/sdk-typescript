@@ -207,6 +207,7 @@ type Waitable = { readonly promise: DurablePromise<unknown>; readonly label: str
 /** Schedules a callback on a later macrotask, after every pending microtask. */
 export type MacrotaskScheduler = (callback: () => void) => void;
 
+/** Randomized scheduling for replay tests; see {@link WorkflowRunOptions.chaos}. */
 export interface ChaosOptions {
   /**
    * A random source in [0, 1). The engine then varies, at random, the number
@@ -217,6 +218,7 @@ export interface ChaosOptions {
   random: () => number;
 }
 
+/** Options for {@link WorkflowRun} and {@link replay}. */
 export interface WorkflowRunOptions {
   /** The workflow's input arguments. */
   input?: readonly unknown[];
@@ -228,41 +230,93 @@ export interface WorkflowRunOptions {
   decodePayload?: (payload: unknown) => unknown;
   /** Aborting this signal (worker shutdown, cache eviction) disposes the run. */
   signal?: AbortSignal;
+  /** How the engine waits a macrotask turn to detect that workflow code went quiet (default `setImmediate`, or `setTimeout(0)` where it is missing). */
   scheduler?: MacrotaskScheduler;
   /** Testing seam; see ChaosOptions. */
   chaos?: ChaosOptions;
 }
 
+/** Why replay diverged from history, as an `outcome: 'nondeterminism'` activation reports it. */
 export interface NondeterminismReport {
+  /** The authored sequence where replay diverged, when known. */
   at_sequence: number | null;
+  /** The type of the recorded history event replay did not match. */
   recorded_event_type: string;
+  /** A human-readable explanation. */
   message: string;
+  /** When replay could not express the recorded shape, the refusal that stopped it. */
   cause?: Refusal;
 }
 
 /** What one workflow task produced. `steps` are the new steps to send, in order. */
 export type ActivationResult =
-  | { outcome: 'open'; steps: Step[] }
-  | { outcome: 'completed'; steps: Step[]; result: unknown }
-  | { outcome: 'continued'; steps: Step[] }
-  | { outcome: 'failed'; steps: Step[]; failure: { message: string; type: string } }
-  | { outcome: 'refused'; steps: []; refusal: Refusal }
-  | { outcome: 'nondeterminism'; steps: []; nondeterminism: NondeterminismReport };
+  | {
+      /** The run is still open and waits for more history. */
+      outcome: 'open';
+      /** The new steps to send, in order. */
+      steps: Step[];
+    }
+  | {
+      /** The workflow function returned. */
+      outcome: 'completed';
+      /** The new steps to send, in order. */
+      steps: Step[];
+      /** The workflow's return value. */
+      result: unknown;
+    }
+  | {
+      /** The workflow continued as new. */
+      outcome: 'continued';
+      /** The new steps to send, in order. */
+      steps: Step[];
+    }
+  | {
+      /** The workflow function threw. */
+      outcome: 'failed';
+      /** The new steps to send, in order. */
+      steps: Step[];
+      /** The thrown error. */
+      failure: {
+        /** The error's message. */
+        message: string;
+        /** The error's name, or `Error` for a thrown non-error. */
+        type: string;
+      };
+    }
+  | {
+      /** The SDK refused the authored shape before sending anything. */
+      outcome: 'refused';
+      /** Always empty. */
+      steps: [];
+      /** Why the shape was refused. */
+      refusal: Refusal;
+    }
+  | {
+      /** Replay diverged from the recorded history. */
+      outcome: 'nondeterminism';
+      /** Always empty. */
+      steps: [];
+      /** Where and how replay diverged. */
+      nondeterminism: NondeterminismReport;
+    };
 
 /** A selection's settled value. */
 export interface SelectionResult<T = unknown> {
   /** The key of the member that won. */
   readonly key: string;
+  /** The winning member's value. */
   readonly value: T;
   /** Cancels every open losing member. Resolves once the cancellations are decided. */
   cancelLosers(): DurablePromise<void>;
 }
 
+/** Options for `ctx.all()`. */
 export interface AllOptions {
   /** `cancel_remaining` asks the Server to cancel the open siblings when a member fails. */
   onFailure?: 'propagate' | 'cancel_remaining';
 }
 
+/** Options for `ctx.condition()`. */
 export interface ConditionOptions {
   /** Whole seconds to wait. The condition then resolves `false` if the predicate still does not hold. */
   timeout?: number;
@@ -273,7 +327,9 @@ export interface ConditionOptions {
   revision?: string;
 }
 
+/** Options for `ctx.child()`. */
 export interface ChildWorkflowOptions {
+  /** The child's arguments (default none). */
   args?: readonly unknown[];
   /** The child's workflow id; the Server derives one when omitted. */
   workflowId?: string;
@@ -281,10 +337,13 @@ export interface ChildWorkflowOptions {
   taskQueue?: string;
   /** What happens to the child when the parent closes: `abandon` (default), `request_cancel` or `terminate`. */
   parentClosePolicy?: 'abandon' | 'request_cancel' | 'terminate';
+  /** Caps the child's whole execution, across retries and continue-as-new runs, in whole seconds. */
   executionTimeoutSeconds?: number;
+  /** Caps each child run, in whole seconds. */
   runTimeoutSeconds?: number;
 }
 
+/** Options for `ctx.continueAsNew()`. */
 export interface ContinueAsNewOptions {
   /** The workflow type of the new run; this one by default. */
   workflowType?: string;
@@ -292,6 +351,7 @@ export interface ContinueAsNewOptions {
   taskQueue?: string;
 }
 
+/** Options for `ctx.cancellationScope()`. */
 export interface CancellationScopeOptions {
   /** A shielded scope is not cancelled when its parent is. */
   shieldParent?: boolean;
@@ -2942,6 +3002,7 @@ export class MemberContext {
     });
   }
 
+  /** Schedules an activity as this branch's member. */
   activity<Args extends readonly unknown[], Result>(
     reference: ActivityReference<Args, Result>,
     ...args: Args
@@ -2955,12 +3016,14 @@ export class MemberContext {
     ) as DurablePromise<Result>;
   }
 
+  /** Starts a durable timer of a whole number of seconds as this branch's member. */
   sleep(seconds: number): DurablePromise<void> {
     const slot = memberOf.get(this) as { combinator: CombinatorState; member: MemberState; scope: ScopeState };
     const run = core(this);
     return guarded(run, () => timerCall(run, slot.scope, slot, seconds), () => run.inert()) as DurablePromise<void>;
   }
 
+  /** Starts a child workflow as this branch's member, which makes the group a child all-group. */
   child<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
     options: ChildWorkflowOptions & { args?: Args } = {},
@@ -3011,7 +3074,15 @@ export class WorkflowRun {
    * Runs a query handler against the state the last activation replayed.
    * `found` is false when the workflow set no handler for the name.
    */
-  query(name: string, args: readonly unknown[] = []): { found: false } | { found: true; value: unknown } {
+  query(name: string, args: readonly unknown[] = []): {
+    /** No handler is set for the name. */
+    found: false;
+  } | {
+    /** A handler answered. */
+    found: true;
+    /** The handler's answer. */
+    value: unknown;
+  } {
     return this.#core.query(name, args);
   }
 
@@ -3020,10 +3091,12 @@ export class WorkflowRun {
     this.#core.dispose();
   }
 
+  /** Whether the run has been disposed. */
   get disposed(): boolean {
     return this.#core.disposed;
   }
 
+  /** Whether history has recorded the run's completion, failure or continue-as-new. */
   get closed(): boolean {
     return this.#core.closed;
   }

@@ -1,68 +1,74 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="The Durable Workflow TypeScript SDK for Node.js: replayed async workflows, a bounded Avro codec, and a worker for Durable Workflow Server.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Durable Workflow TypeScript SDK">
+  <meta property="og:description" content="The Durable Workflow TypeScript SDK for Node.js: replayed async workflows, a bounded Avro codec, and a worker for Durable Workflow Server.">
+  <meta property="og:url" content="https://typescript.durable-workflow.com/">
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
   <link rel="canonical" href="https://typescript.durable-workflow.com/">
   <title>Durable Workflow for TypeScript</title>
-  <style>
-    :root { color-scheme: light; font: 100%/1.6 system-ui, sans-serif; color: #20213a; background: #f7f6fc; }
-    * { box-sizing: border-box; }
-    body { margin: 0; }
-    a { color: #49349c; text-underline-offset: .22em; }
-    a:focus-visible { outline: 3px solid #7861d4; outline-offset: .25em; }
-    .shell { width: min(100% - 2.5rem, 68rem); margin-inline: auto; }
-    .masthead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1.5rem; padding-block: 1.35rem; }
-    .masthead a { color: inherit; }
-    .brand { font-weight: 750; text-decoration: none; }
-    .hero { border-block: 1px solid #e4def5; background: #efebfa; }
-    .hero-inner { padding-block: clamp(3rem, 8vw, 6rem); }
-    .category { margin: 0; color: #4b3795; font-weight: 700; }
-    h1, h2 { line-height: 1.1; letter-spacing: -.035em; }
-    h1 { max-width: 14ch; margin: .65rem 0 1.25rem; font-size: clamp(2.8rem, 8vw, 5.8rem); }
-    h2 { margin: 0 0 .85rem; font-size: clamp(1.55rem, 3vw, 2.1rem); }
-    .intro { max-width: 38rem; font-size: 1.2rem; }
-    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.4rem; margin-top: 1.6rem; }
-    .primary { display: inline-block; padding: .65rem 1rem; border-radius: .4rem; color: #fff; background: #463095; font-weight: 700; text-decoration: none; }
-    .primary:hover { background: #362373; }
-    .details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 2rem 4rem; padding-block: 3rem; }
-    .details p { max-width: 36em; }
-    pre { overflow-x: auto; padding: .85rem 1.15rem; border-radius: .5rem; background: #25213c; color: #f3edff; }
-    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .94em; }
-    footer { border-top: 1px solid #e4def5; padding-block: 1.1rem; }
-  </style>
 </head>
-<body>
-  <header class="shell masthead">
-    <a class="brand" href="https://durable-workflow.com/">Durable Workflow</a>
-    <a href="https://github.com/durable-workflow/sdk-typescript">GitHub repository</a>
-  </header>
-  <main>
-    <div class="hero">
-      <section class="shell hero-inner" aria-labelledby="ts-title">
-        <p class="category">TypeScript SDK</p>
-        <h1 id="ts-title">Durable workflows in TypeScript.</h1>
-        <p class="intro">Write workflows as ordinary <code>async</code> functions, run activities and workers against Durable Workflow Server, and replay recorded histories with the same code. It runs directly on Node.js type stripping, with no bundler, sandbox or decorators.</p>
-        <div class="actions">
-          <a class="primary" href="https://github.com/durable-workflow/sdk-typescript">Get started on GitHub</a>
-        </div>
-      </section>
-    </div>
-    <div class="shell details">
-      <section aria-labelledby="model-title">
-        <h2 id="model-title">Deterministic by design</h2>
+<body class="dw-landing">
+  <!-- dw:header -->
+  <main id="main-content" tabindex="-1">
+    <header class="dw-page-heading">
+      <p class="dw-kicker">TypeScript SDK</p>
+      <h1>Durable workflows in TypeScript.</h1>
+      <p data-landing-lead>Write workflows as ordinary <code>async</code> functions, run activities and workers against Durable Workflow Server, and replay recorded histories with the same code. It runs directly on Node.js type stripping, with no bundler, sandbox or decorators.</p>
+      <p class="dw-version"><span>Node.js 22.18+</span><span>Bun and Deno</span><span>Browsers and Edge runtimes</span><span>No runtime dependencies</span></p>
+      <div class="dw-actions"><a class="dw-button dw-button--primary" data-docs-destination="api-reference" href="/api/">Browse the API reference <span aria-hidden="true">→</span></a><a class="dw-button" href="https://github.com/durable-workflow/sdk-typescript">View the source on GitHub</a></div>
+    </header>
+
+    <section class="dw-quickstart" aria-labelledby="install-title">
+      <div class="dw-section-heading"><p class="dw-kicker">Start here</p><h2 id="install-title">Add the SDK to a project</h2><p>The package is ES modules with TypeScript declarations. CommonJS code can <code>require()</code> it on Node.js 22.12 and later.</p></div>
+      <ol class="dw-steps">
+        <li><span class="dw-step-number">01</span><h3>Check the runtime</h3><p>Use Node.js 22.18 or newer, Bun or Deno.</p><div class="dw-code"><pre><code><span aria-hidden="true">$ </span><span id="dw-command-runtime">node --version</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-runtime" aria-label="Copy runtime command">Copy</button></div></li>
+        <li><span class="dw-step-number">02</span><h3>Install the SDK</h3><p>One package, with a subpath export for each part of the SDK.</p><div class="dw-code"><pre><code><span aria-hidden="true">$ </span><span id="dw-command-install">npm install @durable-workflow/sdk</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-install" aria-label="Copy npm install command">Copy</button></div></li>
+        <li><span class="dw-step-number">03</span><h3>Configure TypeScript</h3><p>Set <code>moduleResolution</code> to <code>nodenext</code>, <code>node16</code> or <code>bundler</code>, which read the package's <code>exports</code> map.</p><div class="dw-code"><pre><code><span id="dw-command-tsconfig">"moduleResolution": "nodenext"</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-tsconfig" aria-label="Copy the tsconfig setting">Copy</button></div></li>
+      </ol>
+      <output class="dw-sr-only" data-dw-copy-feedback aria-live="polite"></output>
+    </section>
+
+    <section class="dw-modules" aria-labelledby="modules-title">
+      <div class="dw-section-heading"><p class="dw-kicker">API reference</p><h2 id="modules-title">One entry point for each part of the SDK</h2><p>Each subpath is a module of the generated reference. Every subpath shares one module instance with the root, so <code>instanceof</code> agrees whichever entry a value came from.</p></div>
+      <div class="dw-module-cards">
+        <article><h3><a href="/api/sdk/workflow/"><code>@durable-workflow/sdk/workflow</code></a></h3><p>Define workflows, activities, signals, queries and updates, and write workflow code against <code>WorkflowContext</code>.</p></article>
+        <article><h3><a href="/api/sdk/worker/"><code>@durable-workflow/sdk/worker</code></a></h3><p>Run a worker on a task queue and implement activities.</p></article>
+        <article><h3><a href="/api/sdk/client/"><code>@durable-workflow/sdk/client</code></a></h3><p>Start workflows and send them signals, queries and updates through a <code>WorkflowHandle</code>.</p></article>
+        <article><h3><a href="/api/sdk/testing/"><code>@durable-workflow/sdk/testing</code></a></h3><p>Replay a workflow against a recorded history, without a Server.</p></article>
+        <article><h3><a href="/api/sdk/"><code>@durable-workflow/sdk</code></a></h3><p>All of the above, plus the Avro payload codec and the HTTP transport.</p></article>
+      </div>
+    </section>
+
+    <section class="dw-quickstart-code" aria-labelledby="quickstart-title">
+      <div class="dw-section-heading"><p class="dw-kicker">Quickstart</p><h2 id="quickstart-title">Define a workflow, run a worker, start a run</h2><p>These files type-check against the SDK in CI. Start a <a href="https://durable-workflow.com/docs/polyglot/server/">Durable Workflow Server</a> on <code>localhost:8080</code> to run them.</p></div>
+      <div class="dw-snippets">
+        <figure><figcaption><code>workflows.ts</code>: an activity reference and a workflow that calls it, then sleeps on a durable timer.</figcaption><div class="dw-code"><pre><code><!-- dw:snippet workflows.ts --></code></pre></div></figure>
+        <figure><figcaption><code>worker.ts</code>: a worker that polls the <code>orders</code> task queue, runs the workflow and implements the activity, and drains running work on <code>SIGTERM</code>.</figcaption><div class="dw-code"><pre><code><!-- dw:snippet worker.ts --></code></pre></div></figure>
+        <figure><figcaption><code>client.ts</code>: start the workflow and wait for its typed result.</figcaption><div class="dw-code"><pre><code><!-- dw:snippet client.ts --></code></pre></div></figure>
+      </div>
+    </section>
+
+    <section class="dw-details" aria-labelledby="model-title">
+      <div class="dw-section-heading"><h2 id="model-title">Deterministic by design</h2></div>
+      <div class="dw-prose">
         <p>Concurrent steps use the SDK's <code>all</code>, <code>allSettled</code>, <code>race</code> and <code>any</code>, so command order never depends on timing. Suspended workflows release their memory, and a losing branch never raises an unhandled rejection.</p>
         <p>Payloads use the shared Avro codec with explicit decode limits, and wire names are explicit strings, never derived from function names.</p>
-      </section>
-      <section aria-labelledby="sdks-title">
-        <h2 id="sdks-title">Other SDKs</h2>
         <p>First-party SDKs are also available for <a href="https://go.durable-workflow.com/">Go</a>, <a href="https://php.durable-workflow.com/">PHP</a>, <a href="https://python.durable-workflow.com/">Python</a> and <a href="https://rust.durable-workflow.com/">Rust</a>. They share one wire protocol, so TypeScript and other SDK workers interoperate.</p>
-      </section>
-    </div>
+      </div>
+    </section>
+
+    <section class="dw-runtime" aria-labelledby="runtime-title">
+      <div class="dw-section-heading"><h2 id="runtime-title">Self-hosted Server</h2><p>Connect your TypeScript workers to the standalone Durable Workflow Server with your own database and credentials.</p></div>
+      <div class="dw-runtime-cards">
+        <article><p class="dw-kicker">Your infrastructure · no account</p><h3>Self-hosted Server</h3><p>Run the published Server image with your database, auth policy and operational controls.</p><a href="https://durable-workflow.com/docs/polyglot/server/">Run Server <span aria-hidden="true">→</span></a></article>
+      </div>
+    </section>
   </main>
-  <footer>
-    <div class="shell"><a href="https://github.com/durable-workflow/sdk-typescript">Durable Workflow TypeScript SDK on GitHub</a></div>
-  </footer>
+  <!-- dw:footer -->
 </body>
 </html>

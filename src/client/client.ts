@@ -16,47 +16,73 @@ import {
   wireName,
 } from '../workflow/references.ts';
 
+/** Options for {@link Client}: the transport options plus how results decode. */
 export interface ClientOptions extends TransportOptions {
   /** How `LongValue`s in results decode (default `number`). */
   longs?: LongDecoding;
 }
 
+/** What `start` does when the workflow id already has an open run: refuse (`fail`) or return that run (`use-existing`). */
 export type DuplicatePolicy = 'fail' | 'use-existing';
 
+/** Options for {@link Client.start}. */
 export interface StartWorkflowOptions<Args extends readonly unknown[]> {
+  /** The workflow id; one id has at most one open run. */
   workflowId: string;
+  /** The task queue whose workers run the workflow. */
   taskQueue: string;
+  /** The workflow's arguments (default none). */
   args?: Args;
+  /** Caps the whole execution, across continue-as-new runs, in seconds. */
   executionTimeoutSeconds?: number;
+  /** Caps each run, in seconds. */
   runTimeoutSeconds?: number;
   /** What to do when the workflow id has an open run (the Server's default is `use-existing`). */
   duplicatePolicy?: DuplicatePolicy;
+  /** A caller-supplied business key recorded on the run (`business_key`). */
   businessKey?: string;
+  /** Aborts the start request. */
   signal?: AbortSignal;
 }
 
+/** A run's status as the Server reports it; other strings pass through unchanged. */
 export type WorkflowStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'terminated' | (string & {});
 
 /** A run as describe reports it. `raw` holds the whole answer. */
 export interface WorkflowDescription {
+  /** The workflow id. */
   readonly workflowId: string;
+  /** The described run's id. */
   readonly runId: string;
+  /** The workflow type name. */
   readonly workflowType: string;
+  /** The run's status. */
   readonly status: WorkflowStatus;
+  /** Why the run closed, for example `continued` after continue-as-new; `null` while open or when not reported. */
   readonly closedReason: string | null;
+  /** Whether the run has closed. */
   readonly isTerminal: boolean;
+  /** The run's position in its continue-as-new chain, when reported. */
   readonly runNumber: number | null;
+  /** The run this one continued from, when it was started by continue-as-new. */
   readonly continuedFromRunId: string | null;
+  /** The run's task queue, when reported. */
   readonly taskQueue: string | null;
+  /** The Server's whole describe answer. */
   readonly raw: Record<string, unknown>;
 }
 
 /** A workflow failed. `failureType` is the recorded exception type. */
 export class WorkflowFailedError extends Error {
+  /** The workflow id. */
   readonly workflowId: string;
+  /** The id of the run that failed. */
   readonly runId: string;
+  /** The recorded failure type (an `ApplicationFailure` type or error name), or `null` when none was recorded. */
   readonly failureType: string | null;
+  /** Whether the failure was recorded as non-retryable. */
   readonly nonRetryable: boolean;
+  /** The Server's raw `failure` object, when it sent one. */
   readonly failure: Record<string, unknown> | null;
 
   constructor(workflowId: string, runId: string, message: string, failure: Record<string, unknown> | null) {
@@ -73,9 +99,13 @@ export class WorkflowFailedError extends Error {
 
 /** A workflow closed without a result: cancelled, terminated or timed out. */
 export class WorkflowClosedError extends Error {
+  /** The workflow id. */
   readonly workflowId: string;
+  /** The id of the run that closed. */
   readonly runId: string;
+  /** The run's final status, for example `cancelled` or `terminated`. */
   readonly status: string;
+  /** Why the run closed, when the Server reported it. */
   readonly closedReason: string | null;
 
   constructor(workflowId: string, runId: string, status: string, closedReason: string | null, message: string) {
@@ -90,7 +120,9 @@ export class WorkflowClosedError extends Error {
 
 /** The run continued as new, and `result({ followContinueAsNew: false })` does not follow it. */
 export class WorkflowContinuedAsNewError extends Error {
+  /** The workflow id. */
   readonly workflowId: string;
+  /** The id of the run that continued as new. */
   readonly runId: string;
 
   constructor(workflowId: string, runId: string) {
@@ -103,8 +135,11 @@ export class WorkflowContinuedAsNewError extends Error {
 
 /** An update was admitted but its handler failed, or the Server rejected it. */
 export class WorkflowUpdateFailedError extends Error {
+  /** The workflow id. */
   readonly workflowId: string;
+  /** The Server's update id, when it assigned one. */
   readonly updateId: string | null;
+  /** The Server's rejection reason (for example `invalid_update_arguments`), when it sent one. */
   readonly reason: string | null;
 
   constructor(workflowId: string, updateId: string | null, message: string, reason: string | null) {
@@ -118,8 +153,11 @@ export class WorkflowUpdateFailedError extends Error {
 
 /** A query was refused: no handler for the name, or the handler threw. */
 export class WorkflowQueryFailedError extends Error {
+  /** The workflow id. */
   readonly workflowId: string;
+  /** The query's wire name. */
   readonly queryName: string;
+  /** `rejected_unknown_query` when no handler exists, `query_rejected` when the handler threw. */
   readonly reason: string;
 
   constructor(workflowId: string, queryName: string, reason: string, message: string) {
@@ -131,7 +169,9 @@ export class WorkflowQueryFailedError extends Error {
   }
 }
 
+/** Options for {@link WorkflowHandle.result}. */
 export interface ResultOptions {
+  /** Aborts the wait. */
   signal?: AbortSignal;
   /** How often to read the run while it is open (default 250 ms). */
   pollIntervalMs?: number;
@@ -139,14 +179,19 @@ export interface ResultOptions {
   followContinueAsNew?: boolean;
 }
 
+/** The Server's receipt for a signal. */
 export interface SignalReceipt {
+  /** The id of the recorded signal command, when the Server returned one. */
   readonly commandId: string | null;
+  /** The run that received the signal, when the Server returned it. */
   readonly runId: string | null;
 }
 
+/** Options for {@link WorkflowHandle.update}. */
 export interface UpdateOptions {
   /** An idempotency key; a random one by default. Resending the same key returns the original outcome. */
   requestId?: string;
+  /** Aborts the update request and the outcome reads. */
   signal?: AbortSignal;
 }
 
@@ -189,6 +234,7 @@ function randomRequestId(): string {
 
 /** A client for one Server and namespace. */
 export class Client {
+  /** The HTTP transport every request goes through. */
   readonly transport: HttpTransport;
   readonly #longs: LongDecoding;
 
@@ -266,7 +312,9 @@ function describeAnswer(answer: Record<string, unknown>): WorkflowDescription {
 
 /** A workflow, or one run of it. */
 export class WorkflowHandle<Result = unknown> {
+  /** The client the handle sends its requests through. */
   readonly client: Client;
+  /** The workflow id. */
   readonly workflowId: string;
   /** The run this handle targets, or null for the current run. */
   readonly runId: string | null;

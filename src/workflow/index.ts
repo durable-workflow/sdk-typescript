@@ -1,3 +1,15 @@
+/**
+ * Workflow authoring: define workflows, activities, signals, queries and
+ * updates with explicit wire names, and write workflow code against
+ * {@link WorkflowContext}, the replay engine and its deterministic
+ * combinators.
+ *
+ * ```ts
+ * import { defineActivity, defineWorkflow } from '@durable-workflow/sdk/workflow';
+ * ```
+ *
+ * @module \@durable-workflow/sdk/workflow
+ */
 export { DurablePromise } from './durable-promise.ts';
 export {
   type ActivationResult,

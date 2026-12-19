@@ -4,6 +4,11 @@
 
 import type { WorkflowRun } from './engine.ts';
 
+/**
+ * A bounded cache of warm workflow runs, keyed by run id, for sticky execution.
+ * When it is full the oldest run is evicted, and a run that leaves the cache is
+ * disposed.
+ */
 export class RunCache {
   readonly #capacity: number;
   readonly #runs = new Map<string, WorkflowRun>();
@@ -15,6 +20,7 @@ export class RunCache {
     this.#capacity = capacity;
   }
 
+  /** The number of warm runs held. */
   get size(): number {
     return this.#runs.size;
   }
@@ -45,12 +51,14 @@ export class RunCache {
     }
   }
 
+  /** Removes a run and disposes it. */
   evict(runId: string): void {
     const run = this.#runs.get(runId);
     this.#runs.delete(runId);
     run?.dispose();
   }
 
+  /** Disposes every warm run and empties the cache. */
   clear(): void {
     for (const run of this.#runs.values()) {
       run.dispose();

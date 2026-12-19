@@ -39,16 +39,23 @@ export type RefusalKind =
   /** A side effect function returned a promise; it must return its value synchronously. */
   | 'side_effect_not_synchronous';
 
+/** The refusal a workflow task reports with `outcome: 'refused'` and no steps. */
 export interface Refusal {
+  /** Why the shape was refused. */
   kind: RefusalKind;
+  /** A human-readable explanation. */
   message: string;
+  /** Always `true`: the refusal happened before any step was sent. */
   before_steps: true;
+  /** For `unsupported_capability`, the Server capability the shape needs. */
   capability?: string;
 }
 
 /** A typed authoring error: the workflow's shape cannot be expressed on the wire. */
 export class WorkflowShapeError extends Error {
+  /** Why the shape was refused. */
   readonly kind: RefusalKind;
+  /** The Server capability the shape needs, when that is the reason. */
   readonly capability: string | undefined;
 
   constructor(kind: RefusalKind, message: string, capability?: string) {
@@ -58,6 +65,7 @@ export class WorkflowShapeError extends Error {
     this.capability = capability;
   }
 
+  /** The {@link Refusal} record the workflow task reports for this error. */
   toRefusal(): Refusal {
     const refusal: Refusal = { kind: this.kind, message: this.message, before_steps: true };
     if (this.capability !== undefined) {
@@ -69,7 +77,9 @@ export class WorkflowShapeError extends Error {
 
 /** Replay produced a step that differs from the one history recorded. */
 export class NondeterminismError extends Error {
+  /** The history sequence number where replay diverged, when known. */
   readonly atSequence: number | null;
+  /** The type of the recorded history event replay did not match. */
   readonly recordedEventType: string;
 
   constructor(message: string, atSequence: number | null, recordedEventType: string) {
@@ -82,7 +92,9 @@ export class NondeterminismError extends Error {
 
 /** A durable operation was cancelled: a selection loser, a group sibling, or a scope member. */
 export class CancelledError extends Error {
+  /** The id of the cancellation scope that was cancelled, when a scope caused it. */
   readonly scopeId: string | null;
+  /** The reason given when the scope was cancelled, if any. */
   readonly reason: string | null;
 
   constructor(message: string, scopeId: string | null = null, reason: string | null = null) {
@@ -95,9 +107,11 @@ export class CancelledError extends Error {
 
 /** An activity failed or timed out. The message is the recorded failure message. */
 export class ActivityFailure extends Error {
+  /** The activity's wire name. */
   readonly activityType: string;
   /** The recorded failure type (the activity's `ApplicationFailure` type or error name), if any. */
   readonly failureType: string | null;
+  /** Whether the failure was recorded as non-retryable. */
   readonly nonRetryable: boolean;
   /** For a timeout, the recorded timeout kind (for example `start_to_close`). */
   readonly timeoutKind: string | null;
@@ -118,13 +132,17 @@ export class ActivityFailure extends Error {
 
 /** A child workflow failed, was cancelled or was terminated. */
 export class ChildWorkflowFailure extends Error {
+  /** The child's workflow type. */
   readonly workflowType: string;
   /** The recorded failure type (the child's `ApplicationFailure` type or error name), if any. */
   readonly failureType: string | null;
+  /** Whether the child's failure was recorded as non-retryable. */
   readonly nonRetryable: boolean;
   /** `failed`, `cancelled` or `terminated`. */
   readonly closedReason: string;
+  /** The child's workflow id, when history recorded it. */
   readonly childWorkflowId: string | null;
+  /** The child run's id, when history recorded it. */
   readonly childRunId: string | null;
 
   constructor(

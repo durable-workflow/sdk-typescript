@@ -6,6 +6,7 @@
 import { CodecError } from './codec/errors.ts';
 import { type PayloadEnvelope, toEnvelope } from './transport/payload.ts';
 
+/** Options for the {@link ApplicationFailure} constructor. */
 export interface ApplicationFailureOptions {
   /** A stable failure type, for example `PaymentDeclined`. Defaults to `ApplicationFailure`. */
   type?: string;
@@ -13,13 +14,17 @@ export interface ApplicationFailureOptions {
   nonRetryable?: boolean;
   /** Any Avro-encodable value. */
   details?: unknown;
+  /** The underlying error, kept as the standard `Error.cause`; it is not sent to the Server. */
   cause?: unknown;
 }
 
 /** A failure with an explicit portable type, retry decision and details. */
 export class ApplicationFailure extends Error {
+  /** The portable failure type (default `ApplicationFailure`). */
   readonly type: string;
+  /** Whether the Server must not retry (default `false`). */
   readonly nonRetryable: boolean;
+  /** The Avro-encodable details sent with the failure, if any. */
   readonly details: unknown;
 
   constructor(message: string, options: ApplicationFailureOptions = {}) {
@@ -45,10 +50,15 @@ export class ApplicationFailure extends Error {
 
 /** The failure object an activity task reports (`POST /worker/activity-tasks/{id}/fail`). */
 export interface FailureReport {
+  /** The portable failure type, for example `PaymentDeclined` or a thrown error's name. */
   type: string;
+  /** The failure message, at most 4096 characters. */
   message: string;
+  /** Whether the Server must not retry the activity. */
   non_retryable: boolean;
+  /** The Avro-encoded `details` of an {@link ApplicationFailure}, when they encode. */
   details?: PayloadEnvelope;
+  /** A worker-side failure category, for example `decode_failure` or `malformed_output` for an `ActivityCodecError`. */
   kind?: string;
 }
 

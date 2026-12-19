@@ -8,3 +8,4 @@ test/consumers/*/.next/
 test/consumers/*/build.log
 test/consumers/*/bun.lock
 test/consumers/*/deno.lock
+site/build/

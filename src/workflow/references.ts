@@ -32,52 +32,81 @@ export function wireName(kind: string, name: unknown): string {
 declare const argsType: unique symbol;
 declare const resultType: unique symbol;
 
+/** A typed activity reference from {@link defineActivity}. */
 export interface ActivityReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  /** Always `activity`. */
   readonly kind: 'activity';
+  /** The activity's wire name. */
   readonly name: string;
+  /** Carries the argument types for type checking only; never set at runtime. */
   readonly [argsType]?: Args;
+  /** Carries the result type for type checking only; never set at runtime. */
   readonly [resultType]?: Result;
 }
 
+/** A typed signal reference from {@link defineSignal}. */
 export interface SignalReference<Payload extends readonly unknown[] = readonly unknown[]> {
+  /** Always `signal`. */
   readonly kind: 'signal';
+  /** The signal's wire name. */
   readonly name: string;
+  /** Carries the argument types for type checking only; never set at runtime. */
   readonly [argsType]?: Payload;
 }
 
+/** A typed query reference from {@link defineQuery}. */
 export interface QueryReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  /** Always `query`. */
   readonly kind: 'query';
+  /** The query's wire name. */
   readonly name: string;
+  /** Carries the argument types for type checking only; never set at runtime. */
   readonly [argsType]?: Args;
+  /** Carries the result type for type checking only; never set at runtime. */
   readonly [resultType]?: Result;
 }
 
+/** A typed update reference from {@link defineUpdate}. */
 export interface UpdateReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  /** Always `update`. */
   readonly kind: 'update';
+  /** The update's wire name. */
   readonly name: string;
+  /** Carries the argument types for type checking only; never set at runtime. */
   readonly [argsType]?: Args;
+  /** Carries the result type for type checking only; never set at runtime. */
   readonly [resultType]?: Result;
 }
 
+/** A workflow implementation: receives the {@link WorkflowContext} followed by the workflow's arguments. */
 export type WorkflowFunction<Args extends readonly unknown[], Result> = (
   ctx: WorkflowContext,
   ...args: Args
 ) => Promise<Result>;
 
+/** A workflow type from {@link defineWorkflow}: its wire name, implementation and declared messages. */
 export interface WorkflowDefinition<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  /** Always `workflow`. */
   readonly kind: 'workflow';
+  /** The workflow type's wire name. */
   readonly name: string;
+  /** The workflow function the worker runs. */
   readonly run: WorkflowFunction<Args, Result>;
   /** The signal, query and update names the worker declares for this type when it registers. */
   readonly signals: readonly string[];
+  /** The query names declared for this type. */
   readonly queries: readonly string[];
+  /** The update names declared for this type. */
   readonly updates: readonly string[];
 }
 
+/** The signals, queries and updates a workflow type accepts, passed to {@link defineWorkflow}. */
 export interface WorkflowMessages {
   /** Signals the workflow waits for or handles. Native refuses a signal the worker did not declare. */
   signals?: ReadonlyArray<SignalReference<readonly unknown[]>>;
+  /** Queries the workflow answers. Native refuses a query the worker did not declare. */
   queries?: ReadonlyArray<QueryReference<readonly unknown[], unknown>>;
+  /** Updates the workflow handles. Native refuses an update the worker did not declare. */
   updates?: ReadonlyArray<UpdateReference<readonly unknown[], unknown>>;
 }
 
@@ -104,18 +133,21 @@ export function defineActivity<Args extends readonly unknown[] = readonly unknow
   return Object.freeze({ kind: 'activity', name: wireName('activity', name) });
 }
 
+/** A signal type, sent with `handle.signal(reference, ...args)` and received with `ctx.waitForSignal` or `ctx.setSignalHandler`. */
 export function defineSignal<Payload extends readonly unknown[] = readonly unknown[]>(
   name: string,
 ): SignalReference<Payload> {
   return Object.freeze({ kind: 'signal', name: wireName('signal', name) });
 }
 
+/** A query type, sent with `handle.query(reference, ...args)` and answered by `ctx.setQueryHandler`. */
 export function defineQuery<Args extends readonly unknown[] = readonly unknown[], Result = unknown>(
   name: string,
 ): QueryReference<Args, Result> {
   return Object.freeze({ kind: 'query', name: wireName('query', name) });
 }
 
+/** An update type, sent with `handle.update(reference, args)` and handled by `ctx.setUpdateHandler`. */
 export function defineUpdate<Args extends readonly unknown[] = readonly unknown[], Result = unknown>(
   name: string,
 ): UpdateReference<Args, Result> {

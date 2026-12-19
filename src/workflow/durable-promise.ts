@@ -28,6 +28,12 @@ let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
 let abandonInternal: (promise: DurablePromise<unknown>) => void;
 
+/**
+ * The thenable a workflow awaits for a durable operation: an activity, a
+ * timer, an SDK combinator or a cancellation scope. It is not a native
+ * `Promise`; the run settles it one history event at a time, and a durable
+ * promise nobody awaits never surfaces as an `unhandledRejection`.
+ */
 export class DurablePromise<T> implements PromiseLike<T> {
   #state: number = PENDING;
   #value: unknown = undefined;
@@ -35,6 +41,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
   #listeners: Listener[] | null = [];
   #consumed = false;
 
+  /** Always `DurablePromise`. */
   get [Symbol.toStringTag](): string {
     return 'DurablePromise';
   }
@@ -57,10 +64,12 @@ export class DurablePromise<T> implements PromiseLike<T> {
     return inner.then(onFulfilled, onRejected);
   }
 
+  /** Attaches a rejection handler, like a native promise's `catch`. */
   catch<R = never>(onRejected?: ((reason: unknown) => R | PromiseLike<R>) | null): Promise<T | R> {
     return this.then(undefined, onRejected);
   }
 
+  /** Attaches a handler that runs on either settlement, like a native promise's `finally`. */
   finally(onFinally?: (() => void) | null): Promise<T> {
     return this.then().finally(onFinally);
   }
