@@ -1,0 +1,12 @@
+{
+  "name": "@durable-workflow/sdk",
+  "version": "0.0.0",
+  "description": "Placeholder for the Durable Workflow TypeScript SDK. Not usable yet; see https://github.com/durable-workflow/sdk-typescript.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/durable-workflow/sdk-typescript.git"
+  },
+  "homepage": "https://github.com/durable-workflow/sdk-typescript",
+  "files": ["README.md", "LICENSE"]
+}
