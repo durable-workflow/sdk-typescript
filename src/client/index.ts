@@ -17,6 +17,8 @@ export {
   type ClientOptions,
   type DuplicatePolicy,
   type ResultOptions,
+  type CancellationRequestOptions,
+  type CancellationRequestReceipt,
   type SignalReceipt,
   type StartWorkflowOptions,
   type UpdateOptions,

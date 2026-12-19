@@ -48,6 +48,7 @@ export type {
   CommandStep,
   DeliverRunCancellationStep,
   DeliverScopeStep,
+  DeliveryAnswer,
   HistoryEvent,
   OpenScopeStep,
   ServerCapabilities,

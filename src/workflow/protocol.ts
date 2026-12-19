@@ -91,8 +91,9 @@ export interface DeliverScopeStep {
   call_kind: string;
   /** A `parallel` boundary's leaf count. Omitted when 1. */
   sequence_span?: number;
-  /** A `selection_handle` boundary's operation range. Omitted for other kinds. */
+  /** A `selection_handle` boundary's first operation sequence. Omitted for other kinds. */
   operation_sequence?: number;
+  /** A `selection_handle` boundary's operation count. Omitted when 1. */
   operation_sequence_span?: number;
 }
 
@@ -102,22 +103,38 @@ export interface DeliverScopeStep {
  * task had completed with them; the completion then leaves them out.
  */
 export interface CheckpointStep {
+  /** Always `route`. */
   kind: 'route';
+  /** Always `cancellation-scopes/checkpoint`. */
   route: 'cancellation-scopes/checkpoint';
+  /** The checkpoint's idempotency id. */
   checkpoint_id: string;
+  /** The sequence of the first command the checkpoint carries. */
   start_sequence: number;
   /** The commands the checkpoint carried, in sequence order. */
-  commands: Array<{ sequence: number; command: Command }>;
+  commands: Array<{
+    /** The command's authored sequence. */
+    sequence: number;
+    /** The command. */
+    command: Command;
+  }>;
 }
 
 /** Delivers the run's cooperative cancellation request at a root-scope await. */
 export interface DeliverRunCancellationStep {
+  /** Always `route`. */
   kind: 'route';
+  /** Always `deliver-cancellation`. */
   route: 'deliver-cancellation';
+  /** The sequence of the durable call the cancellation is delivered at. */
   sequence: number;
+  /** The kind of durable call the cancellation is delivered at, for example `timer`. */
   call_kind: string;
+  /** A `parallel` boundary's leaf count. Omitted when 1. */
   sequence_span?: number;
+  /** A `selection_handle` boundary's first operation sequence. Omitted for other kinds. */
   operation_sequence?: number;
+  /** A `selection_handle` boundary's operation count. Omitted when 1. */
   operation_sequence_span?: number;
 }
 
@@ -181,7 +198,7 @@ export interface WorkflowTaskRoutes {
     sequence_span: number;
     operation_sequence: number | null;
     operation_sequence_span: number;
-  }): Promise<{ delivered: boolean } | void> | { delivered: boolean } | void;
+  }): Promise<DeliveryAnswer | void> | DeliveryAnswer | void;
   /** Commits the commands authored before a scope opens. Needed only when a task authors steps before a scope. */
   checkpoint?(request: {
     checkpoint_id: string;
@@ -200,7 +217,13 @@ export interface WorkflowTaskRoutes {
     sequence_span: number;
     operation_sequence: number | null;
     operation_sequence_span: number;
-  }): Promise<{ delivered: boolean }> | { delivered: boolean };
+  }): Promise<DeliveryAnswer> | DeliveryAnswer;
+}
+
+/** How the Server answered a cancellation delivery route. */
+export interface DeliveryAnswer {
+  /** False while Native holds the delivery, or when it released the task. */
+  delivered: boolean;
 }
 
 /** Fields that place a command in an all-group or a selection. */

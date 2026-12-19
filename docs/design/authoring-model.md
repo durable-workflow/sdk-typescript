@@ -107,7 +107,9 @@ how signals, updates and condition wakes are applied live and on replay.
 | `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:2`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. |
 | `ctx.any({ a, b })` | Selection that settles on the first success. When every member fails it rejects with an `AggregateError` in member order. |
 | `handle.cancelLosers()` | `cancel_selection_operation` for each open loser. Valid only after the selection resolves. |
-| `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason)` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/deliver`. |
+| `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason)` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
+| `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). |
+| `ctx.child(workflow, { cancellationPolicy })` | `cancellation_policy` on `start_child_workflow`: what a scope cancellation does to the child. |
 
 Group ids, kinds (`activity`, `timer` or `mixed`), indexes, `parallel_group_path`
 and the `selection_member_*` fields are derived exactly as in the corpus.
@@ -272,6 +274,71 @@ The corpus review found one error. The terminal turn of
 `upgrade-durable-await-detected` was cut before the second completion. It was
 fixed, with a structural guard, in durable-workflow/.github#813.
 
+## Cancellation
+
+Cancellation is cooperative and follows Native's `cancellation_scopes` v1
+contract, as sdk-go 1.17 and sdk-rust 6.6 implement it. The worker passes
+the Server's `cancellation_scopes` block to the engine only when the Server
+declares `cooperative_cancellation`, version 1 and all four routes (`open`,
+`checkpoint`, `prepare`, `deliver`); otherwise `ctx.cancellationScope` is
+refused with `unsupported_capability`.
+
+**Opening.** A scope takes the next authored sequence through
+`cancellation-scopes/open`. If the task already authored commands before the
+scope, Native requires them committed first
+(`cancellation_scope_sequence_mismatch` otherwise), so the engine sends them
+through `cancellation-scopes/checkpoint` (`checkpoint_id`
+`ts:scope-prefix:<first sequence>`) and leaves them out of the completion. A
+scope that would open after a signal or condition wait, a local activity or a
+terminal command in the same task cannot be checkpointed and is refused with
+`unsupported_operation`.
+
+**Members.** A scoped call carries `cancellation_scope_id`. Before sending,
+the engine checks the call's kind against `member_kinds`, an activity's or
+child's `cancellation_policy` against `activity_cancellation_policies` and
+`child_cancellation_policies`, and refuses a child inside a group in a
+scope, which Native does not admit.
+
+**Delivery.** `scope.cancel(reason)` records `request_scope_cancellation`.
+Native then wakes the run with `CancellationScopeRequested`, and the engine
+delivers the cancellation at the boundary the workflow awaits, once the task
+has nothing else to send:
+
+| Awaited | `call_kind` | Sequence fields |
+| --- | --- | --- |
+| an activity, timer, child, signal or condition wait | `activity`, `timer`, `child`, `signal`, `condition` | `sequence` of the call |
+| an all-group | `parallel` | `sequence` of the first leaf, `sequence_span` the leaf count |
+| a race or `any` selection, resolved or not | `selection_handle` | `sequence` the next authored sequence (the handle consumes it), `operation_sequence` and `operation_sequence_span` the members |
+
+The worker calls `prepare` then `deliver`. On delivery the engine rejects the
+boundary and every unsettled call in the scope and its unshielded descendants
+with `CancelledError` (`scopeId`, `reason`) and aborts `scope.signal`.
+Workflow code may catch it and carry on, for example with cleanup outside the
+scope. In replay the delivery happens exactly at the recorded
+`CancellationScopeDeliveryPrepared`.
+
+Native holds a delivery while a `wait_cancellation_completed` activity has
+not acknowledged its stop (`cancellation_scope_activity_stop_not_acknowledged`)
+or a child's close is not established. The worker retries a held activity
+delivery within its claim until five seconds before the lease expires, as Go
+does. If the claim ends first, the task ends with no steps. A child's close
+wakes the run to deliver again, but Native 3.68.0 does not wake it for a
+late activity acknowledgement (durable-workflow/server#1946), so an activity
+should stop within one workflow-task lease. An `abandon` activity is not fenced: the workflow sees its
+outcome if Native recorded it before the delivery, and the cancellation
+otherwise.
+
+**The run's own cancellation.** `handle.requestCancellation()` records
+`CooperativeCancellationRequested`. The engine delivers it at the root
+scope's awaited boundary through `deliver-cancellation`, which Native records
+as `CooperativeCancellationDelivered` after fencing that boundary only. The
+awaited call rejects with `CancelledError` (`scopeId` `root`) and
+`ctx.signal` aborts. Cleanup may then schedule more calls, and whatever the
+workflow closes with is recorded as `WorkflowCancelled` with
+`cancellation_cleanup`. If Native releases the task instead (`delivered:
+false`), the result is `outcome: 'released'` and the worker reports nothing.
+`handle.cancel()` is unchanged: Native closes the run at once.
+
 ## Known limits
 
 - **One message wait at a time.** A signal or condition wait opened while
@@ -285,11 +352,11 @@ fixed, with a structural guard, in durable-workflow/.github#813.
   condition with a timeout.
 - **Member branches make exactly one durable call.** Multi-step branches are
   refused with `group_member_extra_call`.
-- **Scope delivery** is supported at a standalone activity or timer await.
-  Delivery that would land on a group or selection await is refused with
-  `unsupported_delivery_boundary`. The worker does not declare cooperative
-  cancellation, which scopes need, so it refuses scopes with
-  `unsupported_capability`.
+- **Scopes in the same task as a wait.** A scope cannot open after a signal
+  or condition wait, a local activity or a terminal command in the same task,
+  because Native cannot checkpoint those commands; it is refused with
+  `unsupported_operation`.
+- **Grouped children in a scope** are refused, because Native refuses them.
 - **The concurrent-await check is conservative.** A side-effect `.then` on one
   durable promise while awaiting another also counts as waiting on two, and
   is refused.
@@ -300,5 +367,6 @@ fixed, with a structural guard, in durable-workflow/.github#813.
   implemented.
 - The engine takes history and returns steps; the worker
   ([worker.md](worker.md)) feeds it Native histories and sends its steps.
-  Routes for scope open and delivery are injected. The engine tests use a
+  Routes for scope open, checkpoint and delivery, and for the run's
+  cancellation delivery, are injected. The engine tests use a
   scripted stand-in for the Server.

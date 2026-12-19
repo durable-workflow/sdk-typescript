@@ -179,6 +179,20 @@ export interface ResultOptions {
   followContinueAsNew?: boolean;
 }
 
+/** Options for {@link WorkflowHandle.requestCancellation}. */
+export interface CancellationRequestOptions {
+  /** Whole seconds the workflow has for cleanup after the cancellation is delivered; the Server's default when omitted. */
+  cleanupTimeoutSeconds?: number;
+}
+
+/** The Server's receipt for a cooperative cancellation request. */
+export interface CancellationRequestReceipt {
+  /** The request's id, which the run's history records. */
+  requestId: string | null;
+  /** True when the run already had a cancellation request; this one joined it. */
+  duplicate: boolean;
+}
+
 /** The Server's receipt for a signal. */
 export interface SignalReceipt {
   /** The id of the recorded signal command, when the Server returned one. */
@@ -503,7 +517,7 @@ export class WorkflowHandle<Result = unknown> {
    * cleanup within the cleanup budget, and the run then closes as cancelled.
    * Needs a worker that declares cooperative cancellation.
    */
-  async requestCancellation(reason?: string, options: { cleanupTimeoutSeconds?: number } = {}): Promise<{ requestId: string | null; duplicate: boolean }> {
+  async requestCancellation(reason?: string, options: CancellationRequestOptions = {}): Promise<CancellationRequestReceipt> {
     const body: Record<string, unknown> = {};
     if (reason !== undefined) {
       body['reason'] = reason;

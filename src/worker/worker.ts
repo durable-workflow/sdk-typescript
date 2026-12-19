@@ -305,7 +305,7 @@ const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
  * acknowledge its stop when the claim names no lease expiry. With one, it
  * waits until five seconds before the lease expires, as Go does: Native does
  * not wake a run whose held scope delivery is acknowledged after the claim
- * ended.
+ * ended (durable-workflow/server#1946).
  */
 const STOP_PENDING_BUDGET_MS = 25_000;
 const STOP_PENDING_LEASE_MARGIN_MS = 5_000;
