@@ -1,26 +1,16 @@
 # Durable Workflow TypeScript SDK
 
-`@durable-workflow/sdk` will be the TypeScript client and worker SDK for the
-Durable Workflow Server.
+`@durable-workflow/sdk` is the TypeScript client and worker SDK for the
+Durable Workflow Server. It is plain ESM TypeScript that runs directly on
+Node.js type stripping, with no bundler, sandbox, native addon or decorators:
 
-**Status: approved prototype. Nothing is published yet.** The SDK neutrality
-contract records TypeScript as an approved prototype with conformance pending.
-It becomes a first-party SDK, alongside Go, PHP, Python and Rust, once its
-conformance scenarios are published.
+- workflows are replayed `async` functions;
+- workflows, activities, signals, queries and updates have explicit wire names;
+- the Avro codec has no dependencies and enforces decode limits;
+- releases go to npm only through trusted publishing.
 
-The design guardrails and the phased delivery plan are in the
-[tracking issue](https://github.com/durable-workflow/.github/issues/763):
-
-- plain ESM TypeScript with no bundler, sandbox, native addon or decorators;
-- explicit wire names for workflows, activities, signals, queries and updates;
-- replayed `async` workflow functions;
-- a zero-dependency, bounded Avro codec;
-- releases to npm through trusted publishing only.
-
-Phase 1, the authoring prototype, chose replayed `async` functions over a
-generator fallback. [docs/design/authoring-model.md](docs/design/authoring-model.md)
-explains the ordering rules, the combinators, refusals, lifetime guarantees,
-the evidence for each, and what Phase 2 needs.
+[docs/design/authoring-model.md](docs/design/authoring-model.md) covers the
+ordering rules, the combinators, refusals and lifetime guarantees.
 
 ## Payload codec
 
