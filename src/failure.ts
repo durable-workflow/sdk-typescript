@@ -2,6 +2,14 @@
 // reports its `type`, `message`, `nonRetryable` flag and Avro-encoded
 // `details`, the same failure object the Go, PHP, Python and Rust SDKs send.
 // Any other thrown value is reported with its error name as the type.
+//
+// An `ApplicationFailure` may be wrapped, through the standard `Error.cause`
+// chain, by ordinary errors and by other `ApplicationFailure`s. As the shared
+// failure envelope fixture requires
+// (https://github.com/durable-workflow/.github/blob/main/conformance/failures/failure-envelope-v1.json),
+// the innermost `ApplicationFailure` gives the type, message and details,
+// and the failure is non-retryable when any `ApplicationFailure` in the
+// chain says so.
 
 import { CodecError } from './codec/errors.ts';
 import { type PayloadEnvelope, toEnvelope } from './transport/payload.ts';
@@ -63,6 +71,36 @@ export interface FailureReport {
 }
 
 const MAX_MESSAGE_LENGTH = 4096;
+const MAX_CAUSE_DEPTH = 32;
+
+/** The classified failure found in a thrown value's `cause` chain. */
+export interface ClassifiedFailure {
+  /** The innermost {@link ApplicationFailure}: its type, message and details are reported. */
+  failure: ApplicationFailure;
+  /** True when any {@link ApplicationFailure} in the chain is non-retryable. */
+  nonRetryable: boolean;
+}
+
+/**
+ * Finds the classified failure in `error` and its `Error.cause` chain (at
+ * most 32 levels, stopping at a cycle), or null when no layer is an
+ * {@link ApplicationFailure}.
+ */
+export function classifyFailure(error: unknown): ClassifiedFailure | null {
+  let innermost: ApplicationFailure | null = null;
+  let nonRetryable = false;
+  const seen = new Set<unknown>();
+  let layer: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && layer !== null && typeof layer === 'object' && !seen.has(layer); depth++) {
+    seen.add(layer);
+    if (layer instanceof ApplicationFailure) {
+      innermost = layer;
+      nonRetryable ||= layer.nonRetryable;
+    }
+    layer = (layer as { cause?: unknown }).cause;
+  }
+  return innermost === null ? null : { failure: innermost, nonRetryable };
+}
 
 function boundedMessage(message: string, fallback: string): string {
   const trimmed = message.trim() === '' ? fallback : message;
@@ -71,15 +109,17 @@ function boundedMessage(message: string, fallback: string): string {
 
 /** Builds the portable failure report for a thrown value. */
 export function failureReport(error: unknown, fallbackType = 'TypeScriptFailure'): FailureReport {
-  if (error instanceof ApplicationFailure) {
+  const classified = classifyFailure(error);
+  if (classified !== null) {
+    const { failure } = classified;
     const report: FailureReport = {
-      type: error.type === '' ? 'ApplicationFailure' : error.type,
-      message: boundedMessage(error.message, error.type),
-      non_retryable: error.nonRetryable,
+      type: failure.type === '' ? 'ApplicationFailure' : failure.type,
+      message: boundedMessage(failure.message, failure.type),
+      non_retryable: classified.nonRetryable,
     };
-    if (error.details !== undefined) {
+    if (failure.details !== undefined) {
       try {
-        report.details = toEnvelope(error.details);
+        report.details = toEnvelope(failure.details);
       } catch (codecError) {
         if (!(codecError instanceof CodecError)) {
           throw codecError;
