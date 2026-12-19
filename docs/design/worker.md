@@ -103,8 +103,9 @@ Encoding failures:
 
 `Worker.run({ signal })` registers with:
 
-- `runtime: "typescript"`, the workflow and activity wire names, and the
-  optional `build_id`;
+- `runtime: "typescript"`, `sdk_version` (`durable-workflow-typescript/<version>`,
+  from `SDK_VERSION`, which matches package.json), the workflow and activity
+  wire names, and the optional `build_id`;
 - the `capability_manifest` that protocol 1.18+ requires: `local_activities`
   supported with `minimum_protocol_version: 1.18` when the worker runs any
   workflow type (and unsupported otherwise), `worker_sessions` and

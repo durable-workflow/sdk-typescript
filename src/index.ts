@@ -26,3 +26,4 @@ export * from './transport/index.ts';
 export * from './worker/index.ts';
 export * from './client/index.ts';
 export { ApplicationFailure, type ApplicationFailureOptions, type FailureReport, failureReport } from './failure.ts';
+export { SDK_IDENTITY, SDK_VERSION } from './version.ts';
