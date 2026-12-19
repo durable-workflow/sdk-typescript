@@ -136,6 +136,32 @@ the others. Awaiting promises created earlier one at a time stays allowed and
 ungrouped. The corpus bindings were updated to record this
 (durable-workflow/.github#814).
 
+### Why a member branch makes one durable call
+
+A branch such as `(m) => m.activity(a).then((x) => m.activity(b, x))` is
+refused with `group_member_extra_call`, and neither the Go nor the Rust SDK
+offers it. The protocol has no sound place for the second call:
+
+- **A group's leaves are admitted together.** Native admits every leaf of a
+  new all-group in one completion, each at its own sequence, and refuses a
+  completion that names only some of a group's leaves; the one exception is
+  a re-opened condition occurrence of a group already admitted
+  (`docs/contracts/parallel-all-groups.md` and `validate_batch` in
+  `src/runtime/all_groups.rs` in the Server). The second call depends on the
+  first call's result, so it cannot be in that completion, and a later
+  completion cannot add it to the group.
+- **Sending it outside the group changes the group's meaning.** Native
+  applies `propagate`, `cancel_remaining` and `settle`, and resolves a
+  selection, from the leaves it admitted. A follow-on call sent as an
+  ungrouped command would not be cancelled with `cancel_remaining`, would
+  not count toward a race, and Native would treat the group as finished
+  once its leaves were, while the branch was still running. Replay could not tell it apart from code that awaited
+  the same calls one after another.
+
+A branch can await non-durable helpers before its one call. For more steps,
+use a child workflow as the member (`m.child(...)`), or sequence the steps
+after the combinator settles.
+
 ## Refusal before send
 
 Shapes the protocol cannot express are refused before any step is sent. The
@@ -384,7 +410,8 @@ differ.
   (`update_handler_not_settled`); there are no update validators. Query
   handlers answer synchronously.
 - **Member branches make exactly one durable call.** Multi-step branches are
-  refused with `group_member_extra_call`.
+  refused with `group_member_extra_call`; see
+  [Why a member branch makes one durable call](#why-a-member-branch-makes-one-durable-call).
 - **Scopes in the same task as a wait.** A scope cannot open after a signal
   or condition wait, a local activity or a terminal command in the same task,
   because Native cannot checkpoint those commands; it is refused with
