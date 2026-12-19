@@ -13,4 +13,5 @@ export * from './codec/index.ts';
 export * from './workflow/index.ts';
 export * from './transport/index.ts';
 export * from './worker/index.ts';
+export * from './client/index.ts';
 export { ApplicationFailure, type ApplicationFailureOptions, type FailureReport, failureReport } from './failure.ts';

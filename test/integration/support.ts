@@ -1,7 +1,7 @@
 // Integration-test support: a real Native Server, reached at DW_SERVER_URL
 // with DW_SERVER_TOKEN. Without DW_SERVER_URL every integration test skips.
 
-import { HttpTransport, segment, Worker, type WorkerOptions } from '../../src/index.ts';
+import { Client, HttpTransport, segment, Worker, type WorkerOptions } from '../../src/index.ts';
 
 export const serverUrl = process.env['DW_SERVER_URL'];
 export const serverToken = process.env['DW_SERVER_TOKEN'] ?? 'dev-token';
@@ -71,20 +71,20 @@ export async function eventually<T>(check: () => Promise<T | undefined>, timeout
   }
 }
 
-/** Starts a workflow through the control plane; returns its run id. */
-export async function start(workflowId: string, workflowType: string, taskQueue: string, args: readonly unknown[]): Promise<string> {
-  const { encodeArguments } = await import('../../src/index.ts');
-  const answer = await control().request<Record<string, unknown>>('start', '/workflows', {
-    plane: 'control',
-    body: { workflow_id: workflowId, workflow_type: workflowType, task_queue: taskQueue, input: encodeArguments(args) },
-  });
-  return String(answer['run_id']);
+export function client(): Client {
+  return new Client({ endpoint: serverUrl as string, token: serverToken });
 }
 
-/** Waits until the workflow closes and returns its describe answer. */
+/** Starts a workflow through the client; returns its run id. */
+export async function start(workflowId: string, workflowType: string, taskQueue: string, args: readonly unknown[]): Promise<string> {
+  const handle = await client().start(workflowType, { workflowId, taskQueue, args });
+  return handle.runId as string;
+}
+
+/** Waits until the workflow closes and returns its raw describe answer. */
 export async function closed(workflowId: string, timeoutMs = 30_000): Promise<Record<string, unknown>> {
   return eventually(async () => {
-    const answer = await control().request<Record<string, unknown>>('describe', `/workflows/${segment(workflowId)}`, { plane: 'control' });
-    return answer['is_terminal'] === true ? answer : undefined;
+    const description = await client().handle(workflowId).describe();
+    return description.isTerminal ? description.raw : undefined;
   }, timeoutMs);
 }
