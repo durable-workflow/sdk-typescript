@@ -20,3 +20,10 @@ export {
   implementActivity,
 } from './activity.ts';
 export { type Registration, toWireCommand, Worker, type WorkerLogger, type WorkerOptions, type WorkerRunOptions } from './worker.ts';
+export {
+  type ExternalPayloadEnvelope,
+  ExternalPayloadError,
+  type ExternalPayloadErrorCode,
+  type ExternalPayloadOptions,
+  type ExternalPayloadReference,
+} from '../transport/external-payload.ts';

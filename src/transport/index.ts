@@ -1,5 +1,7 @@
 export {
   CONTROL_PLANE_VERSION,
+  type ExchangeAnswer,
+  type ExchangeOptions,
   type FetchFunction,
   HttpTransport,
   type Plane,
@@ -20,3 +22,12 @@ export {
   type PayloadOptions,
   toEnvelope,
 } from './payload.ts';
+export {
+  type ExternalPayloadEnvelope,
+  ExternalPayloadError,
+  type ExternalPayloadErrorCode,
+  type ExternalPayloadOptions,
+  type ExternalPayloadReference,
+  isExternalEnvelope,
+  parseExternalPayloadReference,
+} from './external-payload.ts';

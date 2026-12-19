@@ -50,3 +50,10 @@ export {
   type ScheduleTriggerResult,
   type ScheduleUpdate,
 } from './schedules.ts';
+export {
+  type ExternalPayloadEnvelope,
+  ExternalPayloadError,
+  type ExternalPayloadErrorCode,
+  type ExternalPayloadOptions,
+  type ExternalPayloadReference,
+} from '../transport/external-payload.ts';

@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  defineActivity,
+  defineQuery,
+  defineWorkflow,
+  encodeArguments,
+  encodePayload,
+  fromEnvelope,
+  implementActivity,
+  isExternalEnvelope,
+  toEnvelope,
+  Worker,
+  type WorkerOptions,
+} from '../../src/index.ts';
+import { ExternalStorage } from '../transport/external-storage.ts';
+import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
+
+const big = 'y'.repeat(5000);
+const echo = defineActivity<[string], string>('test.echo');
+const status = defineQuery<[], string>('status');
+
+const relay = defineWorkflow(
+  'test.relay',
+  async (ctx, text: string) => {
+    let state = 'started';
+    ctx.setQueryHandler(status, () => state);
+    const echoed = await ctx.activity(echo, text);
+    state = `echoed ${echoed.length}`;
+    return { length: echoed.length, input: text.length };
+  },
+  { queries: [status] },
+);
+
+function setup(options: Partial<WorkerOptions> = {}): { server: FakeServer; storage: ExternalStorage; worker: Worker; queryTasks: Record<string, unknown>[] } {
+  const server = new FakeServer();
+  const storage = new ExternalStorage();
+  const queryTasks: Record<string, unknown>[] = [];
+  // The fake answers query polls itself: one queued task, otherwise a short wait.
+  const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    if (new URL(url).pathname === '/api/worker/query-tasks/poll') {
+      const task = queryTasks.shift();
+      if (task === undefined) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return new Response(JSON.stringify({ task: task ?? null }), { status: 200 });
+    }
+    return server.fetch(url, init);
+  };
+  const worker = new Worker({
+    endpoint: 'http://server',
+    token: 'secret',
+    taskQueue: 'q',
+    workerId: 'worker-1',
+    fetch: storage.wrap(fetch),
+    workflows: [relay],
+    activities: [implementActivity(echo, async (_ctx, text) => `${text}${text}`)],
+    ...options,
+  });
+  return { server, storage, worker, queryTasks };
+}
+
+async function running(subject: Worker, body: () => Promise<void>): Promise<void> {
+  const controller = new AbortController();
+  const done = subject.run({ signal: controller.signal });
+  try {
+    await body();
+  } finally {
+    controller.abort();
+    await done;
+  }
+}
+
+describe('Worker external payloads', () => {
+  test('activity arguments stored by reference are fetched and verified, and a large result is stored by reference', async () => {
+    const { server, storage, worker } = setup({ externalPayloads: { offload: true } });
+    server.activityTasks.push(activityTask({ id: 'a1', type: 'test.echo', arguments: storage.store(encodeArguments([big]).blob) }));
+    await running(worker, async () => {
+      const [completion] = await server.until('/activity-tasks/at-a1/complete');
+      const result = completion?.body['result'];
+      assert.ok(isExternalEnvelope(result));
+      assert.equal(storage.uploads.length, 1);
+      assert.equal(storage.uploads[0]!.headers['X-Durable-Workflow-Payload-Completion'], undefined);
+      const stored = storage.objects.get(result.external_payload.reference_id)!;
+      assert.equal(fromEnvelope({ codec: 'avro', blob: new TextDecoder().decode(stored.bytes) }), `${big}${big}`);
+      assert.equal(completion?.body['activity_attempt_id'], 'aa-a1');
+    });
+  });
+
+  test('without offloading the result stays inline', async () => {
+    const { server, storage, worker } = setup();
+    server.activityTasks.push(activityTask({ id: 'a2', type: 'test.echo', arguments: storage.store(encodeArguments([big]).blob) }));
+    await running(worker, async () => {
+      const [completion] = await server.until('/activity-tasks/at-a2/complete');
+      assert.equal(fromEnvelope(completion?.body['result']), `${big}${big}`);
+      assert.equal(storage.uploads.length, 0);
+    });
+  });
+
+  test('an activity whose argument reference cannot be read fails with the typed outcome', async () => {
+    const { server, worker } = setup();
+    const missing = new ExternalStorage().store(encodeArguments(['gone']).blob);
+    server.activityTasks.push(activityTask({ id: 'a3', type: 'test.echo', arguments: missing }));
+    await running(worker, async () => {
+      const [failure] = await server.until('/activity-tasks/at-a3/fail');
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'ExternalPayloadFailure');
+      assert.equal(report['non_retryable'], true);
+      assert.match(String(report['message']), /external_payload_not_found/);
+    });
+  });
+
+  test('workflow arguments and history payloads stored by reference replay, cold and warm, and a large workflow result is stored', async () => {
+    for (const stickyCacheSize of [0, 100]) {
+      const { server, storage, worker } = setup({ externalPayloads: { offload: true }, activities: [], stickyCacheSize });
+      server.workflowTasks.push(
+        workflowTask({
+          run: `r-${stickyCacheSize}`,
+          type: 'test.relay',
+          arguments: storage.store(encodeArguments([big]).blob),
+          events: [
+            ['WorkflowStarted', {}],
+            ['ActivityScheduled', { sequence: 1, activity_type: 'test.echo' }],
+            ['ActivityCompleted', { sequence: 1, result: storage.store(encodePayload(`${big}${big}`)) }],
+          ],
+        }),
+      );
+      await running(worker, async () => {
+        const [completion] = await server.until('/complete');
+        const [terminal] = completion?.body['commands'] as Array<Record<string, unknown>>;
+        assert.equal(terminal?.['type'], 'complete_workflow');
+        // {length, input} is small: it stays inline under the 1 KiB threshold.
+        assert.deepEqual(fromEnvelope(terminal?.['result']), { length: 10000, input: 5000 });
+        assert.equal(storage.fetches.length, 2);
+        assert.equal(storage.uploads.length, 0);
+      });
+    }
+  });
+
+  test('large command arguments and workflow results are stored by reference on Native 3.58.0 and later', async () => {
+    const passthrough = defineWorkflow('test.passthrough', async (ctx, text: string) => {
+      const echoed = await ctx.activity(echo, text);
+      return echoed;
+    });
+    for (const [version, offloadsArguments] of [
+      ['3.68.0', true],
+      ['3.57.0', false],
+    ] as const) {
+      const { server, storage, worker } = setup({ externalPayloads: { offload: true }, workflows: [passthrough], activities: [] });
+      storage.version = version;
+      server.workflowTasks.push(workflowTask({ run: `p-${version}`, type: 'test.passthrough', arguments: encodeArguments([big]), events: [['WorkflowStarted', {}]] }));
+      server.workflowTasks.push(
+        workflowTask({
+          run: `q-${version}`,
+          type: 'test.passthrough',
+          arguments: encodeArguments([big]),
+          events: [
+            ['WorkflowStarted', {}],
+            ['ActivityScheduled', { sequence: 1, activity_type: 'test.echo' }],
+            ['ActivityCompleted', { sequence: 1, result: toEnvelope(big) }],
+          ],
+        }),
+      );
+      await running(worker, async () => {
+        const completions = await server.until('/complete', 2);
+        const commands = completions.map((completion) => (completion.body['commands'] as Array<Record<string, unknown>>)[0]!);
+        const schedule = commands.find((command) => command['type'] === 'schedule_activity')!;
+        const complete = commands.find((command) => command['type'] === 'complete_workflow')!;
+        assert.equal(isExternalEnvelope(schedule['arguments']), offloadsArguments, version);
+        assert.ok(isExternalEnvelope(complete['result']), version);
+      });
+    }
+  });
+
+  test('a query task reads its arguments and history by reference', async () => {
+    const { server, storage, worker, queryTasks } = setup({ activities: [] });
+    queryTasks.push({
+      query_task_id: 'qt-1',
+      query_task_attempt: 1,
+      workflow_type: 'test.relay',
+      query_name: 'status',
+      query_arguments: storage.store(encodeArguments([]).blob),
+      workflow_arguments: storage.store(encodeArguments([big]).blob),
+      history_events: [
+        { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+        { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'test.echo' } },
+        { sequence: 3, event_type: 'ActivityCompleted', payload: { sequence: 1, result: storage.store(encodePayload(`${big}!`)) } },
+      ],
+    });
+    await running(worker, async () => {
+      const [completion] = await server.until('/query-tasks/qt-1/complete');
+      assert.equal(fromEnvelope(completion?.body['result_envelope']), 'echoed 5001');
+    });
+  });
+});
