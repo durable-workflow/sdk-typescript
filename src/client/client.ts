@@ -3,8 +3,11 @@
 //
 // It uses only the global `fetch` (through HttpTransport) and Web APIs, so it
 // can be bundled for edge runtimes. Arguments are encoded and results decoded
-// with the Avro codec; callers only see values.
+// with the Avro codec; callers only see values. Results stored by reference
+// are fetched and verified before they are decoded, and large inputs are
+// stored by reference when `externalPayloads` turns offloading on.
 
+import { ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, type TransportOptions } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding } from '../transport/payload.ts';
 import {
@@ -30,6 +33,15 @@ import {
 export interface ClientOptions extends TransportOptions {
   /** How `LongValue`s in results decode (default `number`). */
   longs?: LongDecoding;
+  /**
+   * External payload storage. Results, query answers and update answers
+   * stored by reference are always fetched and verified. With `offload` or
+   * `thresholdBytes`, the inputs of `start`, `signalWithStart`, signals,
+   * queries and updates follow the namespace storage policy and large ones
+   * are stored by reference. Keep the setting the same across retries of one
+   * keyed command.
+   */
+  externalPayloads?: ExternalPayloadOptions;
 }
 
 /** What `start` does when the workflow id already has an open run: refuse (`fail`) or return that run (`use-existing`). */
@@ -328,10 +340,26 @@ export class Client {
   /** The HTTP transport every request goes through. */
   readonly transport: HttpTransport;
   readonly #longs: LongDecoding;
+  readonly #payloads: ExternalPayloads;
 
   constructor(options: ClientOptions) {
     this.transport = new HttpTransport(options);
     this.#longs = options.longs ?? 'number';
+    this.#payloads = new ExternalPayloads(this.transport, options.externalPayloads ?? {});
+  }
+
+  /**
+   * Replaces every external payload envelope inside `value`, in place, with
+   * the inline envelope it stands for, after fetching the bytes from the
+   * namespace and verifying their size and SHA-256. Use it on values read
+   * outside the handle methods, such as a history from
+   * {@link WorkflowHandle.history} before an offline `replay`. Returns
+   * `value`; an envelope passed as `value` itself comes back replaced.
+   * Throws {@link ExternalPayloadError} when a payload cannot be fetched or
+   * does not match its reference.
+   */
+  async resolveExternalPayloads<T>(value: T): Promise<T> {
+    return this.#payloads.resolve(value);
   }
 
   /** Starts a workflow and returns a handle bound to the new (or reused) run. */
@@ -340,6 +368,7 @@ export class Client {
     options: StartWorkflowOptions<Args>,
   ): Promise<WorkflowHandle<Result>> {
     const body: Record<string, unknown> = { workflow_id: options.workflowId, ...startFields(workflow, options) };
+    await this.offload(body, [{ holder: body, key: 'input' }]);
     const request: { plane: 'control'; body: unknown; signal?: AbortSignal } = { plane: 'control', body };
     if (options.signal !== undefined) {
       request.signal = options.signal;
@@ -377,6 +406,10 @@ export class Client {
     if (options.closedRunPolicy !== undefined) {
       body['closed_run_policy'] = options.closedRunPolicy;
     }
+    await this.offload(body, [
+      { holder: body, key: 'input' },
+      { holder: body, key: 'signal_input' },
+    ]);
     const request: { plane: 'control'; body: unknown; signal?: AbortSignal } = { plane: 'control', body };
     if (options.signal !== undefined) {
       request.signal = options.signal;
@@ -432,6 +465,16 @@ export class Client {
   /** @internal Decodes a result envelope with the client's long mode. */
   decode(value: unknown): unknown {
     return fromEnvelope(value, { longs: this.#longs });
+  }
+
+  /** @internal Fetches a result envelope stored by reference, then decodes it. */
+  async read(value: unknown): Promise<unknown> {
+    return this.decode(await this.#payloads.resolve(value));
+  }
+
+  /** @internal Stores the inputs in `slots` that the storage policy keeps by reference. */
+  async offload(body: Record<string, unknown>, slots: readonly PayloadSlot[]): Promise<void> {
+    await this.#payloads.offload(body, slots, 'request', { kind: 'client' });
   }
 
   /** @internal */
@@ -526,7 +569,7 @@ export class WorkflowHandle<Result = unknown> {
         continue;
       }
       if (description.status === 'completed') {
-        return this.client.decode(answer['output_envelope'] ?? null) as Result;
+        return (await this.client.read(answer['output_envelope'] ?? null)) as Result;
       }
       if (description.status === 'failed') {
         const failure = answer['failure'];
@@ -547,23 +590,27 @@ export class WorkflowHandle<Result = unknown> {
   /** Sends a signal with its arguments. */
   async signal<Args extends readonly unknown[]>(signal: Name<SignalReference<Args>>, ...args: Args): Promise<SignalReceipt> {
     const name = nameOf('signal', signal);
-    const answer = await this.#request('signal workflow', this.#path(`/signal/${segment(name)}`), { input: encodeArguments(args) });
+    const body: Record<string, unknown> = { input: encodeArguments(args) };
+    await this.client.offload(body, [{ holder: body, key: 'input' }]);
+    const answer = await this.#request('signal workflow', this.#path(`/signal/${segment(name)}`), body);
     return Object.freeze({ commandId: text(answer['command_id']), runId: text(answer['run_id']) });
   }
 
   /** Runs a query on a worker and returns its decoded result. */
   async query<Args extends readonly unknown[], R>(query: Name<QueryReference<Args, R>>, ...args: Args): Promise<R> {
     const name = nameOf('query', query);
+    const body: Record<string, unknown> = { input: encodeArguments(args) };
+    await this.client.offload(body, [{ holder: body, key: 'input' }]);
     let answer: Record<string, unknown>;
     try {
-      answer = await this.#request('query workflow', this.#path(`/query/${segment(name)}`), { input: encodeArguments(args) });
+      answer = await this.#request('query workflow', this.#path(`/query/${segment(name)}`), body);
     } catch (error) {
       if (error instanceof ServerError && (error.reason === 'query_rejected' || error.reason === 'rejected_unknown_query')) {
         throw new WorkflowQueryFailedError(this.workflowId, name, error.reason, error.body !== null ? text(error.body['message']) ?? error.message : error.message);
       }
       throw error;
     }
-    return this.client.decode(answer['result_envelope'] ?? null) as R;
+    return (await this.client.read(answer['result_envelope'] ?? null)) as R;
   }
 
   /**
@@ -578,14 +625,11 @@ export class WorkflowHandle<Result = unknown> {
   ): Promise<R> {
     const name = nameOf('update', update);
     const requestId = options.requestId ?? randomRequestId();
+    const body: Record<string, unknown> = { request_id: requestId, input: encodeArguments(args), wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS };
+    await this.client.offload(body, [{ holder: body, key: 'input' }]);
     let answer: Record<string, unknown>;
     try {
-      answer = await this.#request(
-        'update workflow',
-        this.#path(`/update/${segment(name)}`),
-        { request_id: requestId, input: encodeArguments(args), wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS },
-        options.signal,
-      );
+      answer = await this.#request('update workflow', this.#path(`/update/${segment(name)}`), body, options.signal);
     } catch (error) {
       if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'rejected' || error.body['update_status'] === 'failed')) {
         throw this.#updateFailure(error.body);
@@ -594,7 +638,7 @@ export class WorkflowHandle<Result = unknown> {
     }
     const updateId = text(answer['update_id']);
     for (;;) {
-      const outcome = this.#updateOutcome(answer);
+      const outcome = await this.#updateOutcome(answer);
       if (outcome.done) {
         return outcome.value as R;
       }
@@ -620,10 +664,10 @@ export class WorkflowHandle<Result = unknown> {
     }
   }
 
-  #updateOutcome(answer: Record<string, unknown>): { done: false } | { done: true; value: unknown } {
+  async #updateOutcome(answer: Record<string, unknown>): Promise<{ done: false } | { done: true; value: unknown }> {
     const status = answer['update_status'];
     if (status === 'completed') {
-      return { done: true, value: this.client.decode(answer['result_envelope'] ?? null) };
+      return { done: true, value: await this.client.read(answer['result_envelope'] ?? null) };
     }
     if (status === 'failed' || status === 'rejected') {
       throw this.#updateFailure(answer);

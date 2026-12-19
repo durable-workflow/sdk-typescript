@@ -52,6 +52,32 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/** Options for one {@link HttpTransport.exchange}. */
+export interface ExchangeOptions {
+  /** The HTTP method. */
+  method: 'GET' | 'POST';
+  /** The API whose version header the request sends; none when omitted. */
+  plane?: Plane;
+  /** Extra request headers, such as `Content-Type` and `Accept`. */
+  headers?: Record<string, string>;
+  /** The request body bytes. */
+  body?: Uint8Array;
+  /** The largest answer body accepted; the transport's `maxResponseBytes` by default. */
+  maxResponseBytes?: number;
+  /** Aborts the request; an abort is a {@link TransportError} with code `aborted`. */
+  signal?: AbortSignal;
+}
+
+/** The answer to one {@link HttpTransport.exchange}: a 2xx status, its headers and its body bytes. */
+export interface ExchangeAnswer {
+  /** The HTTP status code, always 2xx. */
+  readonly status: number;
+  /** The response headers. */
+  readonly headers: Headers;
+  /** The whole response body. */
+  readonly body: Uint8Array;
+}
+
 /** The Server answered with a non-2xx status. */
 export class ServerError extends Error {
   /** The operation that failed, for example `poll workflow tasks`. */
@@ -136,25 +162,12 @@ export class HttpTransport {
   /** Sends one request and returns the parsed JSON answer. */
   async request<T = Record<string, unknown>>(operation: string, path: string, options: RequestOptions): Promise<T> {
     const method = options.method ?? (options.body === undefined ? 'GET' : 'POST');
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      'X-Namespace': this.namespace,
-    };
-    if (options.plane === 'worker') {
-      headers[WORKER_PROTOCOL_HEADER] = WORKER_PROTOCOL_VERSION;
-    } else {
-      headers[CONTROL_PLANE_HEADER] = CONTROL_PLANE_VERSION;
-    }
-    if (this.#token !== undefined && this.#token !== '') {
-      headers['Authorization'] = `Bearer ${this.#token}`;
-    }
+    const headers = this.#headers(options.plane);
+    headers['Accept'] = 'application/json';
     const init: RequestInit = { method, headers, redirect: 'manual' };
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(options.body);
-    }
-    if (options.signal !== undefined) {
-      init.signal = options.signal;
     }
     let url = `${this.endpoint}/api${path}`;
     if (options.query !== undefined) {
@@ -169,11 +182,72 @@ export class HttpTransport {
         url += `?${text}`;
       }
     }
+    const { bytes } = await this.#send(operation, url, init, options.signal, this.#maxResponseBytes);
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    let parsed: unknown = null;
+    if (text.trim() !== '') {
+      try {
+        parsed = JSON.parse(text);
+      } catch (error) {
+        throw new TransportError(operation, 'invalid_response', 'the Server answered with a body that is not JSON', error);
+      }
+    }
+    if (parsed === null || typeof parsed !== 'object') {
+      throw new TransportError(operation, 'invalid_response', 'the Server answered without a JSON object');
+    }
+    return parsed as T;
+  }
+
+  /**
+   * Sends one request with a byte body, or none, and returns the raw answer.
+   * It serves routes that carry bytes instead of JSON, such as the external
+   * payload upload and fetch routes. It sends the namespace and token like
+   * {@link HttpTransport.request}, never follows a redirect, and answers a
+   * non-2xx status with a {@link ServerError}.
+   */
+  async exchange(operation: string, path: string, options: ExchangeOptions): Promise<ExchangeAnswer> {
+    const headers = options.plane === undefined ? this.#headers(null) : this.#headers(options.plane);
+    for (const [name, value] of Object.entries(options.headers ?? {})) {
+      headers[name] = value;
+    }
+    const init: RequestInit = { method: options.method, headers, redirect: 'manual' };
+    if (options.body !== undefined) {
+      init.body = options.body as Uint8Array<ArrayBuffer>;
+    }
+    const maxBytes = options.maxResponseBytes ?? this.#maxResponseBytes;
+    const answer = await this.#send(operation, `${this.endpoint}/api${path}`, init, options.signal, maxBytes);
+    return { status: answer.status, headers: answer.headers, body: answer.bytes };
+  }
+
+  #headers(plane: Plane | null): Record<string, string> {
+    const headers: Record<string, string> = { 'X-Namespace': this.namespace };
+    if (plane === 'worker') {
+      headers[WORKER_PROTOCOL_HEADER] = WORKER_PROTOCOL_VERSION;
+    } else if (plane === 'control') {
+      headers[CONTROL_PLANE_HEADER] = CONTROL_PLANE_VERSION;
+    }
+    if (this.#token !== undefined && this.#token !== '') {
+      headers['Authorization'] = `Bearer ${this.#token}`;
+    }
+    return headers;
+  }
+
+  /** Sends one request, reads its body within `maxBytes`, and throws a {@link ServerError} for a non-2xx status. */
+  async #send(
+    operation: string,
+    url: string,
+    init: RequestInit,
+    signal: AbortSignal | undefined,
+    maxBytes: number,
+  ): Promise<{ status: number; headers: Headers; bytes: Uint8Array }> {
+    if (signal !== undefined) {
+      init.signal = signal;
+    }
     let response: Response;
     try {
       response = await this.#fetch(url, init);
     } catch (error) {
-      if (options.signal?.aborted === true) {
+      if (signal?.aborted === true) {
         throw new TransportError(operation, 'aborted', 'the request was aborted', error);
       }
       throw new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
@@ -181,9 +255,9 @@ export class HttpTransport {
     const ok = response.status >= 200 && response.status < 300;
     let bytes: Uint8Array;
     try {
-      bytes = await readBodyWithLimit(response, { maxBytes: ok ? this.#maxResponseBytes : MAX_ERROR_BYTES });
+      bytes = await readBodyWithLimit(response, { maxBytes: ok ? maxBytes : MAX_ERROR_BYTES });
     } catch (error) {
-      if (options.signal?.aborted === true) {
+      if (signal?.aborted === true) {
         throw new TransportError(operation, 'aborted', 'the request was aborted', error);
       }
       if (error instanceof Error && error.name === 'ResponseTooLargeError') {
@@ -194,40 +268,33 @@ export class HttpTransport {
       }
       throw new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
     }
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-    let parsed: unknown = null;
-    if (text.trim() !== '') {
-      try {
-        parsed = JSON.parse(text);
-      } catch (error) {
-        if (ok) {
-          throw new TransportError(operation, 'invalid_response', 'the Server answered with a body that is not JSON', error);
-        }
-      }
-    }
     if (!ok) {
-      const body = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-      const reason = typeof body?.['reason'] === 'string' && body['reason'] !== ''
-        ? body['reason']
-        : typeof body?.['code'] === 'string' && body['code'] !== ''
-          ? body['code']
-          : 'request_refused';
-      const message = typeof body?.['message'] === 'string' ? body['message'] : '';
-      const retry = body?.['retry_after_seconds'];
-      throw new ServerError(
-        operation,
-        response.status,
-        reason,
-        message,
-        body,
-        typeof retry === 'number' && Number.isFinite(retry) && retry > 0 ? retry : null,
-      );
+      throw refusal(operation, response.status, bytes);
     }
-    if (parsed === null || typeof parsed !== 'object') {
-      throw new TransportError(operation, 'invalid_response', 'the Server answered without a JSON object');
-    }
-    return parsed as T;
+    return { status: response.status, headers: response.headers, bytes };
   }
+}
+
+/** The Server's refusal body as a {@link ServerError}. */
+function refusal(operation: string, status: number, bytes: Uint8Array): ServerError {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  let parsed: unknown = null;
+  if (text.trim() !== '') {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  const body = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  const reason = typeof body?.['reason'] === 'string' && body['reason'] !== ''
+    ? body['reason']
+    : typeof body?.['code'] === 'string' && body['code'] !== ''
+      ? body['code']
+      : 'request_refused';
+  const message = typeof body?.['message'] === 'string' ? body['message'] : '';
+  const retry = body?.['retry_after_seconds'];
+  return new ServerError(operation, status, reason, message, body, typeof retry === 'number' && Number.isFinite(retry) && retry > 0 ? retry : null);
 }
 
 /** Percent-encodes one path segment. */

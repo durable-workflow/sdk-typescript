@@ -30,6 +30,9 @@ the packed tarball; see [packaging.md](packaging.md).
   (or `code`), its message and `retry_after_seconds`. Network failures, an
   aborted request, a non-JSON answer and an oversized answer are a
   `TransportError` with a stable `code`.
+- `exchange` sends a byte body and returns the raw answer, with the same
+  headers, redirect rule and refusals. The external payload upload and fetch
+  routes use it.
 
 ## The codec at the wire boundary
 
@@ -46,16 +49,31 @@ Workflow and activity code only see values. The worker converts at the edge:
 | `complete_workflow.result`, `complete_update.result`, `record_side_effect.result`, activity `result`, query `result_envelope` | out | `toEnvelope` |
 | failure `details` | out | `toEnvelope` |
 
-Only inline `{"codec":"avro","blob":…}` envelopes are read. Anything else is
-refused with `CodecError` `payload_envelope_unsupported`. `longs: 'bigint'`
-on the worker decodes every `LongValue` as a `bigint`.
+The codec reads inline `{"codec":"avro","blob":…}` envelopes. Before a task
+runs, the worker replaces every external envelope
+(`{"codec":"avro","external_payload":…}`) in its arguments and history with
+the inline envelope it stands for, after fetching the bytes and verifying
+their size and SHA-256. Any other shape is refused with `CodecError`
+`payload_envelope_unsupported`. `longs: 'bigint'` on the worker decodes every
+`LongValue` as a `bigint`.
+
+With `externalPayloads: { offload: true }` (or a `thresholdBytes`), large
+activity results and workflow command payloads follow the namespace storage
+policy and are uploaded and sent as references. An activity result whose
+upload meets a draining refusal is retried once under the advertised
+completion context of its live claim. [Payloads](payloads.md) has the
+rules, the payloads each side stores, and what stays inline.
 
 Decoding failures:
 
 - in a workflow task, they fail the task (`PayloadDecodeFailure`) and discard
   the warm run, so a fixed worker resumes the run;
 - in an activity, they fail the attempt as non-retryable `ActivityCodecError`
-  with `kind: decode_failure`, as Go does.
+  with `kind: decode_failure`, as Go does;
+- an external payload that cannot be fetched or verified fails a workflow
+  task (`ExternalPayloadFailure`, retried by the Server) or an activity
+  attempt (`ExternalPayloadFailure`, retryable when the Server's outcome
+  is), and a query or validation task is answered as failed.
 
 Encoding failures:
 
@@ -290,13 +308,17 @@ These worker-side contracts are not declared, so the Server never routes
 their work here:
 
 - local activities, worker sessions and the sticky history suffix;
-- the Avro JSON payload transport and external payload references;
+- the Avro JSON payload transport;
 - activity-workflow continuations and carried polls.
 
 ## Tests
 
 - `test/transport/http.test.ts`: headers, endpoint checks, refusals, the
   response cap, aborts and envelopes.
+- `test/transport/external-payload.test.ts`,
+  `test/worker/external-payloads.test.ts` and
+  `test/integration/external-payloads.integration.ts`: external payloads
+  (see [Payloads](payloads.md#tests)).
 - `test/workflow/messages.test.ts`: signals, conditions, updates, queries,
   children, side effects, versions and continue-as-new against the scripted
   Server in `test/workflow/support.ts`, warm and cold, each followed by a

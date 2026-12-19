@@ -1,6 +1,9 @@
-// Payload envelopes at the wire boundary. Every payload the SDK sends or
-// reads is `{"codec": "avro", "blob": "<base64 Avro single-object frame>"}`.
-// Workflow and activity code only ever see decoded values.
+// Payload envelopes at the wire boundary. An inline payload is
+// `{"codec": "avro", "blob": "<base64 Avro single-object frame>"}`; an
+// external one carries `external_payload` in place of `blob`, and the client
+// and worker resolve it to the inline form (external-payload.ts) before it
+// reaches these functions. Workflow and activity code only ever see decoded
+// values.
 
 import { decodePayload, type DecodeOptions } from '../codec/decode.ts';
 import { encodePayload } from '../codec/encode.ts';
@@ -39,9 +42,12 @@ export function isEnvelope(value: unknown): value is PayloadEnvelope {
 }
 
 /**
- * Decodes an Avro envelope. A missing payload (`null` or absent) decodes as
- * `null`. Any other shape, such as a bare JSON value or an external payload
- * reference, is refused with `CodecError` `payload_envelope_unsupported`.
+ * Decodes an inline Avro envelope. A missing payload (`null` or absent)
+ * decodes as `null`. Any other shape, such as a bare JSON value, is refused
+ * with `CodecError` `payload_envelope_unsupported`. So is an external
+ * payload envelope, which needs a fetch first: the client and the worker
+ * resolve those before decoding, and `Client.resolveExternalPayloads` does it
+ * for values read some other way.
  */
 export function fromEnvelope(value: unknown, options: PayloadOptions = {}): unknown {
   if (value === null || value === undefined) {
@@ -49,6 +55,9 @@ export function fromEnvelope(value: unknown, options: PayloadOptions = {}): unkn
   }
   if (!isEnvelope(value)) {
     const codec = value !== null && typeof value === 'object' ? (value as Record<string, unknown>)['codec'] : undefined;
+    if (value !== null && typeof value === 'object' && Object.hasOwn(value, 'external_payload')) {
+      throw new CodecError('payload_envelope_unsupported', 'the payload is an external payload reference; resolve it before decoding');
+    }
     throw new CodecError(
       'payload_envelope_unsupported',
       typeof codec === 'string'

@@ -1,6 +1,10 @@
 // The worker: registration, long polls, heartbeats, workflow and activity
 // task execution, and graceful shutdown through an AbortSignal.
 //
+// Payloads stored by reference are fetched and verified before a task runs,
+// and large results are stored by reference when `externalPayloads` turns
+// offloading on.
+//
 // It uses only global `fetch` and Web APIs (AbortController, setTimeout,
 // crypto.randomUUID). The codec runs at the wire boundary: workflow inputs,
 // activity arguments and results are decoded from and encoded to Avro
@@ -8,6 +12,7 @@
 
 import { CodecError } from '../codec/errors.ts';
 import { ApplicationFailure, type FailureReport, failureReport } from '../failure.ts';
+import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
@@ -64,6 +69,14 @@ export interface WorkerOptions extends TransportOptions {
   longs?: LongDecoding;
   /** Where worker events are logged (default none). */
   logger?: WorkerLogger;
+  /**
+   * External payload storage. Task arguments, history payloads, signal and
+   * update arguments stored by reference are always fetched and verified.
+   * With `offload` or `thresholdBytes`, large activity results and workflow
+   * command payloads follow the namespace storage policy and are stored by
+   * reference.
+   */
+  externalPayloads?: ExternalPayloadOptions;
 }
 
 /** Options for {@link Worker.run}. */
@@ -360,6 +373,7 @@ export class Worker {
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
   readonly #logger: WorkerLogger;
   readonly #cache: RunCache;
+  readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
   #registering: Promise<Registration> | null = null;
   #running = false;
@@ -401,6 +415,7 @@ export class Worker {
     positiveInteger('maxConcurrentWorkflowTasks', options.maxConcurrentWorkflowTasks, 4);
     positiveInteger('maxConcurrentActivityTasks', options.maxConcurrentActivityTasks, 8);
     this.#cache = new RunCache(positiveInteger('stickyCacheSize', options.stickyCacheSize, 100, 0));
+    this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
   }
 
   /** The current registration, once `run()` has registered. */
@@ -803,6 +818,7 @@ export class Worker {
     const longs = this.#options.longs ?? 'number';
     let run: WorkflowRun | undefined;
     try {
+      await this.#resolvePayloads(task, ['workflow_arguments', 'query_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
         capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
@@ -879,6 +895,7 @@ export class Worker {
     const longs = this.#options.longs ?? 'number';
     let run: WorkflowRun | undefined;
     try {
+      await this.#resolvePayloads(task, ['workflow_arguments', 'update_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
         capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
@@ -1029,7 +1046,8 @@ export class Worker {
     let result: ActivationResult;
     let run: WorkflowRun | undefined;
     try {
-      const history = await this.#fullHistory(task);
+      const history = await this.#payloads.resolve(await this.#fullHistory(task));
+      await this.#resolvePayloads(task, ['arguments']);
       const claim = taskClaim(task);
       const routes = this.#taskRoutes(task);
       run = this.#cache.take(task.run_id);
@@ -1061,7 +1079,9 @@ export class Worker {
       }
       const report = error instanceof CodecError
         ? { type: 'PayloadDecodeFailure', message: error.message }
-        : { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error) };
+        : error instanceof ExternalPayloadError
+          ? { type: 'ExternalPayloadFailure', message: error.message }
+          : { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error) };
       await this.#failWorkflowTask(task, report);
       return;
     }
@@ -1100,15 +1120,26 @@ export class Worker {
       await this.#failWorkflowTask(task, { type: 'WorkflowTaskWaitingForHistory', message: 'Workflow task waiting for scheduled history.' });
       return;
     }
+    const completion: Record<string, unknown> = {
+      lease_owner: task.lease_owner,
+      workflow_task_attempt: task.workflow_task_attempt,
+      registration_token: this.#token(),
+      commands,
+    };
+    try {
+      await this.#offloadCommands(completion, commands);
+    } catch (error) {
+      run.dispose();
+      if (error instanceof ExternalPayloadError) {
+        await this.#failWorkflowTask(task, { type: 'ExternalPayloadFailure', message: error.message });
+        return;
+      }
+      throw error;
+    }
     try {
       await this.#transport.request('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
         plane: 'worker',
-        body: {
-          lease_owner: task.lease_owner,
-          workflow_task_attempt: task.workflow_task_attempt,
-          registration_token: this.#token(),
-          commands,
-        },
+        body: completion,
       });
     } catch (error) {
       run.dispose();
@@ -1140,11 +1171,10 @@ export class Worker {
         return { scope_id: scopeId };
       },
       checkpoint: async (request) => {
-        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', {
-          checkpoint_id: request.checkpoint_id,
-          start_sequence: request.start_sequence,
-          commands: request.commands.map((command) => toWireCommand(command)),
-        });
+        const commands = request.commands.map((command) => toWireCommand(command));
+        const body: Record<string, unknown> = { checkpoint_id: request.checkpoint_id, start_sequence: request.start_sequence, commands };
+        await this.#offloadCommands(body, commands);
+        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
         if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + request.commands.length) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
         }
@@ -1177,6 +1207,52 @@ export class Worker {
         return { delivered: answer['delivered'] === true };
       },
     };
+  }
+
+  /** Replaces the external payloads in the named task fields with the inline envelopes they stand for. */
+  async #resolvePayloads<T extends object>(task: T, fields: readonly (keyof T & string)[]): Promise<void> {
+    for (const field of fields) {
+      if (task[field] !== undefined && task[field] !== null) {
+        task[field] = await this.#payloads.resolve(task[field]);
+      }
+    }
+  }
+
+  /**
+   * Stores the command payloads the policy keeps by reference. Every Native
+   * release stores a workflow result by reference; Native 3.58.0 and later
+   * also store update and side-effect results and activity, child and
+   * continue-as-new arguments, so on older servers those stay inline.
+   */
+  async #offloadCommands(body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
+    if (!this.#payloads.offloads) {
+      return;
+    }
+    const wide = serverAtLeast((await this.#payloads.policy()).version, [3, 58, 0]);
+    const slots: PayloadSlot[] = [];
+    for (const command of commands) {
+      switch (command['type']) {
+        case 'complete_workflow':
+          slots.push({ holder: command, key: 'result' });
+          break;
+        case 'complete_update':
+        case 'record_side_effect':
+          if (wide) {
+            slots.push({ holder: command, key: 'result' });
+          }
+          break;
+        case 'schedule_activity':
+        case 'start_child_workflow':
+        case 'continue_as_new':
+          if (wide) {
+            slots.push({ holder: command, key: 'arguments' });
+          }
+          break;
+        default:
+          break;
+      }
+    }
+    await this.#payloads.offload(body, slots, 'completion', { kind: 'workflow' });
   }
 
   async #failWorkflowTask(task: WorkflowTask, failure: { type: string; message: string; reason?: string }): Promise<void> {
@@ -1231,8 +1307,13 @@ export class Worker {
     }
     let args: unknown[];
     try {
+      await this.#resolvePayloads(task, ['arguments']);
       args = decodeArguments(task.arguments, { longs: this.#options.longs ?? 'number' });
     } catch (error) {
+      if (error instanceof ExternalPayloadError) {
+        await this.#failActivity(task, { type: 'ExternalPayloadFailure', message: error.message, non_retryable: !error.retryable });
+        return;
+      }
       if (error instanceof CodecError) {
         await this.#failActivity(task, { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'decode_failure' });
         return;
@@ -1299,7 +1380,29 @@ export class Worker {
       }
       throw error;
     }
-    await this.#reportActivity(task, 'complete', { result });
+    const body: Record<string, unknown> = { ...this.#activityFence(task), result };
+    try {
+      if (task.namespace !== undefined && task.namespace.toLowerCase() !== this.#transport.namespace.toLowerCase() && this.#payloads.offloads) {
+        throw new ExternalPayloadError('upload activity result', 'external_payload_completion_invalid', `the activity claim names namespace ${task.namespace}, not this worker's`);
+      }
+      await this.#payloads.offload(body, [{ holder: body, key: 'result' }], 'request', {
+        kind: 'activity',
+        taskId: task.task_id,
+        attemptId: task.activity_attempt_id,
+        leaseOwner: task.lease_owner,
+      });
+    } catch (error) {
+      if (error instanceof ExternalPayloadError) {
+        await this.#failActivity(task, { type: 'ExternalPayloadFailure', message: error.message, non_retryable: !error.retryable });
+        return;
+      }
+      throw error;
+    }
+    await this.#reportActivity(task, 'complete', { result: body['result'] });
+  }
+
+  #activityFence(task: ActivityTask): Record<string, unknown> {
+    return { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: this.#token() };
   }
 
   async #heartbeatActivity(task: ActivityTask, controller: AbortController, progress: HeartbeatOptions = {}): Promise<void> {

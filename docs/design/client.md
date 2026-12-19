@@ -54,7 +54,24 @@ routes. A handle with one uses the run routes, which Native refuses with
 - An update whose handler failed, or that the Server rejected (for example
   `invalid_update_arguments`): `WorkflowUpdateFailedError` with the failure
   message and `reason`.
+- An external payload that cannot be stored, fetched or verified:
+  `ExternalPayloadError`.
 - Any other refusal is the transport's `ServerError`.
+
+## External payloads
+
+A result, query answer or update answer stored by reference
+(`{"codec":"avro","external_payload":…}`) is fetched from
+`/api/external-payloads/v1/{reference_id}`, checked against the reference's
+size and SHA-256 with Web Crypto, and then decoded. With
+`externalPayloads: { offload: true }` (or a `thresholdBytes`), the inputs of
+`start`, `signalWithStart`, signals, queries and updates follow the
+namespace storage policy: large ones are uploaded and sent as references,
+and a request that cannot be sent is refused before anything goes out.
+Offloading is off by default. `client.resolveExternalPayloads(value)`
+inlines the references in any other value, such as a history read for an
+offline replay. Failures are `ExternalPayloadError` with a stable `code`.
+[Payloads](payloads.md) has the rules.
 
 ## Not implemented
 
