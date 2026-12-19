@@ -32,12 +32,50 @@ export function wireName(kind: string, name: unknown): string {
 declare const argsType: unique symbol;
 declare const resultType: unique symbol;
 
+/** What the Server does with an activity whose cancellation scope (or run) is cancelled. */
+export type ActivityCancellationPolicy = 'try_cancel' | 'wait_cancellation_completed' | 'abandon';
+
+/** How the Server retries a failed activity attempt. */
+export interface ActivityRetryPolicy {
+  /** Attempts in all, including the first. One (no retries) when a policy omits it. */
+  maxAttempts?: number;
+  /** Whole seconds to wait before each retry; the last entry repeats. */
+  backoffSeconds?: readonly number[];
+  /** Failure types that are never retried. */
+  nonRetryableErrorTypes?: readonly string[];
+}
+
+/** Options for each call of an activity. Timeouts are whole seconds; omitted ones are left to the Server. */
+export interface ActivityOptions {
+  /** The activity's task queue; the workflow's by default. */
+  taskQueue?: string;
+  /** Seconds one attempt may run once it starts. */
+  startToCloseTimeout?: number;
+  /** Seconds an attempt may wait on its queue before a worker starts it. */
+  scheduleToStartTimeout?: number;
+  /** Across all attempts. `abandon` needs one. */
+  scheduleToCloseTimeout?: number;
+  /** Seconds a running attempt may go without a heartbeat. */
+  heartbeatTimeout?: number;
+  /** How failed attempts are retried. */
+  retryPolicy?: ActivityRetryPolicy;
+  /**
+   * `try_cancel` (the Server's default) requests a stop and lets the
+   * workflow carry on; `wait_cancellation_completed` holds the cancellation
+   * until the activity stops; `abandon` lets the activity run to its own
+   * deadline while the workflow carries on.
+   */
+  cancellationPolicy?: ActivityCancellationPolicy;
+}
+
 /** A typed activity reference from {@link defineActivity}. */
 export interface ActivityReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
   /** Always `activity`. */
   readonly kind: 'activity';
   /** The activity's wire name. */
   readonly name: string;
+  /** Options every call of this reference uses. */
+  readonly options?: Readonly<ActivityOptions>;
   /** Carries the argument types for type checking only; never set at runtime. */
   readonly [argsType]?: Args;
   /** Carries the result type for type checking only; never set at runtime. */
@@ -126,11 +164,119 @@ function messageNames(kind: 'signal' | 'query' | 'update', references: ReadonlyA
   return Object.freeze([...new Set(names)]);
 }
 
-/** An activity type, called from workflow code with `ctx.activity(reference, ...args)`. */
+const POLICIES: ReadonlySet<string> = new Set(['try_cancel', 'wait_cancellation_completed', 'abandon']);
+
+function checkSeconds(field: string, value: unknown): void {
+  if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) < 1)) {
+    throw new TypeError(`activity option ${field} is a whole, positive number of seconds`);
+  }
+}
+
+function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOptions> {
+  if (options === null || typeof options !== 'object') {
+    throw new TypeError('activity options is an object');
+  }
+  if (options.taskQueue !== undefined) {
+    wireName('task queue', options.taskQueue);
+  }
+  for (const field of ['startToCloseTimeout', 'scheduleToStartTimeout', 'scheduleToCloseTimeout', 'heartbeatTimeout'] as const) {
+    checkSeconds(field, options[field]);
+  }
+  const retry = options.retryPolicy;
+  if (retry !== undefined) {
+    if (retry === null || typeof retry !== 'object') {
+      throw new TypeError('activity option retryPolicy is an object');
+    }
+    if (retry.maxAttempts !== undefined && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
+      throw new TypeError('retryPolicy.maxAttempts is a whole, positive number');
+    }
+    if (retry.backoffSeconds !== undefined && (!Array.isArray(retry.backoffSeconds) || !retry.backoffSeconds.every((value) => Number.isSafeInteger(value) && value >= 0))) {
+      throw new TypeError('retryPolicy.backoffSeconds is an array of whole, non-negative seconds');
+    }
+    if (retry.nonRetryableErrorTypes !== undefined && (!Array.isArray(retry.nonRetryableErrorTypes) || !retry.nonRetryableErrorTypes.every((value) => typeof value === 'string' && value !== ''))) {
+      throw new TypeError('retryPolicy.nonRetryableErrorTypes is an array of failure type names');
+    }
+  }
+  if (options.cancellationPolicy !== undefined && !POLICIES.has(options.cancellationPolicy)) {
+    throw new TypeError("activity option cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
+  }
+  if (options.cancellationPolicy === 'abandon' && options.scheduleToCloseTimeout === undefined) {
+    throw new TypeError("an activity with cancellationPolicy 'abandon' needs a scheduleToCloseTimeout, so it cannot run forever");
+  }
+  return Object.freeze({
+    ...options,
+    ...(retry === undefined
+      ? {}
+      : {
+          retryPolicy: Object.freeze({
+            ...retry,
+            ...(retry.backoffSeconds === undefined ? {} : { backoffSeconds: Object.freeze([...retry.backoffSeconds]) }),
+            ...(retry.nonRetryableErrorTypes === undefined ? {} : { nonRetryableErrorTypes: Object.freeze([...retry.nonRetryableErrorTypes]) }),
+          }),
+        }),
+  });
+}
+
+/**
+ * An activity type, called from workflow code with `ctx.activity(reference, ...args)`.
+ * `options` apply to every call; `withActivityOptions` derives a reference with others.
+ */
 export function defineActivity<Args extends readonly unknown[] = readonly unknown[], Result = unknown>(
   name: string,
+  options?: ActivityOptions,
 ): ActivityReference<Args, Result> {
-  return Object.freeze({ kind: 'activity', name: wireName('activity', name) });
+  const checked = wireName('activity', name);
+  return options === undefined
+    ? Object.freeze({ kind: 'activity', name: checked })
+    : Object.freeze({ kind: 'activity', name: checked, options: checkActivityOptions(options) });
+}
+
+/** The same activity with `options` merged over the reference's own. */
+export function withActivityOptions<Args extends readonly unknown[], Result>(
+  reference: ActivityReference<Args, Result>,
+  options: ActivityOptions,
+): ActivityReference<Args, Result> {
+  if (reference === null || typeof reference !== 'object' || reference.kind !== 'activity') {
+    throw new TypeError('withActivityOptions() takes a reference from defineActivity(name)');
+  }
+  return Object.freeze({ kind: 'activity', name: reference.name, options: checkActivityOptions({ ...reference.options, ...options }) });
+}
+
+/** The `schedule_activity` fields an activity's options set. */
+export function activityOptionFields(options: Readonly<ActivityOptions> | undefined): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  if (options === undefined) {
+    return fields;
+  }
+  if (options.taskQueue !== undefined) {
+    fields['queue'] = options.taskQueue;
+  }
+  const timeouts = [
+    ['startToCloseTimeout', 'start_to_close_timeout'],
+    ['scheduleToStartTimeout', 'schedule_to_start_timeout'],
+    ['scheduleToCloseTimeout', 'schedule_to_close_timeout'],
+    ['heartbeatTimeout', 'heartbeat_timeout'],
+  ] as const;
+  for (const [option, field] of timeouts) {
+    if (options[option] !== undefined) {
+      fields[field] = options[option];
+    }
+  }
+  const retry = options.retryPolicy;
+  if (retry !== undefined) {
+    const policy: Record<string, unknown> = { max_attempts: retry.maxAttempts ?? 1 };
+    if (retry.backoffSeconds !== undefined) {
+      policy['backoff_seconds'] = [...retry.backoffSeconds];
+    }
+    if (retry.nonRetryableErrorTypes !== undefined) {
+      policy['non_retryable_error_types'] = [...retry.nonRetryableErrorTypes];
+    }
+    fields['retry_policy'] = policy;
+  }
+  if (options.cancellationPolicy !== undefined) {
+    fields['cancellation_policy'] = options.cancellationPolicy;
+  }
+  return fields;
 }
 
 /** A signal type, sent with `handle.signal(reference, ...args)` and received with `ctx.waitForSignal` or `ctx.setSignalHandler`. */

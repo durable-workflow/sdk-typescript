@@ -76,8 +76,9 @@ Encoding failures:
   and `settle` (Native refuses a policy-carrying group from a worker that
   does not declare it);
 - the flat capabilities `lease_registration_token`,
-  `parallel_group_policies`, `query_tasks`, `workflow_updates` and
-  `condition_wait_update_settlement`;
+  `parallel_group_policies`, `query_tasks`, `workflow_updates`,
+  `condition_wait_update_settlement`, `cooperative_cancellation` and
+  `activity_cancellation_acknowledgement`;
 - `workflow_command_contracts`: for each workflow type, the signal, query
   and update names its definition declares
   (`defineWorkflow(name, run, { signals, queries, updates })`), each query
@@ -182,6 +183,27 @@ handler fails it with reason `rejected_unknown_query`; a handler that throws,
 or a history that cannot be replayed, fails it with `query_rejected`. Query
 handlers answer synchronously and must not change state.
 
+## Cancellation routes
+
+While the engine holds a workflow task it calls these routes on the task's
+claim (see [authoring-model.md](authoring-model.md#cancellation)):
+
+- `cancellation-scopes/checkpoint`, then `cancellation-scopes/open`;
+- `cancellation-scopes/prepare`, then `cancellation-scopes/deliver`. A
+  `cancellation_scope_activity_stop_not_acknowledged` answer is retried with
+  backoff until five seconds before the claim's `lease_expires_at` (25 s when
+  the task names none); a held delivery, or a 409
+  `cancellation_scope_child_completion_not_established`, ends the task with
+  no steps;
+- `deliver-cancellation` for the run's own cooperative cancellation. A
+  `delivered: false` answer means Native released the claim, and nothing is
+  reported.
+
+A route refused with `workflow_task_attempt_mismatch`, `lease_owner_mismatch`,
+`lease_expired`, `stale_worker_registration`, `run_closed` or
+`task_not_found` means another attempt holds the task now; the worker drops
+the run and reports nothing.
+
 ## Activity tasks
 
 `implementActivity(reference, fn)` pairs an activity reference with its
@@ -193,8 +215,10 @@ implementation. The function receives an `ActivityContext`:
   `reason` `cancelled`, `worker_shutdown` or `lease_lost`;
 - `heartbeat(progress)`: posts `message`, `current`, `total`, `unit` and
   `details`. An answer with `cancel_requested: true` aborts the signal with
-  `cancelled` (Native answers so once the run is cancelled); `can_continue:
-  false` or a 409 aborts it with `lease_lost`.
+  `cancelled` (Native answers so once the run, or the activity's
+  cancellation scope, is cancelled); `can_continue: false` or a 409 aborts it
+  with `lease_lost`. An activity sees a cancellation only at a heartbeat, so a
+  `wait_cancellation_completed` activity must heartbeat.
 
 Outcomes:
 
@@ -205,6 +229,11 @@ Outcomes:
   reports `TypeScriptActivityFailure`;
 - after a `lease_lost` abort nothing is reported, because the Server has
   already closed or reassigned the attempt;
+- after a `cancelled` abort, whether the function then throws or returns,
+  nothing is reported: Native closed the attempt. The worker reads
+  `/status` and, when its `cancellation_acknowledgement` has
+  `callback_state: unknown`, posts `acknowledge-cancellation` with the
+  receipt's `request_id`, which releases a delivery held for the stop;
 - a 409 on `complete` or `fail` (a cancelled run, a stale attempt) is logged
   and dropped.
 
@@ -228,13 +257,9 @@ Aborting the run signal:
 These worker-side contracts are not declared, so the Server never routes
 their work here:
 
-- cooperative cancellation (`cooperative_cancellation`), which cancellation
-  scopes also require, so `ctx.cancellationScope` is refused with
-  `unsupported_capability`;
 - local activities, worker sessions and the sticky history suffix;
 - update validators (`update_validation_tasks`), timed signal waits, and
-  signal or condition waits as combinator members or in a cancellation
-  scope;
+  signal or condition waits as combinator members;
 - the Avro JSON payload transport and external payload references;
 - activity-workflow continuations and carried polls.
 
@@ -246,6 +271,10 @@ their work here:
   children, side effects, versions and continue-as-new against the scripted
   Server in `test/workflow/support.ts`, warm and cold, each followed by a
   full cold replay.
+- `test/workflow/cancellation.test.ts`: scope checkpoints, delivery at an
+  activity, a group, a selection handle and a signal wait, held and released
+  deliveries, member admission, and the run's cooperative cancellation, warm
+  and cold, each followed by a cold replay of the recorded history.
 - `test/worker/worker.test.ts`: the worker against a scripted fake Server
   (`test/worker/fake-server.ts`): registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,
@@ -255,7 +284,10 @@ their work here:
   Server, run with `npm run test:integration` when `DW_SERVER_URL` is set.
   They cover activities, groups, races, timers, failures, shutdown, the
   client, signals, conditions, queries, updates, children, side effects,
-  versions and continue-as-new, and the async-ordering corpus scenarios,
+  versions and continue-as-new, cancellation scopes (a checkpointed
+  opening; delivery at an activity, a group, a selection handle, a signal
+  wait and a scoped child; abandon; a stop acknowledgement) and the run's
+  cooperative cancellation, and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
   3.68.0 (SQLite, pinned by digest) as a service container on every pull

@@ -29,6 +29,11 @@ const FRAME = [
   'parallel_group_path',
 ];
 
+/** The scope a wait was opened in, as Native records it on the wait's event. */
+function scoped(command: Record<string, unknown>): Record<string, unknown> {
+  return command['cancellation_scope_id'] === undefined ? {} : { cancellation_scope_id: command['cancellation_scope_id'] };
+}
+
 function frame(fields: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const key of FRAME) {
@@ -62,6 +67,22 @@ export class History {
   #conditions = new Map<number, { waitId: string; timed: boolean; open: boolean }>();
   #applications: Array<() => void> = [];
   #updates = new Map<string, { name: string; args: unknown[] }>();
+  #scopeRequests = new Map<string, string>();
+  /** The run's cooperative cancellation request id, once requested. */
+  runCancellation: string | null = null;
+
+  /** A client requests the run's cooperative cancellation. */
+  requestRunCancellation(reason: string | null = null): this {
+    this.runCancellation = 'run-request-1';
+    return this.add('CooperativeCancellationRequested', { workflow_command_id: this.runCancellation, reason });
+  }
+
+  /** Native propagates a cancellation request to a scope (from the run, or an ancestor's delivery). */
+  propagateScopeRequest(scopeId: string, parent: string): this {
+    const requestId = `scope-request-${this.#scopeRequests.size + 1}`;
+    this.#scopeRequests.set(scopeId, requestId);
+    return this.add('CancellationScopeRequested', { scope_id: scopeId, parent_scope_id: parent, request_id: requestId });
+  }
 
   add(event_type: string, payload: Record<string, unknown>): this {
     const sequence = this.events.length + 1;
@@ -193,7 +214,18 @@ export class History {
     for (const apply of applications) {
       apply();
     }
+    const expanded: Step[] = [];
     for (const step of steps) {
+      if (step.kind === 'route' && step.route === 'cancellation-scopes/checkpoint') {
+        // A checkpoint recorded its commands ahead of the completion.
+        for (const entry of step.commands) {
+          expanded.push({ kind: 'command', sequence: entry.sequence, command: entry.command });
+        }
+      } else {
+        expanded.push(step);
+      }
+    }
+    for (const step of expanded) {
       if (step.kind === 'route') {
         if (step.route === 'cancellation-scopes/open') {
           this.add('CancellationScopeOpened', {
@@ -202,13 +234,28 @@ export class History {
             parent_scope_id: step.parent_scope_id,
             shield_parent: step.shield_parent,
           });
-        } else {
-          this.add('CancellationScopeDeliveryPrepared', {
-            scope_id: step.scope_id,
+        } else if (step.route === 'cancellation-scopes/deliver') {
+          const boundary = {
             sequence: step.sequence,
             call_kind: step.call_kind,
+            sequence_span: step.sequence_span ?? 1,
+            ...(step.operation_sequence === undefined ? {} : { operation_sequence: step.operation_sequence }),
+            operation_sequence_span: step.operation_sequence_span ?? 1,
+          };
+          this.add('CancellationScopeDeliveryPrepared', { scope_id: step.scope_id, request_id: this.#scopeRequests.get(step.scope_id), ...boundary });
+          this.#fence(boundary, { scope_id: step.scope_id });
+          this.add('CancellationScopeDelivered', { scope_id: step.scope_id, request_id: this.#scopeRequests.get(step.scope_id), ...boundary });
+        } else if (step.route === 'deliver-cancellation') {
+          // Native fences the boundary before it records the delivery.
+          this.#fence({ sequence: step.sequence, call_kind: step.call_kind, sequence_span: step.sequence_span ?? 1 }, null);
+          this.add('CooperativeCancellationDelivered', {
+            workflow_command_id: this.runCancellation,
+            sequence: step.sequence,
+            call_kind: step.call_kind,
+            sequence_span: step.sequence_span ?? 1,
+            ...(step.operation_sequence === undefined ? {} : { operation_sequence: step.operation_sequence }),
+            operation_sequence_span: step.operation_sequence_span ?? 1,
           });
-          this.add('CancellationScopeDelivered', { scope_id: step.scope_id, sequence: step.sequence });
         }
         continue;
       }
@@ -237,16 +284,23 @@ export class History {
             ...frame(command),
           });
           break;
-        case 'request_scope_cancellation':
-          this.add('CancellationScopeRequested', { scope_id: command['scope_id'], request_id: 'scope-request-1' });
+        case 'request_scope_cancellation': {
+          const scopeId = String(command['scope_id']);
+          const existing = this.#scopeRequests.get(scopeId);
+          const requestId = existing ?? `scope-request-${this.#scopeRequests.size + 1}`;
+          if (existing === undefined) {
+            this.#scopeRequests.set(scopeId, requestId);
+            this.add('CancellationScopeRequested', { scope_id: scopeId, request_id: requestId });
+          }
           this.add('ScopeCancellationRequested', {
             sequence,
-            scope_id: command['scope_id'],
-            request_outcome: 'accepted',
-            request_id: 'scope-request-1',
+            scope_id: scopeId,
+            request_outcome: existing === undefined ? 'accepted' : 'existing',
+            request_id: requestId,
             reason: command['reason'] ?? null,
           });
           break;
+        }
         case 'cancel_selection_operation':
           this.add('SelectionOperationCancelled', { ...command });
           break;
@@ -259,7 +313,7 @@ export class History {
             waitId = buffered.waitId;
           }
           this.#signalWaits.set(sequence as number, { name: String(command['signal_name']), waitId, applied: false });
-          this.add('SignalWaitOpened', { sequence, signal_name: command['signal_name'], signal_wait_id: waitId });
+          this.add('SignalWaitOpened', { sequence, signal_name: command['signal_name'], signal_wait_id: waitId, ...scoped(command) });
           break;
         }
         case 'open_condition_wait': {
@@ -273,6 +327,7 @@ export class History {
             condition_definition_fingerprint: command['condition_definition_fingerprint'],
             condition_wait_occurrence_id: command['condition_wait_occurrence_id'],
             ...(timeout === undefined ? {} : { timeout_seconds: timeout }),
+            ...scoped(command),
           });
           if (typeof timeout === 'number') {
             this.add('TimerScheduled', {
@@ -348,6 +403,31 @@ export class History {
       }
     }
     return this;
+  }
+
+  /** The fences a delivery records for its boundary's open activities and timers. */
+  #fence(boundary: { sequence: number; call_kind: string; sequence_span: number }, scope: Record<string, unknown> | null): void {
+    const span = boundary.call_kind === 'parallel' ? boundary.sequence_span : boundary.call_kind === 'selection_handle' ? 0 : 1;
+    for (let sequence = boundary.sequence; sequence < boundary.sequence + span; sequence++) {
+      const command = this.#commands.get(sequence);
+      if (command === undefined || this.#settled(sequence)) {
+        continue;
+      }
+      const block = scope === null ? {} : { cancellation_scope: scope };
+      if (command['type'] === 'schedule_activity') {
+        this.add('ActivityCancelled', { sequence, activity_type: command['activity_type'], ...frame(command), ...block });
+      } else if (command['type'] === 'start_timer') {
+        this.add('TimerCancelled', { sequence, delay_seconds: command['delay_seconds'], ...frame(command), ...block });
+      }
+    }
+  }
+
+  #settled(sequence: number): boolean {
+    return this.events.some(
+      (event) =>
+        event.payload['sequence'] === sequence &&
+        ['ActivityCompleted', 'ActivityFailed', 'ActivityCancelled', 'TimerFired', 'TimerCancelled'].includes(event.event_type),
+    );
   }
 
   #scheduled(sequence: number): Record<string, unknown> {

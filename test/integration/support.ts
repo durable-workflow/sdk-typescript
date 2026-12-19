@@ -71,6 +71,19 @@ export async function eventually<T>(check: () => Promise<T | undefined>, timeout
   }
 }
 
+/**
+ * Waits until a worker polls `taskQueue`. A run started before its worker
+ * registered records no command contract, and Native then delivers a
+ * signal to it only while a signal or condition wait is open
+ * (durable-workflow/server#1947).
+ */
+export async function registered(taskQueue: string): Promise<void> {
+  await eventually(async () => {
+    const answer = await control().request<Record<string, unknown>>('describe task queue', `/task-queues/${segment(taskQueue)}`, { plane: 'control' });
+    return Array.isArray(answer['pollers']) && answer['pollers'].length > 0 ? true : undefined;
+  });
+}
+
 export function client(): Client {
   return new Client({ endpoint: serverUrl as string, token: serverToken });
 }

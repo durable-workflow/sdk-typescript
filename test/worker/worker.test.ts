@@ -326,10 +326,15 @@ describe('Activity tasks', () => {
     });
   });
 
-  test('a heartbeat answer with cancel_requested aborts the activity signal', async () => {
+  test('a heartbeat answer with cancel_requested aborts the activity signal, and the stop is acknowledged instead of failed', async () => {
     const slow = defineActivity<[], string>('test.slow');
     const server = new FakeServer();
     server.handlers.set('/activity-tasks/at-c/heartbeat', () => ({ status: 200, body: { can_continue: false, cancel_requested: true, heartbeat_recorded: false } }));
+    server.handlers.set('/activity-tasks/at-c/status', () => ({
+      status: 200,
+      body: { cancel_requested: true, cancellation_acknowledgement: { request_id: 'req-1', callback_state: 'unknown' } },
+    }));
+    server.handlers.set('/activity-tasks/at-c/acknowledge-cancellation', () => ({ status: 200, body: { acknowledged: true } }));
     server.activityTasks.push(activityTask({ id: 'c', type: 'test.slow' }));
     let reason: unknown;
     const subject = worker(server, {
@@ -346,9 +351,12 @@ describe('Activity tasks', () => {
       const [heartbeat] = await server.until('/activity-tasks/at-c/heartbeat');
       assert.equal(heartbeat?.body['message'], 'working');
       assert.equal(heartbeat?.body['current'], 1);
-      await server.until('/activity-tasks/at-c/fail');
+      const [acknowledgement] = await server.until('/activity-tasks/at-c/acknowledge-cancellation');
+      assert.equal(acknowledgement?.body['request_id'], 'req-1');
       assert.ok(reason instanceof ActivityStopped);
       assert.equal(reason.reason, 'cancelled');
+      // Native closed the cancelled attempt; it takes no failure.
+      assert.equal(server.calls('/activity-tasks/at-c/fail').length, 0);
     });
   });
 

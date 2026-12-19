@@ -32,6 +32,7 @@ import {
 import {
   admittedSelectionPairs,
   type Command,
+  type DeliverScopeStep,
   FRAME_FIELDS,
   groupPrefix,
   type HistoryEvent,
@@ -52,6 +53,7 @@ import {
   type QueryReference,
   type SignalReference,
   type UpdateReference,
+  activityOptionFields,
   type WorkflowDefinition,
   wireName,
 } from './references.ts';
@@ -87,6 +89,56 @@ const IDENTITY_FIELD: Record<OpKind, string> = {
   condition: 'condition_wait_id',
   child: 'child_workflow_instance_id',
 };
+const CALL_KIND: Record<OpKind, string> = {
+  activity: 'activity',
+  timer: 'timer',
+  signal: 'signal',
+  condition: 'condition',
+  child: 'child',
+};
+
+/** The scope member kind of each operation, as `cancellation_scopes.member_kinds` names it. */
+const MEMBER_KIND: Record<OpKind, string> = {
+  activity: 'activity',
+  timer: 'timer',
+  signal: 'signal_wait',
+  condition: 'condition_wait',
+  child: 'child_workflow',
+};
+
+/** A Server whose capability has no `delivery_call_kinds` delivers at every kind except `selection_handle`. */
+/** The fences a run delivery records before `CooperativeCancellationDelivered`. */
+const RUN_DELIVERY_FENCES: ReadonlySet<string> = new Set(['ActivityCancelled', 'TimerCancelled', 'SignalWaitCancelled', 'ConditionWaitCancelled']);
+
+const DEFAULT_DELIVERY_CALL_KINDS: readonly string[] = ['activity', 'local_activity', 'timer', 'condition', 'signal', 'child', 'parallel'];
+
+/** Commands a scope-prefix checkpoint cannot carry: they close the turn or report an outcome. */
+const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
+  'open_signal_wait',
+  'open_condition_wait',
+  'record_local_activity',
+  'complete_workflow',
+  'fail_workflow',
+  'continue_as_new',
+  'cancel_selection_operation',
+  'signal_external_workflow',
+  'request_scope_cancellation',
+  'complete_update',
+  'fail_update',
+  'resolve_condition_wait',
+]);
+
+interface Boundary {
+  readonly call_kind: string;
+  /** The boundary's sequence, or null for a selection handle, which takes the next authored sequence. */
+  readonly sequence: number | null;
+  readonly sequence_span: number;
+  readonly operation_sequence: number | null;
+  readonly operation_sequence_span: number;
+  readonly op: OpState | null;
+  readonly combinator: CombinatorState | null;
+}
+
 type GroupPolicy = 'propagate' | 'settle' | 'cancel_remaining';
 type SelectionMode = 'race' | 'any';
 
@@ -116,6 +168,8 @@ interface OpState {
   seq: number | null;
   frame: Record<string, unknown> | null;
   role: 'standalone' | 'member';
+  /** The combinator a member belongs to. */
+  combinator: CombinatorState | null;
   identity: string | null;
   cancelRequested: boolean;
   /** For a condition wait: the logical wait this opening belongs to. */
@@ -197,6 +251,8 @@ interface OutboxEntry {
   activation: number;
   /** A reply (update outcome, condition resolution) history confirms by other events; never matched. */
   readonly auto?: boolean;
+  /** Sent ahead of the completion by a scope-prefix checkpoint; matched, but not sent again. */
+  checkpointed?: boolean;
   readonly sequence: number | null;
   readonly match: (event: HistoryEvent) => string | null;
   readonly onAck?: (event: HistoryEvent) => void;
@@ -292,6 +348,12 @@ export type ActivationResult =
       refusal: Refusal;
     }
   | {
+      /** Native released the task while a run cancellation waits for a child or an activity; report nothing for it. */
+      outcome: 'released';
+      /** Always empty. */
+      steps: [];
+    }
+  | {
       /** Replay diverged from the recorded history. */
       outcome: 'nondeterminism';
       /** Always empty. */
@@ -335,8 +397,18 @@ export interface ChildWorkflowOptions {
   workflowId?: string;
   /** The child's task queue; the parent's by default. */
   taskQueue?: string;
-  /** What happens to the child when the parent closes: `abandon` (default), `request_cancel` or `terminate`. */
-  parentClosePolicy?: 'abandon' | 'request_cancel' | 'terminate';
+  /**
+   * What happens to the child when the parent closes: `abandon` (default),
+   * `request_cancel`, `request_cancellation` (cooperative) or `terminate`.
+   */
+  parentClosePolicy?: 'abandon' | 'request_cancel' | 'request_cancellation' | 'terminate';
+  /**
+   * What a cancellation of the child's scope does to it: `abandon` (the
+   * Server's default) leaves it running, `try_cancel` requests its
+   * cooperative cancellation, and `wait_cancellation_completed` also holds
+   * the scope's delivery until the child closes.
+   */
+  cancellationPolicy?: 'try_cancel' | 'wait_cancellation_completed' | 'abandon';
   /** Caps the child's whole execution, across retries and continue-as-new runs, in whole seconds. */
   executionTimeoutSeconds?: number;
   /** Caps each child run, in whole seconds. */
@@ -482,6 +554,22 @@ function recordedChildFailure(eventType: string, payload: Record<string, unknown
   });
 }
 
+/** The reason a recorded cancellation request carries, if any. */
+function recordedReason(payload: Record<string, unknown>): string | null {
+  const direct = text(payload['reason']);
+  if (direct !== null) {
+    return direct;
+  }
+  const cancellation = payload['cancellation'];
+  if (cancellation !== null && typeof cancellation === 'object') {
+    const root = (cancellation as Record<string, unknown>)['root_context'];
+    if (root !== null && typeof root === 'object') {
+      return text((root as Record<string, unknown>)['reason']);
+    }
+  }
+  return null;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -512,6 +600,14 @@ class RunCore {
   #started = false;
   #completion: { kind: 'completed'; result: unknown } | { kind: 'failed'; error: unknown } | { kind: 'continued' } | null = null;
   #claim: TaskClaim | null = null;
+  /** The routes of the task being processed, or the run's default routes. */
+  #routes: WorkflowTaskRoutes | undefined;
+  /** The task's claim was applied; a delivery after it would be recorded out of order, so it waits for the next task. */
+  #claimApplied = false;
+  /** The task ends without steps: a delivery waits for history, or Native released the task. */
+  #halt: 'waiting' | 'released' | null = null;
+  /** The run's cooperative cancellation request, from CooperativeCancellationRequested. */
+  #runRequest: { requestId: string; reason: string | null; delivered: boolean } | null = null;
   #appliedSignals = new Set<string>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
@@ -581,7 +677,7 @@ class RunCore {
 
   // ---------------------------------------------------------------- activation
 
-  async activate(events: readonly HistoryEvent[], claim?: TaskClaim): Promise<ActivationResult> {
+  async activate(events: readonly HistoryEvent[], claim?: TaskClaim, routes?: WorkflowTaskRoutes): Promise<ActivationResult> {
     if (this.#disposed) {
       throw new Error('the workflow run was disposed');
     }
@@ -597,6 +693,9 @@ class RunCore {
     this.#ingest(events);
     this.#activation++;
     this.#claim = claim ?? null;
+    this.#claimApplied = false;
+    this.#routes = routes ?? this.#options.routes;
+    this.#halt = null;
     this.#live = null;
     // Replies an earlier task sent are confirmed by events that are not matched.
     this.#outbox = this.#outbox.filter((entry) => entry.auto !== true);
@@ -616,14 +715,22 @@ class RunCore {
         if (this.#poisoned()) {
           break;
         }
-        if (this.#outbox.length === 0 && (await this.#deliverCancellation())) {
-          await this.#settleTurn();
-          continue;
+        if (this.#outbox.length === 0) {
+          const delivery = await this.#deliverCancellation();
+          if (delivery === 'delivered') {
+            await this.#settleTurn();
+            continue;
+          }
+          if (delivery !== 'none') {
+            this.#halt = delivery;
+            break;
+          }
         }
         if (this.#poisoned() || this.#cursor >= this.#history.length) {
           const pending = this.#claim;
           this.#claim = null;
           if (pending !== null && !this.#poisoned() && this.#applyClaim(pending)) {
+            this.#claimApplied = true;
             await this.#settleTurn();
             continue;
           }
@@ -854,6 +961,9 @@ class RunCore {
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       return promise;
     }
+    if (!scope.root) {
+      this.#admitScopeMember(kind, member !== null, fields, label);
+    }
     const op: OpState = {
       kind,
       promise,
@@ -863,6 +973,7 @@ class RunCore {
       seq: null,
       frame: null,
       role: 'standalone',
+      combinator: null,
       identity: null,
       cancelRequested: false,
       condition: null,
@@ -880,6 +991,7 @@ class RunCore {
         );
       }
       op.role = 'member';
+      op.combinator = member.combinator;
       member.member.op = op;
       listen(promise, (fulfilled, value) => this.#memberSettled(member.combinator, member.member, fulfilled, value));
     } else {
@@ -887,6 +999,25 @@ class RunCore {
       this.#waitables.add(op);
     }
     return promise;
+  }
+
+  /** Refuses, before anything is sent, a scope member the Server's `cancellation_scopes` capability does not admit. */
+  #admitScopeMember(kind: OpKind, grouped: boolean, fields: Record<string, unknown>, label: string): void {
+    const capability = this.#options.capabilities?.cancellation_scopes;
+    let refusal: string | null = null;
+    const policy = fields['cancellation_policy'];
+    if (capability?.member_kinds !== undefined && !capability.member_kinds.includes(MEMBER_KIND[kind])) {
+      refusal = `the Server does not admit a ${MEMBER_KIND[kind]} in a cancellation scope (member_kinds)`;
+    } else if (kind === 'child' && grouped) {
+      refusal = 'Native does not admit a grouped child workflow in a cancellation scope';
+    } else if (kind === 'activity' && typeof policy === 'string' && capability?.activity_cancellation_policies !== undefined && !capability.activity_cancellation_policies.includes(policy)) {
+      refusal = `the Server does not admit cancellation policy ${policy} for a scoped activity (activity_cancellation_policies)`;
+    } else if (kind === 'child' && typeof policy === 'string' && capability?.child_cancellation_policies !== undefined && !capability.child_cancellation_policies.includes(policy)) {
+      refusal = `the Server does not admit cancellation policy ${policy} for a scoped child workflow (child_cancellation_policies)`;
+    }
+    if (refusal !== null) {
+      throw this.#poison(new WorkflowShapeError('unsupported_capability', `${label} cannot join its cancellation scope: ${refusal}`, 'cancellation_scopes'));
+    }
   }
 
   createGroup(scope: ScopeState, members: readonly unknown[], policy: GroupPolicy): DurablePromise<unknown> {
@@ -1008,6 +1139,11 @@ class RunCore {
           ),
         );
       }
+      if (op.kind === 'child' && !combinator.scope.root) {
+        throw this.#poison(
+          new WorkflowShapeError('unsupported_capability', `${combinator.label} member ${index} (${op.label}) cannot be grouped in a cancellation scope; Native does not admit a grouped child workflow in a scope`, 'cancellation_scopes'),
+        );
+      }
       if (op.scope !== combinator.scope) {
         throw this.#poison(
           new WorkflowShapeError(
@@ -1022,6 +1158,7 @@ class RunCore {
       }
       this.#waitables.delete(op);
       op.role = 'member';
+      op.combinator = combinator;
       state.op = op;
       listen(op.promise, (fulfilled, value) => this.#memberSettled(combinator, state, fulfilled, value));
       return;
@@ -1340,6 +1477,7 @@ class RunCore {
       seq: null,
       frame: null,
       role: 'standalone',
+      combinator: null,
       identity: null,
       cancelRequested: false,
       condition,
@@ -1371,6 +1509,9 @@ class RunCore {
     }
     if (options.runTimeoutSeconds !== undefined) {
       fields['run_timeout_seconds'] = options.runTimeoutSeconds;
+    }
+    if (options.cancellationPolicy !== undefined) {
+      fields['cancellation_policy'] = options.cancellationPolicy;
     }
     return this.createOp(scope, member, 'child', fields, `child workflow ${workflowType}`);
   }
@@ -1795,6 +1936,11 @@ class RunCore {
     if (INFORMATION_EVENTS.has(type)) {
       return;
     }
+    if (RUN_DELIVERY_FENCES.has(type) && this.#fencedByRunDelivery(event)) {
+      // Native records the run delivery's fence before the delivery itself;
+      // the workflow observes the cancellation at the delivery.
+      return;
+    }
     if (!WAKE_EVENTS.has(type)) {
       throw this.#poison(
         new WorkflowShapeError('unsupported_history_event', `history event ${type} is not supported by this SDK`),
@@ -1818,6 +1964,36 @@ class RunCore {
     }
     const sequence = payload['sequence'];
     switch (type) {
+      case 'CancellationScopeRequested': {
+        // A request for a scope: one workflow code made, or one Native
+        // propagated from the run's cancellation or an ancestor's delivery.
+        const scope = this.#scopes.find((candidate) => candidate.id === payload['scope_id']);
+        const requestId = text(payload['request_id']);
+        if (scope !== undefined && requestId !== null && scope.requestId === null) {
+          scope.requested = true;
+          scope.accepted = true;
+          scope.requestId = requestId;
+          scope.reason ??= recordedReason(payload);
+        }
+        return;
+      }
+      case 'CooperativeCancellationRequested': {
+        const requestId = text(payload['workflow_command_id']) ?? text(payload['request_id']);
+        if (requestId !== null && this.#runRequest === null) {
+          this.#runRequest = { requestId, reason: text(payload['reason']), delivered: false };
+        }
+        return;
+      }
+      case 'SignalWaitCancelled':
+      case 'ConditionWaitCancelled': {
+        const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
+        if (op !== undefined && (op.kind === 'signal' || op.kind === 'condition')) {
+          const block = payload['cancellation_scope'];
+          const scopeId = block !== null && typeof block === 'object' ? text((block as Record<string, unknown>)['scope_id']) : null;
+          this.#cancelOp(op, new CancelledError(`${op.label} was cancelled`, scopeId ?? op.scope.id, op.scope.reason));
+        }
+        return;
+      }
       case 'SignalApplied':
         this.#applyRecordedSignal(event);
         return;
@@ -1912,6 +2088,53 @@ class RunCore {
     }
   }
 
+  /**
+   * A scope opens after a checkpoint of the task's earlier commands, and a
+   * checkpoint cannot carry a command that closes the turn. Refuses, before
+   * anything is sent, a scope this task would open after one.
+   */
+  #checkScopeOpenings(): void {
+    let closer: string | null = null;
+    for (const entry of this.#outbox) {
+      if (entry.activation === this.#activation && entry.checkpointed !== true && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type)) {
+        closer = entry.step.command.type;
+      }
+    }
+    for (const slot of this.#slots) {
+      if (slot.type === 'scope') {
+        if (closer !== null) {
+          throw this.#poison(
+            new WorkflowShapeError(
+              'unsupported_operation',
+              `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}. Open the scope before it, or after an await`,
+              'cancellation_scopes',
+            ),
+          );
+        }
+        continue;
+      }
+      const type =
+        slot.type === 'op'
+          ? COMMAND_TYPE[slot.op.kind]
+          : slot.type === 'combinator'
+            ? slot.combinator.members.some((member) => member.op?.kind === 'signal' || member.op?.kind === 'condition')
+              ? 'a signal or condition wait'
+              : null
+            : slot.type === 'condition-check'
+              ? 'open_condition_wait'
+              : slot.type === 'cancel-selection'
+                ? 'cancel_selection_operation'
+                : slot.type === 'request-cancel'
+                  ? 'request_scope_cancellation'
+                  : slot.type === 'update'
+                    ? 'complete_update'
+                    : null;
+      if (type !== null && (NOT_CHECKPOINTABLE.has(type) || type === 'a signal or condition wait')) {
+        closer = type;
+      }
+    }
+  }
+
   async #commit(): Promise<void> {
     if (this.#poisoned() || this.#disposed) {
       this.#slots = [];
@@ -1929,6 +2152,7 @@ class RunCore {
         }
       }
       this.#checkWaits();
+      this.#checkScopeOpenings();
       for (const slot of this.#slots) {
         if (slot.type !== 'combinator') {
           continue;
@@ -2012,7 +2236,8 @@ class RunCore {
             { kind: 'command', sequence: null, command: { type: 'complete_workflow', result: slot.result } },
             null,
             (event) =>
-              event.event_type === 'WorkflowCompleted' && deepEqual(this.#recordedValue(event.payload['output']), slot.result)
+              (event.event_type === 'WorkflowCompleted' && deepEqual(this.#recordedValue(event.payload['output']), slot.result)) ||
+              this.#cancelledClose(event)
                 ? null
                 : `the workflow completed with a different result than history records`,
             () => {
@@ -2034,7 +2259,7 @@ class RunCore {
           this.#push(
             { kind: 'command', sequence: null, command },
             null,
-            (event) => (event.event_type === 'WorkflowFailed' ? null : 'the workflow failed where history records otherwise'),
+            (event) => (event.event_type === 'WorkflowFailed' || this.#cancelledClose(event) ? null : 'the workflow failed where history records otherwise'),
             () => {
               this.#closed = true;
             },
@@ -2043,6 +2268,11 @@ class RunCore {
         }
       }
     }
+  }
+
+  /** After the run's cancellation was delivered, Native closes the run as cancelled whatever terminal command it gets. */
+  #cancelledClose(event: HistoryEvent): boolean {
+    return event.event_type === 'WorkflowCancelled' && this.#runRequest?.delivered === true;
   }
 
   #commitSideEffect(slot: Extract<Slot, { type: 'side-effect' }>): boolean {
@@ -2268,10 +2498,11 @@ class RunCore {
     if (recorded !== undefined) {
       scope.id = String(recorded.payload['scope_id']);
     } else {
-      const routes = this.#options.routes;
+      const routes = this.#routes;
       if (routes === undefined) {
         throw new Error('opening a cancellation scope needs workflow-task routes');
       }
+      await this.#checkpoint(routes);
       const opened = await routes.openScope({ sequence, parent_scope_id: parentId, shield_parent: scope.shieldParent });
       scope.id = opened.scope_id;
     }
@@ -2295,6 +2526,43 @@ class RunCore {
           ? null
           : `the workflow opened a cancellation scope at sequence ${sequence}, where history records ${event.event_type}`,
     );
+  }
+
+  /**
+   * Native opens a scope at the next sequence it has recorded, so the
+   * commands this task authored before the scope are committed first. The
+   * completion then leaves them out.
+   */
+  async #checkpoint(routes: WorkflowTaskRoutes): Promise<void> {
+    const prefix = this.#outbox.filter(
+      (entry) => entry.activation === this.#activation && entry.auto !== true && entry.checkpointed !== true && entry.step.kind === 'command',
+    );
+    if (prefix.length === 0) {
+      return;
+    }
+    const first = prefix[0] as OutboxEntry;
+    if (routes.checkpoint === undefined || first.sequence === null) {
+      throw new Error('opening a cancellation scope after other steps needs the checkpoint route');
+    }
+    const commands = prefix.map((entry) => (entry.step as Extract<Step, { kind: 'command' }>).command);
+    const checkpointId = `ts:scope-prefix:${first.sequence}`;
+    await routes.checkpoint({ checkpoint_id: checkpointId, start_sequence: first.sequence, commands });
+    for (const entry of prefix) {
+      entry.checkpointed = true;
+    }
+    this.#outbox.push({
+      step: {
+        kind: 'route',
+        route: 'cancellation-scopes/checkpoint',
+        checkpoint_id: checkpointId,
+        start_sequence: first.sequence,
+        commands: prefix.map((entry) => ({ sequence: entry.sequence as number, command: (entry.step as Extract<Step, { kind: 'command' }>).command })),
+      },
+      sequence: null,
+      activation: this.#activation,
+      auto: true,
+      match: () => null,
+    });
   }
 
   #commitRequest(scope: ScopeState): void {
@@ -2384,26 +2652,51 @@ class RunCore {
 
   // ----------------------------------------------------- scope delivery
 
-  #deliveryBoundary(scope: ScopeState): { kind: string; sequence: number; op: OpState | null } | null {
-    let best: { kind: string; sequence: number; op: OpState | null } | null = null;
+  /**
+   * Where a cancellation interrupts the workflow: the call or combinator it
+   * is waiting on in `scope` (and, with `descend`, its unshielded
+   * descendants). Workflow code waits on at most one durable thing at a time
+   * outside combinators, so there is at most one candidate; the lowest
+   * sequence wins if a side-effect `.then` adds another.
+   */
+  #boundary(scope: ScopeState, descend: boolean): Boundary | null {
+    let best: Boundary | null = null;
+    let order = Number.POSITIVE_INFINITY;
+    const consider = (at: number, boundary: Boundary): void => {
+      if (at < order) {
+        order = at;
+        best = boundary;
+      }
+    };
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        if (op.role === 'standalone' && op.seq !== null && !inspect(op.promise).settled && consumed(op.promise)) {
-          if (best === null || op.seq < best.sequence) {
-            best = { kind: op.kind, sequence: op.seq, op };
-          }
+        if (op.seq === null || inspect(op.promise).settled || !consumed(op.promise)) {
+          continue;
+        }
+        if (op.role === 'standalone') {
+          consider(op.seq, { call_kind: CALL_KIND[op.kind], sequence: op.seq, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1, op, combinator: null });
+        } else if (op.combinator?.type === 'selection' && op.combinator.winner !== null) {
+          // A losing member awaited after its selection resolved.
+          consider(op.seq, { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: op.seq, operation_sequence_span: 1, op, combinator: null });
         }
       }
       for (const combinator of current.combinators) {
-        if (combinator.base !== null && !combinator.done && consumed(combinator.handle)) {
-          if (best === null || combinator.base < best.sequence) {
-            best = { kind: combinator.type === 'group' ? 'parallel' : 'selection_handle', sequence: combinator.base, op: null };
-          }
+        if (combinator.base === null || combinator.done || !consumed(combinator.handle)) {
+          continue;
         }
+        const size = combinator.members.length;
+        consider(
+          combinator.base,
+          combinator.type === 'group'
+            ? { call_kind: 'parallel', sequence: combinator.base, sequence_span: size, operation_sequence: null, operation_sequence_span: 1, op: null, combinator }
+            : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: combinator.base, operation_sequence_span: size, op: null, combinator },
+        );
       }
-      for (const child of current.children) {
-        if (!child.shieldParent) {
-          visit(child);
+      if (descend) {
+        for (const child of current.children) {
+          if (!child.shieldParent) {
+            visit(child);
+          }
         }
       }
     };
@@ -2411,66 +2704,287 @@ class RunCore {
     return best;
   }
 
-  async #deliverCancellation(): Promise<boolean> {
-    for (const scope of this.#scopes) {
-      if (!scope.accepted || scope.delivered || scope.requestId === null || this.#delivered(scope)) {
+  #admitBoundary(boundary: Boundary, owner: string): void {
+    const kinds = this.#options.capabilities?.cancellation_scopes?.delivery_call_kinds ?? DEFAULT_DELIVERY_CALL_KINDS;
+    let refusal: string | null = null;
+    if (!kinds.includes(boundary.call_kind)) {
+      refusal = `the Server does not deliver at a ${boundary.call_kind} await (delivery_call_kinds)`;
+    } else if (boundary.combinator?.type === 'group' && boundary.combinator.members.some((member) => member.op?.kind === 'child')) {
+      refusal = 'Native does not deliver at a parallel group that holds a child workflow';
+    }
+    if (refusal !== null) {
+      throw this.#poison(
+        new WorkflowShapeError('unsupported_delivery_boundary', `the cancellation of ${owner} reached a ${boundary.call_kind} await; ${refusal}`, 'cancellation_scopes'),
+      );
+    }
+  }
+
+  /** The sequence a new authored step would take, without taking it. */
+  #peekSequence(): number {
+    const recorded = this.#nextRecord()?.payload['sequence'];
+    return typeof recorded === 'number' ? recorded : (this.#live ?? this.#authored) + 1;
+  }
+
+  #boundaryFields(boundary: Boundary, sequence: number): Pick<DeliverScopeStep, 'sequence' | 'call_kind' | 'sequence_span' | 'operation_sequence' | 'operation_sequence_span'> {
+    const fields: Pick<DeliverScopeStep, 'sequence' | 'call_kind' | 'sequence_span' | 'operation_sequence' | 'operation_sequence_span'> = {
+      sequence,
+      call_kind: boundary.call_kind,
+    };
+    if (boundary.sequence_span !== 1) {
+      fields.sequence_span = boundary.sequence_span;
+    }
+    if (boundary.operation_sequence !== null) {
+      fields.operation_sequence = boundary.operation_sequence;
+      fields.operation_sequence_span = boundary.operation_sequence_span;
+    }
+    return fields;
+  }
+
+  /** Whether a recorded preparation or delivery names this boundary. */
+  #boundaryMatches(payload: Record<string, unknown>, boundary: Boundary, sequence: number): boolean {
+    return (
+      payload['sequence'] === sequence &&
+      payload['call_kind'] === boundary.call_kind &&
+      (payload['sequence_span'] ?? 1) === boundary.sequence_span &&
+      (payload['operation_sequence'] ?? null) === boundary.operation_sequence &&
+      (payload['operation_sequence_span'] ?? 1) === boundary.operation_sequence_span
+    );
+  }
+
+  #scopePending(scope: ScopeState): boolean {
+    return scope.accepted && !scope.delivered && scope.requestId !== null && !this.#delivered(scope);
+  }
+
+  /**
+   * Delivers a pending cancellation where history records it, or at the
+   * frontier when workflow code waits at a boundary. Runs only while no
+   * step of this task is outstanding, so delivery precedes the task's steps,
+   * as Native records it.
+   */
+  /** Whether `event`, a cancellation fence, belongs to the run delivery recorded right after it. */
+  #fencedByRunDelivery(event: HistoryEvent): boolean {
+    const sequence = event.payload['sequence'];
+    if (typeof sequence !== 'number' || event.payload['cancellation_scope'] !== undefined) {
+      return false;
+    }
+    for (let index = this.#cursor; index < this.#history.length; index++) {
+      const next = this.#history[index] as HistoryEvent;
+      if (!isRecordEvent(next) && RUN_DELIVERY_FENCES.has(next.event_type)) {
         continue;
       }
-      const boundary = this.#deliveryBoundary(scope);
-      if (boundary === null) {
-        continue;
+      if (next.event_type !== 'CooperativeCancellationDelivered') {
+        return false;
       }
-      const capability = this.#options.capabilities?.cancellation_scopes;
-      if (boundary.op === null || (capability?.delivery_call_kinds !== undefined && !capability.delivery_call_kinds.includes(boundary.kind))) {
-        throw this.#poison(
-          new WorkflowShapeError(
-            'unsupported_delivery_boundary',
-            `cancellation of scope ${String(scope.id)} reached a ${boundary.kind} await, which this SDK does not deliver at`,
-            'cancellation_scopes',
-          ),
-        );
-      }
-      const scopeId = scope.id as string;
-      const sequence = boundary.sequence;
-      const recorded = this.#lookahead(
-        'CancellationScopeDeliveryPrepared',
-        (payload) => payload['scope_id'] === scopeId && payload['sequence'] === sequence,
-      );
-      if (recorded === undefined) {
-        const routes = this.#options.routes;
-        if (routes === undefined) {
-          throw new Error('delivering a scope cancellation needs workflow-task routes');
-        }
-        await routes.deliverScope({ sequence, scope_id: scopeId, request_id: scope.requestId, call_kind: boundary.kind });
-      }
-      this.#push(
-        { kind: 'route', route: 'cancellation-scopes/deliver', sequence, scope_id: scopeId, call_kind: boundary.kind },
-        sequence,
-        (event) =>
-          event.event_type === 'CancellationScopeDeliveryPrepared' &&
-          event.payload['scope_id'] === scopeId &&
-          event.payload['sequence'] === sequence &&
-          event.payload['call_kind'] === boundary.kind
-            ? null
-            : `the workflow delivered the cancellation of scope ${scopeId} at sequence ${sequence}, where history records ${event.event_type}`,
-      );
-      const reason = new CancelledError(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason);
-      const deliver = (current: ScopeState): void => {
-        current.delivered = true;
-        current.controller.abort(reason);
-        for (const op of current.ops) {
-          settle(op.promise, false, reason);
-        }
-        for (const child of current.children) {
-          if (!child.shieldParent) {
-            deliver(child);
-          }
-        }
-      };
-      deliver(scope);
-      return true;
+      const within = (start: unknown, span: unknown): boolean =>
+        typeof start === 'number' && sequence >= start && sequence < start + (typeof span === 'number' ? span : 1);
+      return within(next.payload['sequence'], next.payload['sequence_span']) || within(next.payload['operation_sequence'], next.payload['operation_sequence_span']);
     }
     return false;
+  }
+
+  async #deliverCancellation(): Promise<'none' | 'delivered' | 'waiting' | 'released'> {
+    const event = this.#history[this.#cursor];
+    if (event !== undefined) {
+      if (event.event_type === 'CancellationScopeDeliveryPrepared') {
+        const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
+        const boundary = scope === undefined ? null : this.#boundary(scope, true);
+        if (scope === undefined || boundary === null || !this.#scopePending(scope)) {
+          this.#nondeterministic(
+            `history delivers the cancellation of scope ${String(event.payload['scope_id'])} at sequence ${String(event.payload['sequence'])}, where this workflow has no pending cancellation waiting there`,
+            typeof event.payload['sequence'] === 'number' ? event.payload['sequence'] : null,
+            event.event_type,
+          );
+          return 'none';
+        }
+        return this.#deliverScope(scope, boundary, event);
+      }
+      if (event.event_type === 'CooperativeCancellationDelivered') {
+        const boundary = this.#runRequest === null || this.#runRequest.delivered ? null : this.#boundary(this.rootScope, false);
+        if (boundary === null) {
+          this.#nondeterministic(
+            `history delivers the run's cancellation at sequence ${String(event.payload['sequence'])}, where this workflow has no pending run cancellation waiting there`,
+            typeof event.payload['sequence'] === 'number' ? event.payload['sequence'] : null,
+            event.event_type,
+          );
+          return 'none';
+        }
+        return this.#deliverRun(boundary, event);
+      }
+      return 'none';
+    }
+    // The frontier. A delivery after the claim was applied would land after
+    // it in history, so it waits for the next task.
+    if (this.#claimApplied || this.#completion !== null) {
+      return 'none';
+    }
+    for (const scope of this.#scopes) {
+      if (!this.#scopePending(scope)) {
+        continue;
+      }
+      const boundary = this.#boundary(scope, true);
+      if (boundary !== null) {
+        return this.#deliverScope(scope, boundary, null);
+      }
+    }
+    if (this.#runRequest !== null && !this.#runRequest.delivered) {
+      const boundary = this.#boundary(this.rootScope, false);
+      if (boundary !== null) {
+        return this.#deliverRun(boundary, null);
+      }
+    }
+    return 'none';
+  }
+
+  async #deliverScope(scope: ScopeState, boundary: Boundary, recorded: HistoryEvent | null): Promise<'none' | 'delivered' | 'waiting'> {
+    const scopeId = scope.id as string;
+    this.#admitBoundary(boundary, `scope ${scopeId}`);
+    const sequence = boundary.sequence ?? this.#peekSequence();
+    if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
+      this.#nondeterministic(
+        `the workflow would deliver the cancellation of scope ${scopeId} at a ${boundary.call_kind} await at sequence ${sequence}, where history records a ${String(recorded.payload['call_kind'])} boundary at sequence ${String(recorded.payload['sequence'])}`,
+        typeof recorded.payload['sequence'] === 'number' ? recorded.payload['sequence'] : null,
+        recorded.event_type,
+      );
+      return 'none';
+    }
+    const requestId = scope.requestId as string;
+    const delivered =
+      recorded !== null &&
+      this.#lookahead('CancellationScopeDelivered', (payload) => payload['scope_id'] === scopeId && payload['request_id'] === requestId) !== undefined;
+    if (!delivered) {
+      // A preparation history recorded without its delivery waits for a
+      // child; delivering again reuses it.
+      if (recorded !== null && this.#cursor + 1 < this.#history.length && this.#claimApplied) {
+        return 'none';
+      }
+      const routes = this.#routes;
+      if (routes === undefined) {
+        throw new Error('delivering a scope cancellation needs workflow-task routes');
+      }
+      const answer = await routes.deliverScope({
+        sequence,
+        scope_id: scopeId,
+        request_id: requestId,
+        call_kind: boundary.call_kind,
+        sequence_span: boundary.sequence_span,
+        operation_sequence: boundary.operation_sequence,
+        operation_sequence_span: boundary.operation_sequence_span,
+      });
+      if (answer !== undefined && answer.delivered === false) {
+        return 'waiting';
+      }
+    }
+    if (boundary.sequence === null) {
+      // A selection-handle boundary takes the next authored sequence.
+      this.#allocate();
+    }
+    this.#push(
+      { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: scopeId, ...this.#boundaryFields(boundary, sequence) },
+      sequence,
+      (event) =>
+        event.event_type === 'CancellationScopeDeliveryPrepared' && event.payload['scope_id'] === scopeId && this.#boundaryMatches(event.payload, boundary, sequence)
+          ? null
+          : `the workflow delivered the cancellation of scope ${scopeId} at sequence ${sequence}, where history records ${event.event_type}`,
+    );
+    const reason = new CancelledError(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason);
+    const deliver = (current: ScopeState): void => {
+      current.delivered = true;
+      for (const combinator of current.combinators) {
+        if (!combinator.done) {
+          combinator.done = true;
+          settle(combinator.handle, false, reason);
+        }
+      }
+      for (const op of current.ops) {
+        this.#cancelOp(op, reason);
+      }
+      for (const child of current.children) {
+        if (!child.shieldParent) {
+          deliver(child);
+        }
+      }
+    };
+    deliver(scope);
+    // Listeners on scope signals run last, after every promise has settled.
+    const abort = (current: ScopeState): void => {
+      current.controller.abort(reason);
+      for (const child of current.children) {
+        if (!child.shieldParent) {
+          abort(child);
+        }
+      }
+    };
+    abort(scope);
+    return 'delivered';
+  }
+
+  async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null): Promise<'none' | 'delivered' | 'released'> {
+    const request = this.#runRequest as { requestId: string; reason: string | null; delivered: boolean };
+    this.#admitBoundary(boundary, 'the run');
+    const sequence = boundary.sequence ?? this.#peekSequence();
+    if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
+      this.#nondeterministic(
+        `the workflow would deliver the run's cancellation at a ${boundary.call_kind} await at sequence ${sequence}, where history records a ${String(recorded.payload['call_kind'])} boundary at sequence ${String(recorded.payload['sequence'])}`,
+        typeof recorded.payload['sequence'] === 'number' ? recorded.payload['sequence'] : null,
+        recorded.event_type,
+      );
+      return 'none';
+    }
+    if (recorded === null) {
+      const routes = this.#routes;
+      if (routes?.deliverRunCancellation === undefined) {
+        throw new Error("delivering the run's cancellation needs workflow-task routes");
+      }
+      const answer = await routes.deliverRunCancellation({
+        request_id: request.requestId,
+        sequence,
+        call_kind: boundary.call_kind,
+        sequence_span: boundary.sequence_span,
+        operation_sequence: boundary.operation_sequence,
+        operation_sequence_span: boundary.operation_sequence_span,
+      });
+      if (!answer.delivered) {
+        return 'released';
+      }
+    }
+    if (boundary.sequence === null) {
+      this.#allocate();
+    }
+    this.#push(
+      { kind: 'route', route: 'deliver-cancellation', ...this.#boundaryFields(boundary, sequence) },
+      sequence,
+      (event) =>
+        event.event_type === 'CooperativeCancellationDelivered' && this.#boundaryMatches(event.payload, boundary, sequence)
+          ? null
+          : `the workflow delivered the run's cancellation at sequence ${sequence}, where history records ${event.event_type}`,
+    );
+    request.delivered = true;
+    const reason = new CancelledError('the workflow run was cancelled', 'root', request.reason);
+    // Native fences only the boundary; other calls keep running.
+    if (boundary.combinator !== null) {
+      boundary.combinator.done = true;
+      settle(boundary.combinator.handle, false, reason);
+      for (const member of boundary.combinator.members) {
+        if (member.op !== null) {
+          this.#cancelOp(member.op, reason);
+        }
+      }
+    } else if (boundary.op !== null) {
+      this.#cancelOp(boundary.op, reason);
+    }
+    this.rootScope.controller.abort(reason);
+    return 'delivered';
+  }
+
+  #cancelOp(op: OpState, reason: CancelledError): void {
+    if (op.condition !== null) {
+      if (op.condition.done) {
+        return;
+      }
+      op.condition.done = true;
+      op.condition.current = null;
+    }
+    settle(op.promise, false, reason);
   }
 
   // ------------------------------------------------------------- outcome
@@ -2529,7 +3043,10 @@ class RunCore {
         },
       };
     }
-    let entries = this.#outbox.filter((entry) => entry.activation === this.#activation);
+    if (this.#halt === 'released') {
+      return { outcome: 'released', steps: [] };
+    }
+    let entries = this.#outbox.filter((entry) => entry.activation === this.#activation && entry.checkpointed !== true);
     if (
       this.#completion === null &&
       entries.length > 0 &&
@@ -2606,7 +3123,7 @@ function activityCall(
     throw new TypeError('ctx.activity() takes a reference from defineActivity(name)');
   }
   const name = wireName('activity', reference.name);
-  return run.createOp(scope, member, 'activity', { activity_type: name, arguments: [...args] }, `activity ${name}`);
+  return run.createOp(scope, member, 'activity', { activity_type: name, arguments: [...args], ...activityOptionFields(reference.options) }, `activity ${name}`);
 }
 
 function timerCall(
@@ -2625,7 +3142,8 @@ const scopeOf = new WeakMap<object, ScopeState>();
 
 const MAX_CONDITION_KEY_LENGTH = 191;
 const REVISION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancel', 'terminate']);
+const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancel', 'request_cancellation', 'terminate']);
+const CHILD_CANCELLATION_POLICIES: ReadonlySet<string> = new Set(['try_cancel', 'wait_cancellation_completed', 'abandon']);
 
 function messageName(kind: 'signal' | 'query' | 'update', reference: { kind: string; name: string } | string): string {
   if (typeof reference === 'string') {
@@ -2672,7 +3190,10 @@ function childWorkflowType(workflow: { kind: string; name: string } | string, op
     wireName('task queue', options.taskQueue);
   }
   if (options.parentClosePolicy !== undefined && !PARENT_CLOSE_POLICIES.has(options.parentClosePolicy)) {
-    throw new TypeError("ctx.child() parentClosePolicy is 'abandon', 'request_cancel' or 'terminate'");
+    throw new TypeError("ctx.child() parentClosePolicy is 'abandon', 'request_cancel', 'request_cancellation' or 'terminate'");
+  }
+  if (options.cancellationPolicy !== undefined && !CHILD_CANCELLATION_POLICIES.has(options.cancellationPolicy)) {
+    throw new TypeError("ctx.child() cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
   }
   for (const field of ['executionTimeoutSeconds', 'runTimeoutSeconds'] as const) {
     const value = options[field];
@@ -3064,10 +3585,11 @@ export class WorkflowRun {
 
   /**
    * Processes one workflow task. `history` is the run's history from its
-   * first event; events the run has already seen are skipped.
+   * first event; events the run has already seen are skipped. `routes` are
+   * the task's synchronous routes; they default to `options.routes`.
    */
-  activate(history: readonly HistoryEvent[], claim?: TaskClaim): Promise<ActivationResult> {
-    return this.#core.activate(history, claim);
+  activate(history: readonly HistoryEvent[], claim?: TaskClaim, routes?: WorkflowTaskRoutes): Promise<ActivationResult> {
+    return this.#core.activate(history, claim, routes);
   }
 
   /**

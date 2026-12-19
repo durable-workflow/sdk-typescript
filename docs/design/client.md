@@ -26,6 +26,7 @@ const result = await handle.result();
 | `handle.query(ref, ...args)` | `POST …/query/{name}` | Blocks until a worker answers; decodes `result_envelope`. |
 | `handle.update(ref, args, options)` | `POST …/update/{name}` with `wait_for: completed`, then `GET /workflows/{id}/updates/{updateId}?wait_for=completed` | A random `request_id` unless one is given; resending the same key returns the original outcome. |
 | `handle.cancel(reason)` | `POST …/cancel` | Native closes the run as cancelled and cancels its open activities and timers. |
+| `handle.requestCancellation(reason, { cleanupTimeoutSeconds })` | `POST …/request-cancellation` | Cooperative: the workflow observes a `CancelledError` at its current await, may clean up, and then closes as cancelled. Returns the `requestId` and whether it joined an earlier request (`duplicate`). |
 | `handle.terminate(reason)` | `POST …/terminate` | |
 | `handle.history()` | `GET /workflows/{id}/runs/{runId}/history` | Follows `next_page_token`. |
 
@@ -53,6 +54,5 @@ routes. A handle with one uses the run routes, which Native refuses with
 
 ## Not implemented
 
-Signal-with-start, cooperative cancellation requests
-(`request-cancellation`), workflow listing, schedules, message streams,
+Signal-with-start, workflow listing, schedules, message streams,
 update validation and the Avro JSON payload transport.

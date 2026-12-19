@@ -60,16 +60,25 @@ export function capabilities(): ServerCapabilities {
 }
 
 /** Routes a stub Server answers with the corpus's deterministic placeholders. */
-export function stubRoutes(): WorkflowTaskRoutes & { opened: number; delivered: number } {
+export function stubRoutes(): WorkflowTaskRoutes & { opened: number; delivered: number; checkpoints: number; runDeliveries: number } {
   const routes = {
     opened: 0,
     delivered: 0,
+    checkpoints: 0,
+    runDeliveries: 0,
     openScope() {
       routes.opened++;
       return { scope_id: `scope-${routes.opened}` };
     },
+    checkpoint() {
+      routes.checkpoints++;
+    },
     deliverScope() {
       routes.delivered++;
+    },
+    deliverRunCancellation() {
+      routes.runDeliveries++;
+      return { delivered: true };
     },
   };
   return routes;

@@ -49,7 +49,7 @@ function refusal(result: ActivationResult): string {
 function sequences(steps: Step[]): Array<[string, number | null]> {
   return steps.map((step) => [
     step.kind === 'command' ? `${step.command.type}:${String(step.command['activity_type'] ?? step.command['delay_seconds'] ?? '')}` : step.route,
-    step.sequence,
+    'sequence' in step ? step.sequence : null,
   ]);
 }
 
@@ -486,7 +486,8 @@ describe('outcomes', () => {
           .catch(() => undefined);
         return late;
       }),
-      [(history) => history.cancelTimer(2)],
+      // Native fences the timer during the delivery; nothing settles it before.
+      [() => undefined],
     );
     const steps = results.flatMap((result) => result.steps);
     assert.deepEqual(
@@ -498,18 +499,24 @@ describe('outcomes', () => {
     assert.equal(last.outcome === 'completed' ? last.result : null, 'cancelled');
   });
 
-  test('a delivery that reaches a group await is refused', async () => {
+  test('a delivery that reaches a group await is delivered at the parallel boundary', async () => {
     const { results } = await drive(
       workflow(async (ctx) => {
-        await ctx.cancellationScope(async (scope) => {
+        return ctx.cancellationScope(async (scope) => {
           const group = scope.all([scope.activity(a), scope.activity(b)]);
           scope.cancel('stop');
-          await group;
+          return group.then(
+            () => 'completed',
+            (error: unknown) => (error instanceof CancelledError ? `cancelled:${String(error.reason)}` : 'other'),
+          );
         });
       }),
       [() => undefined],
     );
-    assert.equal(refusal(results[1] as ActivationResult), 'unsupported_delivery_boundary');
+    const delivery = results[1]?.steps[0];
+    assert.deepEqual(delivery, { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: 'scope-1', sequence: 2, call_kind: 'parallel', sequence_span: 2 });
+    const last = results.at(-1) as ActivationResult;
+    assert.equal(last.outcome === 'completed' ? last.result : null, 'cancelled:stop');
   });
 });
 

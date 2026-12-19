@@ -179,6 +179,20 @@ export interface ResultOptions {
   followContinueAsNew?: boolean;
 }
 
+/** Options for {@link WorkflowHandle.requestCancellation}. */
+export interface CancellationRequestOptions {
+  /** Whole seconds the workflow has for cleanup after the cancellation is delivered; the Server's default when omitted. */
+  cleanupTimeoutSeconds?: number;
+}
+
+/** The Server's receipt for a cooperative cancellation request. */
+export interface CancellationRequestReceipt {
+  /** The request's id, which the run's history records. */
+  requestId: string | null;
+  /** True when the run already had a cancellation request; this one joined it. */
+  duplicate: boolean;
+}
+
 /** The Server's receipt for a signal. */
 export interface SignalReceipt {
   /** The id of the recorded signal command, when the Server returned one. */
@@ -495,6 +509,29 @@ export class WorkflowHandle<Result = unknown> {
   /** Cancels the run. Native closes it as cancelled and cancels its open activities and timers. */
   async cancel(reason?: string): Promise<void> {
     await this.#request('cancel workflow', this.#path('/cancel'), reason === undefined ? {} : { reason });
+  }
+
+  /**
+   * Requests the run's cooperative cancellation. The workflow observes a
+   * `CancelledError` at its current await (and `ctx.signal` aborts), may run
+   * cleanup within the cleanup budget, and the run then closes as cancelled.
+   * Needs a worker that declares cooperative cancellation.
+   */
+  async requestCancellation(reason?: string, options: CancellationRequestOptions = {}): Promise<CancellationRequestReceipt> {
+    const body: Record<string, unknown> = {};
+    if (reason !== undefined) {
+      body['reason'] = reason;
+    }
+    if (options.cleanupTimeoutSeconds !== undefined) {
+      if (!Number.isSafeInteger(options.cleanupTimeoutSeconds) || options.cleanupTimeoutSeconds < 1) {
+        throw new TypeError('cleanupTimeoutSeconds is a whole, positive number of seconds');
+      }
+      body['cleanup_timeout_seconds'] = options.cleanupTimeoutSeconds;
+    }
+    const answer = await this.#request('request workflow cancellation', this.#path('/request-cancellation'), body);
+    const request = answer['cancellation_request'];
+    const requestId = request !== null && typeof request === 'object' ? text((request as Record<string, unknown>)['request_id']) : null;
+    return { requestId, duplicate: answer['duplicate'] === true };
   }
 
   /** Terminates the run immediately. */
