@@ -1,0 +1,64 @@
+# TypeScript cross-release replay
+
+Records the [cross-release replay](https://github.com/durable-workflow/.github/tree/main/conformance/cross-release-replay)
+set of a published `@durable-workflow/sdk` release: the six shared families
+and the reorder-after-restart control, on Native Server 3.68.0 (SQLite,
+image index `sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6`).
+The workflows in [`cases.ts`](cases.ts) follow the
+[Go fixture](https://github.com/durable-workflow/sdk-go/tree/main/scripts/conformance/release_replay)
+case for case: the same workflow, activity, signal and update names, inputs
+and results, each on its own `qualification-typescript-replay-<case>` queue.
+
+Run it with Bash, Docker, curl, Node.js 22.18 or later and Python 3.10 or
+later, from a checkout that has the release's `vVERSION` tag. Use a new
+output directory:
+
+```sh
+bash scripts/conformance/release_replay/run.sh ./replay-0.1.1 0.1.1
+```
+
+`run.sh` installs the release with `install.sh npm:VERSION`, then for each
+family:
+
+1. **write**: a workflow worker runs the case until the event before the
+   checkpoint and stops. The checkpoint event (an activity or child
+   completion, an admitted update, a signal wait, a condition wait or a
+   version marker) is recorded while no workflow worker runs.
+2. **resume**: a new process sends the case's signal or update and
+   completes the original run. The completed history must keep the writer's
+   prefix and record the case's events, and update-wait must complete the
+   admitted update exactly once. The export is retained byte for byte.
+3. **replay**: the completed export replays offline to the same result with
+   no new commands.
+
+For saga compensation the child runs on its own queue, so the parent's
+`ChildRunFailed` is recorded with no parent worker running.
+
+The reorder control runs `fixture.ordered`, which calls `fixture.first`
+(true) and then `fixture.second` (false) and starts a 1-second timer. The
+writer stops once both results are recorded. Native is stopped and the
+SQLite database is copied as the checkpoint. The original run then completes
+on the original database. `corpus_set.py reorder` swaps the two recorded
+results in the checkpoint copy and in a copy of the completed export. On the
+checkpoint copy, a new worker must fail the workflow task as
+`NondeterminismError` (`workflow_nondeterministic`), and the run stays open
+with the checkpoint prefix unchanged. Offline replay of the swapped export
+must stop with the same message. The report is the recorded event's history
+sequence and command, and the command the workflow authored in its place:
+
+```json
+{"type":"workflow_history_shape_mismatch","history_sequence":6,"recorded":"schedule_activity","replayed":"start_timer"}
+```
+
+`corpus_set.py build` then writes `OUTPUT/set`: the six exports, the
+swapped control and `manifest.json` with the npm tarball's SHA-256, the tag
+commit, the runtime, each case's checkpoint, authored decisions and terminal
+result. The decisions follow the Go builder. A release's set goes to
+durable-workflow/.github at
+`conformance/cross-release-replay/sets/typescript/durable-workflow-sdk/<version>/sqlite/`.
+0.1.1 is the first set, so its predecessor is null. From the next release,
+the release comparison replays the predecessor's retained set.
+
+[`conformance/receipts/0.1.1/release-replay`](../../../conformance/receipts/0.1.1/release-replay)
+holds the 0.1.1 run's install identity, set manifest and both reorder
+reports.

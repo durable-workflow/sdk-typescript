@@ -12,6 +12,11 @@ on:
       - scripts/conformance/package.json
       - src/worker/**
   workflow_dispatch:
+    inputs:
+      release:
+        description: An npm release of @durable-workflow/sdk to qualify instead of the packed checkout, such as 0.1.1
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -22,7 +27,7 @@ concurrency:
 
 jobs:
   lifecycle:
-    name: Qualify every worker lifecycle case on the packed SDK
+    name: Qualify every worker lifecycle case on the installed SDK
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -43,6 +48,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          # A release run reads the vVERSION tag's commit as its source revision.
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: durable-workflow/.github
@@ -58,15 +66,23 @@ jobs:
       - name: Install the pinned development tools
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Build with tsc and pack
+        if: ${{ inputs.release == '' }}
         run: test/consumers/pack.sh
-      - name: Run every case against the packed tarball
-        # The receipt names the commit the tarball was built from: the
-        # checked-out HEAD (a pull request's merge commit).
+      - name: Run every case against the installed SDK
+        # A packed checkout's receipt names the commit the tarball was built
+        # from: the checked-out HEAD (a pull request's merge commit). A
+        # release run installs the npm tarball and names its version.
+        env:
+          RELEASE: ${{ inputs.release }}
         run: |
           test "$(git -C .lifecycle-corpus rev-parse HEAD)" = f0f484a603187f6898be946b3694e9ff6a342815
+          sdk=test/consumers/.pack/durable-workflow-sdk.tgz
+          if [ -n "$RELEASE" ]; then
+            printf '%s\n' "$RELEASE" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'
+            sdk="npm:$RELEASE"
+          fi
           bash scripts/conformance/worker_lifecycle/run-lifecycle.sh \
-            "$RUNNER_TEMP/typescript-worker-lifecycle.json" .lifecycle-corpus \
-            test/consumers/.pack/durable-workflow-sdk.tgz
+            "$RUNNER_TEMP/typescript-worker-lifecycle.json" .lifecycle-corpus "$sdk"
       - name: Retain the checked receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:

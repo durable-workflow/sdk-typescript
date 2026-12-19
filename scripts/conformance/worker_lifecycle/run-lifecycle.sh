@@ -9,8 +9,10 @@
 #
 # The Server must run with DW_ACTIVITY_TASK_TIMEOUT=4, so the recovery
 # cells wait out a 4-second activity lease. CORPUS_CHECKOUT is
-# durable-workflow/.github at the pinned commit below. SOURCE_REVISION
-# defaults to this checkout's HEAD.
+# durable-workflow/.github at the pinned commit below. TARBALL is a packed
+# SDK, or npm:VERSION for the published release (see ../install.sh).
+# SOURCE_REVISION defaults to this checkout's HEAD and does not apply to
+# npm:VERSION, whose revision is the vVERSION tag's commit.
 set -euo pipefail
 umask 077
 
@@ -38,7 +40,15 @@ fi
 scratch=$(mktemp -d "$here/.run-XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
-bash "$here/../install.sh" "$tarball" "$revision" > "$scratch/identity.json"
+if [[ $tarball == npm:* ]]; then
+    if [[ $# -eq 4 ]]; then
+        printf 'npm:VERSION takes its revision from the vVERSION tag\n' >&2
+        exit 2
+    fi
+    sh "$here/../install.sh" "$tarball" > "$scratch/identity.json"
+else
+    sh "$here/../install.sh" "$tarball" "$revision" > "$scratch/identity.json"
+fi
 export DW_LIFECYCLE_FIXTURE=$corpus/conformance/lifecycle/worker-lifecycle-v1.json
 driver=$here/driver.ts
 

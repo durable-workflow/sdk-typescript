@@ -5,7 +5,8 @@
 #
 #   scripts/conformance/decode_recovery/run.sh <native-image> <result-dir> [case...]
 #
-# Set DR_TARBALL to install an existing tarball instead of packing one, and
+# Set DR_TARBALL to install an existing tarball, or npm:VERSION for the
+# published release, instead of packing one, and
 # DR_CONTAINER_PREFIX to name the Native container. The container runs as
 # the current user on a loopback port and is removed on exit.
 set -euo pipefail
@@ -38,7 +39,10 @@ if [ -z "$tarball" ]; then
   "$root/test/consumers/pack.sh" >/dev/null
   tarball="$root/test/consumers/.pack/durable-workflow-sdk.tgz"
 fi
-"$root/scripts/conformance/install.sh" "$tarball" "$(git -C "$root" rev-parse HEAD)" > "$results/sdk.json"
+case $tarball in
+  npm:*) "$root/scripts/conformance/install.sh" "$tarball" > "$results/sdk.json" ;;
+  *) "$root/scripts/conformance/install.sh" "$tarball" "$(git -C "$root" rev-parse HEAD)" > "$results/sdk.json" ;;
+esac
 
 docker run -d --rm --init --name "$container" --user "$(id -u):$(id -g)" \
   -p 127.0.0.1::8080 -e DB_CONNECTION=sqlite -e DB_DATABASE=/external/server.sqlite \

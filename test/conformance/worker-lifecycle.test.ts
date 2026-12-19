@@ -203,3 +203,14 @@ test('the receipt carries the tarball identity, the pinned runtime and exactly t
   assert.throws(() => assembleReceipt(identity, cases, PROVISIONAL_CASES), /exactly the cells/);
   assert.throws(() => assembleReceipt({ ...identity, source_revision: 'main' }, cases, BASE_CASES), /40-character commit/);
 });
+
+test('a registry install names the receipt by its npm version', () => {
+  const integrity = `sha512-${'A'.repeat(86)}==`;
+  const identity = { version: '0.1.1', source_revision: 'a'.repeat(40), tarball_sha256: 'b'.repeat(64), installed_sha256: 'c'.repeat(64), registry: 'npm' as const, integrity };
+  const cases = Object.fromEntries(BASE_CASES.map((name, index) => [name, { run_id: `run-${index}` }]));
+  const receipt = assembleReceipt(identity, cases, BASE_CASES);
+  assert.deepEqual(receipt['sdk'], { name: '@durable-workflow/sdk', version: '0.1.1', sha256: 'b'.repeat(64) });
+  assert.deepEqual(receipt['sdk_build'], identity);
+  assert.throws(() => assembleReceipt({ ...identity, version: '0.1.1-rc.1' }, cases, BASE_CASES), /npm release version/);
+  assert.throws(() => assembleReceipt({ ...identity, integrity: 'sha1-abc' }, cases, BASE_CASES), /SHA-512 integrity/);
+});
