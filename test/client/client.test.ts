@@ -194,3 +194,109 @@ describe('Client', () => {
     assert.equal(calls.length, 0);
   });
 });
+
+describe('Client signal-with-start, start options and schedules', () => {
+  const add = defineSignal<[string]>('orders.add');
+
+  test('start sends memo and search attributes, and refuses non-object values', async () => {
+    const { calls, client } = server({
+      'POST /workflows': (body) => ({ body: { workflow_id: body['workflow_id'], run_id: 'run-1' } }),
+    });
+    await client.start(order, { workflowId: 'o-1', taskQueue: 'orders', args: ['o-1', false], memo: { a: 1 }, searchAttributes: { Region: 'eu' } });
+    assert.deepEqual(calls[0]?.body['memo'], { a: 1 });
+    assert.deepEqual(calls[0]?.body['search_attributes'], { Region: 'eu' });
+    await assert.rejects(client.start(order, { workflowId: 'o-2', taskQueue: 'orders', memo: [] as unknown as Record<string, unknown> }), TypeError);
+  });
+
+  test('signalWithStart posts the start and the signal to the workflow id path and reads the receipt', async () => {
+    const { calls, client } = server({
+      'POST /workflows/o-1/signal-with-start/orders.add': () => ({
+        body: { workflow_id: 'o-1', run_id: 'run-9', start_outcome: 'returned_existing_active', command_id: 'c-1', request_id: 'r-1', retained: true },
+      }),
+    });
+    const { handle, receipt } = await client.signalWithStart(order, add, {
+      workflowId: 'o-1',
+      taskQueue: 'orders',
+      args: ['o-1', true],
+      signalArgs: ['sku'],
+      requestId: 'r-1',
+      closedRunPolicy: 'start_new_run',
+    });
+    assert.equal(handle.runId, 'run-9');
+    assert.deepEqual(receipt, { startOutcome: 'returned_existing_active', commandId: 'c-1', requestId: 'r-1', retained: true, closedRunId: null });
+    const body = calls[0]?.body ?? {};
+    assert.equal(body['workflow_id'], undefined);
+    assert.equal(body['workflow_type'], 'orders.process');
+    assert.deepEqual(decodeArguments(body['signal_input']), ['sku']);
+    assert.equal(body['request_id'], 'r-1');
+    assert.equal(body['closed_run_policy'], 'start_new_run');
+  });
+
+  test('createSchedule sends the spec, action and fields; the handle drives the schedule routes', async () => {
+    const described = {
+      schedule_id: 's-1',
+      status: 'active',
+      spec: { intervals: [{ every: 'PT60S', offset: 'PT5S' }], cron_expressions: ['0 * * * *'], timezone: 'UTC' },
+      action: { workflow_type: 'orders.process', task_queue: 'orders' },
+      overlap_policy: 'skip',
+      fires_count: 3,
+      memo: { a: 1 },
+    };
+    const { calls, client } = server({
+      'POST /schedules': () => ({ status: 201, body: { schedule_id: 's-1' } }),
+      'GET /schedules/s-1': () => ({ body: described }),
+      'PUT /schedules/s-1': () => ({ body: {} }),
+      'POST /schedules/s-1/pause': () => ({ body: {} }),
+      'POST /schedules/s-1/trigger': () => ({ body: { outcome: 'triggered', workflow_id: 'w-1', run_id: 'r-1' } }),
+      'POST /schedules/s-1/backfill': () => ({ body: { outcome: 'backfilled', fires_attempted: 2 } }),
+      'DELETE /schedules/s-1': () => ({ body: {} }),
+      'GET /schedules': () => ({ body: { schedules: [described], next_page_token: 'next' } }),
+    });
+    const handle = await client.createSchedule({
+      scheduleId: 's-1',
+      spec: { cronExpressions: ['0 * * * *'], intervals: [{ everySeconds: 60, offsetSeconds: 5 }], timezone: 'UTC' },
+      action: { workflow: order, taskQueue: 'orders', args: ['o-1', false], runTimeoutSeconds: 30 },
+      overlapPolicy: 'skip',
+      jitterSeconds: 10,
+      maxRuns: 4,
+      memo: { a: 1 },
+      paused: true,
+    });
+    const create = calls[0]?.body ?? {};
+    assert.deepEqual(create['spec'], { cron_expressions: ['0 * * * *'], intervals: [{ every: 'PT60S', offset: 'PT5S' }], timezone: 'UTC' });
+    const action = create['action'] as Record<string, unknown>;
+    assert.equal(action['workflow_type'], 'orders.process');
+    assert.deepEqual(decodeArguments(action['input']), ['o-1', false]);
+    assert.equal(action['run_timeout_seconds'], 30);
+    assert.equal(create['schedule_id'], 's-1');
+    assert.equal(create['overlap_policy'], 'skip');
+    assert.equal(create['jitter_seconds'], 10);
+    assert.equal(create['max_runs'], 4);
+    assert.equal(create['paused'], true);
+
+    const description = await handle.describe();
+    assert.equal(description.workflowType, 'orders.process');
+    assert.deepEqual(description.intervals, [{ every: 'PT60S', offset: 'PT5S' }]);
+    assert.equal(description.firesCount, 3);
+    await handle.update({ note: 'n' });
+    assert.deepEqual(calls.at(-1)?.body, { note: 'n' });
+    await handle.pause('why');
+    assert.deepEqual(calls.at(-1)?.body, { note: 'why' });
+    assert.deepEqual(await handle.trigger('allow_all'), { outcome: 'triggered', workflowId: 'w-1', runId: 'r-1', reason: null });
+    const backfill = await handle.backfill(new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T02:00:00Z'));
+    assert.equal(backfill.firesAttempted, 2);
+    await handle.delete();
+    assert.equal(calls.at(-1)?.method, 'DELETE');
+    const page = await client.listSchedules({ status: 'active', pageSize: 10 });
+    assert.equal(page.nextPageToken, 'next');
+    assert.equal(calls.at(-1)?.url.searchParams.get('page_size'), '10');
+  });
+
+  test('schedule inputs are checked before sending', async () => {
+    const { calls, client } = server({});
+    await assert.rejects(client.createSchedule({ spec: {}, action: { workflow: order } }), /cron expression or an interval/);
+    await assert.rejects(client.createSchedule({ spec: { intervals: [{ everySeconds: 0.5 }] }, action: { workflow: order } }), TypeError);
+    assert.throws(() => client.scheduleHandle(' padded '), TypeError);
+    assert.equal(calls.length, 0);
+  });
+});

@@ -7,6 +7,16 @@
 
 import { HttpTransport, segment, ServerError, type TransportOptions } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding } from '../transport/payload.ts';
+import {
+  createdSchedule,
+  createScheduleBody,
+  scheduleDescription,
+  ScheduleHandle,
+  type ScheduleListOptions,
+  type ScheduleOptions,
+  type SchedulePage,
+  scheduleListQuery,
+} from './schedules.ts';
 import type { HistoryEvent } from '../workflow/protocol.ts';
 import {
   type QueryReference,
@@ -41,8 +51,42 @@ export interface StartWorkflowOptions<Args extends readonly unknown[]> {
   duplicatePolicy?: DuplicatePolicy;
   /** A caller-supplied business key recorded on the run (`business_key`). */
   businessKey?: string;
+  /** Plain JSON values recorded with the run and shown in its description (`memo`). */
+  memo?: Record<string, unknown>;
+  /**
+   * Indexed values for workflow listing (`search_attributes`). Each name must
+   * be a search attribute registered in the namespace.
+   */
+  searchAttributes?: Record<string, unknown>;
   /** Aborts the start request. */
   signal?: AbortSignal;
+}
+
+/** What signal-with-start does when the workflow id's current run has closed. */
+export type ClosedRunPolicy = 'reject' | 'start_new_run';
+
+/** Options for {@link Client.signalWithStart}: a start plus the signal's intake fields. */
+export interface SignalWithStartOptions<Args extends readonly unknown[], SignalArgs extends readonly unknown[]> extends StartWorkflowOptions<Args> {
+  /** The signal's arguments (default none). */
+  signalArgs?: SignalArgs;
+  /** The signal's durable command key; resending the same key admits the signal once. A random key is used by default. */
+  requestId?: string;
+  /** Refuse (`reject`, the default) or start a new run (`start_new_run`) when the current run has closed. */
+  closedRunPolicy?: ClosedRunPolicy;
+}
+
+/** What signal-with-start did. */
+export interface SignalWithStartReceipt {
+  /** `started_new`, or `returned_existing_active` when an open run took the signal. */
+  readonly startOutcome: string | null;
+  /** The signal's durable command id. */
+  readonly commandId: string | null;
+  /** The signal's request key. */
+  readonly requestId: string | null;
+  /** Whether the Server returned an earlier admission of the same request key. */
+  readonly retained: boolean;
+  /** The closed run a `start_new_run` replaced, when there was one. */
+  readonly closedRunId: string | null;
 }
 
 /** A run's status as the Server reports it; other strings pass through unchanged. */
@@ -240,6 +284,39 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** The start request fields shared by `start` and `signalWithStart`. */
+function startFields(workflow: { readonly name: string } | string, options: StartWorkflowOptions<readonly unknown[]>): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    workflow_type: nameOf('workflow', workflow),
+    task_queue: options.taskQueue,
+    input: encodeArguments(options.args ?? []),
+  };
+  if (options.executionTimeoutSeconds !== undefined) {
+    body['execution_timeout_seconds'] = options.executionTimeoutSeconds;
+  }
+  if (options.runTimeoutSeconds !== undefined) {
+    body['run_timeout_seconds'] = options.runTimeoutSeconds;
+  }
+  if (options.duplicatePolicy !== undefined) {
+    body['duplicate_policy'] = options.duplicatePolicy;
+  }
+  if (options.businessKey !== undefined) {
+    body['business_key'] = options.businessKey;
+  }
+  for (const [field, value] of [
+    ['memo', options.memo],
+    ['search_attributes', options.searchAttributes],
+  ] as const) {
+    if (value !== undefined) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        throw new TypeError(`start option ${field} is an object of named values`);
+      }
+      body[field] = value;
+    }
+  }
+  return body;
+}
+
 function randomRequestId(): string {
   const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
   const id = typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -262,25 +339,7 @@ export class Client {
     workflow: WorkflowDefinition<Args, Result> | string,
     options: StartWorkflowOptions<Args>,
   ): Promise<WorkflowHandle<Result>> {
-    const workflowType = nameOf('workflow', workflow);
-    const body: Record<string, unknown> = {
-      workflow_id: options.workflowId,
-      workflow_type: workflowType,
-      task_queue: options.taskQueue,
-      input: encodeArguments(options.args ?? []),
-    };
-    if (options.executionTimeoutSeconds !== undefined) {
-      body['execution_timeout_seconds'] = options.executionTimeoutSeconds;
-    }
-    if (options.runTimeoutSeconds !== undefined) {
-      body['run_timeout_seconds'] = options.runTimeoutSeconds;
-    }
-    if (options.duplicatePolicy !== undefined) {
-      body['duplicate_policy'] = options.duplicatePolicy;
-    }
-    if (options.businessKey !== undefined) {
-      body['business_key'] = options.businessKey;
-    }
+    const body: Record<string, unknown> = { workflow_id: options.workflowId, ...startFields(workflow, options) };
     const request: { plane: 'control'; body: unknown; signal?: AbortSignal } = { plane: 'control', body };
     if (options.signal !== undefined) {
       request.signal = options.signal;
@@ -291,6 +350,78 @@ export class Client {
       throw new ServerError('start workflow', 200, 'invalid_start_receipt', 'the start answer names another workflow or no run', answer, null);
     }
     return new WorkflowHandle<Result>(this, options.workflowId, runId, text(answer['outcome']));
+  }
+
+  /**
+   * Starts the workflow, or reuses its open run, and admits one signal on
+   * that run in one transaction, so the signal cannot be lost to a run that
+   * closes between a start and a signal. Needs the Server's
+   * `signal_with_start` capability.
+   */
+  async signalWithStart<Args extends readonly unknown[], Result, SignalArgs extends readonly unknown[]>(
+    workflow: WorkflowDefinition<Args, Result> | string,
+    signal: Name<SignalReference<SignalArgs>>,
+    options: SignalWithStartOptions<Args, SignalArgs>,
+  ): Promise<{
+    /** A handle bound to the run that took the signal. */
+    handle: WorkflowHandle<Result>;
+    /** What the Server did. */
+    receipt: SignalWithStartReceipt;
+  }> {
+    const name = nameOf('signal', signal);
+    const body: Record<string, unknown> = {
+      ...startFields(workflow, options),
+      signal_input: encodeArguments(options.signalArgs ?? []),
+      request_id: options.requestId ?? randomRequestId(),
+    };
+    if (options.closedRunPolicy !== undefined) {
+      body['closed_run_policy'] = options.closedRunPolicy;
+    }
+    const request: { plane: 'control'; body: unknown; signal?: AbortSignal } = { plane: 'control', body };
+    if (options.signal !== undefined) {
+      request.signal = options.signal;
+    }
+    const answer = await this.transport.request<Record<string, unknown>>(
+      'signal with start',
+      `/workflows/${segment(options.workflowId)}/signal-with-start/${segment(name)}`,
+      request,
+    );
+    const runId = text(answer['run_id']);
+    if (runId === null || answer['workflow_id'] !== options.workflowId) {
+      throw new ServerError('signal with start', 200, 'invalid_signal_with_start_receipt', 'the answer names another workflow or no run', answer, null);
+    }
+    const outcome = text(answer['start_outcome']);
+    return {
+      handle: new WorkflowHandle<Result>(this, options.workflowId, runId, outcome),
+      receipt: {
+        startOutcome: outcome,
+        commandId: text(answer['command_id']),
+        requestId: text(answer['request_id']),
+        retained: answer['retained'] === true,
+        closedRunId: text(answer['closed_run_id']),
+      },
+    };
+  }
+
+  /** Creates a schedule that starts a workflow on a cron or interval spec. */
+  async createSchedule(options: ScheduleOptions): Promise<ScheduleHandle> {
+    const answer = await this.transport.request<Record<string, unknown>>('create schedule', '/schedules', { plane: 'control', body: createScheduleBody(options) });
+    return createdSchedule(this.transport, options, answer);
+  }
+
+  /** A handle for an existing schedule. */
+  scheduleHandle(scheduleId: string): ScheduleHandle {
+    return new ScheduleHandle(this.transport, scheduleId);
+  }
+
+  /** Lists schedules, one page at a time. */
+  async listSchedules(options: ScheduleListOptions = {}): Promise<SchedulePage> {
+    const answer = await this.transport.request<Record<string, unknown>>('list schedules', '/schedules', { plane: 'control', query: scheduleListQuery(options) });
+    const schedules = Array.isArray(answer['schedules']) ? (answer['schedules'] as unknown[]) : [];
+    return {
+      schedules: schedules.filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === 'object').map(scheduleDescription),
+      nextPageToken: text(answer['next_page_token']),
+    };
   }
 
   /** A handle for an existing workflow. Without `runId` it targets the current run. */
