@@ -587,7 +587,12 @@ function text(value: unknown): string | null {
 }
 
 /** The failure an `ActivityFailed` or `ActivityTimedOut` event records. */
-function recordedActivityFailure(eventType: string, payload: Record<string, unknown>, activityType: string): ActivityFailure {
+function recordedActivityFailure(
+  eventType: string,
+  payload: Record<string, unknown>,
+  activityType: string,
+  decode: (payload: unknown) => unknown,
+): ActivityFailure {
   const nested = [payload['failure'], payload['exception'], (payload['activity'] as Record<string, unknown> | undefined)?.['exception']].find(
     (candidate): candidate is Record<string, unknown> => candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate),
   );
@@ -601,7 +606,12 @@ function recordedActivityFailure(eventType: string, payload: Record<string, unkn
     text(source['type']) ?? text(source['exception_type']) ?? text(source['class']) ?? text(payload['exception_type']) ?? text(payload['exception_class']) ??
     (eventType === 'ActivityTimedOut' ? 'ActivityTimedOut' : null);
   const nonRetryable = source['non_retryable'] === true || payload['non_retryable'] === true;
-  return new ActivityFailure(message, activityType, { failureType, nonRetryable, timeoutKind });
+  const recordedDetails = source['details'] ?? (payload['exception'] as Record<string, unknown> | null | undefined)?.['details'];
+  const failure: { failureType: string | null; nonRetryable: boolean; timeoutKind: string | null; details?: unknown } = { failureType, nonRetryable, timeoutKind };
+  if (recordedDetails !== undefined && recordedDetails !== null) {
+    failure.details = decode(recordedDetails);
+  }
+  return new ActivityFailure(message, activityType, failure);
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -2615,7 +2625,7 @@ class RunCore {
       if (type === 'ActivityCompleted') {
         settle(local.promise, true, this.#recordedValue(payload['result'] ?? null));
       } else if (type === 'ActivityFailed' || type === 'ActivityTimedOut') {
-        settle(local.promise, false, recordedActivityFailure(type, payload, local.activityType));
+        settle(local.promise, false, recordedActivityFailure(type, payload, local.activityType, (value) => this.#recordedValue(value)));
       } else {
         settle(local.promise, false, new CancelledError(`${local.label} was cancelled`, 'root', null));
       }
@@ -2634,7 +2644,7 @@ class RunCore {
       }
       case 'ActivityFailed':
       case 'ActivityTimedOut':
-        settle(op.promise, false, recordedActivityFailure(type, payload, String(op.fields['activity_type'])));
+        settle(op.promise, false, recordedActivityFailure(type, payload, String(op.fields['activity_type']), (value) => this.#recordedValue(value)));
         break;
       case 'TimerFired':
         settle(op.promise, true, undefined);
@@ -2992,7 +3002,7 @@ class RunCore {
       settle(slot.promise, true, this.#recordedValue(fields['result']));
     } else {
       const eventType = fields['outcome'] === 'timed_out' ? 'ActivityTimedOut' : 'ActivityFailed';
-      settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType));
+      settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType, (value) => this.#recordedValue(value)));
     }
     this.#resettle = true;
     return true;

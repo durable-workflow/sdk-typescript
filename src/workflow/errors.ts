@@ -113,11 +113,16 @@ export class ActivityFailure extends Error {
   readonly nonRetryable: boolean;
   /** For a timeout, the recorded timeout kind (for example `start_to_close`). */
   readonly timeoutKind: string | null;
+  /**
+   * The failure's decoded `details` (an `ApplicationFailure`'s details, from
+   * whichever SDK reported it), or `undefined` when none were recorded.
+   */
+  readonly details: unknown;
 
   constructor(
     message: string,
     activityType: string,
-    details: { failureType?: string | null; nonRetryable?: boolean; timeoutKind?: string | null } = {},
+    details: { failureType?: string | null; nonRetryable?: boolean; timeoutKind?: string | null; details?: unknown } = {},
   ) {
     super(message);
     this.name = 'ActivityFailure';
@@ -125,6 +130,7 @@ export class ActivityFailure extends Error {
     this.failureType = details.failureType ?? null;
     this.nonRetryable = details.nonRetryable === true;
     this.timeoutKind = details.timeoutKind ?? null;
+    this.details = details.details;
   }
 }
 

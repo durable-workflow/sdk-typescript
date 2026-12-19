@@ -237,6 +237,44 @@ describe('Workflow tasks', () => {
     });
   });
 
+  test('details recorded with an activity failure reach workflow code decoded', async () => {
+    const observer = defineWorkflow('test.observer', async (ctx) => {
+      try {
+        await ctx.activity(greet, 'x');
+        return null;
+      } catch (error) {
+        const failure = error as { failureType: string; nonRetryable: boolean; details: unknown };
+        return { type: failure.failureType, nonRetryable: failure.nonRetryable, details: failure.details };
+      }
+    });
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r6d',
+        type: 'test.observer',
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet' }],
+          [
+            'ActivityFailed',
+            {
+              sequence: 1,
+              message: 'The ledger period is closed',
+              exception_type: 'ledger.period_closed',
+              non_retryable: true,
+              exception: { type: 'ledger.period_closed', message: 'The ledger period is closed', details: { codec: 'avro', blob: 'wwHioz3/VYAiNwQO' } },
+            },
+          ],
+        ],
+      }),
+    );
+    await running(worker(server, { workflows: [observer], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [terminal] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual(fromEnvelope(terminal?.['result']), { type: 'ledger.period_closed', nonRetryable: true, details: 7 });
+    });
+  });
+
   test('a task with nothing new to send reports that it waits for history', async () => {
     const server = new FakeServer();
     server.workflowTasks.push(
