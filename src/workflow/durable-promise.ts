@@ -1,0 +1,139 @@
+// A durable promise is the value a workflow awaits for a durable operation:
+// an activity, a timer, an SDK combinator or a cancellation scope.
+//
+// It is a thenable, not a native Promise. Its settlement is plain state held
+// by the workflow run, and a native promise exists only once workflow code
+// calls `then` (directly, through `await`, or through a native combinator).
+// Every such call registers both a fulfilment and a rejection path, so a
+// durable promise that nobody awaits, such as a losing race member or a
+// cancelled sibling, can never surface as an `unhandledRejection`.
+//
+// The run settles durable promises one history event at a time, so the order
+// in which workflow continuations become runnable follows history order.
+
+type Reaction = {
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+};
+
+type Listener = (fulfilled: boolean, value: unknown) => void;
+
+const PENDING = 0;
+const FULFILLED = 1;
+const REJECTED = 2;
+
+let settleInternal: (promise: DurablePromise<unknown>, fulfilled: boolean, value: unknown) => boolean;
+let listenInternal: (promise: DurablePromise<unknown>, listener: Listener) => void;
+let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
+let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
+let abandonInternal: (promise: DurablePromise<unknown>) => void;
+
+export class DurablePromise<T> implements PromiseLike<T> {
+  #state: number = PENDING;
+  #value: unknown = undefined;
+  #reactions: Reaction[] | null = [];
+  #listeners: Listener[] | null = [];
+  #consumed = false;
+
+  get [Symbol.toStringTag](): string {
+    return 'DurablePromise';
+  }
+
+  then<R1 = T, R2 = never>(
+    onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+    onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+  ): Promise<R1 | R2> {
+    this.#consumed = true;
+    const inner = new Promise<T>((resolve, reject) => {
+      if (this.#state === FULFILLED) {
+        resolve(this.#value as T);
+      } else if (this.#state === REJECTED) {
+        reject(this.#value);
+      } else if (this.#reactions !== null) {
+        this.#reactions.push({ resolve: resolve as (value: unknown) => void, reject });
+      }
+      // An abandoned promise (its run was disposed) never settles.
+    });
+    return inner.then(onFulfilled, onRejected);
+  }
+
+  catch<R = never>(onRejected?: ((reason: unknown) => R | PromiseLike<R>) | null): Promise<T | R> {
+    return this.then(undefined, onRejected);
+  }
+
+  finally(onFinally?: (() => void) | null): Promise<T> {
+    return this.then().finally(onFinally);
+  }
+
+  #settle(fulfilled: boolean, value: unknown): boolean {
+    if (this.#state !== PENDING || this.#reactions === null) {
+      return false;
+    }
+    this.#state = fulfilled ? FULFILLED : REJECTED;
+    this.#value = value;
+    const reactions = this.#reactions;
+    const listeners = this.#listeners ?? [];
+    this.#reactions = [];
+    this.#listeners = [];
+    for (const reaction of reactions) {
+      if (fulfilled) {
+        reaction.resolve(value);
+      } else {
+        reaction.reject(value);
+      }
+    }
+    for (const listener of listeners) {
+      listener(fulfilled, value);
+    }
+    return true;
+  }
+
+  static {
+    settleInternal = (promise, fulfilled, value) => promise.#settle(fulfilled, value);
+    listenInternal = (promise, listener) => {
+      if (promise.#state !== PENDING) {
+        listener(promise.#state === FULFILLED, promise.#value);
+      } else if (promise.#listeners !== null) {
+        promise.#listeners.push(listener);
+      }
+    };
+    consumedInternal = (promise) => promise.#consumed;
+    stateInternal = (promise) => ({
+      settled: promise.#state !== PENDING,
+      fulfilled: promise.#state === FULFILLED,
+      value: promise.#value,
+    });
+    abandonInternal = (promise) => {
+      promise.#reactions = null;
+      promise.#listeners = null;
+    };
+  }
+}
+
+/** Settles a durable promise. Returns false when it was already settled. */
+export function settle(promise: DurablePromise<unknown>, fulfilled: boolean, value: unknown): boolean {
+  return settleInternal(promise, fulfilled, value);
+}
+
+/**
+ * Observes a durable promise for the SDK itself. A listener is not a
+ * consumer: it never creates a native promise and never marks the promise as
+ * awaited.
+ */
+export function listen(promise: DurablePromise<unknown>, listener: Listener): void {
+  listenInternal(promise, listener);
+}
+
+/** Whether workflow code has called `then` on the promise. */
+export function consumed(promise: DurablePromise<unknown>): boolean {
+  return consumedInternal(promise);
+}
+
+export function inspect(promise: DurablePromise<unknown>): { settled: boolean; fulfilled: boolean; value: unknown } {
+  return stateInternal(promise);
+}
+
+/** Drops every reaction and listener without running them. */
+export function abandon(promise: DurablePromise<unknown>): void {
+  abandonInternal(promise);
+}

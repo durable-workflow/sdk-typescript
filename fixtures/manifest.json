@@ -4,9 +4,9 @@
     {
       "path": "fixtures/async-ordering/scenarios-v1.json",
       "repository": "durable-workflow/.github",
-      "commit": "bca755bfd4c7d281c5ad094085d8c8e429768f6a",
+      "commit": "fd17c6dd376272b06c051f89d62d6edcd07ddc6d",
       "source": "conformance/async-ordering/scenarios-v1.json",
-      "sha256": "b47095cdc040545f4b452ec770ac271de372d824f90ce2255161ff24dc0d39a8"
+      "sha256": "70567561e4503b9cdfd244c0472c98acabf229a96fbf335d7e7cb5c3c7ee8d65"
     },
     {
       "path": "fixtures/codec/avro-value-v1-golden.json",

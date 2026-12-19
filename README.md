@@ -17,6 +17,11 @@ The design guardrails and the phased delivery plan are in the
 - a zero-dependency, bounded Avro codec;
 - releases to npm through trusted publishing only.
 
+Phase 1, the authoring prototype, chose replayed `async` functions over a
+generator fallback. [docs/design/authoring-model.md](docs/design/authoring-model.md)
+explains the ordering rules, the combinators, refusals, lifetime guarantees,
+the evidence for each, and what Phase 2 needs.
+
 ## Payload codec
 
 Every v2 payload is a base64 Avro single-object frame of the fixed
