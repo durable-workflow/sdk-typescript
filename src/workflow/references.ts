@@ -192,18 +192,7 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   }
   const retry = options.retryPolicy;
   if (retry !== undefined) {
-    if (retry === null || typeof retry !== 'object') {
-      throw new TypeError('activity option retryPolicy is an object');
-    }
-    if (retry.maxAttempts !== undefined && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
-      throw new TypeError('retryPolicy.maxAttempts is a whole, positive number');
-    }
-    if (retry.backoffSeconds !== undefined && (!Array.isArray(retry.backoffSeconds) || !retry.backoffSeconds.every((value) => Number.isSafeInteger(value) && value >= 0))) {
-      throw new TypeError('retryPolicy.backoffSeconds is an array of whole, non-negative seconds');
-    }
-    if (retry.nonRetryableErrorTypes !== undefined && (!Array.isArray(retry.nonRetryableErrorTypes) || !retry.nonRetryableErrorTypes.every((value) => typeof value === 'string' && value !== ''))) {
-      throw new TypeError('retryPolicy.nonRetryableErrorTypes is an array of failure type names');
-    }
+    checkRetryPolicy(retry);
   }
   if (options.cancellationPolicy !== undefined && !POLICIES.has(options.cancellationPolicy)) {
     throw new TypeError("activity option cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
@@ -213,15 +202,32 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   }
   return Object.freeze({
     ...options,
-    ...(retry === undefined
-      ? {}
-      : {
-          retryPolicy: Object.freeze({
-            ...retry,
-            ...(retry.backoffSeconds === undefined ? {} : { backoffSeconds: Object.freeze([...retry.backoffSeconds]) }),
-            ...(retry.nonRetryableErrorTypes === undefined ? {} : { nonRetryableErrorTypes: Object.freeze([...retry.nonRetryableErrorTypes]) }),
-          }),
-        }),
+    ...(retry === undefined ? {} : { retryPolicy: frozenRetryPolicy(retry) }),
+  });
+}
+
+/** Checks an activity's retry policy. */
+function checkRetryPolicy(retry: NonNullable<ActivityOptions['retryPolicy']>): void {
+  if (retry === null || typeof retry !== 'object') {
+    throw new TypeError('activity option retryPolicy is an object');
+  }
+  if (retry.maxAttempts !== undefined && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
+    throw new TypeError('retryPolicy.maxAttempts is a whole, positive number');
+  }
+  if (retry.backoffSeconds !== undefined && (!Array.isArray(retry.backoffSeconds) || !retry.backoffSeconds.every((value) => Number.isSafeInteger(value) && value >= 0))) {
+    throw new TypeError('retryPolicy.backoffSeconds is an array of whole, non-negative seconds');
+  }
+  if (retry.nonRetryableErrorTypes !== undefined && (!Array.isArray(retry.nonRetryableErrorTypes) || !retry.nonRetryableErrorTypes.every((value) => typeof value === 'string' && value !== ''))) {
+    throw new TypeError('retryPolicy.nonRetryableErrorTypes is an array of failure type names');
+  }
+}
+
+/** A frozen copy of a checked retry policy, with frozen copies of its lists. */
+function frozenRetryPolicy(retry: NonNullable<ActivityOptions['retryPolicy']>): NonNullable<ActivityOptions['retryPolicy']> {
+  return Object.freeze({
+    ...retry,
+    ...(retry.backoffSeconds === undefined ? {} : { backoffSeconds: Object.freeze([...retry.backoffSeconds]) }),
+    ...(retry.nonRetryableErrorTypes === undefined ? {} : { nonRetryableErrorTypes: Object.freeze([...retry.nonRetryableErrorTypes]) }),
   });
 }
 
