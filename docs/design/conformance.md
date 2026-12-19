@@ -14,13 +14,13 @@ running Server are run against one elsewhere, as noted.
 | --- | --- | --- |
 | `async-ordering` | pass | `test/workflow/corpus.test.ts` runs every scenario turn by turn, warm and cold, and each upgrade; `test/workflow/randomized-replay.test.ts` and `test/workflow/unhandled-rejection.test.ts` replay the same corpus. See [authoring-model.md](authoring-model.md). |
 | `cancellation` | not applicable | The fixtures record how published Temporal, Restate and DBOS releases behave under cancellation, with Python workers on each engine. They compare other engines and run no Durable Workflow SDK. |
-| `command-keys` | live | A transport control for SDK and CLI adapters: a loopback proxy that drops the response to one committed request. An adapter fits this client, because `client.start` sends a `request_id` idempotency key (random unless `requestId` is given) and `handle.update` sends one too; it routes the client through the proxy against a Server and checks that resending the same key returns the original outcome. Tracked in https://github.com/durable-workflow/.github/issues/763. |
+| `command-keys` | not run | A transport control for SDK and CLI adapters: a loopback proxy that drops the response to one committed request. `handle.update` and `client.signalWithStart` send a durable `request_id` (random unless `requestId` is given); `client.start` sends none and relies on the workflow id and `duplicatePolicy`. An adapter would route a `Client` through the proxy against a Native Server, arm the update and signal-with-start routes, resend the same key after the dropped response, and check one admission and the original outcome; for start, that the resend with the same workflow id returns the existing run rather than a second one. This SDK has no command-keys adapter. |
 | `cross-release-replay` | not applicable | Qualifies an SDK release by replaying histories retained from its previous published release (`rollback_window.previous_stable_releases: 1`). It applies to this SDK from its second published release, when there is a retained set to replay. |
-| `failures` | pass, and live | `failure-envelope-v1.json`: `test/conformance/failures.test.ts`. The pairwise runner (`failures/pairwise`) and the activity causes fixture (`activity-failure-causes-v1.json`, `failures/causes`) need a Native Server; this SDK's failure report has no `causes` list. Tracked in https://github.com/durable-workflow/.github/issues/763. |
-| `lifecycle` | live | `worker-lifecycle-v1.json` is run against a published Server and the installed SDK, and its receipts are checked with `check_receipts.py`. Tracked in https://github.com/durable-workflow/.github/issues/763. |
+| `failures` | pass | `failure-envelope-v1.json`: `test/conformance/failures.test.ts`. The installed pairwise matrix (`failures/pairwise`) passes all 8 TypeScript directions on Native 3.68.0, and all 20 directions of the five SDKs; see [below](#failures-installed-pairwise-matrix). The activity causes fixture (`activity-failure-causes-v1.json`, `failures/causes`) is not supported: this SDK's failure report has no `causes` list, so there is no ordered cause chain to send or compare. |
+| `lifecycle` | pass | All 7 cells of `worker-lifecycle-v1.json` pass on Native 3.68.0 with the packed SDK, and `check_receipts.py` accepts the receipt: `scripts/conformance/worker_lifecycle/`, run by the `worker-lifecycle` workflow. See [below](#lifecycle-worker-lifecycle-v1json). |
 | `parallel-groups` | pass | `fixtures-v1.json`: `test/conformance/parallel-groups.test.ts`. |
 | `payload-protection` | refused | This SDK sends no protected frames and has no protection reader ([payloads.md](payloads.md)). A frame with the ProtectedValue fingerprint `0ba70c3fd6c311ca` is refused with `CodecError` `payload_envelope_unsupported` and never decoded as a plain value: `test/conformance/payload-protection.test.ts`. |
-| `payloads` | pass, and live | `go-php-map-echo-v1.json`, `php-rust-empty-collections-v1.json` and `avro-json-value-v1.json`: `test/conformance/payloads.test.ts`; `avro-json-value-v2.json`: `test/codec/avro-json.test.ts`. The decode-recovery fixtures (`activity-result-decode-recovery-v1.json`, `update-argument-decode-recovery-v1.json`, `payload-decode-recovery-v1.json`) and the external integrity evidence need a Server. Tracked in https://github.com/durable-workflow/.github/issues/763. |
+| `payloads` | pass, and not supported | `go-php-map-echo-v1.json`, `php-rust-empty-collections-v1.json` and `avro-json-value-v1.json`: `test/conformance/payloads.test.ts`; `avro-json-value-v2.json`: `test/codec/avro-json.test.ts`. `payload-decode-recovery-v1.json` runs against Native 3.68.0 with `scripts/conformance/decode_recovery/`: `update_input` and `external_payload` pass, and the three map-payload cases are not supported, because TypeScript binds no payload type; see [below](#payloads-payload-decode-recovery-v1json). |
 | `polyglot` | live | Cross-SDK workflows on a standalone Server, run in `.github` `conformance/polyglot`. Tracked in https://github.com/durable-workflow/.github/issues/763. |
 | `replay-clock` | not supported | The vectors read a replay-safe workflow clock (`replayNow()` in PHP, `replay_now()` in Python and Rust) from the `replay_clock` carrier. This SDK exposes no workflow clock and does not read `replay_clock`, so there is nothing to compare. It is not a refusal. |
 
@@ -44,6 +44,63 @@ Two divergences were found and fixed while adding this suite:
 - `handle.result()` threw `WorkflowFailedError` for a timed-out run, because
   Native reports it with status `failed`. It now throws `WorkflowClosedError`
   with `timeoutKind`, as [client.md](client.md) describes.
+
+### failures: installed pairwise matrix
+
+The [shared runner](https://github.com/durable-workflow/.github/tree/main/conformance/failures/pairwise)
+runs the `retryable_outer_classification_keeps_inner_stop` case between
+separate producer and receiver workers on a disposable Native 3.68.0. The
+TypeScript adapter, `scripts/conformance/failure_envelope/adapter.ts`, runs
+from the tarball `test/consumers/pack.sh` builds, and the receipt records the
+source commit and the tarball's SHA-256 in place of a published archive. The
+other four adapters are Go v1.0.0, PHP 3.52.0, Python 2.44.0 and Rust 5.12.1.
+
+| Direction | Result |
+| --- | --- |
+| Go, PHP, Python and Rust producers, TypeScript receiver (4) | pass. The workflow catches `ActivityFailure` with `failureType` `ledger.period_closed`, the inner message, `nonRetryable` true and `details` 7, after one attempt and no retry. |
+| TypeScript producer, Go, PHP, Python and Rust receivers (4) | pass. Native commits the innermost classified failure, non-retryable, with the golden Avro long 7 details frame. |
+
+Every direction of the five SDKs (20) passes on the same Native. One
+divergence was found and fixed: `ActivityFailure` gave workflow code no
+details, so the receiver could not read the producer's value. It now has
+`details`, decoded with the worker's long mode.
+
+### lifecycle: `worker-lifecycle-v1.json`
+
+`scripts/conformance/worker_lifecycle/run-lifecycle.sh` runs each cell
+against a Native started with `DW_ACTIVITY_TASK_TIMEOUT=4`. This worker does
+not negotiate provisional activity delivery, so it runs the base matrix.
+`sigterm_drain`, `terminal_report`, `shutdown_deregistration`,
+`shutdown_expiry`, `fenced_worker_release`, `stale_report` and
+`cancellation_latency` pass. The stale report is refused with HTTP 409
+`stale_attempt`, and the cancellation reaches the activity in a heartbeat
+answer. The SDK sets no timeout on heartbeat requests, so the driver's
+`fetch` enforces the declared 1,000 ms.
+
+### payloads: `payload-decode-recovery-v1.json`
+
+`scripts/conformance/decode_recovery/run.sh` runs each case against
+Native 3.68.0. A passing case has two workflow-task faults on distinct
+attempts with reason `payload_type_mismatch` and `failure.sequence` at the
+undecodable event, `consecutive_fault_count` 1 then 2 with more than
+1,000 ms before the second attempt, the run open and its history unchanged.
+Then a compatible worker or the restored object completes the same run
+without repeating settled work, and its export replays offline.
+
+| Case | Result |
+| --- | --- |
+| `activity_result`, `signal_input`, `child_result` | not supported. Workflow code declares no payload type, so every well-formed Avro map, including the fixture's `map_keys_0_1`, decodes into a plain object and no TypeScript worker refuses it. |
+| `update_input` | pass. The committed update input is `long_max`. A worker with `longs: 'number'` refuses it as `unsafe_integer` at the `UpdateAccepted` event during a cold replay, and a worker with `longs: 'bigint'` completes the run. The fixture names `value_kind_mismatch` for its typed bindings. |
+| `external_payload` | pass. The worker verifies the fetched object itself and reports `external_payload_integrity_mismatch` (the fixture's `external_payload_sha256_mismatch`) at the `ActivityCompleted` event. Restoring the object completes the run. |
+| `activity_result_unsafe_long`, `signal_input_unsafe_long`, `child_result_unsafe_long` | pass. Additional codec-level cases at the three map boundaries with `long_max`, refused with `longs: 'number'` and completed with `longs: 'bigint'`. |
+
+One divergence was found and fixed: a workflow task whose history payload
+could not be decoded failed with no reason and no sequence. Native retried it
+but could not point at the event. The worker now reports
+`payload_type_mismatch` with the event's history sequence, for a codec error
+and for an external object that fails verification. A live update whose
+arguments cannot be decoded is rejected with `update_argument_decode_failed`
+instead of failing the task.
 
 ### parallel-groups: `fixtures-v1.json`
 
