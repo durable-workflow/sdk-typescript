@@ -102,24 +102,30 @@ export function encodeValue(value: unknown): Uint8Array {
       stack.push(container);
       open.add(container.object);
     }
-    // Move to the next item of the innermost open container, closing each
-    // container whose items are all written.
-    for (;;) {
-      const top = stack[stack.length - 1];
-      if (top === undefined) {
-        return writer.finish();
-      }
-      if (top.index < top.items.length) {
-        if (top.keys !== null) {
-          writer.lengthPrefixed(top.keys[top.index]!);
-        }
-        current = top.items[top.index++];
-        break;
-      }
-      writer.byte(0);
-      stack.pop();
-      open.delete(top.object);
+    const top = closeFinished(writer, stack, open);
+    if (top === undefined) {
+      return writer.finish();
     }
+    if (top.keys !== null) {
+      writer.lengthPrefixed(top.keys[top.index]!);
+    }
+    current = top.items[top.index++];
+  }
+}
+
+/**
+ * Closes each innermost container whose items are all written and returns
+ * the innermost one with items left, or `undefined` when none is open.
+ */
+function closeFinished(writer: ByteWriter, stack: Container[], open: Set<object>): Container | undefined {
+  for (;;) {
+    const top = stack[stack.length - 1];
+    if (top === undefined || top.index < top.items.length) {
+      return top;
+    }
+    writer.byte(0);
+    stack.pop();
+    open.delete(top.object);
   }
 }
 
@@ -133,62 +139,85 @@ export function encodePayload(value: unknown): string {
  * count and returns the container whose items follow.
  */
 function writeValue(writer: ByteWriter, value: unknown, stack: Container[], open: Set<object>): Container | null {
+  if (typeof value === 'object' && value !== null) {
+    return writeObject(writer, value, stack, open);
+  }
+  writeScalar(writer, value, stack);
+  return null;
+}
+
+/** Writes `null` or a primitive, refusing the primitives that are not payload values. */
+function writeScalar(writer: ByteWriter, value: unknown, stack: Container[]): void {
   switch (typeof value) {
     case 'boolean':
       writer.long(BRANCH_BOOLEAN);
       writer.byte(value ? 1 : 0);
-      return null;
+      return;
     case 'number':
-      if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
-        writer.long(BRANCH_LONG);
-        writer.long(value);
-      } else if (Number.isFinite(value)) {
-        writer.long(BRANCH_DOUBLE);
-        writer.double(value);
-      } else {
-        throw new CodecError('non_finite_float', 'Avro Value doubles must be finite', pathOf(stack));
-      }
-      return null;
+      writeNumber(writer, value, stack);
+      return;
     case 'bigint':
       if (value < INT64_MIN || value > INT64_MAX) {
         throw new CodecError('integer_overflow', 'a bigint must fit the signed 64-bit range', pathOf(stack));
       }
       writer.long(BRANCH_LONG);
       writer.long(value);
-      return null;
+      return;
     case 'string':
       if (!isWellFormed(value)) {
         throw new CodecError('invalid_utf8_string', 'strings must not contain lone surrogates; use Uint8Array for binary data', pathOf(stack));
       }
       writer.long(BRANCH_STRING);
       writer.text(value);
-      return null;
+      return;
     case 'undefined':
       throw new CodecError('unsupported_value_type', 'undefined is only accepted as the whole payload; use null', pathOf(stack));
     case 'symbol':
       throw new CodecError('unsupported_value_type', 'a symbol is not a payload value', pathOf(stack));
     case 'function':
       throw new CodecError('unsupported_value_type', 'a function is not a payload value', pathOf(stack));
-    case 'object':
-      break;
+    default:
+      // Only null is left: every other object is written by writeObject.
+      writer.long(BRANCH_NULL);
   }
-  if (value === null) {
-    writer.long(BRANCH_NULL);
-    return null;
+}
+
+/** Writes a safe integer (not `-0`) as a LongValue and any other finite number as a DoubleValue. */
+function writeNumber(writer: ByteWriter, value: number, stack: Container[]): void {
+  if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
+    writer.long(BRANCH_LONG);
+    writer.long(value);
+  } else if (Number.isFinite(value)) {
+    writer.long(BRANCH_DOUBLE);
+    writer.double(value);
+  } else {
+    throw new CodecError('non_finite_float', 'Avro Value doubles must be finite', pathOf(stack));
   }
-  const object = value as object;
+}
+
+/** Writes a binary view, refusing every view but a Uint8Array. */
+function writeBytes(writer: ByteWriter, view: ArrayBufferView, stack: Container[]): void {
+  if (typedArrayTag.call(view) !== 'Uint8Array') {
+    throw new CodecError('unsupported_value_type', 'of the binary views only Uint8Array is a payload value', pathOf(stack));
+  }
+  const length = typedArrayLength.call(view) as number;
+  writer.long(BRANCH_BYTES);
+  writer.long(length);
+  if (length > 0) {
+    writer.reserve(length);
+    writer.bytes.set(view as Uint8Array, writer.length);
+    writer.length += length;
+  }
+}
+
+/**
+ * Writes a non-null object: bytes, an `avroDouble`, or an array or map,
+ * whose branch and block count are written and whose container is returned
+ * when it has items.
+ */
+function writeObject(writer: ByteWriter, object: object, stack: Container[], open: Set<object>): Container | null {
   if (ArrayBuffer.isView(object)) {
-    if (typedArrayTag.call(object) !== 'Uint8Array') {
-      throw new CodecError('unsupported_value_type', 'of the binary views only Uint8Array is a payload value', pathOf(stack));
-    }
-    const length = typedArrayLength.call(object) as number;
-    writer.long(BRANCH_BYTES);
-    writer.long(length);
-    if (length > 0) {
-      writer.reserve(length);
-      writer.bytes.set(object as Uint8Array, writer.length);
-      writer.length += length;
-    }
+    writeBytes(writer, object, stack);
     return null;
   }
   const double = doubleOf(object);
