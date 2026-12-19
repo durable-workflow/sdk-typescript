@@ -11,3 +11,4 @@ export const protocol = {
 } as const;
 
 export * from './codec/index.ts';
+export * from './workflow/index.ts';

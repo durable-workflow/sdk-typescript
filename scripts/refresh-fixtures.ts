@@ -82,17 +82,21 @@ async function download(entry: FixtureEntry): Promise<Uint8Array> {
 }
 
 async function refresh(manifest: Manifest, pins: Map<string, string>): Promise<void> {
+  // Download everything before writing anything, so a failed fetch leaves the
+  // fixtures and the manifest as they were.
+  const downloads: Array<[FixtureEntry, Uint8Array]> = [];
   for (const entry of manifest.fixtures) {
     const pinned = pins.get(entry.repository);
-    if (pinned !== undefined) {
-      entry.commit = pinned;
-    }
-    const bytes = await download(entry);
+    downloads.push([{ ...entry, commit: pinned ?? entry.commit }, await download({ ...entry, commit: pinned ?? entry.commit })]);
+  }
+  manifest.fixtures = downloads.map(([entry, bytes]) => ({ ...entry, sha256: sha256(bytes) }));
+  for (const [entry, bytes] of downloads) {
     await writeFile(join(root, entry.path), bytes);
-    entry.sha256 = sha256(bytes);
-    console.log(`${entry.path}: ${entry.repository}@${entry.commit} ${entry.sha256}`);
   }
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  for (const entry of manifest.fixtures) {
+    console.log(`${entry.path}: ${entry.repository}@${entry.commit} ${entry.sha256}`);
+  }
 }
 
 async function main(argv: string[]): Promise<number> {

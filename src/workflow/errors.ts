@@ -1,0 +1,99 @@
+// Errors that workflow code observes, and the refusal record a workflow task
+// reports when the authored shape cannot be sent.
+
+/**
+ * Why the SDK refused an authored shape. Every refusal happens before a
+ * step is sent, and fails the workflow task rather than the workflow run.
+ */
+export type RefusalKind =
+  /** A selection whose member pair Native does not admit (`selection_member_pairs`). */
+  | 'unsupported_selection_shape'
+  /** A combinator member that is not a durable promise or a member branch. */
+  | 'unsupported_group_member'
+  /** A member branch did not reach its durable call before the activation went quiet. */
+  | 'group_member_not_ready'
+  /** A member branch made a second durable call through its member context. */
+  | 'group_member_extra_call'
+  /** A durable promise passed to a combinator had already been sent, settled or claimed. */
+  | 'group_member_already_started'
+  /** A combinator member belongs to another cancellation scope. */
+  | 'group_member_scope_mismatch'
+  /** Workflow code waited on two durable operations at once outside an SDK combinator. */
+  | 'ungrouped_concurrent_await'
+  /** A durable call was made while no workflow task was being processed. */
+  | 'operation_outside_activation'
+  /** A durable call was made after the workflow completed or failed. */
+  | 'operation_after_completion'
+  /** A scope cancellation reached an await the prototype cannot deliver at. */
+  | 'unsupported_delivery_boundary'
+  /** The Server does not advertise a capability the shape needs. */
+  | 'unsupported_capability'
+  /** An operation the prototype does not implement yet. */
+  | 'unsupported_operation'
+  /** History holds an event type this SDK does not understand. */
+  | 'unsupported_history_event';
+
+export interface Refusal {
+  kind: RefusalKind;
+  message: string;
+  before_steps: true;
+  capability?: string;
+}
+
+/** A typed authoring error: the workflow's shape cannot be expressed on the wire. */
+export class WorkflowShapeError extends Error {
+  readonly kind: RefusalKind;
+  readonly capability: string | undefined;
+
+  constructor(kind: RefusalKind, message: string, capability?: string) {
+    super(message);
+    this.name = 'WorkflowShapeError';
+    this.kind = kind;
+    this.capability = capability;
+  }
+
+  toRefusal(): Refusal {
+    const refusal: Refusal = { kind: this.kind, message: this.message, before_steps: true };
+    if (this.capability !== undefined) {
+      refusal.capability = this.capability;
+    }
+    return refusal;
+  }
+}
+
+/** Replay produced a step that differs from the one history recorded. */
+export class NondeterminismError extends Error {
+  readonly atSequence: number | null;
+  readonly recordedEventType: string;
+
+  constructor(message: string, atSequence: number | null, recordedEventType: string) {
+    super(message);
+    this.name = 'NondeterminismError';
+    this.atSequence = atSequence;
+    this.recordedEventType = recordedEventType;
+  }
+}
+
+/** A durable operation was cancelled: a selection loser, a group sibling, or a scope member. */
+export class CancelledError extends Error {
+  readonly scopeId: string | null;
+  readonly reason: string | null;
+
+  constructor(message: string, scopeId: string | null = null, reason: string | null = null) {
+    super(message);
+    this.name = 'CancelledError';
+    this.scopeId = scopeId;
+    this.reason = reason;
+  }
+}
+
+/** An activity failed. The message is the recorded failure message. */
+export class ActivityFailure extends Error {
+  readonly activityType: string;
+
+  constructor(message: string, activityType: string) {
+    super(message);
+    this.name = 'ActivityFailure';
+    this.activityType = activityType;
+  }
+}

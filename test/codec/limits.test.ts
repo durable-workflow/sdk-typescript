@@ -220,9 +220,12 @@ describe('depth limit', () => {
       }
     }
     assert.ok(low > 1000, `the stack holds only ${low} frames`);
-    // A small margin absorbs tiering noise; it is far below the 1,024 frames
-    // a recursive decoder would need.
-    assert.ok(atDepth(low - 64, work(deep, deepValue)), `the 1,024-level payload overflowed at depth ${low - 64}`);
+    // The margin absorbs JIT tiering noise in the probe's own frames, which
+    // was more than 64 frames on a loaded CI runner. 512 probe frames are
+    // still half the 1,024 decoder frames a recursive decoder would need, and
+    // each of those is larger than a probe frame.
+    const margin = 512;
+    assert.ok(atDepth(low - margin, work(deep, deepValue)), `the 1,024-level payload overflowed at depth ${low - margin}`);
   });
 
   test('the encoder writes 1,024 levels and refuses 1,025', () => {

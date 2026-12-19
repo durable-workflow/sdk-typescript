@@ -1,0 +1,194 @@
+// Run with --expose-gc. Leaves workflows suspended on unresolved awaits at task
+// completion, drops them, forces collection, and reports which workflow
+// closures, contexts and AbortSignal listeners are still alive.
+//
+// Every case allocates a marker object and a 64 KiB ArrayBuffer that only the
+// workflow's closures reach, and registers the marker, the workflow context,
+// the run and an abort listener with a FinalizationRegistry. A leak keeps the
+// registrations alive and the ArrayBuffers counted in memoryUsage().
+
+import { getEventListeners } from 'node:events';
+
+import {
+  defineActivity,
+  defineWorkflow,
+  type HistoryEvent,
+  RunCache,
+  type WorkflowContext,
+  WorkflowRun,
+  type WorkflowRunOptions,
+} from '../../../src/index.ts';
+import { capabilities, stubRoutes } from '../../corpus/harness.ts';
+
+declare const gc: (() => void) | undefined;
+
+if (typeof gc !== 'function') {
+  throw new Error('run with --expose-gc');
+}
+
+const RUNS = Number(process.argv[2] ?? 200);
+const PAYLOAD_BYTES = 64 * 1024;
+const started: HistoryEvent[] = [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }];
+const work = defineActivity<[], string>('gc.work');
+const other = defineActivity<[], string>('gc.other');
+
+const finalized = new Map<string, number>();
+const registry = new FinalizationRegistry<string>((label) => {
+  finalized.set(label, (finalized.get(label) ?? 0) + 1);
+});
+const registered = new Map<string, number>();
+
+function track(label: string, value: object): void {
+  registered.set(label, (registered.get(label) ?? 0) + 1);
+  registry.register(value, label);
+}
+
+/** A long-lived worker signal, as a shutdown signal would be. */
+const workerSignal = new AbortController().signal;
+
+type Body = (ctx: WorkflowContext, hold: () => void) => Promise<unknown>;
+
+const cases: Record<string, Body> = {
+  // A plain await on an activity that never completes.
+  activity: async (ctx, hold) => {
+    await ctx.activity(work);
+    hold();
+  },
+  // A race whose members never settle, with a listener on the root signal.
+  race: async (ctx, hold) => {
+    ctx.signal.addEventListener('abort', hold);
+    const winner = await ctx.race({ work: ctx.activity(work), tick: ctx.sleep(60) });
+    hold();
+    return winner.key;
+  },
+  // A group with member branches that awaited helpers first.
+  group: async (ctx, hold) => {
+    const values = await ctx.all([
+      async (m) => {
+        await null;
+        const value = await m.activity(work);
+        hold();
+        return value;
+      },
+      ctx.activity(other),
+    ]);
+    hold();
+    return values;
+  },
+  // A cancellation scope whose body waits on a timer, with a scope signal listener.
+  scope: async (ctx, hold) => {
+    await ctx.cancellationScope(async (scope) => {
+      scope.signal.addEventListener('abort', hold);
+      await scope.sleep(3600);
+      hold();
+    });
+  },
+  // A non-durable promise that never resolves.
+  'native-never': async (_ctx, hold) => {
+    await new Promise(() => {});
+    hold();
+  },
+  // A workflow the SDK refused (ungrouped concurrent await).
+  refused: async (ctx, hold) => {
+    await Promise.all([ctx.activity(work), ctx.activity(other)]);
+    hold();
+  },
+};
+
+interface Variant {
+  name: string;
+  /** dispose the run after the task, or just drop it */
+  dispose: boolean;
+  /** pass the long-lived worker signal to the run */
+  signal: boolean;
+  /** keep the run in a sticky cache, then evict it */
+  sticky: boolean;
+}
+
+const variants: Variant[] = [
+  { name: 'disposed', dispose: true, signal: false, sticky: false },
+  { name: 'dropped', dispose: false, signal: false, sticky: false },
+  { name: 'disposed-with-worker-signal', dispose: true, signal: true, sticky: false },
+  { name: 'dropped-with-worker-signal', dispose: false, signal: true, sticky: false },
+  { name: 'sticky-evicted', dispose: false, signal: true, sticky: true },
+];
+
+const retained: unknown[] = [];
+
+async function suspend(caseName: string, body: Body, variant: Variant, cache: RunCache, index: number, retain: boolean) {
+  const label = `${caseName}/${variant.name}`;
+  const marker = { label, payload: new ArrayBuffer(PAYLOAD_BYTES) };
+  track(`${label}#closure`, marker);
+  const hold = () => {
+    // The workflow's closures reach the marker and its payload.
+    if (marker.payload.byteLength === 0) {
+      throw new Error('unreachable');
+    }
+  };
+  track(`${label}#listener`, hold);
+  const definition = defineWorkflow(`gc.${caseName}`, async (ctx: WorkflowContext) => {
+    track(`${label}#context`, ctx);
+    return body(ctx, hold);
+  });
+  const options: WorkflowRunOptions = { capabilities: capabilities(), routes: stubRoutes() };
+  if (variant.signal) {
+    options.signal = workerSignal;
+  }
+  const run = new WorkflowRun(definition as never, options);
+  track(`${label}#run`, run);
+  const result = await run.activate(started);
+  if (caseName === 'refused' ? result.outcome !== 'refused' : result.outcome !== 'open') {
+    throw new Error(`${label}: unexpected outcome ${result.outcome}`);
+  }
+  if (retain) {
+    retained.push(run);
+  } else if (variant.sticky) {
+    cache.set(`${label}-${index}`, run);
+  } else if (variant.dispose) {
+    run.dispose();
+  }
+}
+
+async function collect(): Promise<void> {
+  for (let round = 0; round < 12; round++) {
+    (gc as () => void)();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+await collect();
+const baseline = process.memoryUsage();
+const cache = new RunCache(4);
+for (const [caseName, body] of Object.entries(cases)) {
+  for (const variant of variants) {
+    for (let index = 0; index < RUNS; index++) {
+      // Negative control: the very first run of the activity case is kept.
+      const retain = caseName === 'activity' && variant.name === 'disposed' && index === 0;
+      await suspend(caseName, body, variant, cache, index, retain);
+    }
+  }
+}
+const cachedBeforeClear = cache.size;
+cache.clear();
+await collect();
+const after = process.memoryUsage();
+
+const report: Record<string, { registered: number; finalized: number }> = {};
+for (const [label, count] of registered) {
+  report[label] = { registered: count, finalized: finalized.get(label) ?? 0 };
+}
+console.log(
+  JSON.stringify({
+    node: process.version,
+    runs_per_case: RUNS,
+    payload_bytes: PAYLOAD_BYTES,
+    retained_runs: retained.length,
+    cached_before_clear: cachedBeforeClear,
+    worker_signal_abort_listeners: getEventListeners(workerSignal, 'abort').length,
+    array_buffers_baseline: baseline.arrayBuffers,
+    array_buffers_after: after.arrayBuffers,
+    heap_used_baseline: baseline.heapUsed,
+    heap_used_after: after.heapUsed,
+    report,
+  }),
+);
