@@ -28,6 +28,8 @@ REGISTRY = "npm"
 PACKAGE_KEY = "durable-workflow-sdk"
 BACKEND = "sqlite"
 SET_SCHEMA = "durable-workflow.cross-release-replay-set.v1"
+CHECKPOINT_FILE = "checkpoint.json"
+REORDERED_FILE = "reordered.json"
 FAMILIES = ("single-activity", "signal-wait", "condition-timeout", "update-wait", "version-marker", "saga-compensation")
 GOLDEN_FAMILY = {
     "single-activity": "activity",
@@ -69,7 +71,7 @@ def require(condition, message):
 def reorder(database, case_dir):
     """Swap the two recorded activity results at the checkpoint, in the database copy and the synthetic export."""
     case_dir = Path(case_dir)
-    selected = read_json(case_dir / "checkpoint.json")
+    selected = read_json(case_dir / CHECKPOINT_FILE)
     bundle = read_json(case_dir / "history.json")
     require(bundle["workflow"]["run_id"] == selected["run_id"], "the original export does not identify the checkpoint run")
     completions = [event for event in bundle["history_events"] if event["type"] == "ActivityCompleted"]
@@ -97,13 +99,13 @@ def reorder(database, case_dir):
     # The original export keeps its digest. This synthetic copy carries the
     # swapped results, so its integrity seal no longer applies.
     bundle.pop("integrity", None)
-    (case_dir / "reordered.json").write_text(json.dumps(bundle) + "\n", encoding="utf-8")
+    (case_dir / REORDERED_FILE).write_text(json.dumps(bundle) + "\n", encoding="utf-8")
 
 
 def confirm(case_dir):
     case_dir = Path(case_dir)
-    selected = read_json(case_dir / "checkpoint.json")
-    recorded = read_json(case_dir / "reordered.json")
+    selected = read_json(case_dir / CHECKPOINT_FILE)
+    recorded = read_json(case_dir / REORDERED_FILE)
     live = read_json(case_dir / "live-history.json")
     prefix = recorded["history_events"][: selected["checkpoint_history_sequence"]]
     require(live["workflow"]["run_id"] == selected["run_id"]
@@ -227,14 +229,14 @@ def build(output, runtime_version, image_index):
         shutil.copyfile(source / "history.json", destination / name)
         record = decision_record(
             read_json(destination / name),
-            read_json(source / "checkpoint.json")["checkpoint_history_sequence"],
+            read_json(source / CHECKPOINT_FILE)["checkpoint_history_sequence"],
             read_json(child) if child.exists() else None,
         )
         cases[family] = {"golden_family": GOLDEN_FAMILY[family], "variant": "default",
                          "sha256": digest(destination / name), **record}
     reorder_dir = output / "cases" / REORDER_CASE
     control = destination / "controls" / f"{REORDER}.json"
-    shutil.copyfile(reorder_dir / "reordered.json", control)
+    shutil.copyfile(reorder_dir / REORDERED_FILE, control)
     report = read_json(reorder_dir / "offline-report.json")
     expected = {field: report[field] for field in ("type", "history_sequence", "recorded", "replayed")}
     require(expected["type"] == "workflow_history_shape_mismatch" and expected["recorded"] != expected["replayed"],
