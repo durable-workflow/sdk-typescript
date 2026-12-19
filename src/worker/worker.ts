@@ -255,6 +255,9 @@ export function toWireCommand(command: Command): Record<string, unknown> {
     case 'record_side_effect':
       wire['result'] = toEnvelope(command['result'] ?? null);
       break;
+    case 'upsert_memo':
+      wire['entries'] = toEnvelope(command['entries'] ?? {});
+      break;
     case 'fail_workflow': {
       const exception: Record<string, unknown> = {
         type: command['exception_type'] ?? 'Error',
@@ -283,6 +286,14 @@ export function toWireCommand(command: Command): Record<string, unknown> {
  */
 function engineCapabilities(server: Record<string, unknown>): ServerCapabilities {
   const capabilities: ServerCapabilities = {};
+  const memo = server['workflow_memo_updates'];
+  if (memo !== null && typeof memo === 'object' && (memo as Record<string, unknown>)['supported'] === true) {
+    capabilities.memo_upserts = true;
+  }
+  const search = server['typed_search_attributes'];
+  if (search !== null && typeof search === 'object' && (search as Record<string, unknown>)['supported'] === true) {
+    capabilities.search_attribute_upserts = true;
+  }
   const pairs = server['selection_member_pairs'];
   if (Array.isArray(pairs)) {
     capabilities.selection_member_pairs = pairs as ReadonlyArray<readonly [string, string]>;
@@ -546,6 +557,8 @@ export class Worker {
         'condition_wait_update_settlement',
         'cooperative_cancellation',
         'activity_cancellation_acknowledgement',
+        'memo_upserts',
+        'typed_search_attributes',
       ],
       workflow_command_contracts: this.#commandContracts(),
       capability_manifest: {

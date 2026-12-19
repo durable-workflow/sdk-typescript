@@ -421,6 +421,12 @@ export class History {
         case 'record_side_effect':
           this.add('SideEffectRecorded', { sequence, result: command['result'] });
           break;
+        case 'upsert_memo':
+          this.add('MemoUpserted', { sequence, entries: command['entries'] });
+          break;
+        case 'upsert_search_attributes':
+          this.add('SearchAttributesUpserted', { sequence, attributes: command['attributes'], attribute_types: command['attribute_types'] ?? null });
+          break;
         case 'record_version_marker':
           this.add('VersionMarkerRecorded', {
             sequence,

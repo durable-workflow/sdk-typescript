@@ -51,6 +51,8 @@ export const corpus: Corpus = JSON.parse(
 export function capabilities(): ServerCapabilities {
   return {
     selection_member_pairs: corpus.selection_member_pairs,
+    memo_upserts: true,
+    search_attribute_upserts: true,
     cancellation_scopes: {
       supported: true,
       member_kinds: ['activity', 'timer', 'child_workflow', 'local_activity', 'signal_wait', 'condition_wait'],

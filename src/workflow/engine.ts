@@ -237,6 +237,7 @@ type Slot =
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
   | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean }
   | { type: 'side-effect'; promise: DurablePromise<unknown>; fn: () => unknown }
+  | { type: 'upsert'; command: Command; event: 'MemoUpserted' | 'SearchAttributesUpserted'; label: string }
   | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number }
   | {
       type: 'update';
@@ -398,6 +399,30 @@ export type UpdateValidation =
       /** Why the validator could not be run to a verdict (it was async or made a durable call). */
       fault?: string;
     };
+
+/** A search attribute type Native indexes. */
+export type SearchAttributeType = 'string' | 'keyword' | 'keyword_list' | 'int' | 'float' | 'bool' | 'datetime';
+
+const SEARCH_ATTRIBUTE_TYPES: ReadonlySet<string> = new Set(['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime']);
+
+const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
+
+function namedValues(label: string, values: Record<string, unknown>): Record<string, unknown> {
+  if (values === null || typeof values !== 'object' || Array.isArray(values)) {
+    throw new TypeError(`${label}() takes an object of named values`);
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (!MEMO_KEY.test(key)) {
+      throw new TypeError(`${label}() key ${JSON.stringify(key)} must be 1 to 64 letters, digits or _.:- and not a number`);
+    }
+    copy[key] = value === undefined ? null : value;
+  }
+  if (Object.keys(copy).length === 0) {
+    throw new TypeError(`${label}() needs at least one entry`);
+  }
+  return copy;
+}
 
 /** Options for `ctx.setUpdateHandler()`. */
 export interface UpdateHandlerOptions<Args extends readonly unknown[]> {
@@ -1673,6 +1698,29 @@ class RunCore {
     return promise;
   }
 
+  /** Records a memo or search-attribute upsert at its place in the command stream. */
+  upsert(kind: 'memo' | 'search attributes', command: Command): void {
+    this.#assertCanSchedule();
+    const capability = kind === 'memo' ? 'memo_upserts' : 'search_attribute_upserts';
+    if (this.#options.capabilities?.[capability] !== true) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_capability',
+          kind === 'memo'
+            ? 'the Server does not advertise workflow_memo_updates, so a workflow cannot upsert its memo'
+            : 'the Server does not advertise typed_search_attributes, so a workflow cannot upsert search attributes',
+          kind === 'memo' ? 'workflow_memo_updates' : 'typed_search_attributes',
+        ),
+      );
+    }
+    this.#slots.push({
+      type: 'upsert',
+      command,
+      event: kind === 'memo' ? 'MemoUpserted' : 'SearchAttributesUpserted',
+      label: kind === 'memo' ? 'a memo upsert' : 'a search-attribute upsert',
+    });
+  }
+
   getVersion(changeId: string, min: number, max: number): DurablePromise<unknown> {
     this.#assertCanSchedule();
     const known = this.#versions.get(changeId);
@@ -2431,6 +2479,11 @@ class RunCore {
             return;
           }
           break;
+        case 'upsert':
+          if (!this.#commitUpsert(slot)) {
+            return;
+          }
+          break;
         case 'version':
           if (!this.#commitVersion(slot)) {
             return;
@@ -2535,6 +2588,22 @@ class RunCore {
     );
     settle(slot.promise, true, value);
     this.#resettle = true;
+    return true;
+  }
+
+  #commitUpsert(slot: Extract<Slot, { type: 'upsert' }>): boolean {
+    const recorded = this.#nextRecord();
+    if (recorded !== undefined && recorded.event_type !== slot.event) {
+      const at = recorded.payload['sequence'];
+      this.#nondeterministic(`the workflow made ${slot.label} where history records ${recorded.event_type}`, typeof at === 'number' ? at : null, recorded.event_type);
+      return false;
+    }
+    const sequence = this.#allocate();
+    this.#push({ kind: 'command', sequence, command: slot.command }, sequence, (event) =>
+      event.event_type === slot.event && event.payload['sequence'] === sequence
+        ? null
+        : `the workflow made ${slot.label} at sequence ${sequence}, where history records ${event.event_type}`,
+    );
     return true;
   }
 
@@ -3695,6 +3764,39 @@ export class WorkflowContext {
       () => run.createChild(scopeOf.get(this) as ScopeState, null, workflowType, options),
       () => run.inert(),
     ) as DurablePromise<Result>;
+  }
+
+  /**
+   * Sets or deletes (with `null`) entries of the run's memo: plain values
+   * shown in its description and not indexed. Keys are 1 to 64 letters,
+   * digits or `_.:-`, and not a number. Recorded in order with the
+   * workflow's other commands; replay sends nothing again.
+   */
+  upsertMemo(entries: Record<string, unknown>): void {
+    const checked = namedValues('upsertMemo', entries);
+    const run = core(this);
+    guarded(run, () => run.upsert('memo', { type: 'upsert_memo', entries: checked }), () => undefined);
+  }
+
+  /**
+   * Sets or clears (with `null`) the run's search attributes, which workflow
+   * listing can filter on. Each name must be a search attribute registered in
+   * the namespace. `types` optionally declares each attribute's type.
+   */
+  upsertSearchAttributes(attributes: Record<string, unknown>, types?: Record<string, SearchAttributeType>): void {
+    const checked = namedValues('upsertSearchAttributes', attributes);
+    const command: Command = { type: 'upsert_search_attributes', attributes: checked };
+    if (types !== undefined) {
+      const declared = namedValues('upsertSearchAttributes types', types as Record<string, unknown>);
+      for (const [name, type] of Object.entries(declared)) {
+        if (!SEARCH_ATTRIBUTE_TYPES.has(String(type)) || !(name in checked)) {
+          throw new TypeError(`upsertSearchAttributes() types names ${name} as ${String(type)}; types must name upserted attributes and one of ${[...SEARCH_ATTRIBUTE_TYPES].join(', ')}`);
+        }
+      }
+      command['attribute_types'] = declared;
+    }
+    const run = core(this);
+    guarded(run, () => run.upsert('search attributes', command), () => undefined);
   }
 
   /**

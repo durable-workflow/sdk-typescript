@@ -28,6 +28,7 @@ export {
   ScopeContext,
   SelectionHandle,
   type SelectionResult,
+  type SearchAttributeType,
   type SignalWaitOptions,
   type UpdateHandlerOptions,
   type UpdateValidation,
