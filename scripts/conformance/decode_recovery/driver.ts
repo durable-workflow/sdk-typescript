@@ -489,8 +489,10 @@ async function runCase(spec: CaseSpec): Promise<CaseReport> {
         config: { uri: 'file:///external' },
       });
     }
-    if (spec.kind === 'activity' || external) {
-      auxiliary.push(start(new Worker({ ...workerOptions(`${queue}-activities`, 'activities', 'bigint'), activities: [produced], ...(external ? { externalPayloads: { offload: true } } : {}) })));
+    const activityWorker = () =>
+      start(new Worker({ ...workerOptions(`${queue}-activities`, 'activities', 'bigint'), activities: [produced], ...(external ? { externalPayloads: { offload: true } } : {}) }));
+    if (spec.kind === 'activity') {
+      auxiliary.push(activityWorker());
     }
     if (spec.kind === 'child') {
       auxiliary.push(start(new Worker({ ...workerOptions(`${queue}-children`, 'children', 'bigint'), workflows: [child] })));
@@ -500,7 +502,7 @@ async function runCase(spec: CaseSpec): Promise<CaseReport> {
     const incompatible = () => new Worker({ ...workerOptions(queue, 'incompatible', external ? 'bigint' : 'number'), workflows: [definition], fetch: recorder.fetch });
     const compatible = (role: string) => new Worker({ ...workerOptions(queue, role, 'bigint'), workflows: [definition] });
 
-    let firstWorker: Running;
+    let firstWorker: Running | null = null;
     let handle;
     let committed: string[];
     if (spec.kind === 'update') {
@@ -524,6 +526,21 @@ async function runCase(spec: CaseSpec): Promise<CaseReport> {
       report.notes.push(`history committed through ${events.at(-1)?.sequence} before the faults`);
       firstWorker = start(incompatible());
       running.push(firstWorker);
+    } else if (external) {
+      // A worker that read the intact object keeps the run warm and never
+      // fetches it again. So one worker schedules the activity and stops, the
+      // activity completes with no workflow worker polling, and the faulting
+      // worker starts after the stored object is altered.
+      const scheduler = start(compatible('scheduler'));
+      running.push(scheduler);
+      handle = await sdk.start(definition, { workflowId, taskQueue: queue });
+      report.run_id = runIdOf(handle);
+      await waitForEvent(workflowId, runIdOf(handle), ['ActivityScheduled']);
+      await scheduler.stop();
+      auxiliary.push(activityWorker());
+      const events = await waitForEvent(workflowId, runIdOf(handle), [spec.faultEvent]);
+      report.fault_sequence = sequenceOf(events, spec.faultEvent);
+      committed = prefixThrough(events, report.fault_sequence as number);
     } else {
       firstWorker = start(incompatible());
       running.push(firstWorker);
@@ -555,6 +572,10 @@ async function runCase(spec: CaseSpec): Promise<CaseReport> {
       report.notes.push(`altered one byte of stored object ${site.sha256}`);
     }
 
+    if (firstWorker === null) {
+      firstWorker = start(incompatible());
+      running.push(firstWorker);
+    }
     await faultTwice(report, recorder, committed, workflowId, runId);
     await firstWorker.stop();
     if (external && original !== null) {

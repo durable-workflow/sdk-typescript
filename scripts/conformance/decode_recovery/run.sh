@@ -3,7 +3,7 @@
 # this checkout and a published Native image, writing one JSON report per
 # case:
 #
-#   scripts/conformance/decode_recovery/run.sh <native-image> <result-dir>
+#   scripts/conformance/decode_recovery/run.sh <native-image> <result-dir> [case...]
 #
 # Set DR_TARBALL to install an existing tarball instead of packing one, and
 # DR_CONTAINER_PREFIX to name the Native container. The container runs as
@@ -13,6 +13,12 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 image=${1:?usage: run.sh <native-image> <result-dir>}
 results=${2:?usage: run.sh <native-image> <result-dir>}
+shift 2
+cases=("$@")
+if [ ${#cases[@]} -eq 0 ]; then
+  cases=(activity_result signal_input update_input child_result external_payload
+    activity_result_unsafe_long signal_input_unsafe_long child_result_unsafe_long)
+fi
 prefix=${DR_CONTAINER_PREFIX:-decode-recovery}
 mkdir -p "$results"
 results=$(cd "$results" && pwd)
@@ -40,15 +46,14 @@ docker run -d --rm --init --name "$container" --user "$(id -u):$(id -g)" \
 address=$(docker port "$container" 8080/tcp | head -n 1)
 endpoint="http://$address"
 for _ in $(seq 1 60); do
-  if curl -fsS -o /dev/null "$endpoint/api/ready"; then break; fi
+  if curl -fsS -o /dev/null "$endpoint/api/ready" 2>/dev/null; then break; fi
   sleep 1
 done
 curl -fsS -o /dev/null "$endpoint/api/ready"
 docker image inspect "$image" --format '{{index .RepoDigests 0}}' > "$results/server-image.txt"
 
 status=0
-for case in activity_result signal_input update_input child_result external_payload \
-    activity_result_unsafe_long signal_input_unsafe_long child_result_unsafe_long; do
+for case in "${cases[@]}"; do
   if DW_ENDPOINT="$endpoint" DW_AUTH_TOKEN="$token" DR_PREFIX="$prefix" DR_EXTERNAL_ROOT="$store" \
       DR_SERVER_CONTAINER="$container" node "$here/driver.ts" "$case" > "$results/$case.json"; then
     echo "$case: $(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).status)' "$results/$case.json")"
