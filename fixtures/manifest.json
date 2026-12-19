@@ -4,7 +4,7 @@
     {
       "path": "fixtures/async-ordering/scenarios-v1.json",
       "repository": "durable-workflow/.github",
-      "commit": "5d8eb8ac146c585b65894ee3c139c17599c156f9",
+      "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
       "source": "conformance/async-ordering/scenarios-v1.json",
       "sha256": "851b17830463334cf66b311265338c2af2b46a38a00d4c5526653321ed41cdc7"
     },
@@ -21,6 +21,48 @@
       "commit": "0de97bfffe3d7c7f061fc0a3aaf3d3e64a670b2e",
       "source": "tests/Fixtures/Codec/avro-json-value-v2.json",
       "sha256": "974c20d169f5c5927df2ef8f7da0d8cb62e35c403a589b6d3329d467e5361626"
+    },
+    {
+      "path": "fixtures/failures/failure-envelope-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
+      "source": "conformance/failures/failure-envelope-v1.json",
+      "sha256": "20d4d01945448d890cac9a6761251fd304ef3fc2e095200396300bf83cb3780b"
+    },
+    {
+      "path": "fixtures/parallel-groups/fixtures-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
+      "source": "conformance/parallel-groups/fixtures-v1.json",
+      "sha256": "207fec4930d1a654cf7f0e1b6b1dddf8093b416ac9ca0fcb9d0552acd2bc5a1b"
+    },
+    {
+      "path": "fixtures/payloads/go-php-map-echo-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
+      "source": "conformance/payloads/go-php-map-echo-v1.json",
+      "sha256": "647e64b7c683f9f97392ffcb8d349c0affe2df244ffd1097daa795a46295de65"
+    },
+    {
+      "path": "fixtures/payloads/php-rust-empty-collections-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
+      "source": "conformance/payloads/php-rust-empty-collections-v1.json",
+      "sha256": "36bc979f70dc22932f44977614c592be821f7860dc5dcf789fc4203901bae7b7"
+    },
+    {
+      "path": "fixtures/payloads/avro-json-value-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
+      "source": "conformance/payloads/avro-json-value-v1.json",
+      "sha256": "4e92cd40b63e946b6761ea5ca8fc85257ebe92df7af665e1e52f803b1e7e606f"
+    },
+    {
+      "path": "fixtures/payload-protection/vectors-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
+      "source": "conformance/payload-protection/vectors-v1.json",
+      "sha256": "a8fa564f734a216820813e97b191d33c0b046fd18064bc715afedb7f87eb6944"
     }
   ]
 }
