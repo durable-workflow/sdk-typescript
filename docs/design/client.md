@@ -19,7 +19,11 @@ const result = await handle.result();
 
 | Method | Route | Notes |
 | --- | --- | --- |
-| `client.start(workflow, options)` | `POST /workflows` | `workflow_id`, `workflow_type`, `task_queue`, Avro `input`, optional timeouts, `duplicate_policy` and `business_key`. The handle is bound to the returned `run_id`; `startOutcome` reports `started_new` or `returned_existing_active`. |
+| `client.start(workflow, options)` | `POST /workflows` | `workflow_id`, `workflow_type`, `task_queue`, Avro `input`, optional timeouts, `duplicate_policy`, `business_key`, `memo` and `search_attributes` (plain JSON objects; each search attribute must be registered in the namespace). The handle is bound to the returned `run_id`; `startOutcome` reports `started_new` or `returned_existing_active`. |
+| `client.signalWithStart(workflow, signal, options)` | `POST /workflows/{id}/signal-with-start/{name}` | The start fields plus `signal_input`, `request_id` (random unless given) and `closed_run_policy`. Starts the workflow or reuses its open run and admits the signal in one transaction. Returns the handle and a receipt with `startOutcome`, `commandId`, `requestId`, `retained` and `closedRunId`. Needs `capabilities.signal_with_start`. |
+| `client.createSchedule(options)` | `POST /schedules` | `spec` (`cron_expressions`, `intervals` as `PT<n>S`, `timezone`), `action` (`workflow_type`, `task_queue`, Avro `input`, timeouts), `overlap_policy`, `jitter_seconds`, `max_runs`, `memo`, `search_attributes`, `note`, `paused`. Returns a `ScheduleHandle`. |
+| `client.scheduleHandle(id)`, `client.listSchedules(options)` | `GET /schedules` | Filters `status`, `workflow_type`, `query`; paging with `page_size` and `next_page_token`. |
+| `schedule.describe()`, `update()`, `pause()`, `resume()`, `trigger()`, `backfill()`, `delete()` | `GET`, `PUT`, `DELETE /schedules/{id}`, `POST …/pause`, `…/resume`, `…/trigger`, `…/backfill` | `describe` returns a `ScheduleDescription` with the whole answer in `raw`. |
 | `handle.describe()` | `GET /workflows/{id}[/runs/{runId}]` | A `WorkflowDescription` with the whole answer in `raw`. |
 | `handle.result()` | describe, polled | Every 250 ms by default, as Go does; Native has no blocking result read. |
 | `handle.signal(ref, ...args)` | `POST …/signal/{name}` | Avro `input` of the argument list. |
@@ -54,5 +58,5 @@ routes. A handle with one uses the run routes, which Native refuses with
 
 ## Not implemented
 
-Signal-with-start, workflow listing, schedules, message streams,
-update validation and the Avro JSON payload transport.
+Workflow listing, schedule history, message streams and the Avro JSON
+payload transport.
