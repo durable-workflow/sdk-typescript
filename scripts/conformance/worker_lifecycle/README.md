@@ -2,18 +2,20 @@
 
 These drivers run the shared
 [worker lifecycle cases](https://github.com/durable-workflow/.github/tree/f0f484a603187f6898be946b3694e9ff6a342815/conformance/lifecycle)
-with the TypeScript SDK installed from a packed tarball, against a Native
-Server, and assemble one receipt that the shared `check_receipts.py`
+with the TypeScript SDK installed from a packed tarball or from npm, against
+a Native Server, and assemble one receipt that the shared `check_receipts.py`
 accepts. They follow the
 [Go drivers](https://github.com/durable-workflow/sdk-go/tree/main/scripts/conformance/worker_lifecycle)
 case for case.
 
-The SDK has no npm release, so the receipt's `sdk` entry identifies the
-tarball: `version` is `source-<commit>` for the commit it was built from and
-`sha256` is the tarball's SHA-256. `sdk_build` is what
-[`install.sh`](../install.sh) printed: the version, the commit, the tarball's
-SHA-256 and a digest of the installed files, which `install.sh` checks
-against the tarball before any driver runs. `runtime` is Native Server
+The receipt's `sdk` entry identifies the tarball. For a published release
+installed with `npm:VERSION`, `version` is the npm version and `sha256` is
+the registry tarball's SHA-256. For a tarball packed from a checkout,
+`version` is `source-<commit>` for the commit it was built from. `sdk_build`
+is what [`install.sh`](../install.sh) printed: the version, the source
+commit (a release's tag commit), the tarball's SHA-256 and a digest of the
+installed files, which `install.sh` checks against the tarball before any
+driver runs, plus `registry` and the SHA-512 `integrity` for a release. `runtime` is Native Server
 3.68.0, image index
 `sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6`.
 
@@ -32,6 +34,20 @@ DW_ENDPOINT=http://127.0.0.1:8080 DW_AUTH_TOKEN="$TOKEN" \
   typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" test/consumers/.pack/durable-workflow-sdk.tgz
 ```
 
+To qualify a published release, pass `npm:VERSION` in place of the
+tarball, from a checkout that has the `vVERSION` tag. `install.sh` fetches
+the release from the npm registry, which checks it against the registry's
+integrity:
+
+```sh
+DW_ENDPOINT=http://127.0.0.1:8080 DW_AUTH_TOKEN="$TOKEN" \
+  bash scripts/conformance/worker_lifecycle/run-lifecycle.sh \
+  typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" npm:0.1.1
+```
+
+[`conformance/receipts/0.1.1/worker-lifecycle.json`](../../../conformance/receipts/0.1.1/worker-lifecycle.json)
+is that receipt for 0.1.1 on Native 3.68.0: all seven cells pass.
+
 `DW_AUTH_TOKEN_FILE` may name a private token file instead of
 `DW_AUTH_TOKEN`. The script installs the tarball, runs `negotiation` and
 then each case in turn, writes the receipt only after
@@ -41,9 +57,9 @@ case can be run on its own, after `install.sh`, with
 
 The [Worker lifecycle workflow](../../../.github/workflows/worker-lifecycle.yml)
 runs every case on pull requests that change these drivers, the installer
-or the worker, and on dispatch. It packs the checked-out commit, runs Native
-Server 3.68.0 by digest as a service container and retains the checked
-receipt.
+or the worker, and on dispatch. It packs the checked-out commit, or with the
+`release` input installs that npm release, runs Native Server 3.68.0 by
+digest as a service container and retains the checked receipt.
 
 ## Cases
 

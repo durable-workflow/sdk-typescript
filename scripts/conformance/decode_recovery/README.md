@@ -8,7 +8,8 @@ with the SDK packed from this checkout and a published Native image:
 scripts/conformance/decode_recovery/run.sh ghcr.io/durable-workflow/server:3.68.0 results/decode-recovery
 ```
 
-`run.sh` packs and installs the SDK (or installs `DR_TARBALL`), starts Native
+`run.sh` packs and installs the SDK (or installs `DR_TARBALL`, which may be
+`npm:VERSION` for a published release), starts Native
 as the current user on a loopback port with a local external store, and runs
 `driver.ts` once per case. Each case writes one JSON report with `status`
 `pass`, `fail` or `not_supported`. A case passes when:

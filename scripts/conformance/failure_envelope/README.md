@@ -3,19 +3,23 @@
 The TypeScript adapter for the shared
 [installed failure matrix](https://github.com/durable-workflow/.github/tree/main/conformance/failures/pairwise),
 with the same commands as the Go, PHP, Python and Rust adapters. It runs under
-Node.js 22.18 or later with type stripping and imports the SDK from a packed
-tarball, so the matrix exercises the files a consumer installs:
+Node.js 22.18 or later with type stripping and imports the SDK from an
+installed tarball, so the matrix exercises the files a consumer installs.
+The matrix pins the npm release; a tarball packed from a checkout works the
+same way for local runs:
 
 ```sh
+scripts/conformance/install.sh npm:0.1.1
+# or
 test/consumers/pack.sh
 scripts/conformance/install.sh test/consumers/.pack/durable-workflow-sdk.tgz
 ```
 
 `install.sh` installs the tarball into `scripts/conformance/node_modules` and
-prints the identity the matrix records in place of a published archive: the
-source commit, the tarball's SHA-256 and a digest of the installed files. The
-matrix runner checks the same digest against the tarball, and the tarball's
-`src/` and `package.json` against the commit.
+prints the identity the matrix records: the version, the source commit (a
+release's tag commit), the tarball's SHA-256 and a digest of the installed
+files. The matrix runner checks the same digest against the tarball, and the
+tarball's `src/` and `package.json` against the commit.
 
 Set `DW_REPLAY_ENDPOINT` to the isolated Native origin and
 `DW_REPLAY_TOKEN_FILE` to the path of a private token file, then run:
