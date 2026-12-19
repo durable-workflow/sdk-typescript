@@ -24,6 +24,7 @@ import { abandon, consumed, DurablePromise, inspect, listen, settle } from './du
 import {
   ActivityFailure,
   CancelledError,
+  ChildWorkflowFailure,
   NondeterminismError,
   type Refusal,
   WorkflowShapeError,
@@ -35,20 +36,57 @@ import {
   groupPrefix,
   type HistoryEvent,
   INFORMATION_EVENTS,
-  RECORD_EVENTS,
+  isRecordEvent,
+  NON_BLOCKING_COMMANDS,
   START_PREFIX_EVENTS,
   selectionKind,
   type ServerCapabilities,
   type Step,
+  type TaskClaim,
+  WAIT_TIMER_KINDS,
   WAKE_EVENTS,
   type WorkflowTaskRoutes,
 } from './protocol.ts';
-import { type ActivityReference, type WorkflowDefinition, wireName } from './references.ts';
+import {
+  type ActivityReference,
+  type QueryReference,
+  type SignalReference,
+  type UpdateReference,
+  type WorkflowDefinition,
+  wireName,
+} from './references.ts';
 
 const MAX_GROUP_SIZE = 1000;
 const MAX_SCOPE_REASON_LENGTH = 1000;
 
-type OpKind = 'activity' | 'timer';
+type OpKind = 'activity' | 'timer' | 'signal' | 'condition' | 'child';
+
+/** The version `getVersion` returns for a change made before the marker existed. */
+export const DEFAULT_VERSION = -1;
+
+const RECORDED_EVENT: Record<OpKind, string> = {
+  activity: 'ActivityScheduled',
+  timer: 'TimerScheduled',
+  signal: 'SignalWaitOpened',
+  condition: 'ConditionWaitOpened',
+  child: 'ChildWorkflowScheduled',
+};
+
+const COMMAND_TYPE: Record<OpKind, string> = {
+  activity: 'schedule_activity',
+  timer: 'start_timer',
+  signal: 'open_signal_wait',
+  condition: 'open_condition_wait',
+  child: 'start_child_workflow',
+};
+
+const IDENTITY_FIELD: Record<OpKind, string> = {
+  activity: 'activity_execution_id',
+  timer: 'timer_id',
+  signal: 'signal_wait_id',
+  condition: 'condition_wait_id',
+  child: 'child_workflow_instance_id',
+};
 type GroupPolicy = 'propagate' | 'settle' | 'cancel_remaining';
 type SelectionMode = 'race' | 'any';
 
@@ -80,6 +118,32 @@ interface OpState {
   role: 'standalone' | 'member';
   identity: string | null;
   cancelRequested: boolean;
+  /** For a condition wait: the logical wait this opening belongs to. */
+  condition: ConditionState | null;
+  /** A condition wait reopened after a false wake; its timeout is the remaining time. */
+  reopen: boolean;
+}
+
+interface ConditionState {
+  readonly promise: DurablePromise<unknown>;
+  readonly predicate: () => boolean;
+  readonly scope: ScopeState;
+  readonly fields: Record<string, unknown>;
+  readonly label: string;
+  readonly timeout: number | null;
+  /** When the wait times out (ms since the epoch), from its timeout timer's `fire_at`. */
+  deadline: number | null;
+  /** The opening history has not closed yet. */
+  current: OpState | null;
+  done: boolean;
+}
+
+type HandlerFunction = (...args: unknown[]) => unknown;
+
+interface UpdateOutcome {
+  settled: boolean;
+  ok: boolean;
+  value: unknown;
 }
 
 interface MemberState {
@@ -111,12 +175,28 @@ type Slot =
   | { type: 'scope'; scope: ScopeState }
   | { type: 'request-cancel'; scope: ScopeState }
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
+  | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean }
+  | { type: 'side-effect'; promise: DurablePromise<unknown>; fn: () => unknown }
+  | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number }
+  | {
+      type: 'update';
+      updateId: string;
+      name: string;
+      outcome: UpdateOutcome;
+      /** `live` for a claimed update; otherwise replay of a recorded application or failure. */
+      mode: 'live' | 'applied' | 'failed';
+      recordedSequence: number | null;
+    }
+  | { type: 'continue'; command: Command }
   | { type: 'complete'; result: unknown }
   | { type: 'fail'; error: unknown };
 
 interface OutboxEntry {
   readonly step: Step;
-  readonly activation: number;
+  /** The task that sends the step. Non-blocking steps a task cannot send alone move to the next task. */
+  activation: number;
+  /** A reply (update outcome, condition resolution) history confirms by other events; never matched. */
+  readonly auto?: boolean;
   readonly sequence: number | null;
   readonly match: (event: HistoryEvent) => string | null;
   readonly onAck?: (event: HistoryEvent) => void;
@@ -164,6 +244,7 @@ export interface NondeterminismReport {
 export type ActivationResult =
   | { outcome: 'open'; steps: Step[] }
   | { outcome: 'completed'; steps: Step[]; result: unknown }
+  | { outcome: 'continued'; steps: Step[] }
   | { outcome: 'failed'; steps: Step[]; failure: { message: string; type: string } }
   | { outcome: 'refused'; steps: []; refusal: Refusal }
   | { outcome: 'nondeterminism'; steps: []; nondeterminism: NondeterminismReport };
@@ -180,6 +261,35 @@ export interface SelectionResult<T = unknown> {
 export interface AllOptions {
   /** `cancel_remaining` asks the Server to cancel the open siblings when a member fails. */
   onFailure?: 'propagate' | 'cancel_remaining';
+}
+
+export interface ConditionOptions {
+  /** Whole seconds to wait. The condition then resolves `false` if the predicate still does not hold. */
+  timeout?: number;
+  /**
+   * The predicate's revision, recorded as its definition fingerprint. Change
+   * it when the predicate's meaning changes; replay refuses a different one.
+   */
+  revision?: string;
+}
+
+export interface ChildWorkflowOptions {
+  args?: readonly unknown[];
+  /** The child's workflow id; the Server derives one when omitted. */
+  workflowId?: string;
+  /** The child's task queue; the parent's by default. */
+  taskQueue?: string;
+  /** What happens to the child when the parent closes: `abandon` (default), `request_cancel` or `terminate`. */
+  parentClosePolicy?: 'abandon' | 'request_cancel' | 'terminate';
+  executionTimeoutSeconds?: number;
+  runTimeoutSeconds?: number;
+}
+
+export interface ContinueAsNewOptions {
+  /** The workflow type of the new run; this one by default. */
+  workflowType?: string;
+  /** The task queue of the new run; this one by default. */
+  taskQueue?: string;
 }
 
 export interface CancellationScopeOptions {
@@ -286,6 +396,32 @@ function recordedActivityFailure(eventType: string, payload: Record<string, unkn
   return new ActivityFailure(message, activityType, { failureType, nonRetryable, timeoutKind });
 }
 
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as { then?: unknown }).then === 'function';
+}
+
+function recordedTime(event: HistoryEvent): number | null {
+  const at = typeof event.recorded_at === 'string' ? Date.parse(event.recorded_at) : Number.NaN;
+  return Number.isFinite(at) ? at : null;
+}
+
+/** The failure a `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated` event records. */
+function recordedChildFailure(eventType: string, payload: Record<string, unknown>, op: OpState): ChildWorkflowFailure {
+  const workflowType = String(op.fields['workflow_type']);
+  const exception = payload['exception'];
+  const source = exception !== null && typeof exception === 'object' && !Array.isArray(exception) ? (exception as Record<string, unknown>) : {};
+  const closedReason = eventType === 'ChildRunCancelled' ? 'cancelled' : eventType === 'ChildRunTerminated' ? 'terminated' : 'failed';
+  const message =
+    text(payload['message']) ?? text(source['message']) ?? `child workflow ${workflowType} ${closedReason === 'failed' ? 'failed' : `was ${closedReason}`}`;
+  return new ChildWorkflowFailure(message, workflowType, {
+    failureType: text(payload['exception_type']) ?? text(source['type']) ?? null,
+    nonRetryable: payload['non_retryable'] === true || source['non_retryable'] === true,
+    closedReason,
+    childWorkflowId: op.identity ?? text(payload['child_workflow_instance_id']),
+    childRunId: text(payload['child_workflow_run_id']),
+  });
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -299,7 +435,10 @@ class RunCore {
   #history: HistoryEvent[] = [];
   #cursor = 0;
   #startIndex = 0;
-  #seq = 0;
+  /** The highest sequence of a step other than an update reply. The next task's steps count from it. */
+  #authored = 0;
+  /** The sequence counter of the steps this task sends, or null before its first one. */
+  #live: number | null = null;
   #slots: Slot[] = [];
   #ops = new Map<number, OpState>();
   #opsByPromise = new WeakMap<DurablePromise<unknown>, OpState>();
@@ -311,7 +450,18 @@ class RunCore {
   #activation = 0;
   #active = false;
   #started = false;
-  #completion: { kind: 'completed'; result: unknown } | { kind: 'failed'; error: unknown } | null = null;
+  #completion: { kind: 'completed'; result: unknown } | { kind: 'failed'; error: unknown } | { kind: 'continued' } | null = null;
+  #claim: TaskClaim | null = null;
+  #appliedSignals = new Set<string>();
+  #handledUpdates = new Set<string>();
+  #signalBuffer = new Map<string, unknown[][]>();
+  #signalHandlers = new Map<string, HandlerFunction>();
+  #queryHandlers = new Map<string, HandlerFunction>();
+  #updateHandlers = new Map<string, HandlerFunction>();
+  #messageWaits = new Set<OpState>();
+  #conditionOrdinal = 0;
+  #versions = new Map<string, DurablePromise<unknown>>();
+  #resettle = false;
   #closed = false;
   #disposed = false;
   #refusal: WorkflowShapeError | null = null;
@@ -371,7 +521,7 @@ class RunCore {
 
   // ---------------------------------------------------------------- activation
 
-  async activate(events: readonly HistoryEvent[]): Promise<ActivationResult> {
+  async activate(events: readonly HistoryEvent[], claim?: TaskClaim): Promise<ActivationResult> {
     if (this.#disposed) {
       throw new Error('the workflow run was disposed');
     }
@@ -386,6 +536,10 @@ class RunCore {
     }
     this.#ingest(events);
     this.#activation++;
+    this.#claim = claim ?? null;
+    this.#live = null;
+    // Replies an earlier task sent are confirmed by events that are not matched.
+    this.#outbox = this.#outbox.filter((entry) => entry.auto !== true);
     this.#active = true;
     try {
       if (!this.#started) {
@@ -407,10 +561,16 @@ class RunCore {
           continue;
         }
         if (this.#poisoned() || this.#cursor >= this.#history.length) {
+          const pending = this.#claim;
+          this.#claim = null;
+          if (pending !== null && !this.#poisoned() && this.#applyClaim(pending)) {
+            await this.#settleTurn();
+            continue;
+          }
           break;
         }
         const event = this.#history[this.#cursor] as HistoryEvent;
-        if (RECORD_EVENTS.has(event.event_type)) {
+        if (isRecordEvent(event)) {
           this.#nondeterministic(
             `history records ${event.event_type} at sequence ${String(event.payload['sequence'] ?? 'none')}, which this workflow did not produce`,
             typeof event.payload['sequence'] === 'number' ? event.payload['sequence'] : null,
@@ -465,6 +625,13 @@ class RunCore {
     this.#outbox = [];
     this.#history = [];
     this.#definition = null;
+    this.#signalBuffer.clear();
+    this.#signalHandlers.clear();
+    this.#queryHandlers.clear();
+    this.#updateHandlers.clear();
+    this.#messageWaits.clear();
+    this.#versions.clear();
+    this.#claim = null;
   }
 
   #ingest(events: readonly HistoryEvent[]): void {
@@ -529,8 +696,13 @@ class RunCore {
   }
 
   async #settleTurn(): Promise<void> {
-    await this.#drain();
-    await this.#commit();
+    // A commit can settle a durable promise itself (a side effect, a version,
+    // a condition whose predicate holds); workflow code then runs again.
+    do {
+      this.#resettle = false;
+      await this.#drain();
+      await this.#commit();
+    } while (this.#resettle && !this.#poisoned() && !this.#disposed);
   }
 
   async #drain(): Promise<void> {
@@ -614,9 +786,10 @@ class RunCore {
     kind: OpKind,
     fields: Record<string, unknown>,
     label: string,
+    existing?: DurablePromise<unknown>,
   ): DurablePromise<unknown> {
     this.#assertCanSchedule();
-    const promise = this.#track(new DurablePromise<unknown>());
+    const promise = existing ?? this.#track(new DurablePromise<unknown>());
     if (this.#delivered(scope)) {
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       return promise;
@@ -632,6 +805,8 @@ class RunCore {
       role: 'standalone',
       identity: null,
       cancelRequested: false,
+      condition: null,
+      reopen: false,
     };
     this.#opsByPromise.set(promise, op);
     scope.ops.add(op);
@@ -754,6 +929,14 @@ class RunCore {
           new WorkflowShapeError(
             'unsupported_group_member',
             `${combinator.label} member ${index} is not an activity or timer of this run; nested combinators and scopes are not members`,
+          ),
+        );
+      }
+      if (op.kind === 'signal' || op.kind === 'condition') {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'unsupported_group_member',
+            `${combinator.label} member ${index} is ${op.label}; signal and condition waits are not combinator members in this SDK`,
           ),
         );
       }
@@ -929,6 +1112,536 @@ class RunCore {
     throw this.#poison(new WorkflowShapeError('unsupported_operation', message));
   }
 
+  // ------------------------------------------------------------ messages
+
+  #assertNoOpenMessageWait(label: string): void {
+    for (const op of this.#messageWaits) {
+      const open = op.condition !== null ? !op.condition.done : !inspect(op.promise).settled;
+      if (!open) {
+        this.#messageWaits.delete(op);
+        continue;
+      }
+      throw this.#poison(
+        new WorkflowShapeError(
+          'concurrent_message_wait',
+          `${label} was opened while ${op.label} is still open; Native applies a signal to one open wait at a time`,
+        ),
+      );
+    }
+  }
+
+  createSignalWait(scope: ScopeState, name: string): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const buffered = this.#signalBuffer.get(name);
+    if (buffered !== undefined && buffered.length > 0) {
+      // Native already applied this signal while no wait could take it.
+      const promise = this.#track(new DurablePromise<unknown>());
+      settle(promise, true, buffered.shift());
+      return promise;
+    }
+    this.#assertNoOpenMessageWait(`the wait for signal ${name}`);
+    const promise = this.createOp(scope, null, 'signal', { signal_name: name }, `the wait for signal ${name}`);
+    const op = this.#opsByPromise.get(promise);
+    if (op !== undefined) {
+      this.#messageWaits.add(op);
+    }
+    return promise;
+  }
+
+  setHandler(kind: 'signal' | 'query' | 'update', name: string, handler: HandlerFunction | undefined): void {
+    if (this.#disposed) {
+      return;
+    }
+    const handlers = kind === 'signal' ? this.#signalHandlers : kind === 'query' ? this.#queryHandlers : this.#updateHandlers;
+    if (handler === undefined) {
+      handlers.delete(name);
+      return;
+    }
+    handlers.set(name, handler);
+    if (kind === 'signal') {
+      const buffered = this.#signalBuffer.get(name) ?? [];
+      this.#signalBuffer.delete(name);
+      for (const args of buffered) {
+        this.#invokeSignalHandler(handler, args);
+      }
+    }
+  }
+
+  #invokeSignalHandler(handler: HandlerFunction, args: unknown[]): void {
+    let result: unknown;
+    try {
+      result = handler(...args);
+    } catch (error) {
+      this.#finish({ kind: 'failed', error });
+      return;
+    }
+    if (isThenable(result)) {
+      Promise.resolve(result).then(undefined, (error: unknown) => {
+        this.#finish({ kind: 'failed', error });
+      });
+    }
+  }
+
+  /** A signal Native applied outside a signal wait: the handler takes it, or it waits for the next `waitForSignal`. */
+  #deliverSignal(name: string, args: unknown[], at: number | null): void {
+    const handler = this.#signalHandlers.get(name);
+    if (handler !== undefined) {
+      this.#invokeSignalHandler(handler, args);
+    } else {
+      const buffered = this.#signalBuffer.get(name) ?? [];
+      buffered.push(args);
+      this.#signalBuffer.set(name, buffered);
+    }
+    // Native closes an open condition wait on each signal it applies this way.
+    for (const op of this.#messageWaits) {
+      if (op.condition !== null) {
+        this.#wakeCondition(op.condition, at, false);
+      }
+    }
+  }
+
+  createCondition(scope: ScopeState, key: string, predicate: () => boolean, options: ConditionOptions): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const ordinal = ++this.#conditionOrdinal;
+    const promise = this.#track(new DurablePromise<unknown>());
+    if (predicate()) {
+      settle(promise, true, true);
+      return promise;
+    }
+    this.#assertNoOpenMessageWait(`condition ${key}`);
+    const timeout = options.timeout ?? null;
+    const fields: Record<string, unknown> = {
+      condition_key: key,
+      condition_definition_fingerprint: `revision:v1:${options.revision ?? '1'}`,
+      condition_wait_occurrence_id: `ts:condition:v1:${ordinal}`,
+    };
+    const condition: ConditionState = {
+      promise,
+      predicate,
+      scope,
+      fields,
+      label: `condition ${key}`,
+      timeout,
+      deadline: null,
+      current: null,
+      done: false,
+    };
+    this.createOp(scope, null, 'condition', timeout === null ? fields : { ...fields, timeout_seconds: timeout }, condition.label, promise);
+    const op = this.#opsByPromise.get(promise);
+    if (op !== undefined) {
+      op.condition = condition;
+      condition.current = op;
+      this.#messageWaits.add(op);
+    }
+    return promise;
+  }
+
+  #wakeCondition(condition: ConditionState, at: number | null, timedOut: boolean): void {
+    if (condition.done || condition.current === null) {
+      return;
+    }
+    condition.current = null;
+    this.#slots.push({ type: 'condition-check', condition, at, timedOut });
+  }
+
+  #checkCondition(condition: ConditionState, at: number | null, timedOut: boolean): void {
+    if (condition.done) {
+      return;
+    }
+    let holds: boolean;
+    try {
+      holds = Boolean(condition.predicate());
+    } catch (error) {
+      condition.done = true;
+      settle(condition.promise, false, error);
+      this.#resettle = true;
+      return;
+    }
+    let timeout: number | null = null;
+    if (!holds && !timedOut && condition.timeout !== null) {
+      timeout = condition.timeout;
+      if (condition.deadline !== null && at !== null) {
+        timeout = Math.min(condition.timeout, Math.ceil((condition.deadline - at) / 1000));
+      }
+    }
+    if (holds || timedOut || (timeout !== null && timeout <= 0)) {
+      condition.done = true;
+      settle(condition.promise, true, holds);
+      this.#resettle = true;
+      return;
+    }
+    // A false wake: reopen the same logical wait at the next sequence.
+    const op: OpState = {
+      kind: 'condition',
+      promise: condition.promise,
+      scope: condition.scope,
+      fields: timeout === null ? condition.fields : { ...condition.fields, timeout_seconds: timeout },
+      label: condition.label,
+      seq: null,
+      frame: null,
+      role: 'standalone',
+      identity: null,
+      cancelRequested: false,
+      condition,
+      reopen: true,
+    };
+    condition.scope.ops.add(op);
+    condition.current = op;
+    this.#commitOp(op, this.#allocate());
+  }
+
+  createChild(
+    scope: ScopeState,
+    member: { combinator: CombinatorState; member: MemberState } | null,
+    workflowType: string,
+    options: ChildWorkflowOptions,
+  ): DurablePromise<unknown> {
+    const fields: Record<string, unknown> = { workflow_type: workflowType, arguments: [...(options.args ?? [])] };
+    if (options.workflowId !== undefined) {
+      fields['workflow_id'] = options.workflowId;
+    }
+    if (options.taskQueue !== undefined) {
+      fields['queue'] = options.taskQueue;
+    }
+    if (options.parentClosePolicy !== undefined) {
+      fields['parent_close_policy'] = options.parentClosePolicy;
+    }
+    if (options.executionTimeoutSeconds !== undefined) {
+      fields['execution_timeout_seconds'] = options.executionTimeoutSeconds;
+    }
+    if (options.runTimeoutSeconds !== undefined) {
+      fields['run_timeout_seconds'] = options.runTimeoutSeconds;
+    }
+    return this.createOp(scope, member, 'child', fields, `child workflow ${workflowType}`);
+  }
+
+  createSideEffect(fn: () => unknown): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const promise = this.#track(new DurablePromise<unknown>());
+    this.#slots.push({ type: 'side-effect', promise, fn });
+    return promise;
+  }
+
+  getVersion(changeId: string, min: number, max: number): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const known = this.#versions.get(changeId);
+    if (known !== undefined) {
+      return known;
+    }
+    const promise = this.#track(new DurablePromise<unknown>());
+    this.#versions.set(changeId, promise);
+    this.#slots.push({ type: 'version', promise, changeId, min, max });
+    return promise;
+  }
+
+  /** A durable promise that settles with `map` of the source's value. */
+  derive(source: DurablePromise<unknown>, map: (value: unknown) => unknown): DurablePromise<unknown> {
+    const promise = this.#track(new DurablePromise<unknown>());
+    listen(source, (fulfilled, value) => {
+      settle(promise, fulfilled, fulfilled ? map(value) : value);
+    });
+    return promise;
+  }
+
+  continueAsNew(args: readonly unknown[], options: ContinueAsNewOptions): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const command: Command = { type: 'continue_as_new', arguments: [...args] };
+    if (options.workflowType !== undefined) {
+      command['workflow_type'] = options.workflowType;
+    }
+    if (options.taskQueue !== undefined) {
+      command['queue'] = options.taskQueue;
+    }
+    this.#completion = { kind: 'continued' };
+    this.#slots.push({ type: 'continue', command });
+    return this.inert();
+  }
+
+  /** Runs a query handler against the replayed state. */
+  query(name: string, args: readonly unknown[]): { found: false } | { found: true; value: unknown } {
+    if (this.#disposed) {
+      throw new Error('the workflow run was disposed');
+    }
+    const handler = this.#queryHandlers.get(name);
+    if (handler === undefined) {
+      return { found: false };
+    }
+    const value = handler(...args);
+    if (isThenable(value)) {
+      Promise.resolve(value).catch(() => undefined);
+      throw new TypeError(`the handler for query ${name} returned a promise; query handlers return their answer synchronously`);
+    }
+    return { found: true, value: value === undefined ? null : value };
+  }
+
+  #applyUpdate(updateId: string, name: string, argumentsPayload: unknown, mode: 'live' | 'applied' | 'failed', recordedSequence: number | null): void {
+    if (this.#handledUpdates.has(updateId)) {
+      return;
+    }
+    this.#handledUpdates.add(updateId);
+    const outcome: UpdateOutcome = { settled: false, ok: false, value: undefined };
+    // The reply goes before any step the handler makes, so Native records
+    // UpdateApplied first and replay runs the handler before matching them.
+    this.#slots.push({ type: 'update', updateId, name, outcome, mode, recordedSequence });
+    const handler = this.#updateHandlers.get(name);
+    if (handler === undefined) {
+      outcome.settled = true;
+      outcome.value = new ApplicationFailure(`the workflow has no handler for update ${name}`, {
+        type: 'UpdateHandlerNotRegistered',
+        nonRetryable: true,
+      });
+    } else {
+      let result: unknown;
+      try {
+        result = handler(...this.#recordedArgs(argumentsPayload));
+      } catch (error) {
+        result = Promise.reject(error);
+      }
+      if (isThenable(result)) {
+        Promise.resolve(result).then(
+          (value) => {
+            outcome.settled = true;
+            outcome.ok = true;
+            outcome.value = value;
+          },
+          (error: unknown) => {
+            outcome.settled = true;
+            outcome.value = error;
+          },
+        );
+      } else {
+        outcome.settled = true;
+        outcome.ok = true;
+        outcome.value = result;
+      }
+    }
+  }
+
+  #commitUpdate(slot: Extract<Slot, { type: 'update' }>): boolean {
+    const { outcome } = slot;
+    if (!outcome.settled) {
+      this.#refuse(
+        new WorkflowShapeError(
+          'update_handler_not_settled',
+          `the handler for update ${slot.name} did not settle before the workflow went quiet; update handlers cannot await durable calls`,
+        ),
+      );
+      return false;
+    }
+    if (slot.mode !== 'live') {
+      const recordedType = slot.mode === 'applied' ? 'UpdateApplied' : 'UpdateCompleted';
+      const sequence = slot.recordedSequence;
+      if ((slot.mode === 'applied') !== outcome.ok) {
+        this.#nondeterministic(
+          `the handler for update ${slot.name} ${outcome.ok ? 'succeeded' : 'failed'}, where history records that it ${slot.mode === 'applied' ? 'succeeded' : 'failed'}`,
+          sequence,
+          recordedType,
+        );
+        return false;
+      }
+      return true;
+    }
+    const sequence = this.#allocate(true);
+    let command: Command;
+    if (outcome.ok) {
+      command = { type: 'complete_update', update_id: slot.updateId, result: outcome.value === undefined ? null : outcome.value };
+    } else {
+      const error = outcome.value;
+      command = {
+        type: 'fail_update',
+        update_id: slot.updateId,
+        message: errorMessage(error),
+        exception_type: error instanceof ApplicationFailure ? error.type : error instanceof Error ? error.name : 'Error',
+        non_retryable: error instanceof ApplicationFailure && error.nonRetryable,
+      };
+    }
+    this.#pushReply({ kind: 'command', sequence, command }, sequence);
+    return true;
+  }
+
+  #findEvent(eventType: string, matches: (payload: Record<string, unknown>) => boolean): HistoryEvent | undefined {
+    return this.#history.find((event) => event.event_type === eventType && matches(event.payload));
+  }
+
+  /**
+   * The recorded event the next step will be matched against, or undefined
+   * at the frontier. Steps already committed and not yet matched come first.
+   */
+  #nextRecord(): HistoryEvent | undefined {
+    let pending = 0;
+    for (const entry of this.#outbox) {
+      if (entry.auto !== true) {
+        pending++;
+      }
+    }
+    for (let index = this.#cursor; index < this.#history.length; index++) {
+      const event = this.#history[index] as HistoryEvent;
+      if (isRecordEvent(event) && pending-- === 0) {
+        return event;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * The sequence of the next step. Replay takes it from the event that
+   * records the step. A new step counts on within its task; Native numbers a
+   * task's steps consecutively, update replies included, but starts the next
+   * task after the highest step that is not an update reply.
+   */
+  #allocate(update = false): number {
+    let sequence: number;
+    const recorded = update ? undefined : this.#nextRecord();
+    const at = recorded?.payload['sequence'];
+    if (typeof at === 'number') {
+      sequence = at;
+    } else {
+      this.#live = (this.#live ?? this.#authored) + 1;
+      sequence = this.#live;
+    }
+    if (!update && sequence > this.#authored) {
+      this.#authored = sequence;
+    }
+    return sequence;
+  }
+
+  #recordedArgs(payload: unknown): unknown[] {
+    const value = this.#recordedValue(payload ?? null);
+    if (Array.isArray(value)) {
+      return [...(value as unknown[])];
+    }
+    return value === null || value === undefined ? [] : [value];
+  }
+
+  #applyRecordedSignal(event: HistoryEvent): void {
+    const payload = event.payload;
+    const signalId = String(payload['signal_id']);
+    if (this.#appliedSignals.has(signalId)) {
+      return;
+    }
+    this.#appliedSignals.add(signalId);
+    const name = String(payload['signal_name']);
+    const received = this.#findEvent('SignalReceived', (candidate) => candidate['signal_id'] === signalId);
+    let args: unknown[];
+    if (received !== undefined) {
+      args = this.#recordedArgs(received.payload['arguments']);
+    } else {
+      // SignalApplied's value is the one argument, the argument list, or true for none.
+      const value = this.#recordedValue(payload['value'] ?? null);
+      args = Array.isArray(value) ? [...(value as unknown[])] : value === true || value === null ? [] : [value];
+    }
+    const sequence = payload['sequence'];
+    if (typeof sequence === 'number') {
+      const op = this.#ops.get(sequence);
+      if (op === undefined || op.kind !== 'signal' || op.fields['signal_name'] !== name) {
+        this.#nondeterministic(`SignalApplied resolves sequence ${sequence}, which this workflow did not open as a wait for signal ${name}`, sequence, 'SignalApplied');
+        return;
+      }
+      settle(op.promise, true, args);
+      return;
+    }
+    this.#deliverSignal(name, args, recordedTime(received ?? event));
+  }
+
+  #applyWaitTimer(event: HistoryEvent): void {
+    const sequence = event.payload['sequence'];
+    const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
+    const condition = op?.condition ?? null;
+    if (op === undefined || condition === null) {
+      return;
+    }
+    if (event.event_type === 'TimerScheduled') {
+      const fireAt = Date.parse(String(event.payload['fire_at']));
+      if (condition.deadline === null && Number.isFinite(fireAt)) {
+        condition.deadline = fireAt;
+      }
+    } else if (event.event_type === 'TimerFired' && condition.current === op) {
+      this.#wakeCondition(condition, null, true);
+    }
+  }
+
+  /** Applies the signal, update or condition input the task was leased for. Returns whether anything changed. */
+  #applyClaim(claim: TaskClaim): boolean {
+    if (this.#completion !== null || this.#closed) {
+      return false;
+    }
+    switch (claim.kind) {
+      case 'signal': {
+        if (this.#appliedSignals.has(claim.signalId)) {
+          return false;
+        }
+        const received = this.#findEvent('SignalReceived', (payload) => payload['signal_id'] === claim.signalId);
+        if (received === undefined) {
+          return false;
+        }
+        this.#appliedSignals.add(claim.signalId);
+        const args = this.#recordedArgs(received.payload['arguments']);
+        const waitId = received.payload['signal_wait_id'];
+        for (const op of this.#messageWaits) {
+          if (op.kind === 'signal' && op.identity !== null && op.identity === waitId && !inspect(op.promise).settled) {
+            settle(op.promise, true, args);
+            return true;
+          }
+        }
+        this.#deliverSignal(String(received.payload['signal_name']), args, recordedTime(received));
+        return true;
+      }
+      case 'update': {
+        if (this.#handledUpdates.has(claim.updateId)) {
+          return false;
+        }
+        const accepted = this.#findEvent('UpdateAccepted', (payload) => payload['update_id'] === claim.updateId);
+        if (accepted === undefined) {
+          return false;
+        }
+        this.#applyUpdate(claim.updateId, String(accepted.payload['update_name']), accepted.payload['arguments'], 'live', null);
+        return true;
+      }
+      case 'condition_input': {
+        let op: OpState | undefined;
+        for (const candidate of this.#ops.values()) {
+          if (candidate.kind === 'condition' && candidate.identity === claim.conditionWaitId && candidate.condition?.current === candidate) {
+            op = candidate;
+          }
+        }
+        const applied = this.#history.find((event) => event.id === claim.resumeSourceId);
+        const updateId = applied?.payload['update_id'];
+        const accepted =
+          typeof updateId === 'string' ? this.#findEvent('UpdateAccepted', (payload) => payload['update_id'] === updateId) : undefined;
+        const condition = op?.condition ?? null;
+        if (condition === null || accepted === undefined) {
+          return false;
+        }
+        let holds = false;
+        try {
+          holds = Boolean(condition.predicate());
+        } catch {
+          return false;
+        }
+        if (!holds) {
+          return false;
+        }
+        condition.current = null;
+        condition.done = true;
+        this.#pushReply(
+          {
+            kind: 'command',
+            sequence: null,
+            command: {
+              type: 'resolve_condition_wait',
+              condition_wait_id: claim.conditionWaitId,
+              satisfied: true,
+              input_receipt_sequence: accepted.sequence,
+            },
+          },
+          null,
+        );
+        settle(condition.promise, true, true);
+        return true;
+      }
+    }
+  }
+
   // ----------------------------------------------------------- settlement
 
   #memberSettled(combinator: CombinatorState, member: MemberState, fulfilled: boolean, value: unknown): void {
@@ -1015,6 +1728,10 @@ class RunCore {
 
   #apply(event: HistoryEvent): void {
     const type = event.event_type;
+    if (type.startsWith('Timer') && WAIT_TIMER_KINDS.has(String(event.payload['timer_kind']))) {
+      this.#applyWaitTimer(event);
+      return;
+    }
     if (INFORMATION_EVENTS.has(type)) {
       return;
     }
@@ -1040,8 +1757,50 @@ class RunCore {
       return;
     }
     const sequence = payload['sequence'];
+    switch (type) {
+      case 'SignalApplied':
+        this.#applyRecordedSignal(event);
+        return;
+      case 'UpdateApplied':
+        this.#applyUpdate(
+          String(payload['update_id']),
+          String(payload['update_name']),
+          payload['arguments'],
+          'applied',
+          typeof sequence === 'number' ? sequence : null,
+        );
+        return;
+      case 'UpdateCompleted': {
+        // A failed update records no UpdateApplied: its handler runs here.
+        const updateId = String(payload['update_id']);
+        if (payload['failure_id'] !== undefined && payload['failure_id'] !== null && !this.#handledUpdates.has(updateId)) {
+          const accepted = this.#findEvent('UpdateAccepted', (candidate) => candidate['update_id'] === updateId);
+          this.#applyUpdate(
+            updateId,
+            String(payload['update_name']),
+            accepted?.payload['arguments'],
+            'failed',
+            typeof sequence === 'number' ? sequence : null,
+          );
+        }
+        return;
+      }
+      case 'ConditionWaitSatisfied': {
+        const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
+        if (op === undefined || op.condition === null) {
+          this.#nondeterministic(`ConditionWaitSatisfied closes sequence ${String(sequence)}, which this workflow did not open as a condition wait`, typeof sequence === 'number' ? sequence : null, type);
+          return;
+        }
+        if (op.condition.current === op) {
+          this.#wakeCondition(op.condition, recordedTime(event), false);
+        }
+        return;
+      }
+      default:
+        break;
+    }
     const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
-    const kind: OpKind = type.startsWith('Activity') ? 'activity' : 'timer';
+    const kind: OpKind = type.startsWith('Activity') ? 'activity' : type.startsWith('Child') ? 'child' : 'timer';
     if (op === undefined || op.kind !== kind) {
       this.#nondeterministic(`${type} settles sequence ${String(sequence)}, which this workflow did not schedule as a ${kind}`, typeof sequence === 'number' ? sequence : null, type);
       return;
@@ -1057,6 +1816,14 @@ class RunCore {
         break;
       case 'TimerFired':
         settle(op.promise, true, undefined);
+        break;
+      case 'ChildRunCompleted':
+        settle(op.promise, true, this.#recordedValue(payload['output'] ?? payload['result'] ?? null));
+        break;
+      case 'ChildRunFailed':
+      case 'ChildRunCancelled':
+      case 'ChildRunTerminated':
+        settle(op.promise, false, recordedChildFailure(type, payload, op));
         break;
       default:
         settle(op.promise, false, new CancelledError(`${op.label} was cancelled`, op.scope.id, op.scope.reason));
@@ -1091,6 +1858,16 @@ class RunCore {
       return;
     }
     try {
+      for (const slot of this.#slots) {
+        if (slot.type === 'update' && !slot.outcome.settled) {
+          throw this.#poison(
+            new WorkflowShapeError(
+              'update_handler_not_settled',
+              `the handler for update ${slot.name} did not settle before the workflow went quiet; update handlers cannot await durable calls`,
+            ),
+          );
+        }
+      }
       this.#checkWaits();
       for (const slot of this.#slots) {
         if (slot.type !== 'combinator') {
@@ -1123,7 +1900,7 @@ class RunCore {
     for (const slot of slots) {
       switch (slot.type) {
         case 'op':
-          this.#commitOp(slot.op, ++this.#seq);
+          this.#commitOp(slot.op, this.#allocate());
           break;
         case 'combinator':
           this.#commitCombinator(slot.combinator);
@@ -1137,6 +1914,39 @@ class RunCore {
         case 'cancel-selection':
           this.#commitCancelSelection(slot.combinator, slot.member);
           break;
+        case 'condition-check':
+          this.#checkCondition(slot.condition, slot.at, slot.timedOut);
+          break;
+        case 'update':
+          if (!this.#commitUpdate(slot)) {
+            return;
+          }
+          break;
+        case 'side-effect':
+          if (!this.#commitSideEffect(slot)) {
+            return;
+          }
+          break;
+        case 'version':
+          if (!this.#commitVersion(slot)) {
+            return;
+          }
+          break;
+        case 'continue': {
+          const sequence = this.#allocate();
+          this.#push(
+            { kind: 'command', sequence, command: slot.command },
+            sequence,
+            (event) =>
+              event.event_type === 'WorkflowContinuedAsNew' && (event.payload['sequence'] === undefined || event.payload['sequence'] === sequence)
+                ? null
+                : `the workflow continued as new at sequence ${sequence}, where history records ${event.event_type}`,
+            () => {
+              this.#closed = true;
+            },
+          );
+          break;
+        }
         case 'complete':
           this.#push(
             { kind: 'command', sequence: null, command: { type: 'complete_workflow', result: slot.result } },
@@ -1175,6 +1985,98 @@ class RunCore {
     }
   }
 
+  #commitSideEffect(slot: Extract<Slot, { type: 'side-effect' }>): boolean {
+    const recorded = this.#nextRecord();
+    let value: unknown;
+    if (recorded !== undefined) {
+      if (recorded.event_type !== 'SideEffectRecorded') {
+        const at = recorded.payload['sequence'];
+        this.#nondeterministic(`the workflow recorded a side effect where history records ${recorded.event_type}`, typeof at === 'number' ? at : null, recorded.event_type);
+        return false;
+      }
+      value = this.#recordedValue(recorded.payload['result'] ?? null);
+    } else {
+      try {
+        value = slot.fn();
+      } catch (error) {
+        settle(slot.promise, false, error);
+        this.#resettle = true;
+        return true;
+      }
+      if (isThenable(value)) {
+        Promise.resolve(value).catch(() => undefined);
+        this.#refuse(
+          new WorkflowShapeError(
+            'side_effect_not_synchronous',
+            'a side effect function returned a promise; ctx.sideEffect() records a value the function computes synchronously',
+          ),
+        );
+        return false;
+      }
+      if (value === undefined) {
+        value = null;
+      }
+    }
+    const sequence = this.#allocate();
+    this.#push({ kind: 'command', sequence, command: { type: 'record_side_effect', result: value } }, sequence, (event) =>
+      event.event_type === 'SideEffectRecorded' && event.payload['sequence'] === sequence
+        ? null
+        : `the workflow recorded a side effect at sequence ${sequence}, where history records ${event.event_type}`,
+    );
+    settle(slot.promise, true, value);
+    this.#resettle = true;
+    return true;
+  }
+
+  #commitVersion(slot: Extract<Slot, { type: 'version' }>): boolean {
+    const recorded = this.#nextRecord();
+    const recordedAt = recorded?.payload['sequence'];
+    const at = typeof recordedAt === 'number' ? recordedAt : null;
+    let version: number;
+    if (recorded?.event_type === 'VersionMarkerRecorded') {
+      if (recorded.payload['change_id'] !== slot.changeId) {
+        this.#nondeterministic(
+          `the workflow checked change ${slot.changeId}, where history records change ${String(recorded.payload['change_id'])}`,
+          at,
+          recorded.event_type,
+        );
+        return false;
+      }
+      version = Number(recorded.payload['version']);
+    } else if (recorded !== undefined) {
+      // History from before the change: it recorded another step here.
+      version = DEFAULT_VERSION;
+    } else {
+      version = slot.max;
+    }
+    if (!Number.isSafeInteger(version) || version < slot.min || version > slot.max) {
+      this.#nondeterministic(
+        `change ${slot.changeId} has version ${String(version)} in history, outside the supported range ${slot.min} to ${slot.max}`,
+        at,
+        recorded?.event_type ?? 'VersionMarkerRecorded',
+      );
+      return false;
+    }
+    if (recorded === undefined || recorded.event_type === 'VersionMarkerRecorded') {
+      const sequence = this.#allocate();
+      const command: Command = {
+        type: 'record_version_marker',
+        change_id: slot.changeId,
+        version,
+        min_supported: slot.min,
+        max_supported: slot.max,
+      };
+      this.#push({ kind: 'command', sequence, command }, sequence, (event) =>
+        event.event_type === 'VersionMarkerRecorded' && event.payload['sequence'] === sequence && event.payload['change_id'] === slot.changeId
+          ? null
+          : `the workflow recorded version marker ${slot.changeId} at sequence ${sequence}, where history records ${event.event_type}`,
+      );
+    }
+    settle(slot.promise, true, version);
+    this.#resettle = true;
+    return true;
+  }
+
   #recordedValue(payload: unknown): unknown {
     const decode = this.#options.decodePayload;
     return decode === undefined ? payload : decode(payload);
@@ -1196,11 +2098,8 @@ class RunCore {
     op.seq = sequence;
     this.#ops.set(sequence, op);
     const scopeId = op.scope.root ? null : op.scope.id;
-    const command: Command =
-      op.kind === 'activity'
-        ? { type: 'schedule_activity', ...op.fields, ...this.#scopeField(op.scope), ...(op.frame ?? {}) }
-        : { type: 'start_timer', ...op.fields, ...this.#scopeField(op.scope), ...(op.frame ?? {}) };
-    const eventType = op.kind === 'activity' ? 'ActivityScheduled' : 'TimerScheduled';
+    const command: Command = { type: COMMAND_TYPE[op.kind], ...op.fields, ...this.#scopeField(op.scope), ...(op.frame ?? {}) };
+    const eventType = RECORDED_EVENT[op.kind];
     this.#push({ kind: 'command', sequence, command }, sequence, (event) => {
       const payload = event.payload;
       if (event.event_type !== eventType || payload['sequence'] !== sequence) {
@@ -1211,6 +2110,22 @@ class RunCore {
       }
       if (op.kind === 'timer' && payload['delay_seconds'] !== op.fields['delay_seconds']) {
         return `the workflow started ${op.label}, where history records a ${String(payload['delay_seconds'])}-second timer`;
+      }
+      if (op.kind === 'signal' && payload['signal_name'] !== op.fields['signal_name']) {
+        return `the workflow opened ${op.label}, where history records a wait for signal ${String(payload['signal_name'])}`;
+      }
+      if (op.kind === 'condition') {
+        for (const field of ['condition_key', 'condition_definition_fingerprint', 'condition_wait_occurrence_id']) {
+          if (payload[field] !== op.fields[field]) {
+            return `the workflow opened ${op.label} with ${field} ${String(op.fields[field])}, where history records ${String(payload[field])}`;
+          }
+        }
+        if (!op.reopen && (payload['timeout_seconds'] ?? null) !== (op.fields['timeout_seconds'] ?? null)) {
+          return `the workflow opened ${op.label} with a ${String(op.fields['timeout_seconds'] ?? 'no')} second timeout, where history records ${String(payload['timeout_seconds'] ?? 'none')}`;
+        }
+      }
+      if (op.kind === 'child' && (payload['child_workflow_type'] ?? payload['workflow_type']) !== op.fields['workflow_type']) {
+        return `the workflow started ${op.label}, where history records child workflow ${String(payload['child_workflow_type'] ?? payload['workflow_type'])}`;
       }
       if ((this.#recordedScopeId(payload) ?? null) !== scopeId) {
         return `${op.label} at sequence ${sequence} belongs to another cancellation scope than history records`;
@@ -1223,13 +2138,13 @@ class RunCore {
       }
       return null;
     }, (event) => {
-      const identity = op.kind === 'activity' ? event.payload['activity_execution_id'] : event.payload['timer_id'];
+      const identity = event.payload[IDENTITY_FIELD[op.kind]];
       op.identity = typeof identity === 'string' ? identity : null;
     });
   }
 
   #commitCombinator(combinator: CombinatorState): void {
-    const base = this.#seq + 1;
+    const base = this.#allocate();
     const size = combinator.members.length;
     combinator.base = base;
     const ops = combinator.members.map((member) => member.op as OpState);
@@ -1270,9 +2185,8 @@ class RunCore {
       });
     }
     ops.forEach((op, index) => {
-      this.#commitOp(op, base + index);
+      this.#commitOp(op, index === 0 ? base : this.#allocate());
     });
-    this.#seq = base + size - 1;
   }
 
   #lookahead(eventType: string, matches: (payload: Record<string, unknown>) => boolean): HistoryEvent | undefined {
@@ -1286,7 +2200,7 @@ class RunCore {
   }
 
   async #commitScope(scope: ScopeState): Promise<void> {
-    const sequence = ++this.#seq;
+    const sequence = this.#allocate();
     scope.seq = sequence;
     const parent = scope.parent as ScopeState;
     const parentId = parent.root ? 'root' : (parent.id as string);
@@ -1324,7 +2238,7 @@ class RunCore {
   }
 
   #commitRequest(scope: ScopeState): void {
-    const sequence = ++this.#seq;
+    const sequence = this.#allocate();
     const command: Command = { type: 'request_scope_cancellation', scope_id: scope.id };
     if (scope.reason !== null) {
       command['reason'] = scope.reason;
@@ -1384,10 +2298,15 @@ class RunCore {
     this.#outbox.push(entry);
   }
 
+  /** A reply the Server confirms with events replay does not match: an update outcome or a condition resolution. */
+  #pushReply(step: Step, sequence: number | null): void {
+    this.#outbox.push({ step, sequence, activation: this.#activation, auto: true, match: () => null });
+  }
+
   #acknowledge(): void {
     while (this.#outbox.length > 0 && this.#cursor < this.#history.length) {
       const event = this.#history[this.#cursor] as HistoryEvent;
-      if (!RECORD_EVENTS.has(event.event_type)) {
+      if (!isRecordEvent(event)) {
         return;
       }
       const entry = this.#outbox[0] as OutboxEntry;
@@ -1523,7 +2442,7 @@ class RunCore {
       // error at the first recorded step it could not produce.
       for (let index = this.#cursor; index < this.#history.length; index++) {
         const event = this.#history[index] as HistoryEvent;
-        if (RECORD_EVENTS.has(event.event_type)) {
+        if (isRecordEvent(event)) {
           const sequence = event.payload['sequence'];
           return {
             outcome: 'nondeterminism',
@@ -1550,7 +2469,24 @@ class RunCore {
         },
       };
     }
-    const steps = this.#outbox.filter((entry) => entry.activation === this.#activation).map((entry) => entry.step);
+    let entries = this.#outbox.filter((entry) => entry.activation === this.#activation);
+    if (
+      this.#completion === null &&
+      entries.length > 0 &&
+      entries.every((entry) => entry.step.kind === 'command' && NON_BLOCKING_COMMANDS.has(entry.step.command.type))
+    ) {
+      // Native creates no task for a completion of only side effects and
+      // version markers, which would strand the run. They go with the next
+      // task's blocking or terminal command.
+      for (const entry of entries) {
+        entry.activation++;
+      }
+      entries = [];
+    }
+    const steps = entries.map((entry) => entry.step);
+    if (this.#completion?.kind === 'continued') {
+      return { outcome: 'continued', steps };
+    }
     if (this.#completion?.kind === 'completed') {
       return { outcome: 'completed', steps, result: this.#completion.result };
     }
@@ -1626,6 +2562,66 @@ function timerCall(
 }
 
 const scopeOf = new WeakMap<object, ScopeState>();
+
+const MAX_CONDITION_KEY_LENGTH = 191;
+const REVISION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancel', 'terminate']);
+
+function messageName(kind: 'signal' | 'query' | 'update', reference: { kind: string; name: string } | string): string {
+  if (typeof reference === 'string') {
+    return wireName(kind, reference);
+  }
+  if (reference === null || typeof reference !== 'object' || reference.kind !== kind) {
+    throw new TypeError(`expected a ${kind} reference from define${kind[0]?.toUpperCase()}${kind.slice(1)}(name), or its wire name`);
+  }
+  return wireName(kind, reference.name);
+}
+
+function setMessageHandler(
+  context: object,
+  kind: 'signal' | 'query' | 'update',
+  reference: { kind: string; name: string } | string,
+  handler: HandlerFunction | undefined,
+): void {
+  const name = messageName(kind, reference);
+  if (handler !== undefined && typeof handler !== 'function') {
+    throw new TypeError(`a ${kind} handler is a function, or undefined to remove it`);
+  }
+  core(context).setHandler(kind, name, handler);
+}
+
+function childWorkflowType(workflow: { kind: string; name: string } | string, options: ChildWorkflowOptions): string {
+  const workflowType =
+    typeof workflow === 'string'
+      ? wireName('workflow', workflow)
+      : workflow !== null && typeof workflow === 'object' && workflow.kind === 'workflow'
+        ? workflow.name
+        : (() => {
+            throw new TypeError('ctx.child() takes a workflow definition or its wire name');
+          })();
+  if (options === null || typeof options !== 'object') {
+    throw new TypeError('ctx.child() options is an object');
+  }
+  if (options.args !== undefined && !Array.isArray(options.args)) {
+    throw new TypeError('ctx.child() args is an array');
+  }
+  if (options.workflowId !== undefined) {
+    wireName('workflow id', options.workflowId);
+  }
+  if (options.taskQueue !== undefined) {
+    wireName('task queue', options.taskQueue);
+  }
+  if (options.parentClosePolicy !== undefined && !PARENT_CLOSE_POLICIES.has(options.parentClosePolicy)) {
+    throw new TypeError("ctx.child() parentClosePolicy is 'abandon', 'request_cancel' or 'terminate'");
+  }
+  for (const field of ['executionTimeoutSeconds', 'runTimeoutSeconds'] as const) {
+    const value = options[field];
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
+      throw new TypeError(`ctx.child() ${field} is a whole, positive number of seconds`);
+    }
+  }
+  return workflowType;
+}
 
 /** The API workflow code uses. Every durable call belongs to the context it is made on. */
 export class WorkflowContext {
@@ -1753,21 +2749,149 @@ export class WorkflowContext {
   }
 
   /**
-   * A condition wait. Its identity is the explicit `key`, never the
-   * predicate's source text. This SDK validates the key and refuses the
-   * wait; condition waits arrive with the worker protocol adapter.
+   * Waits until `predicate` holds. Its identity is the explicit `key`, never
+   * the predicate's source text. The predicate is checked now and again
+   * whenever Native wakes the wait: after a signal is applied outside a
+   * signal wait, or after an update. Resolves `true` once it holds, or
+   * `false` when `timeout` seconds pass first.
    */
-  condition(key: string, predicate: () => boolean): DurablePromise<void> {
+  condition(key: string, predicate: () => boolean, options: ConditionOptions = {}): DurablePromise<boolean> {
     wireName('condition', key);
+    if (key.length > MAX_CONDITION_KEY_LENGTH) {
+      throw new TypeError(`a condition key is at most ${MAX_CONDITION_KEY_LENGTH} characters`);
+    }
     if (typeof predicate !== 'function') {
       throw new TypeError('ctx.condition(key, predicate) takes a predicate function');
+    }
+    if (options.timeout !== undefined && (!Number.isSafeInteger(options.timeout) || options.timeout < 1)) {
+      throw new TypeError('a condition timeout is a whole, positive number of seconds');
+    }
+    if (options.revision !== undefined && (typeof options.revision !== 'string' || !REVISION_PATTERN.test(options.revision))) {
+      throw new TypeError('a condition revision is 1 to 128 letters, digits, dots, underscores or hyphens, starting with a letter or digit');
     }
     const run = core(this);
     return guarded(
       run,
-      () => run.refuseOperation(`condition wait ${key} is not implemented by this SDK`),
-      () => run.inert<void>(),
-    );
+      () => run.createCondition(scopeOf.get(this) as ScopeState, key, predicate, options),
+      () => run.inert(),
+    ) as DurablePromise<boolean>;
+  }
+
+  /**
+   * Waits for the next signal of this name and resolves with its arguments.
+   * A signal Native applied earlier, while no wait could take it and no
+   * handler was set, is taken first without opening a wait.
+   */
+  waitForSignal<Payload extends readonly unknown[]>(signal: SignalReference<Payload> | string): DurablePromise<Payload> {
+    const name = messageName('signal', signal);
+    const run = core(this);
+    return guarded(
+      run,
+      () => run.createSignalWait(scopeOf.get(this) as ScopeState, name),
+      () => run.inert(),
+    ) as DurablePromise<Payload>;
+  }
+
+  /**
+   * Handles each signal of this name Native applies outside a signal wait.
+   * Signals that arrived before the handler was set are passed to it now, in
+   * order. A handler that throws fails the workflow.
+   */
+  setSignalHandler<Payload extends readonly unknown[]>(
+    signal: SignalReference<Payload> | string,
+    handler: ((...args: Payload) => void | PromiseLike<void>) | undefined,
+  ): void {
+    setMessageHandler(this, 'signal', signal, handler as HandlerFunction | undefined);
+  }
+
+  /** Answers a query from the workflow's state. The handler returns its answer synchronously and must not change state. */
+  setQueryHandler<Args extends readonly unknown[], Result>(
+    query: QueryReference<Args, Result> | string,
+    handler: ((...args: Args) => Result) | undefined,
+  ): void {
+    setMessageHandler(this, 'query', query, handler as HandlerFunction | undefined);
+  }
+
+  /**
+   * Handles an update. The handler may change state and returns the update's
+   * result, or throws to fail it. It may be async, but it cannot await a
+   * durable call: it must settle before the workflow goes quiet.
+   */
+  setUpdateHandler<Args extends readonly unknown[], Result>(
+    update: UpdateReference<Args, Result> | string,
+    handler: ((...args: Args) => Result | PromiseLike<Result>) | undefined,
+  ): void {
+    setMessageHandler(this, 'update', update, handler as HandlerFunction | undefined);
+  }
+
+  /** Starts a child workflow and resolves with its result, or rejects with a ChildWorkflowFailure. */
+  child<Args extends readonly unknown[], Result>(
+    workflow: WorkflowDefinition<Args, Result> | string,
+    options: ChildWorkflowOptions & { args?: Args } = {},
+  ): DurablePromise<Result> {
+    const workflowType = childWorkflowType(workflow, options);
+    const run = core(this);
+    return guarded(
+      run,
+      () => run.createChild(scopeOf.get(this) as ScopeState, null, workflowType, options),
+      () => run.inert(),
+    ) as DurablePromise<Result>;
+  }
+
+  /**
+   * Runs `fn` once and records its result. Replay returns the recorded value
+   * without calling `fn` again. `fn` must return its value synchronously.
+   */
+  sideEffect<T>(fn: () => T): DurablePromise<T> {
+    if (typeof fn !== 'function') {
+      throw new TypeError('ctx.sideEffect(fn) takes a function');
+    }
+    const run = core(this);
+    return guarded(run, () => run.createSideEffect(fn), () => run.inert()) as DurablePromise<T>;
+  }
+
+  /**
+   * The version of a code change. New runs record `maxSupported`; a run whose
+   * history predates the change gets DEFAULT_VERSION (-1). The answer is
+   * fixed for the run once known.
+   */
+  getVersion(changeId: string, minSupported: number, maxSupported: number): DurablePromise<number> {
+    wireName('change', changeId);
+    if (!Number.isSafeInteger(minSupported) || !Number.isSafeInteger(maxSupported) || minSupported < DEFAULT_VERSION || maxSupported < minSupported) {
+      throw new TypeError('ctx.getVersion() takes whole numbers with DEFAULT_VERSION <= minSupported <= maxSupported');
+    }
+    const run = core(this);
+    return guarded(run, () => run.getVersion(changeId, minSupported, maxSupported), () => run.inert()) as DurablePromise<number>;
+  }
+
+  /** Whether this run takes the patched code path: true for new runs, false for runs started before the patch. */
+  patched(changeId: string): DurablePromise<boolean> {
+    wireName('change', changeId);
+    const run = core(this);
+    return guarded(
+      run,
+      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1), (version) => version === 1),
+      () => run.inert(),
+    ) as DurablePromise<boolean>;
+  }
+
+  /**
+   * Closes this run and starts a new run of the workflow with `args`. The
+   * returned promise never settles; nothing after it runs.
+   */
+  continueAsNew(args: readonly unknown[] = [], options: ContinueAsNewOptions = {}): DurablePromise<never> {
+    if (!Array.isArray(args)) {
+      throw new TypeError('ctx.continueAsNew(args, options) takes the new run\'s arguments as an array');
+    }
+    const checked: ContinueAsNewOptions = {};
+    if (options.workflowType !== undefined) {
+      checked.workflowType = wireName('workflow', options.workflowType);
+    }
+    if (options.taskQueue !== undefined) {
+      checked.taskQueue = wireName('task queue', options.taskQueue);
+    }
+    const run = core(this);
+    return guarded(run, () => run.continueAsNew(args, checked), () => run.inert()) as DurablePromise<never>;
   }
 
   /** Aborts when a cancellation of this context's scope is delivered. */
@@ -1836,6 +2960,16 @@ export class MemberContext {
     const run = core(this);
     return guarded(run, () => timerCall(run, slot.scope, slot, seconds), () => run.inert()) as DurablePromise<void>;
   }
+
+  child<Args extends readonly unknown[], Result>(
+    workflow: WorkflowDefinition<Args, Result> | string,
+    options: ChildWorkflowOptions & { args?: Args } = {},
+  ): DurablePromise<Result> {
+    const workflowType = childWorkflowType(workflow, options);
+    const slot = memberOf.get(this) as { combinator: CombinatorState; member: MemberState; scope: ScopeState };
+    const run = core(this);
+    return guarded(run, () => run.createChild(slot.scope, slot, workflowType, options), () => run.inert()) as DurablePromise<Result>;
+  }
 }
 
 /** The handle `ctx.race()` and `ctx.any()` return. */
@@ -1868,8 +3002,16 @@ export class WorkflowRun {
    * Processes one workflow task. `history` is the run's history from its
    * first event; events the run has already seen are skipped.
    */
-  activate(history: readonly HistoryEvent[]): Promise<ActivationResult> {
-    return this.#core.activate(history);
+  activate(history: readonly HistoryEvent[], claim?: TaskClaim): Promise<ActivationResult> {
+    return this.#core.activate(history, claim);
+  }
+
+  /**
+   * Runs a query handler against the state the last activation replayed.
+   * `found` is false when the workflow set no handler for the name.
+   */
+  query(name: string, args: readonly unknown[] = []): { found: false } | { found: true; value: unknown } {
+    return this.#core.query(name, args);
   }
 
   /** Releases the run. Pending durable promises are dropped without running workflow code. */

@@ -12,7 +12,7 @@ import { HttpTransport, segment, ServerError, TransportError, type TransportOpti
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
-import type { Command, HistoryEvent, ServerCapabilities, Step } from '../workflow/protocol.ts';
+import type { Command, HistoryEvent, ServerCapabilities, Step, TaskClaim } from '../workflow/protocol.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import {
   type ActivityContext,
@@ -79,6 +79,48 @@ interface WorkflowTask {
   arguments?: unknown;
   history_events: HistoryEvent[];
   next_history_page_token?: string | null;
+  resume_source_kind?: string | null;
+  resume_source_id?: string | null;
+  workflow_signal_id?: string | null;
+  workflow_update_id?: string | null;
+  condition_wait_id?: string | null;
+  open_wait_id?: string | null;
+}
+
+interface QueryTask {
+  query_task_id: string;
+  query_task_attempt: number;
+  workflow_type: string;
+  query_name: string;
+  query_arguments?: unknown;
+  workflow_arguments?: unknown;
+  history_events?: HistoryEvent[];
+  lease_owner?: string;
+}
+
+/** The signal, update or condition input a workflow task was leased for. */
+export function taskClaim(task: {
+  resume_source_kind?: string | null;
+  resume_source_id?: string | null;
+  workflow_signal_id?: string | null;
+  workflow_update_id?: string | null;
+  condition_wait_id?: string | null;
+  open_wait_id?: string | null;
+}): TaskClaim | undefined {
+  switch (task.resume_source_kind) {
+    case 'workflow_signal':
+      return typeof task.workflow_signal_id === 'string' ? { kind: 'signal', signalId: task.workflow_signal_id } : undefined;
+    case 'workflow_update':
+      return typeof task.workflow_update_id === 'string' ? { kind: 'update', updateId: task.workflow_update_id } : undefined;
+    case 'condition_input': {
+      const conditionWaitId = task.condition_wait_id ?? task.open_wait_id;
+      return typeof conditionWaitId === 'string' && typeof task.resume_source_id === 'string'
+        ? { kind: 'condition_input', conditionWaitId, resumeSourceId: task.resume_source_id }
+        : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 interface ActivityTask {
@@ -97,6 +139,11 @@ interface ActivityTask {
 }
 
 const NOOP_LOGGER: WorkerLogger = {};
+
+/** TypeScript handlers take any arguments: one variadic, optional parameter. */
+const VARIADIC_PARAMETERS = [
+  { name: 'input', position: 0, required: false, variadic: true, default_available: false, default: null, type: '', allows_null: true },
+];
 const MAX_BACKOFF_MS = 30_000;
 const MIN_HEARTBEAT_SECONDS = 1;
 
@@ -156,9 +203,13 @@ export function toWireCommand(command: Command): Record<string, unknown> {
   const wire: Record<string, unknown> = { ...command };
   switch (command.type) {
     case 'schedule_activity':
+    case 'start_child_workflow':
+    case 'continue_as_new':
       wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
       break;
     case 'complete_workflow':
+    case 'complete_update':
+    case 'record_side_effect':
       wire['result'] = toEnvelope(command['result'] ?? null);
       break;
     case 'fail_workflow': {
@@ -299,6 +350,17 @@ export class Worker {
           ),
         );
       }
+      if ([...this.#workflows.values()].some((definition) => definition.queries.length > 0)) {
+        loops.push(
+          this.#pollLoop(
+            'query',
+            2,
+            stop.signal,
+            (signal) => this.#pollQueryTask(signal),
+            (task) => this.#handleQueryTask(task),
+          ),
+        );
+      }
       if (this.#activities.size > 0) {
         loops.push(
           this.#pollLoop(
@@ -375,7 +437,8 @@ export class Worker {
       runtime: 'typescript',
       supported_workflow_types: [...this.#workflows.keys()],
       supported_activity_types: [...this.#activities.keys()],
-      capabilities: ['lease_registration_token', 'parallel_group_policies'],
+      capabilities: ['lease_registration_token', 'parallel_group_policies', 'query_tasks', 'workflow_updates', 'condition_wait_update_settlement'],
+      workflow_command_contracts: this.#commandContracts(),
       capability_manifest: {
         local_activities: { supported: false },
         worker_sessions: { supported: false },
@@ -387,6 +450,22 @@ export class Worker {
       body['build_id'] = this.#options.buildId;
     }
     return body;
+  }
+
+  /** The signals, queries and updates each workflow type declares. Native refuses undeclared ones. */
+  #commandContracts(): Record<string, unknown> {
+    const contracts: Record<string, unknown> = {};
+    for (const [name, definition] of this.#workflows) {
+      contracts[name] = {
+        signals: [...definition.signals],
+        queries: [...definition.queries],
+        query_contracts: definition.queries.map((query) => ({ name: query, parameters: VARIADIC_PARAMETERS })),
+        updates: [...definition.updates],
+        update_contracts: definition.updates.map((update) => ({ name: update, parameters: VARIADIC_PARAMETERS })),
+        update_validators: [],
+      };
+    }
+    return contracts;
   }
 
   #token(): string {
@@ -562,6 +641,89 @@ export class Worker {
     return task !== null && typeof task === 'object' ? (task as ActivityTask) : null;
   }
 
+  async #pollQueryTask(signal: AbortSignal): Promise<QueryTask | null> {
+    const token = this.#token();
+    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
+    if (this.#options.pollTimeoutSeconds !== undefined) {
+      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
+    }
+    const answer = await this.#transport.request<Record<string, unknown>>('poll query tasks', '/worker/query-tasks/poll', {
+      plane: 'worker',
+      body,
+      signal,
+    });
+    if (answer['poll_status'] === 'stale_worker_registration') {
+      await this.#reregister(signal, token);
+      return null;
+    }
+    const task = answer['task'];
+    return task !== null && typeof task === 'object' ? (task as QueryTask) : null;
+  }
+
+  /** Replays the run's history into a fresh run and asks its query handler. */
+  async #handleQueryTask(task: QueryTask): Promise<void> {
+    const fail = async (reason: string, message: string): Promise<void> => {
+      await this.#reportQuery(task, 'fail', { failure: { type: 'QueryFailed', reason, message: message.slice(0, 4096) } });
+    };
+    const definition = this.#workflows.get(task.workflow_type);
+    if (definition === undefined || !definition.queries.includes(task.query_name)) {
+      await fail('rejected_unknown_query', `workflow type ${task.workflow_type} declares no query ${task.query_name}`);
+      return;
+    }
+    const longs = this.#options.longs ?? 'number';
+    let run: WorkflowRun | undefined;
+    try {
+      run = new WorkflowRun(definition, {
+        input: decodeArguments(task.workflow_arguments, { longs }),
+        capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
+        decodePayload: (payload) => fromEnvelope(payload, { longs }),
+      });
+      const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : []);
+      if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
+        const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
+        await fail('query_rejected', `the run could not be replayed for the query: ${message}`);
+        return;
+      }
+      const answer = run.query(task.query_name, decodeArguments(task.query_arguments, { longs }));
+      if (!answer.found) {
+        await fail('rejected_unknown_query', `the workflow set no handler for query ${task.query_name}`);
+        return;
+      }
+      let envelope: unknown;
+      try {
+        envelope = toEnvelope(answer.value);
+      } catch (error) {
+        await fail('query_rejected', `the query result could not be encoded: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      await this.#reportQuery(task, 'complete', { result_envelope: envelope });
+    } catch (error) {
+      await fail('query_rejected', error instanceof Error ? error.message : String(error));
+    } finally {
+      run?.dispose();
+    }
+  }
+
+  async #reportQuery(task: QueryTask, action: 'complete' | 'fail', fields: Record<string, unknown>): Promise<void> {
+    try {
+      await this.#transport.request(`${action} query task`, `/worker/query-tasks/${segment(task.query_task_id)}/${action}`, {
+        plane: 'worker',
+        body: {
+          lease_owner: task.lease_owner ?? this.workerId,
+          query_task_attempt: task.query_task_attempt,
+          registration_token: this.#token(),
+          ...fields,
+        },
+      });
+    } catch (error) {
+      if (error instanceof ServerError && (error.status === 409 || error.status === 404)) {
+        this.#logger.debug?.('query task was no longer leased', { queryTaskId: task.query_task_id, reason: error.reason });
+        return;
+      }
+      throw error;
+    }
+  }
+
   #observeCapabilities(answer: Record<string, unknown>): void {
     const capabilities = answer['server_capabilities'];
     if (this.#registration !== null && capabilities !== null && typeof capabilities === 'object') {
@@ -627,21 +789,22 @@ export class Worker {
     let run: WorkflowRun | undefined;
     try {
       const history = await this.#fullHistory(task);
+      const claim = taskClaim(task);
       run = this.#cache.take(task.run_id);
       if (run !== undefined) {
         try {
-          result = await run.activate(history);
+          result = await run.activate(history, claim);
         } catch (error) {
           // A warm run that cannot take this history (for example after a
           // task retry) is dropped, and the task replays cold once.
           this.#logger.debug?.('warm run could not take the task; replaying cold', { runId: task.run_id, error: String(error) });
           run.dispose();
           run = this.#newRun(definition, task);
-          result = await run.activate(history);
+          result = await run.activate(history, claim);
         }
       } else {
         run = this.#newRun(definition, task);
-        result = await run.activate(history);
+        result = await run.activate(history, claim);
       }
     } catch (error) {
       run?.dispose();

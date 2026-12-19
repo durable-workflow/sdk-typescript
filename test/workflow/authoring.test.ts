@@ -75,11 +75,16 @@ describe('explicit identities', () => {
     assert.throws(() => defineWorkflow('ok', undefined as never), /workflow function/);
   });
 
-  test('a condition wait needs an explicit key and is refused by the prototype before any step', async () => {
+  test('a condition wait needs an explicit key; one that already holds sends nothing', async () => {
     const result = await firstTask(async (ctx) => {
-      await ctx.condition('orders.ready', () => true);
+      const held = await ctx.condition('orders.ready', () => true);
+      return held;
     });
-    assert.equal(refusal(result), 'unsupported_operation');
+    assert.equal(result.outcome, 'completed');
+    assert.deepEqual(
+      result.steps.map((step) => (step.kind === 'command' ? step.command.type : step.route)),
+      ['complete_workflow'],
+    );
     await assert.rejects(
       firstTask(async (ctx) => {
         await ctx.condition(undefined as never, () => true);
@@ -493,7 +498,7 @@ describe('outcomes', () => {
     assert.equal(last.outcome === 'completed' ? last.result : null, 'cancelled');
   });
 
-  test('a delivery that reaches a group await is refused by the prototype', async () => {
+  test('a delivery that reaches a group await is refused', async () => {
     const { results } = await drive(
       workflow(async (ctx) => {
         await ctx.cancellationScope(async (scope) => {

@@ -1,4 +1,4 @@
-// Phase 1 criterion: deterministic command ordering across 1,000 randomized
+// Replay criterion: deterministic command ordering across 1,000 randomized
 // replays of the async-ordering corpus.
 //
 // Each replay of a scenario draws, from a seeded PRNG:

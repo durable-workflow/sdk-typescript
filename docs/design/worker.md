@@ -38,8 +38,10 @@ Workflow and activity code only see values. The worker converts at the edge:
 | workflow task `arguments` | in | `decodeArguments`, an argument list |
 | `ActivityCompleted.result`, `WorkflowCompleted.output` | in | `fromEnvelope`, through the engine's `decodePayload` |
 | activity task `arguments` | in | `decodeArguments` |
-| `schedule_activity.arguments` | out | `encodeArguments` |
-| `complete_workflow.result`, activity `result` | out | `toEnvelope` |
+| `SignalReceived.arguments`, `UpdateAccepted.arguments`, query `query_arguments` and `workflow_arguments` | in | argument lists |
+| `ChildRunCompleted.output`, `SideEffectRecorded.result` | in | `fromEnvelope` |
+| `schedule_activity`, `start_child_workflow` and `continue_as_new` `arguments` | out | `encodeArguments` |
+| `complete_workflow.result`, `complete_update.result`, `record_side_effect.result`, activity `result`, query `result_envelope` | out | `toEnvelope` |
 | failure `details` | out | `toEnvelope` |
 
 Only inline `{"codec":"avro","blob":…}` envelopes are read. Anything else is
@@ -71,8 +73,14 @@ Encoding failures:
   `parallel_group_policies` version 1 with `propagate`, `cancel_remaining`
   and `settle` (Native refuses a policy-carrying group from a worker that
   does not declare it);
-- the flat capabilities `lease_registration_token` and
-  `parallel_group_policies`.
+- the flat capabilities `lease_registration_token`,
+  `parallel_group_policies`, `query_tasks`, `workflow_updates` and
+  `condition_wait_update_settlement`;
+- `workflow_command_contracts`: for each workflow type, the signal, query
+  and update names its definition declares
+  (`defineWorkflow(name, run, { signals, queries, updates })`), each query
+  and update with one optional variadic parameter. Native refuses a signal,
+  query or update the worker did not declare.
 
 Every lease request (polls, completions, failures, heartbeats, history pages)
 carries the returned `registration_token`. The fleet heartbeat runs every
@@ -85,7 +93,8 @@ run cache. Registration retries transient failures with jittered backoff.
 
 Workflow and activity tasks each have one long-poll loop with a slot limit
 (`maxConcurrentWorkflowTasks`, default 4; `maxConcurrentActivityTasks`,
-default 8). A loop polls only when it has a free slot. Poll failures back off
+default 8). Query tasks have a loop with two slots when any registered
+workflow declares a query. A loop polls only when it has a free slot. Poll failures back off
 from 250 ms to 30 s with jitter; 401, 403 and `unsupported_protocol_version`
 stop the worker, because retrying cannot fix them.
 
@@ -97,9 +106,10 @@ stop the worker, because retrying cannot fix them.
 2. Take the warm run for `run_id` from the `RunCache`, or create one from the
    task's decoded `arguments`. A warm run that refuses the history (for
    example after a task retry) is disposed and the task replays cold once.
-3. `run.activate(history)`. The engine accepts Native's history as recorded:
-   a leading `StartAccepted`, and the informational `ActivityStarted`,
-   `ActivityHeartbeatRecorded` and `ActivityRetryScheduled` events.
+3. `run.activate(history, claim)`. The engine accepts Native's history as
+   recorded: a leading `StartAccepted`, and the informational
+   `ActivityStarted`, `ActivityHeartbeatRecorded`, `ActivityRetryScheduled`,
+   `SignalReceived`, `UpdateAccepted` and `MessageCursorAdvanced` events.
    `ActivityTimedOut` rejects the activity like `ActivityFailed`.
 4. Send the result:
 
@@ -107,12 +117,50 @@ stop the worker, because retrying cannot fix them.
 | --- | --- |
 | `open` with commands | `complete` with the encoded commands; the run stays warm |
 | `open` with no commands | `fail` with `WorkflowTaskWaitingForHistory`, as Go does; Native refuses an empty completion |
-| `completed` / `failed` | `complete` with the terminal command; the run is disposed |
+| `completed` / `failed` / `continued` | `complete` with the terminal command; the run is disposed |
 | `refused` | `fail` with type `WorkflowRefusal:<kind>`; the Server retries the task with backoff, so a fixed deployment resumes the run |
 | `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native holds the run for repair |
 
-The Server assigns authored sequences itself; the engine's numbering must
-match it, and replay compares each recorded `sequence`.
+### Claims: signals, updates and condition input
+
+Native records a signal (`SignalReceived`) or an update (`UpdateAccepted`)
+when it arrives, and records its application (`SignalApplied`,
+`UpdateApplied`, `UpdateCompleted`) when the workflow task that handles it
+completes. The task's resume fields name what it was leased for, and the
+worker passes that to the engine as a `TaskClaim`:
+
+| `resume_source_kind` | Claim | The engine, after the rest of the history |
+| --- | --- | --- |
+| `workflow_signal` | `signal`, from `workflow_signal_id` | Resolves the open `waitForSignal` the receipt is bound to (its `signal_wait_id`). Otherwise the signal is delivered: the handler set with `setSignalHandler` runs, or the signal is kept for the next `waitForSignal`, which then sends nothing. A delivery also wakes an open condition wait, as Native closes it with `ConditionWaitSatisfied`. |
+| `workflow_update` | `update`, from `workflow_update_id` | Runs the update handler and sends `complete_update` or `fail_update`. |
+| `condition_input` | `condition_input`, from `condition_wait_id` and `resume_source_id` | Native leases this after an update is applied while a condition wait is open. If the predicate now holds, the engine sends `resolve_condition_wait` with `input_receipt_sequence` set to the update's `UpdateAccepted` event. |
+
+Replay follows the recorded applications instead: `SignalApplied` with a
+`sequence` resolves that signal wait, one without is a delivery,
+`UpdateApplied` (or `UpdateCompleted` with a `failure_id`) runs the update
+handler, and `ConditionWaitSatisfied` or the wait's `condition_timeout`
+`TimerFired` re-checks the predicate. A false wake reopens the same logical
+wait (same key, fingerprint and occurrence id) with the time left until the
+first opening's deadline, measured from the signal's `recorded_at`.
+
+### Sequences
+
+The Server assigns authored sequences itself, and the engine's numbering
+must match it, because group frames carry their base sequence. Native
+numbers the steps of one completion consecutively, update replies included,
+but starts the next completion after the highest step that is not an update
+reply. The engine numbers the steps of the current task the same way, and
+during replay takes each step's sequence from the event that records it.
+
+An update reply goes before any step its handler makes, so `UpdateApplied`
+precedes their records and replay runs the handler first. Update handlers
+must settle before the workflow goes quiet; one that awaits a durable call
+is refused with `update_handler_not_settled`.
+
+Native creates no task for a completion that holds only `record_side_effect`
+and `record_version_marker`. When a task produces only those, the engine
+keeps them for the next task's blocking or terminal command, and the worker
+fails the task with `WorkflowTaskWaitingForHistory`.
 
 `fail_workflow` carries `message`, `exception_type`, `non_retryable` and an
 `exception` object (`type`, `message`, `non_retryable`, `details`), the shape
@@ -122,6 +170,15 @@ Sticky execution is process-local: the worker keeps warm runs keyed by
 `run_id` and gives every task the full history, so a warm run only applies
 the new suffix. It declares `sticky_execution` unsupported, so the Server
 never expects a history suffix and any worker can take the next task.
+
+## Query tasks
+
+A query task carries the run's history and the workflow's arguments. The
+worker replays them into a fresh run, calls the handler set with
+`setQueryHandler`, and completes the task with `result_envelope`. A missing
+handler fails it with reason `rejected_unknown_query`; a handler that throws,
+or a history that cannot be replayed, fails it with `query_rejected`. Query
+handlers answer synchronously and must not change state.
 
 ## Activity tasks
 
@@ -173,6 +230,9 @@ their work here:
   scopes also require, so `ctx.cancellationScope` is refused with
   `unsupported_capability`;
 - local activities, worker sessions and the sticky history suffix;
+- update validators (`update_validation_tasks`), timed signal waits, and
+  signal or condition waits as combinator members or in a cancellation
+  scope;
 - the Avro JSON payload transport and external payload references;
 - activity-workflow continuations and carried polls.
 
@@ -180,6 +240,10 @@ their work here:
 
 - `test/transport/http.test.ts`: headers, endpoint checks, refusals, the
   response cap, aborts and envelopes.
+- `test/workflow/messages.test.ts`: signals, conditions, updates, queries,
+  children, side effects, versions and continue-as-new against the scripted
+  Server in `test/workflow/support.ts`, warm and cold, each followed by a
+  full cold replay.
 - `test/worker/worker.test.ts`: the worker against a scripted fake Server
   (`test/worker/fake-server.ts`): registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,
@@ -187,6 +251,10 @@ their work here:
   grace period.
 - `test/integration/*.integration.ts`: the same worker against a real Native
   Server, run with `npm run test:integration` when `DW_SERVER_URL` is set.
+  They cover activities, groups, races, timers, failures, shutdown, the
+  client, signals, conditions, queries, updates, children, side effects,
+  versions and continue-as-new, and the async-ordering corpus scenarios,
+  whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
   3.68.0 (SQLite, pinned by digest) as a service container on every pull
   request and push to `main`.
