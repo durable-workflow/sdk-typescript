@@ -3,7 +3,7 @@
 // tarball.
 
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,6 +11,24 @@ import { fileURLToPath } from 'node:url';
 export const INSTALLED_PACKAGE = join(dirname(fileURLToPath(import.meta.url)), 'node_modules', '@durable-workflow', 'sdk');
 
 const MAX_TOKEN_LENGTH = 4096;
+
+/** System directories, writable only by root, that the conformance scripts run tools from. */
+const SYSTEM_BIN_DIRECTORIES = ['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin'];
+
+/**
+ * The absolute path of a system tool such as `tar` or `docker`, from a fixed
+ * list of system directories rather than `PATH`, so a writable directory
+ * early in `PATH` cannot stand in for it.
+ */
+export function systemCommand(name: string): string {
+  for (const directory of SYSTEM_BIN_DIRECTORIES) {
+    const candidate = join(directory, name);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`${name} is not installed in ${SYSTEM_BIN_DIRECTORIES.join(', ')}`);
+}
 
 /**
  * Reads a bearer token from a private regular file (no group or other

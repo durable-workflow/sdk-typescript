@@ -25,6 +25,8 @@ import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript';
 
+import { compareCodeUnits, confineToRepo } from './repo.ts';
+
 export const EDGE_CONDITIONS = ['edge-light', 'workerd', 'browser'] as const;
 
 const NODE_GLOBALS = new Set(['process', 'Buffer', 'require', 'module', '__dirname', '__filename', 'global']);
@@ -144,7 +146,7 @@ export function walkGraph(root: string, entries: readonly string[]): { files: st
       problems.push(`${name}: top-level await at line ${line}`);
     }
   }
-  return { files: [...seen].map((file) => relative(root, file)).sort(), problems };
+  return { files: [...seen].map((file) => relative(root, file)).sort(compareCodeUnits), problems };
 }
 
 type ExportTarget = string | null | { [condition: string]: ExportTarget } | ExportTarget[];
@@ -210,17 +212,17 @@ export function checkPackage(directory: string): EdgeReport {
       for (const file of walk.files) {
         files.add(file);
       }
-      reached[subpath] = [...new Set([...(reached[subpath] ?? []), ...walk.files])].sort();
+      reached[subpath] = [...new Set([...(reached[subpath] ?? []), ...walk.files])].sort(compareCodeUnits);
       for (const problem of walk.problems) {
         problems.push(`${subpath} (${condition}): ${problem}`);
       }
     }
   }
-  return { entries, files: [...files].sort(), reached, problems: [...new Set(problems)] };
+  return { entries, files: [...files].sort(compareCodeUnits), reached, problems: [...new Set(problems)] };
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const directory = process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), '..');
+  const directory = confineToRepo(process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
   const report = checkPackage(directory);
   for (const entry of report.entries) {
     console.log(`entry ${entry}`);

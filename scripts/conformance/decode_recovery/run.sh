@@ -48,18 +48,19 @@ docker run -d --rm --init --name "$container" --user "$(id -u):$(id -g)" \
   -p 127.0.0.1::8080 -e DB_CONNECTION=sqlite -e DB_DATABASE=/external/server.sqlite \
   -e DW_AUTH_TOKEN="$token" -v "$store:/external" "$image" >/dev/null
 address=$(docker port "$container" 8080/tcp | head -n 1)
-endpoint="http://$address"
+# Plain HTTP stays on the loopback interface: the port is published on
+# 127.0.0.1 only.
+endpoint="http://$address" # NOSONAR: loopback endpoint (127.0.0.1)
 for _ in $(seq 1 60); do
-  if curl -fsS -o /dev/null "$endpoint/api/ready" 2>/dev/null; then break; fi
+  if curl -fsS -o /dev/null "$endpoint/api/ready" 2>/dev/null; then break; fi # NOSONAR: loopback endpoint (127.0.0.1)
   sleep 1
 done
-curl -fsS -o /dev/null "$endpoint/api/ready"
+curl -fsS -o /dev/null "$endpoint/api/ready" # NOSONAR: loopback endpoint (127.0.0.1)
 docker image inspect "$image" --format '{{index .RepoDigests 0}}' > "$results/server-image.txt"
 
 status=0
 for case in "${cases[@]}"; do
-  if DW_ENDPOINT="$endpoint" DW_AUTH_TOKEN="$token" DR_PREFIX="$prefix" DR_EXTERNAL_ROOT="$store" \
-      DR_SERVER_CONTAINER="$container" node "$here/driver.ts" "$case" > "$results/$case.json"; then
+  if DW_ENDPOINT="$endpoint" DW_AUTH_TOKEN="$token" DR_PREFIX="$prefix" DR_EXTERNAL_ROOT="$store" DR_SERVER_CONTAINER="$container" node "$here/driver.ts" "$case" > "$results/$case.json"; then # NOSONAR: loopback endpoint (127.0.0.1)
     echo "$case: $(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).status)' "$results/$case.json")"
   else
     echo "$case: fail" >&2

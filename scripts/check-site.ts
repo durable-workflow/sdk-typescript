@@ -12,8 +12,10 @@
 // hand-written page may describe the SDK with release-status wording.
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { compareCodeUnits, confineToRepo } from './repo.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -111,7 +113,8 @@ export function brokenLinks(html: string, page: string, out: string): string[] {
     if (url.origin !== base.origin) continue;
     let path = decodeURIComponent(url.pathname);
     if (path.endsWith('/')) path += 'index.html';
-    if (!existsSync(join(out, path))) broken.push(target);
+    const file = resolve(out, `.${path}`);
+    if (!file.startsWith(resolve(out) + sep) || !existsSync(file)) broken.push(target);
   }
   return [...new Set(broken)];
 }
@@ -129,7 +132,7 @@ export function checkSite(out: string, root: string = ROOT): string[] {
   const problems: string[] = [];
   const landingPath = join(out, 'index.html');
   if (!existsSync(landingPath)) return [`${out}: no landing page`];
-  const pages = htmlFiles(out).sort();
+  const pages = htmlFiles(out).sort(compareCodeUnits);
   for (const page of pages) {
     const where = relative(out, page);
     const html = readFileSync(page, 'utf8');
@@ -179,7 +182,7 @@ export function checkSite(out: string, root: string = ROOT): string[] {
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const out = resolve(process.argv[2] ?? join(ROOT, 'site', 'build'));
+  const out = confineToRepo(process.argv[2] ?? join(ROOT, 'site', 'build'));
   const problems = checkSite(out);
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) {

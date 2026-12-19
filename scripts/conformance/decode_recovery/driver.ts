@@ -23,6 +23,7 @@ import { replay, type HistoryEvent } from '@durable-workflow/sdk/testing';
 import { implementActivity, Worker } from '@durable-workflow/sdk/worker';
 import { defineActivity, defineSignal, defineUpdate, defineWorkflow, withActivityOptions } from '@durable-workflow/sdk/workflow';
 
+import { systemCommand } from '../support.ts';
 import { type CaseReport, emptyReport, evaluate, eventKeys, type FaultView, isTerminal, notSupported, prefixThrough, tamper, codecCode } from './report.ts';
 
 const endpoint = required('DW_ENDPOINT');
@@ -290,7 +291,7 @@ function writeStored(path: string, bytes: Uint8Array): void {
     }
     // The object belongs to the Server's user; rewrite it from inside the container.
     const inside = `/external/${path.slice(externalRoot.length).replace(/^\/+/, '')}`;
-    execFileSync('docker', ['exec', '-i', serverContainer, 'sh', '-c', `cat > '${inside}'`], { input: bytes });
+    execFileSync(systemCommand('docker'), ['exec', '-i', serverContainer, 'sh', '-c', `cat > '${inside}'`], { input: bytes });
   }
 }
 

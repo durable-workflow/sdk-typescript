@@ -382,8 +382,9 @@ export function assembleReceipt(identity: SdkIdentity, cases: Record<string, unk
   if (identity.registry !== undefined && (identity.registry !== 'npm' || !/^\d+\.\d+\.\d+$/.test(identity.version) || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(identity.integrity ?? ''))) {
     throw new Error('a registry install needs an npm release version and its SHA-512 integrity');
   }
-  const names = Object.keys(cases).sort();
-  if (JSON.stringify(names) !== JSON.stringify([...matrix].sort())) {
+  const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : Number(a > b));
+  const names = Object.keys(cases).sort(byCodeUnit);
+  if (JSON.stringify(names) !== JSON.stringify([...matrix].sort(byCodeUnit))) {
     throw new Error(`the receipt needs exactly the cells ${matrix.join(', ')}`);
   }
   const ordered: Record<string, unknown> = {};

@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
-import { fileSha256, installedIdentity, treeDigest } from './support.ts';
+import { fileSha256, installedIdentity, systemCommand, treeDigest } from './support.ts';
 
 const [tarball, revision, registry, ...rest] = process.argv.slice(2);
 if (tarball === undefined || revision === undefined || !/^[0-9a-f]{40}$/.test(revision) || (registry !== undefined && registry !== 'npm') || rest.length > 0) {
@@ -23,7 +23,7 @@ if (tarball === undefined || revision === undefined || !/^[0-9a-f]{40}$/.test(re
 }
 const unpacked = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), '.tarball-'));
 try {
-  execFileSync('tar', ['-xzf', tarball, '-C', unpacked]);
+  execFileSync(systemCommand('tar'), ['-xzf', tarball, '-C', unpacked]);
   const installed = installedIdentity();
   if (treeDigest(join(unpacked, 'package')) !== installed.installed_sha256) {
     console.error('the installed SDK differs from the tarball');
