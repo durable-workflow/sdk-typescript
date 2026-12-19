@@ -11,7 +11,7 @@
 // envelopes here, and the replay engine only sees values.
 
 import { CodecError } from '../codec/errors.ts';
-import { ApplicationFailure, type FailureReport, failureReport } from '../failure.ts';
+import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
@@ -1036,8 +1036,10 @@ export class Worker {
         await this.#reportValidation(task, { reason: 'update_validation_worker_failed', type: 'UpdateValidatorError', message: verdict.fault });
       } else if ('rejection' in verdict) {
         const error = verdict.rejection;
-        const message = (error instanceof Error ? error.message : String(error)) || `the validator rejected update ${name}`;
-        const type = error instanceof Error ? (error instanceof ApplicationFailure && error.type !== undefined ? error.type : error.name) : undefined;
+        const classified = classifyFailure(error);
+        const reported = classified === null ? error : classified.failure;
+        const message = (reported instanceof Error ? reported.message : String(reported)) || `the validator rejected update ${name}`;
+        const type = classified !== null ? classified.failure.type : error instanceof Error ? error.name : undefined;
         await this.#reportValidation(task, { message: message.slice(0, 4096), ...(type === undefined ? {} : { type }) });
       } else {
         await this.#reportValidation(task, null);
@@ -1735,7 +1737,7 @@ export class Worker {
         // The Server already gave the attempt away; nothing to report.
         return;
       }
-      if (stopped instanceof ActivityStopped && stopped.reason === 'worker_shutdown' && !(error instanceof ApplicationFailure)) {
+      if (stopped instanceof ActivityStopped && stopped.reason === 'worker_shutdown' && classifyFailure(error) === null) {
         await this.#failActivity(task, {
           type: 'worker_lost',
           message: 'The worker stopped before the activity produced an outcome',

@@ -105,7 +105,7 @@ how signals, updates and condition wakes are applied live and on replay.
 | API | Protocol form |
 | --- | --- |
 | `ctx.all(members)` | All-group, `parallel_group_policy: propagate`. Rejects with the first recorded failure. |
-| `ctx.all(members, { onFailure: 'cancel_remaining' })` | All-group, `cancel_remaining`. |
+| `ctx.all(members, { onFailure: 'cancel_remaining' })` | All-group, `cancel_remaining`. Native records the open siblings' cancellations with the failure, so the SDK sends no cancellation commands. A member whose `cancellationPolicy` is `wait_cancellation_completed` is refused with `unsupported_group_member` before anything is sent, because Native does not admit it. |
 | `ctx.allSettled(members)` | All-group, `settle`. Resolves to `PromiseSettledResult`s in member order. |
 | `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:<size>`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. Members may be activities, timers, children, signal waits, conditions, or a `ctx.all()` of children; the pair must be one the Server lists in `selection_member_pairs` (on Native 3.68.0: activity+timer, child+signal, child+condition, group+signal, group+condition, signal+signal, child+timer, group+timer, timer+condition), and any other pair is refused with `unsupported_selection_shape` before anything is sent. See [Waits as combinator members](#waits-as-combinator-members). |
 | `ctx.any({ a, b })` | Selection that settles on the first success. When every member fails it rejects with an `AggregateError` in member order. |

@@ -19,7 +19,7 @@
 // sent, and replay that would send a step other than the recorded one stops
 // with a nondeterminism error. Either way the task fails, not the run.
 
-import { ApplicationFailure } from '../failure.ts';
+import { ApplicationFailure, classifyFailure } from '../failure.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle } from './durable-promise.ts';
 import {
   ActivityFailure,
@@ -2187,12 +2187,13 @@ class RunCore {
       command = { type: 'complete_update', update_id: slot.updateId, result: outcome.value === undefined ? null : outcome.value };
     } else {
       const error = outcome.value;
+      const classified = classifyFailure(error);
       command = {
         type: 'fail_update',
         update_id: slot.updateId,
-        message: errorMessage(error),
-        exception_type: error instanceof ApplicationFailure ? error.type : error instanceof Error ? error.name : 'Error',
-        non_retryable: error instanceof ApplicationFailure && error.nonRetryable,
+        message: classified === null ? errorMessage(error) : errorMessage(classified.failure),
+        exception_type: classified !== null ? classified.failure.type : error instanceof Error ? error.name : 'Error',
+        non_retryable: classified !== null && classified.nonRetryable,
       };
     }
     this.#pushReply({ kind: 'command', sequence, command }, sequence);
@@ -2847,14 +2848,15 @@ class RunCore {
           );
           break;
         case 'fail': {
-          const message = errorMessage(slot.error);
+          const classified = classifyFailure(slot.error);
+          const message = errorMessage(classified === null ? slot.error : classified.failure);
           const type = slot.error instanceof Error ? slot.error.name : 'Error';
           const command: Command = { type: 'fail_workflow', message, exception_type: type };
-          if (slot.error instanceof ApplicationFailure) {
-            command['exception_type'] = slot.error.type;
-            command['non_retryable'] = slot.error.nonRetryable;
-            if (slot.error.details !== undefined) {
-              command['details'] = slot.error.details;
+          if (classified !== null) {
+            command['exception_type'] = classified.failure.type;
+            command['non_retryable'] = classified.nonRetryable;
+            if (classified.failure.details !== undefined) {
+              command['details'] = classified.failure.details;
             }
           }
           this.#push(
@@ -3124,6 +3126,19 @@ class RunCore {
       // A condition that already held settled the selection (or the whole
       // group) without a command; the other members are never sent.
       return;
+    }
+    if (combinator.policy === 'cancel_remaining') {
+      // Native refuses a cancel_remaining member that waits for its own
+      // cancellation to complete (parallel_group_wait_cancellation_unqualified).
+      const waiting = sent.find((member) => member.op?.fields['cancellation_policy'] === 'wait_cancellation_completed');
+      if (waiting !== undefined) {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'unsupported_group_member',
+            `${combinator.label} member ${waiting.index} (${(waiting.op as OpState).label}) sets cancellationPolicy 'wait_cancellation_completed'; Native does not admit it in a cancel_remaining group. Use 'try_cancel' or 'abandon', or the propagate policy`,
+          ),
+        );
+      }
     }
     const base = this.#allocate();
     const size = sent.length;

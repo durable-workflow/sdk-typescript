@@ -211,6 +211,8 @@ DW_SERVER_URL=http://127.0.0.1:8080 DW_SERVER_TOKEN=dev-token npm run test:integ
 repository that owns it. `node scripts/refresh-fixtures.ts --pin
 durable-workflow/.github=<commit>` moves a repository's fixtures to a new
 commit. Fixtures are never edited by hand.
+[docs/design/conformance.md](docs/design/conformance.md) lists each shared
+conformance suite and how this SDK runs it.
 
 ## License
 
