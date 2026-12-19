@@ -1,6 +1,7 @@
 /**
- * The control-plane client: start workflows, then signal, query, update,
- * describe, cancel, terminate and await them through a {@link WorkflowHandle}.
+ * The control-plane client: start workflows (or signal-with-start them),
+ * then signal, query, update, describe, cancel, terminate and await them
+ * through a {@link WorkflowHandle}; and manage schedules.
  *
  * This entry loads the transport, the codec and the workflow reference
  * helpers, but not the worker or the replay engine, so it bundles for
@@ -19,6 +20,9 @@ export {
   type ResultOptions,
   type CancellationRequestOptions,
   type CancellationRequestReceipt,
+  type ClosedRunPolicy,
+  type SignalWithStartOptions,
+  type SignalWithStartReceipt,
   type SignalReceipt,
   type StartWorkflowOptions,
   type UpdateOptions,
@@ -31,3 +35,18 @@ export {
   type WorkflowStatus,
   WorkflowUpdateFailedError,
 } from './client.ts';
+export {
+  type ScheduleAction,
+  type ScheduleBackfillResult,
+  type ScheduleDescription,
+  ScheduleHandle,
+  type ScheduleInterval,
+  type ScheduleListOptions,
+  type ScheduleOptions,
+  type ScheduleOverlapPolicy,
+  type SchedulePage,
+  type ScheduleSpec,
+  type ScheduleStatus,
+  type ScheduleTriggerResult,
+  type ScheduleUpdate,
+} from './schedules.ts';
