@@ -1,0 +1,12 @@
+{
+  "name": "consumer-workerd",
+  "private": true,
+  "type": "module",
+  "description": "Runs the packed SDK's client inside Cloudflare's workerd runtime through wrangler dev, with no Node.js compatibility flags, against a real Native Server. A Node.js worker from the same tarball serves the workflow.",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.170.0"
+  }
+}

@@ -173,7 +173,11 @@ export class HttpTransport {
     if (typeof fetchFunction !== 'function') {
       throw new TypeError('no fetch implementation is available; pass options.fetch');
     }
-    this.#fetch = fetchFunction;
+    // Cloudflare Workers (workerd) throws "Illegal invocation" when its
+    // global fetch is called with any receiver other than the global object,
+    // so the default calls it as `globalThis.fetch(...)`, and a supplied
+    // function is called with no receiver at all (see #send).
+    this.#fetch = options.fetch ?? ((input, init) => (globalThis.fetch as FetchFunction)(input, init));
     this.#maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.#avroJson = options.avroJson === true ? new AvroJsonState() : null;
   }
@@ -317,7 +321,8 @@ export class HttpTransport {
     }
     let response: Response;
     try {
-      response = await this.#fetch(url, init);
+      const send = this.#fetch;
+      response = await send(url, init);
     } catch (error) {
       if (signal?.aborted === true) {
         throw new TransportError(operation, 'aborted', 'the request was aborted', error);

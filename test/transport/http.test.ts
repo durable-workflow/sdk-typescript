@@ -52,6 +52,31 @@ describe('HttpTransport', () => {
     assert.equal(controlHeaders['X-Durable-Workflow-Protocol-Version'], undefined);
   });
 
+  test('calls fetch with no receiver, as Cloudflare Workers requires of its global fetch', async () => {
+    // workerd throws "Illegal invocation" when its fetch is called as a
+    // method of anything but the global object.
+    const receivers: unknown[] = [];
+    function strictFetch(this: unknown, _url: string, _init: RequestInit): Promise<Response> {
+      receivers.push(this);
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation: function called with incorrect `this` reference.');
+      }
+      return Promise.resolve(json(200, { ok: true }));
+    }
+    const supplied = new HttpTransport({ endpoint: 'http://server', fetch: strictFetch });
+    assert.deepEqual(await supplied.request('describe', '/workflows/x', { plane: 'control' }), { ok: true });
+
+    const original = globalThis.fetch;
+    globalThis.fetch = strictFetch as typeof fetch;
+    try {
+      const defaulted = new HttpTransport({ endpoint: 'http://server' });
+      assert.deepEqual(await defaulted.request('describe', '/workflows/x', { plane: 'control' }), { ok: true });
+    } finally {
+      globalThis.fetch = original;
+    }
+    assert.deepEqual(receivers, [undefined, globalThis]);
+  });
+
   test('refuses endpoints with the /api suffix, credentials or a query', () => {
     assert.throws(() => new HttpTransport({ endpoint: 'http://server/api' }), /\/api suffix/);
     assert.throws(() => new HttpTransport({ endpoint: 'http://user:pw@server' }), TypeError);
