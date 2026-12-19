@@ -25,8 +25,9 @@ umask 077
 native_version=3.68.0
 image_index=sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
 image=ghcr.io/durable-workflow/server@$image_index
-# The durable-workflow/.github commit that holds the predecessor's retained set.
-corpus_revision=f6dd1b11829045ee6ca90d055bbc63b567f7b0ea
+# The durable-workflow/.github commit that holds the predecessor's retained set:
+# the TypeScript 0.1.1 and 0.1.2 sets. 0.1.2 was compared at f6dd1b1, which holds 0.1.1.
+corpus_revision=89f99c35413e04b0c741413754d6f4fecdb0550d
 corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revision/conformance/cross-release-replay"
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results

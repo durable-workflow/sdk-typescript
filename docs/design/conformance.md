@@ -20,12 +20,12 @@ receipts stay in [`conformance/receipts/0.1.1`](../../conformance/receipts/0.1.1
 | `cancellation` | not applicable | The fixtures record how published Temporal, Restate and DBOS releases behave under cancellation, with Python workers on each engine. They compare other engines and run no Durable Workflow SDK. |
 | `command-keys` | not run | A transport control for SDK and CLI adapters: a loopback proxy that drops the response to one committed request. `handle.update` and `client.signalWithStart` send a durable `request_id` (random unless `requestId` is given); `client.start` sends none and relies on the workflow id and `duplicatePolicy`. An adapter would route a `Client` through the proxy against a Native Server, arm the update and signal-with-start routes, resend the same key after the dropped response, and check one admission and the original outcome; for start, that the resend with the same workflow id returns the existing run rather than a second one. This SDK has no command-keys adapter. |
 | `cross-release-replay` | pass | `scripts/conformance/release_replay/` on Native 3.68.0. 0.1.1 recorded the first TypeScript set: the six shared families and the reorder-after-restart control, each resumed by a new process after its checkpoint and replayed offline. 0.1.2 recorded its set the same way with predecessor 0.1.1, and the release comparison passed in both directions: each release replayed the other's exports offline to the same results, resumed the other's runs after the checkpoint to the same decisions and terminal results, and reported the same reorder divergence live and offline. Both sets are retained in `.github` at `sets/typescript/durable-workflow-sdk/<version>/sqlite` (`rollback_window.previous_stable_releases: 1`). |
-| `failures` | pass | `failure-envelope-v1.json`: `test/conformance/failures.test.ts`. The installed pairwise matrix (`failures/pairwise`) passes all 8 TypeScript directions on Native 3.68.0 with the npm release, and all 20 directions of the five SDKs; see [below](#failures-installed-pairwise-matrix). The activity causes fixture (`activity-failure-causes-v1.json`, `failures/causes`) is not supported: this SDK's failure report has no `causes` list, so there is no ordered cause chain to send or compare. |
+| `failures` | pass | `failure-envelope-v1.json`: `test/conformance/failures.test.ts`. The installed pairwise matrix (`failures/pairwise`) passes all 8 TypeScript directions on Native 3.69.0 with the npm release, and all 20 directions of the five SDKs; see [below](#failures-installed-pairwise-matrix). The activity causes fixture (`activity-failure-causes-v1.json`, `failures/causes`) is not supported: this SDK's failure report has no `causes` list, so there is no ordered cause chain to send or compare. |
 | `lifecycle` | pass | All 7 cells of `worker-lifecycle-v1.json` pass on Native 3.68.0 with the npm release, and `check_receipts.py` accepts the receipt: `scripts/conformance/worker_lifecycle/`, run by the `worker-lifecycle` workflow. See [below](#lifecycle-worker-lifecycle-v1json). |
 | `parallel-groups` | pass | `fixtures-v1.json`: `test/conformance/parallel-groups.test.ts`. |
 | `payload-protection` | refused | This SDK sends no protected frames and has no protection reader ([payloads.md](payloads.md)). A frame with the ProtectedValue fingerprint `0ba70c3fd6c311ca` is refused with `CodecError` `payload_envelope_unsupported` and never decoded as a plain value: `test/conformance/payload-protection.test.ts`. |
 | `payloads` | pass, and not supported | `go-php-map-echo-v1.json`, `php-rust-empty-collections-v1.json` and `avro-json-value-v1.json`: `test/conformance/payloads.test.ts`; `avro-json-value-v2.json`: `test/codec/avro-json.test.ts`. `payload-decode-recovery-v1.json` runs against Native 3.68.0 with `scripts/conformance/decode_recovery/`: `update_input` and `external_payload` pass, and the three map-payload cases are not supported, because TypeScript binds no payload type; see [below](#payloads-payload-decode-recovery-v1json). |
-| `polyglot` | pass | Cross-SDK workflows on a standalone Server, run in `.github` `conformance/polyglot` with the npm release the tuple pins: all 12 TypeScript directions pass on Native 3.68.0 with Go, PHP, Python and Rust. |
+| `polyglot` | pass | Cross-SDK workflows on a standalone Server, run in `.github` `conformance/polyglot` with the npm release the tuple pins: all 12 TypeScript directions pass on Native 3.69.0 with Go, PHP, Python and Rust. |
 | `replay-clock` | not supported | The vectors read a replay-safe workflow clock (`replayNow()` in PHP, `replay_now()` in Python and Rust) from the `replay_clock` carrier. This SDK exposes no workflow clock and does not read `replay_clock`, so there is nothing to compare. It is not a refusal. |
 
 ## Case by case
@@ -53,10 +53,10 @@ Two divergences were found and fixed while adding this suite:
 
 The [shared runner](https://github.com/durable-workflow/.github/tree/main/conformance/failures/pairwise)
 runs the `retryable_outer_classification_keeps_inner_stop` case between
-separate producer and receiver workers on a disposable Native 3.68.0. The
+separate producer and receiver workers on a disposable Native 3.69.0. The
 TypeScript adapter, `scripts/conformance/failure_envelope/adapter.ts`, runs
-from the npm registry tarball of 0.1.1, and the receipt records its version,
-its SHA-256 and the `v0.1.1` commit. The other four adapters are Go v1.0.0, PHP 3.52.0, Python 2.44.0 and Rust 5.12.1.
+from the npm registry tarball of 0.1.2, and the receipt records its version,
+its SHA-256 and the `v0.1.2` commit. The other four adapters are Go v1.0.0, PHP 3.52.0, Python 2.44.0 and Rust 5.12.1.
 
 | Direction | Result |
 | --- | --- |
