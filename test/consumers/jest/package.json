@@ -1,0 +1,12 @@
+{
+  "name": "consumer-jest",
+  "private": true,
+  "type": "module",
+  "description": "Jest as the consumer's test runner for the packed SDK: an ES module test, and a CommonJS test that require()s the package (Node.js 24.9+), with open-handle detection.",
+  "scripts": {
+    "test": "node run-jest.mjs"
+  },
+  "devDependencies": {
+    "jest": "30.5.2"
+  }
+}

@@ -1,8 +1,8 @@
 # Durable Workflow TypeScript SDK
 
 `@durable-workflow/sdk` is the TypeScript client and worker SDK for the
-Durable Workflow Server. It is plain ESM TypeScript that runs directly on
-Node.js type stripping, with no bundler, sandbox, native addon or decorators:
+Durable Workflow Server. It is plain ESM with no runtime dependencies, no
+sandbox, no native addon and no decorators:
 
 - workflows are replayed `async` functions;
 - workflows, activities, signals, queries and updates have explicit wire names;
@@ -12,13 +12,38 @@ Node.js type stripping, with no bundler, sandbox, native addon or decorators:
 [docs/design/authoring-model.md](docs/design/authoring-model.md) covers the
 ordering rules, the combinators, refusals and lifetime guarantees.
 [docs/design/worker.md](docs/design/worker.md) covers the worker protocol,
-the codec boundary and shutdown, and [docs/design/client.md](docs/design/client.md)
-the control-plane client.
+the codec boundary and shutdown, [docs/design/client.md](docs/design/client.md)
+the control-plane client, and [docs/design/packaging.md](docs/design/packaging.md)
+the build, the exports and the runtimes CI checks the package on.
+
+## Installing
+
+```bash
+npm install @durable-workflow/sdk
+```
+
+The package is ES modules with TypeScript declarations. Import from `import`
+statements, or `require()` it from CommonJS on Node.js 22.12 and later.
+Each part of the SDK has its own entry point:
+
+| Import | For |
+| --- | --- |
+| `@durable-workflow/sdk/workflow` | Defining workflows, activities, signals, queries and updates |
+| `@durable-workflow/sdk/worker` | Running a worker and implementing activities |
+| `@durable-workflow/sdk/client` | Starting workflows and sending them signals, queries and updates |
+| `@durable-workflow/sdk/testing` | Replaying a workflow against a recorded history, without a Server |
+| `@durable-workflow/sdk` | All of the above, plus the payload codec |
+
+The SDK uses only Web APIs (`fetch`, `AbortSignal`, `TextDecoder`), so it
+runs on Node.js 22.18+, Bun and Deno, and the client and workflow entries
+bundle for browsers and Edge runtimes with no Node.js built-ins. TypeScript
+projects need `moduleResolution` `nodenext`, `node16` or `bundler`.
 
 ## Running a worker
 
 ```ts
-import { defineActivity, defineWorkflow, implementActivity, Worker } from '@durable-workflow/sdk';
+import { defineActivity, defineWorkflow } from '@durable-workflow/sdk/workflow';
+import { implementActivity, Worker } from '@durable-workflow/sdk/worker';
 
 const charge = defineActivity<[string, number], string>('orders.charge');
 
@@ -56,7 +81,7 @@ failure type, a non-retryable flag and details.
 ## Starting and calling workflows
 
 ```ts
-import { Client } from '@durable-workflow/sdk';
+import { Client } from '@durable-workflow/sdk/client';
 
 const client = new Client({ endpoint: 'http://localhost:8080', token: process.env.DW_OPERATOR_TOKEN });
 const handle = await client.start(fulfil, { workflowId: 'order-42', taskQueue: 'orders', args: ['order-42', 1999] });
@@ -73,7 +98,7 @@ A workflow declares the messages it accepts, and sets a handler or waits for
 them:
 
 ```ts
-import { defineQuery, defineSignal, defineUpdate, defineWorkflow } from '@durable-workflow/sdk';
+import { defineQuery, defineSignal, defineUpdate, defineWorkflow } from '@durable-workflow/sdk/workflow';
 
 const approve = defineSignal<[string]>('orders.approve');
 const status = defineQuery<[], string>('orders.status');
@@ -143,16 +168,24 @@ decodePayload(blob, { longs: 'bigint' }); // { id: 42n, ratio: 7, tags: ['a'] }
 
 ## Development
 
-The package is private until npm trusted publishing is set up, so nothing can
-be published by accident. Sources are `.ts` files with erasable syntax only:
-Node.js 22.18+ and 24+ run them directly, with no build step.
+Sources are `.ts` files with erasable syntax only, so Node.js 22.18+ runs
+them directly for the tests. The published package is the `tsc` build of
+those sources. `package.json` is marked `private`, which makes an accidental
+`npm publish` from a checkout fail.
 
 ```bash
 npm ci --ignore-scripts
 npm test                  # node --test under type stripping
 npm run typecheck         # tsc --noEmit with erasableSyntaxOnly
 npm run fixtures:verify   # vendored contract fixtures match their pins
+npm run build             # tsc: dist/*.js, .d.ts and declaration maps
+npm run check:edge        # no Edge entry of dist/ reaches a node: module
 ```
+
+`test/consumers/pack.sh` packs the package, and each fixture under
+`test/consumers/` installs the tarball and runs it the way one kind of
+consumer would; [docs/design/packaging.md](docs/design/packaging.md) lists
+them.
 
 `npm run test:integration` runs the end-to-end suite against a real Native
 Server. Start one with SQLite and point the suite at it:

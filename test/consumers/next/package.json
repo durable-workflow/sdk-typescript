@@ -1,0 +1,15 @@
+{
+  "name": "consumer-next",
+  "private": true,
+  "type": "module",
+  "description": "A Next.js app that imports the packed SDK from a browser component, a Node.js route and an Edge route, built for production (minified, Turbopack) and then served.",
+  "scripts": {
+    "build": "rm -rf .next && next build > build.log 2>&1 || (cat build.log; exit 1)",
+    "test": "node check.mjs"
+  },
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

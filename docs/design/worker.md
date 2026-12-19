@@ -11,6 +11,8 @@ choices as the Go and Rust SDKs.
 `URLSearchParams` and `crypto.randomUUID`. Nothing under `src/` imports a
 `node:` module, so the client can be bundled for edge runtimes and the worker
 runs wherever those Web APIs exist. Tests may use `node:` modules.
+`scripts/check-edge-imports.ts` enforces this on the sources, the build and
+the packed tarball; see [packaging.md](packaging.md).
 
 ## Transport
 

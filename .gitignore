@@ -3,3 +3,8 @@ dist/
 coverage/
 *.tgz
 .DS_Store
+test/consumers/.pack/
+test/consumers/*/.next/
+test/consumers/*/build.log
+test/consumers/*/bun.lock
+test/consumers/*/deno.lock

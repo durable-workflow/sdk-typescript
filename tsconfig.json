@@ -19,5 +19,7 @@
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": false
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "test", "scripts"],
+  // Consumer fixtures install the packed tarball and type-check themselves.
+  "exclude": ["test/consumers"]
 }

@@ -1,0 +1,15 @@
+{
+  // An Edge or browser consumer: Web APIs from the DOM library, no Node.js
+  // types at all. The client and workflow declarations must not need them.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2024", "dom"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "types": [],
+    "strict": true,
+    "skipLibCheck": false,
+    "noEmit": true
+  },
+  "files": ["edge.ts"]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "consumer-bun",
+  "private": true,
+  "type": "module",
+  "description": "Installs the packed SDK tarball with bun install and loads it as ESM, through require(), from TypeScript, and under bun test.",
+  "dependencies": {
+    "@durable-workflow/sdk": "file:../.pack/durable-workflow-sdk.tgz"
+  }
+}

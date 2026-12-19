@@ -1,0 +1,19 @@
+{
+  "name": "consumer-node",
+  "private": true,
+  "type": "module",
+  "description": "Installs the packed SDK tarball and loads it every way Node.js can: ESM, require(esm), a type-stripped .ts file and node:test, and type-checks consumers with TypeScript 6 and 7.",
+  "scripts": {
+    "esm": "node esm.mjs",
+    "cjs": "node cjs.cjs",
+    "strip": "node strip.ts",
+    "node-test": "node --test --test-reporter=spec node-test.test.mjs",
+    "types": "tsc -p types/tsconfig.json && tsc -p types/tsconfig.edge.json && node node_modules/typescript-7/bin/tsc -p types/tsconfig.json && node node_modules/typescript-7/bin/tsc -p types/tsconfig.edge.json",
+    "test": "npm run esm && npm run cjs && npm run strip && npm run node-test && npm run types"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "6.0.3",
+    "typescript-7": "npm:typescript@7.1.2"
+  }
+}

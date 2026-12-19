@@ -1,0 +1,9 @@
+{
+  "name": "consumer-deno",
+  "private": true,
+  "type": "module",
+  "description": "The packed SDK tarball, installed into node_modules, loaded and type-checked by Deno.",
+  "dependencies": {
+    "@durable-workflow/sdk": "file:../.pack/durable-workflow-sdk.tgz"
+  }
+}

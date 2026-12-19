@@ -1,0 +1,13 @@
+{
+  "name": "consumer-vite",
+  "private": true,
+  "type": "module",
+  "description": "Bundles the packed SDK with Vite: an SSR build that inlines the SDK and runs the smoke test on Node.js, and a minified browser build of the client and workflow entries.",
+  "scripts": {
+    "build": "vite build --config vite.ssr.config.mjs && vite build --config vite.browser.config.mjs",
+    "test": "node dist/ssr/ssr-entry.js && node check-browser.mjs"
+  },
+  "devDependencies": {
+    "vite": "8.4.4"
+  }
+}

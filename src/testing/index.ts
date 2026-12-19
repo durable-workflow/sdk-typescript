@@ -1,0 +1,16 @@
+// Offline replay for tests and deploy checks: run a workflow definition
+// against a recorded history, with no Server and no worker, and inspect the
+// steps it would send or the nondeterminism it reports.
+
+export {
+  type ActivationResult,
+  type ChaosOptions,
+  type MacrotaskScheduler,
+  type NondeterminismReport,
+  replay,
+  WorkflowRun,
+  type WorkflowRunOptions,
+} from '../workflow/engine.ts';
+export { NondeterminismError, type Refusal, type RefusalKind } from '../workflow/errors.ts';
+export type { HistoryEvent, Step } from '../workflow/protocol.ts';
+export { RunCache } from '../workflow/cache.ts';

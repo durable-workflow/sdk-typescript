@@ -1,0 +1,12 @@
+{
+  "name": "consumer-vitest",
+  "private": true,
+  "type": "module",
+  "description": "Vitest as the consumer's test runner for the packed SDK, from TypeScript.",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "vitest": "5.1.2"
+  }
+}
