@@ -1,0 +1,33 @@
+# Changelog
+
+## 0.1.0 - 2026-12-19
+
+The first release of `@durable-workflow/sdk`, the TypeScript client and worker
+SDK for Durable Workflow Server.
+
+- **Workflows** are replayed `async` functions with explicit wire names. The
+  SDK's own `all`, `allSettled`, `race` and `any` order concurrent steps
+  deterministically. A native `Promise` combinator over durable work is
+  refused rather than allowed to race.
+- **Workflow API:** activities and local activities, timers, signals,
+  conditions (timed), queries, updates with validators, child workflows, side
+  effects, version markers, continue-as-new, cancellation scopes, memo and
+  search attribute updates.
+- **Worker:** worker protocol 1.20 with workflow and activity workers,
+  heartbeats, cooperative cancellation and graceful shutdown.
+- **Client:** start, signal-with-start, describe, result, signal, query,
+  update, cancel, terminate, history, and schedules (create, describe, list,
+  update, pause, resume, trigger, backfill and delete).
+- **Payloads:** a zero-dependency Avro codec with decode limits, opt-in Avro
+  JSON payloads, and payloads stored by reference (`external_payload`) with
+  size and SHA-256 checks.
+- **Packaging:** ESM with `.d.ts` types, and subpath exports for `client`,
+  `worker`, `workflow` and `testing`. The client and workflow entry points
+  import no Node.js built-ins, so the client runs on Cloudflare Workers and
+  other Edge runtimes. Qualified on Node 22, 24 and 26, Bun, Deno,
+  Cloudflare Workers (workerd), Next.js, Vite, Vitest, Jest and `node:test`.
+- **Conformance:** passes the cross-SDK async-ordering, failures, parallel
+  groups, payloads and lifecycle suites against Native Server 3.68.0. It also
+  interoperates with Go, PHP, Python and Rust workers and clients.
+- Published from GitHub Actions through npm trusted publishing, with
+  provenance.
