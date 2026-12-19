@@ -11,6 +11,46 @@ Node.js type stripping, with no bundler, sandbox, native addon or decorators:
 
 [docs/design/authoring-model.md](docs/design/authoring-model.md) covers the
 ordering rules, the combinators, refusals and lifetime guarantees.
+[docs/design/worker.md](docs/design/worker.md) covers the worker protocol,
+the codec boundary and shutdown.
+
+## Running a worker
+
+```ts
+import { defineActivity, defineWorkflow, implementActivity, Worker } from '@durable-workflow/sdk';
+
+const charge = defineActivity<[string, number], string>('orders.charge');
+
+const fulfil = defineWorkflow('orders.fulfil', async (ctx, orderId: string, amount: number) => {
+  const receipt = await ctx.activity(charge, orderId, amount);
+  await ctx.sleep(60);
+  return { orderId, receipt };
+});
+
+const worker = new Worker({
+  endpoint: 'http://localhost:8080',
+  token: process.env.DW_WORKER_TOKEN,
+  taskQueue: 'orders',
+  workflows: [fulfil],
+  activities: [
+    implementActivity(charge, async (ctx, orderId, amount) => {
+      await ctx.heartbeat({ message: 'charging' });
+      ctx.signal.throwIfAborted();
+      return `receipt-${orderId}-${amount}`;
+    }),
+  ],
+});
+
+const shutdown = new AbortController();
+process.once('SIGTERM', () => shutdown.abort());
+await worker.run({ signal: shutdown.signal });
+```
+
+The worker speaks worker protocol 1.20 over the global `fetch`, encodes and
+decodes every payload with the Avro codec at the wire boundary, and on
+shutdown drains running work before it deregisters. Throw
+`ApplicationFailure` from an activity or workflow to report a portable
+failure type, a non-retryable flag and details.
 
 ## Payload codec
 
@@ -53,6 +93,16 @@ npm ci --ignore-scripts
 npm test                  # node --test under type stripping
 npm run typecheck         # tsc --noEmit with erasableSyntaxOnly
 npm run fixtures:verify   # vendored contract fixtures match their pins
+```
+
+`npm run test:integration` runs the end-to-end suite against a real Native
+Server. Start one with SQLite and point the suite at it:
+
+```bash
+docker run -d --rm --name dw-server -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token \
+  ghcr.io/durable-workflow/server:3.68.0
+DW_SERVER_URL=http://127.0.0.1:8080 DW_SERVER_TOKEN=dev-token npm run test:integration
 ```
 
 `fixtures/manifest.json` pins each shared contract fixture to a commit of the

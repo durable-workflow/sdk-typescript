@@ -1,0 +1,391 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  ActivityStopped,
+  ApplicationFailure,
+  defineActivity,
+  defineWorkflow,
+  encodeArguments,
+  fromEnvelope,
+  implementActivity,
+  toEnvelope,
+  Worker,
+  type WorkerOptions,
+} from '../../src/index.ts';
+import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
+
+const greet = defineActivity<[string], string>('test.greet');
+
+const greeter = defineWorkflow('test.workflow', async (ctx, name: string) => {
+  const greeting = await ctx.activity(greet, name);
+  return { greeting };
+});
+
+function worker(server: FakeServer, options: Partial<WorkerOptions> = {}): Worker {
+  return new Worker({
+    endpoint: 'http://server',
+    token: 'secret',
+    taskQueue: 'q',
+    workerId: 'worker-1',
+    fetch: server.fetch,
+    workflows: [greeter],
+    activities: [implementActivity(greet, async (_ctx, name) => `hello ${name}`)],
+    ...options,
+  });
+}
+
+async function running(subject: Worker, body: (stop: () => Promise<void>) => Promise<void>): Promise<void> {
+  const controller = new AbortController();
+  const done = subject.run({ signal: controller.signal });
+  try {
+    await body(async () => {
+      controller.abort();
+      await done;
+    });
+  } finally {
+    controller.abort();
+    await done;
+  }
+}
+
+describe('Worker registration and lifecycle', () => {
+  test('registers with the capability manifest, heartbeats with its token and deregisters on abort', async () => {
+    const server = new FakeServer();
+    await running(worker(server), async (stop) => {
+      const [registration] = await server.until('/worker/register');
+      assert.equal(registration?.body['runtime'], 'typescript');
+      assert.deepEqual(registration?.body['supported_workflow_types'], ['test.workflow']);
+      assert.deepEqual(registration?.body['supported_activity_types'], ['test.greet']);
+      assert.deepEqual((registration?.body['capability_manifest'] as Record<string, unknown>)['parallel_group_policies'], {
+        supported: true,
+        version: 1,
+        policies: ['propagate', 'cancel_remaining', 'settle'],
+      });
+      const [heartbeat] = await server.until('/worker/heartbeat', 1, 3000);
+      assert.equal(heartbeat?.body['registration_token'], server.token);
+      const polls = server.calls('/poll');
+      assert.ok(polls.every((poll) => poll.body['registration_token'] === server.token && poll.body['task_queue'] === 'q'));
+      await stop();
+      const [deregister] = server.calls('/worker/registrations/worker-1/deregister');
+      assert.equal(deregister?.body['registration_token'], server.token);
+    });
+  });
+
+  test('re-registers when a poll reports a stale registration', async () => {
+    const server = new FakeServer();
+    let stale = true;
+    server.handlers.set('/worker/activity-tasks/poll', () => {
+      if (stale) {
+        stale = false;
+        return { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } };
+      }
+      return undefined;
+    });
+    await running(worker(server, { workflows: [] }), async () => {
+      await server.until('/worker/register', 2);
+    });
+  });
+
+  test('rejects a worker with nothing to run, and duplicate names', () => {
+    assert.throws(() => new Worker({ endpoint: 'http://server', taskQueue: 'q' }), /at least one workflow or activity/);
+    assert.throws(
+      () => new Worker({ endpoint: 'http://server', taskQueue: 'q', workflows: [greeter, greeter] }),
+      /registered twice/,
+    );
+  });
+});
+
+describe('Workflow tasks', () => {
+  test('replays the Native history and completes with Avro-encoded commands', async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r1',
+        type: 'test.workflow',
+        arguments: encodeArguments(['ada']),
+        events: [
+          ['StartAccepted', { outcome: 'started_new' }],
+          ['WorkflowStarted', {}],
+        ],
+      }),
+    );
+    await running(worker(server, { activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      assert.equal(completion?.path, '/worker/workflow-tasks/wt-r1-2/complete');
+      assert.equal(completion?.body['lease_owner'], 'worker-1');
+      assert.equal(completion?.body['workflow_task_attempt'], 1);
+      assert.equal(completion?.body['registration_token'], server.token);
+      const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(command?.['type'], 'schedule_activity');
+      assert.equal(command?.['activity_type'], 'test.greet');
+      assert.deepEqual(fromEnvelope(command?.['arguments']), ['ada']);
+
+      server.workflowTasks.push(
+        workflowTask({
+          run: 'r1',
+          type: 'test.workflow',
+          arguments: encodeArguments(['ada']),
+          events: [
+            ['StartAccepted', { outcome: 'started_new' }],
+            ['WorkflowStarted', {}],
+            ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet', activity_execution_id: 'ax-1' }],
+            ['ActivityStarted', { sequence: 1 }],
+            ['ActivityCompleted', { sequence: 1, result: toEnvelope('hello ada') }],
+          ],
+        }),
+      );
+      server.wake();
+      const completions = await server.until('/complete', 2);
+      const [terminal] = completions[1]?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(terminal?.['type'], 'complete_workflow');
+      assert.deepEqual(fromEnvelope(terminal?.['result']), { greeting: 'hello ada' });
+    });
+  });
+
+  test('a cold worker (sticky cache 0) sends the same commands', async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r2',
+        type: 'test.workflow',
+        arguments: encodeArguments(['bo']),
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet' }],
+          ['ActivityCompleted', { sequence: 1, result: toEnvelope('hi bo') }],
+        ],
+      }),
+    );
+    await running(worker(server, { activities: [], stickyCacheSize: 0 }), async () => {
+      const [completion] = await server.until('/complete');
+      const [terminal] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual(fromEnvelope(terminal?.['result']), { greeting: 'hi bo' });
+    });
+  });
+
+  test('an ApplicationFailure fails the workflow with a structured exception', async () => {
+    const failing = defineWorkflow('test.failing', async () => {
+      throw ApplicationFailure.nonRetryable('card declined', 'PaymentDeclined', { code: 51 });
+    });
+    const server = new FakeServer();
+    server.workflowTasks.push(workflowTask({ run: 'r3', type: 'test.failing', events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { workflows: [failing], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(command?.['type'], 'fail_workflow');
+      assert.equal(command?.['message'], 'card declined');
+      assert.equal(command?.['non_retryable'], true);
+      assert.equal(command?.['exception_type'], 'PaymentDeclined');
+      const exception = command?.['exception'] as Record<string, unknown>;
+      assert.equal(exception['type'], 'PaymentDeclined');
+      assert.equal(exception['non_retryable'], true);
+      assert.deepEqual(fromEnvelope(exception['details']), { code: 51 });
+    });
+  });
+
+  test('a refused shape fails the task, not the run, and names the refusal', async () => {
+    const refused = defineWorkflow('test.refused', async (ctx) => {
+      await Promise.all([ctx.activity(greet, 'a'), ctx.activity(greet, 'b')]);
+    });
+    const server = new FakeServer();
+    server.workflowTasks.push(workflowTask({ run: 'r4', type: 'test.refused', events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { workflows: [refused], activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal(failure?.path, '/worker/workflow-tasks/wt-r4-1/fail');
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'WorkflowRefusal:ungrouped_concurrent_await');
+      assert.equal(server.calls('/complete').length, 0);
+    });
+  });
+
+  test('a history that diverges is a nondeterminism task failure', async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r5',
+        type: 'test.workflow',
+        arguments: encodeArguments(['x']),
+        events: [
+          ['WorkflowStarted', {}],
+          ['TimerScheduled', { sequence: 1, delay_seconds: 5 }],
+        ],
+      }),
+    );
+    await running(worker(server, { activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'NondeterminismError');
+      assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'workflow_nondeterministic');
+    });
+  });
+
+  test('an undecodable payload fails the task', async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r6',
+        type: 'test.workflow',
+        arguments: { value: ['bare json'] },
+        events: [['WorkflowStarted', {}]],
+      }),
+    );
+    await running(worker(server, { activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'PayloadDecodeFailure');
+    });
+  });
+
+  test('a task with nothing new to send reports that it waits for history', async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r7',
+        type: 'test.workflow',
+        arguments: encodeArguments(['x']),
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet' }],
+          ['ActivityStarted', { sequence: 1 }],
+        ],
+      }),
+    );
+    await running(worker(server, { activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowTaskWaitingForHistory');
+    });
+  });
+
+  test('an unregistered workflow type fails the task', async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(workflowTask({ run: 'r8', type: 'test.unknown', events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowNotRegistered');
+    });
+  });
+});
+
+describe('Activity tasks', () => {
+  test('decodes arguments, runs the implementation and completes with an Avro result', async () => {
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: '1', type: 'test.greet', arguments: encodeArguments(['cy']) }));
+    await running(worker(server, { workflows: [] }), async () => {
+      const [completion] = await server.until('/activity-tasks/at-1/complete');
+      assert.equal(completion?.body['activity_attempt_id'], 'aa-1');
+      assert.equal(completion?.body['lease_owner'], 'worker-1');
+      assert.equal(completion?.body['registration_token'], server.token);
+      assert.equal(fromEnvelope(completion?.body['result']), 'hello cy');
+    });
+  });
+
+  test('reports failures in the portable failure shape', async () => {
+    const plain = defineActivity<[], never>('test.plain');
+    const typed = defineActivity<[], never>('test.typed');
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: 'p', type: 'test.plain' }), activityTask({ id: 't', type: 'test.typed' }));
+    const subject = worker(server, {
+      workflows: [],
+      activities: [
+        implementActivity(plain, () => {
+          throw new RangeError('out of range');
+        }),
+        implementActivity(typed, () => {
+          throw new ApplicationFailure('quota', { type: 'QuotaExceeded', nonRetryable: true, details: ['tenant-9'] });
+        }),
+      ],
+    });
+    await running(subject, async () => {
+      const [plainFailure] = await server.until('/activity-tasks/at-p/fail');
+      assert.deepEqual(plainFailure?.body['failure'], { type: 'RangeError', message: 'out of range', non_retryable: false });
+      const [typedFailure] = await server.until('/activity-tasks/at-t/fail');
+      const failure = typedFailure?.body['failure'] as Record<string, unknown>;
+      assert.equal(failure['type'], 'QuotaExceeded');
+      assert.equal(failure['non_retryable'], true);
+      assert.deepEqual(fromEnvelope(failure['details']), ['tenant-9']);
+    });
+  });
+
+  test('undecodable arguments and unencodable results are non-retryable codec failures', async () => {
+    const dated = defineActivity<[], Date>('test.dated');
+    const server = new FakeServer();
+    server.activityTasks.push(
+      activityTask({ id: 'in', type: 'test.greet', arguments: { not: 'an envelope' } }),
+      activityTask({ id: 'out', type: 'test.dated' }),
+    );
+    const subject = worker(server, {
+      workflows: [],
+      activities: [implementActivity(greet, async (_ctx, name) => name), implementActivity(dated, () => new Date(0))],
+    });
+    await running(subject, async () => {
+      const [input] = await server.until('/activity-tasks/at-in/fail');
+      assert.equal((input?.body['failure'] as Record<string, unknown>)['kind'], 'decode_failure');
+      const [output] = await server.until('/activity-tasks/at-out/fail');
+      const failure = output?.body['failure'] as Record<string, unknown>;
+      assert.equal(failure['kind'], 'malformed_output');
+      assert.equal(failure['non_retryable'], true);
+    });
+  });
+
+  test('a heartbeat answer with cancel_requested aborts the activity signal', async () => {
+    const slow = defineActivity<[], string>('test.slow');
+    const server = new FakeServer();
+    server.handlers.set('/activity-tasks/at-c/heartbeat', () => ({ status: 200, body: { can_continue: false, cancel_requested: true, heartbeat_recorded: false } }));
+    server.activityTasks.push(activityTask({ id: 'c', type: 'test.slow' }));
+    let reason: unknown;
+    const subject = worker(server, {
+      workflows: [],
+      activities: [
+        implementActivity(slow, async (ctx) => {
+          await ctx.heartbeat({ message: 'working', current: 1, total: 2 });
+          reason = ctx.signal.reason;
+          throw ctx.signal.reason;
+        }),
+      ],
+    });
+    await running(subject, async () => {
+      const [heartbeat] = await server.until('/activity-tasks/at-c/heartbeat');
+      assert.equal(heartbeat?.body['message'], 'working');
+      assert.equal(heartbeat?.body['current'], 1);
+      await server.until('/activity-tasks/at-c/fail');
+      assert.ok(reason instanceof ActivityStopped);
+      assert.equal(reason.reason, 'cancelled');
+    });
+  });
+
+  test('shutdown gives running activities their grace period, then aborts and reports worker_lost', async () => {
+    const forever = defineActivity<[], string>('test.forever');
+    const quick = defineActivity<[], string>('test.quick');
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: 'f', type: 'test.forever' }), activityTask({ id: 'q', type: 'test.quick' }));
+    let started = 0;
+    const subject = worker(server, {
+      workflows: [],
+      activityShutdownGraceMs: 100,
+      activities: [
+        implementActivity(forever, (ctx) => {
+          started++;
+          return new Promise<string>((_resolve, reject) => {
+            ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason));
+          });
+        }),
+        implementActivity(quick, async () => {
+          started++;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return 'done';
+        }),
+      ],
+    });
+    await running(subject, async (stop) => {
+      while (started < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const began = Date.now();
+      await stop();
+      assert.ok(Date.now() - began >= 90, 'the grace period elapsed before the abort');
+      const [lost] = server.calls('/activity-tasks/at-f/fail');
+      assert.equal((lost?.body['failure'] as Record<string, unknown>)['type'], 'worker_lost');
+      assert.equal(server.calls('/activity-tasks/at-q/complete').length, 1);
+      assert.equal(server.calls('/deregister').length, 1);
+    });
+  });
+});

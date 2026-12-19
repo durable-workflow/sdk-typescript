@@ -24,11 +24,11 @@ export type RefusalKind =
   | 'operation_outside_activation'
   /** A durable call was made after the workflow completed or failed. */
   | 'operation_after_completion'
-  /** A scope cancellation reached an await the prototype cannot deliver at. */
+  /** A scope cancellation reached an await this SDK cannot deliver at. */
   | 'unsupported_delivery_boundary'
   /** The Server does not advertise a capability the shape needs. */
   | 'unsupported_capability'
-  /** An operation the prototype does not implement yet. */
+  /** An operation this SDK does not implement. */
   | 'unsupported_operation'
   /** History holds an event type this SDK does not understand. */
   | 'unsupported_history_event';
@@ -87,13 +87,25 @@ export class CancelledError extends Error {
   }
 }
 
-/** An activity failed. The message is the recorded failure message. */
+/** An activity failed or timed out. The message is the recorded failure message. */
 export class ActivityFailure extends Error {
   readonly activityType: string;
+  /** The recorded failure type (the activity's `ApplicationFailure` type or error name), if any. */
+  readonly failureType: string | null;
+  readonly nonRetryable: boolean;
+  /** For a timeout, the recorded timeout kind (for example `start_to_close`). */
+  readonly timeoutKind: string | null;
 
-  constructor(message: string, activityType: string) {
+  constructor(
+    message: string,
+    activityType: string,
+    details: { failureType?: string | null; nonRetryable?: boolean; timeoutKind?: string | null } = {},
+  ) {
     super(message);
     this.name = 'ActivityFailure';
     this.activityType = activityType;
+    this.failureType = details.failureType ?? null;
+    this.nonRetryable = details.nonRetryable === true;
+    this.timeoutKind = details.timeoutKind ?? null;
   }
 }

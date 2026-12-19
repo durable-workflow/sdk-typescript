@@ -1,12 +1,9 @@
 # Authoring model: replayed async functions
 
-Status: Phase 1 prototype (durable-workflow/.github#763). The package is
-private and has no publish workflow.
-
 ## Decision
 
 TypeScript workflows are plain `async` functions, replayed from history. The
-generator fallback is not needed. All three Phase 1 criteria pass on Node
+generator fallback is not needed. All three replay criteria pass on Node
 22.18.0, 22 and 24:
 
 | Criterion | Evidence | Result |
@@ -251,7 +248,7 @@ The upgrade translations are:
 For each `replay_refused` translation, every cut after the recorded event must
 give `nondeterminism` at the corpus's `at_sequence` and `recorded_event_type`.
 
-Phase 1 found one corpus error. The terminal turn of
+The corpus review found one error. The terminal turn of
 `upgrade-durable-await-detected` was cut before the second completion. It was
 fixed, with a structural guard, in durable-workflow/.github#813.
 
@@ -271,9 +268,10 @@ fixed, with a structural guard, in durable-workflow/.github#813.
 - Only activities, timers, groups, selections and scopes are implemented. Child
   workflows, side effects, versions, `continue_as_new`, search attributes,
   queries and updates are not.
-- No worker transport. The engine takes history and returns steps, and routes
-  for scope open and delivery are injected. The tests use a scripted stand-in
-  for the Server.
+- The engine takes history and returns steps; the worker
+  ([worker.md](worker.md)) feeds it Native histories and sends its steps.
+  Routes for scope open and delivery are injected. The engine tests use a
+  scripted stand-in for the Server.
 
 ## What Phase 2 needs
 

@@ -19,6 +19,7 @@
 // sent, and replay that would send a step other than the recorded one stops
 // with a nondeterminism error. Either way the task fails, not the run.
 
+import { ApplicationFailure } from '../failure.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle } from './durable-promise.ts';
 import {
   ActivityFailure,
@@ -35,6 +36,7 @@ import {
   type HistoryEvent,
   INFORMATION_EVENTS,
   RECORD_EVENTS,
+  START_PREFIX_EVENTS,
   selectionKind,
   type ServerCapabilities,
   type Step,
@@ -262,6 +264,28 @@ function deepEqual(left: unknown, right: unknown): boolean {
   return true;
 }
 
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/** The failure an `ActivityFailed` or `ActivityTimedOut` event records. */
+function recordedActivityFailure(eventType: string, payload: Record<string, unknown>, activityType: string): ActivityFailure {
+  const nested = [payload['failure'], payload['exception'], (payload['activity'] as Record<string, unknown> | undefined)?.['exception']].find(
+    (candidate): candidate is Record<string, unknown> => candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate),
+  );
+  const source = nested ?? {};
+  const timeoutKind = text(payload['timeout_kind']) ?? text(payload['timeout_type']);
+  const message =
+    text(source['message']) ??
+    text(payload['message']) ??
+    (eventType === 'ActivityTimedOut' ? `activity ${activityType} timed out${timeoutKind === null ? '' : ` (${timeoutKind})`}` : `activity ${activityType} failed`);
+  const failureType =
+    text(source['type']) ?? text(source['exception_type']) ?? text(source['class']) ?? text(payload['exception_type']) ?? text(payload['exception_class']) ??
+    (eventType === 'ActivityTimedOut' ? 'ActivityTimedOut' : null);
+  const nonRetryable = source['non_retryable'] === true || payload['non_retryable'] === true;
+  return new ActivityFailure(message, activityType, { failureType, nonRetryable, timeoutKind });
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -274,6 +298,7 @@ class RunCore {
   #definition: WorkflowDefinition<readonly unknown[], unknown> | null;
   #history: HistoryEvent[] = [];
   #cursor = 0;
+  #startIndex = 0;
   #seq = 0;
   #slots: Slot[] = [];
   #ops = new Map<number, OpState>();
@@ -365,7 +390,7 @@ class RunCore {
     try {
       if (!this.#started) {
         this.#started = true;
-        this.#cursor = 1;
+        this.#cursor = this.#startIndex + 1;
         this.#start();
         await this.#settleTurn();
       }
@@ -455,9 +480,11 @@ class RunCore {
         throw new Error(`history event ${index + 1} changed from ${known.event_type} to ${event.event_type}`);
       }
     });
-    if (events[0]?.event_type !== 'WorkflowStarted') {
-      throw new Error('history must start with WorkflowStarted');
+    const start = events.findIndex((event) => event.event_type === 'WorkflowStarted');
+    if (start < 0 || events.slice(0, start).some((event) => !START_PREFIX_EVENTS.has(event.event_type))) {
+      throw new Error('history must start with WorkflowStarted, after at most its StartAccepted record');
     }
+    this.#startIndex = start;
     for (let index = this.#history.length; index < events.length; index++) {
       this.#history.push(events[index] as HistoryEvent);
     }
@@ -726,7 +753,7 @@ class RunCore {
         throw this.#poison(
           new WorkflowShapeError(
             'unsupported_group_member',
-            `${combinator.label} member ${index} is not an activity or timer of this run; nested combinators and scopes are not members in the prototype`,
+            `${combinator.label} member ${index} is not an activity or timer of this run; nested combinators and scopes are not members`,
           ),
         );
       }
@@ -993,7 +1020,7 @@ class RunCore {
     }
     if (!WAKE_EVENTS.has(type)) {
       throw this.#poison(
-        new WorkflowShapeError('unsupported_history_event', `history event ${type} is not supported by this SDK prototype`),
+        new WorkflowShapeError('unsupported_history_event', `history event ${type} is not supported by this SDK`),
       );
     }
     const payload = event.payload;
@@ -1021,12 +1048,12 @@ class RunCore {
     }
     switch (type) {
       case 'ActivityCompleted': {
-        const decode = this.#options.decodePayload;
-        settle(op.promise, true, decode === undefined ? payload['result'] : decode(payload['result']));
+        settle(op.promise, true, this.#recordedValue(payload['result']));
         break;
       }
       case 'ActivityFailed':
-        settle(op.promise, false, new ActivityFailure(String(payload['message'] ?? 'activity failed'), String(op.fields['activity_type'])));
+      case 'ActivityTimedOut':
+        settle(op.promise, false, recordedActivityFailure(type, payload, String(op.fields['activity_type'])));
         break;
       case 'TimerFired':
         settle(op.promise, true, undefined);
@@ -1115,7 +1142,7 @@ class RunCore {
             { kind: 'command', sequence: null, command: { type: 'complete_workflow', result: slot.result } },
             null,
             (event) =>
-              event.event_type === 'WorkflowCompleted' && deepEqual(event.payload['output'], slot.result)
+              event.event_type === 'WorkflowCompleted' && deepEqual(this.#recordedValue(event.payload['output']), slot.result)
                 ? null
                 : `the workflow completed with a different result than history records`,
             () => {
@@ -1126,8 +1153,16 @@ class RunCore {
         case 'fail': {
           const message = errorMessage(slot.error);
           const type = slot.error instanceof Error ? slot.error.name : 'Error';
+          const command: Command = { type: 'fail_workflow', message, exception_type: type };
+          if (slot.error instanceof ApplicationFailure) {
+            command['exception_type'] = slot.error.type;
+            command['non_retryable'] = slot.error.nonRetryable;
+            if (slot.error.details !== undefined) {
+              command['details'] = slot.error.details;
+            }
+          }
           this.#push(
-            { kind: 'command', sequence: null, command: { type: 'fail_workflow', message, exception_type: type } },
+            { kind: 'command', sequence: null, command },
             null,
             (event) => (event.event_type === 'WorkflowFailed' ? null : 'the workflow failed where history records otherwise'),
             () => {
@@ -1138,6 +1173,11 @@ class RunCore {
         }
       }
     }
+  }
+
+  #recordedValue(payload: unknown): unknown {
+    const decode = this.#options.decodePayload;
+    return decode === undefined ? payload : decode(payload);
   }
 
   #scopeField(scope: ScopeState): Record<string, unknown> {
@@ -1406,7 +1446,7 @@ class RunCore {
         throw this.#poison(
           new WorkflowShapeError(
             'unsupported_delivery_boundary',
-            `cancellation of scope ${String(scope.id)} reached a ${boundary.kind} await, which the prototype does not deliver at`,
+            `cancellation of scope ${String(scope.id)} reached a ${boundary.kind} await, which this SDK does not deliver at`,
             'cancellation_scopes',
           ),
         );
@@ -1714,7 +1754,7 @@ export class WorkflowContext {
 
   /**
    * A condition wait. Its identity is the explicit `key`, never the
-   * predicate's source text. The prototype validates the key and refuses the
+   * predicate's source text. This SDK validates the key and refuses the
    * wait; condition waits arrive with the worker protocol adapter.
    */
   condition(key: string, predicate: () => boolean): DurablePromise<void> {
@@ -1725,7 +1765,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
-      () => run.refuseOperation(`condition wait ${key} is not implemented by the prototype`),
+      () => run.refuseOperation(`condition wait ${key} is not implemented by this SDK`),
       () => run.inert<void>(),
     );
   }

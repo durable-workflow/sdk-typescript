@@ -112,6 +112,7 @@ export const RECORD_EVENTS: ReadonlySet<string> = new Set([
 export const WAKE_EVENTS: ReadonlySet<string> = new Set([
   'ActivityCompleted',
   'ActivityFailed',
+  'ActivityTimedOut',
   'ActivityCancelled',
   'TimerFired',
   'TimerCancelled',
@@ -122,7 +123,21 @@ export const WAKE_EVENTS: ReadonlySet<string> = new Set([
 export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   'CancellationScopeRequested',
   'CancellationScopeDelivered',
+  // Native records each activity attempt, heartbeat and retry; only the
+  // activity's final outcome wakes the workflow.
+  'ActivityStarted',
+  'ActivityHeartbeatRecorded',
+  'ActivityRetryScheduled',
+  // A signal-with-start or use-existing start records the returned start on
+  // the open run; a repair replaces the delivering task; a schedule records
+  // the fire that started the run. None authors anything.
+  'StartAccepted',
+  'RepairRequested',
+  'ScheduleTriggered',
 ]);
+
+/** Events Native may record before `WorkflowStarted`. */
+export const START_PREFIX_EVENTS: ReadonlySet<string> = new Set(['StartAccepted', 'ScheduleTriggered']);
 
 const ORIGINAL_SELECTION_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['activity', 'timer'],

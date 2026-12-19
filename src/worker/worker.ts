@@ -1,0 +1,882 @@
+// The worker: registration, long polls, heartbeats, workflow and activity
+// task execution, and graceful shutdown through an AbortSignal.
+//
+// It uses only global `fetch` and Web APIs (AbortController, setTimeout,
+// crypto.randomUUID). The codec runs at the wire boundary: workflow inputs,
+// activity arguments and results are decoded from and encoded to Avro
+// envelopes here, and the replay engine only sees values.
+
+import { CodecError } from '../codec/errors.ts';
+import { ApplicationFailure, type FailureReport, failureReport } from '../failure.ts';
+import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
+import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
+import { RunCache } from '../workflow/cache.ts';
+import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
+import type { Command, HistoryEvent, ServerCapabilities, Step } from '../workflow/protocol.ts';
+import type { WorkflowDefinition } from '../workflow/references.ts';
+import {
+  type ActivityContext,
+  type ActivityImplementation,
+  type ActivityInfo,
+  ActivityStopped,
+  type ActivityStopReason,
+  type HeartbeatOptions,
+} from './activity.ts';
+
+export interface WorkerLogger {
+  debug?(message: string, fields?: Record<string, unknown>): void;
+  info?(message: string, fields?: Record<string, unknown>): void;
+  warn?(message: string, fields?: Record<string, unknown>): void;
+  error?(message: string, fields?: Record<string, unknown>): void;
+}
+
+export interface WorkerOptions extends TransportOptions {
+  /** The task queue this worker polls. */
+  taskQueue: string;
+  /** A stable worker id; a random one by default. */
+  workerId?: string;
+  buildId?: string;
+  workflows?: readonly WorkflowDefinition<readonly never[], unknown>[];
+  activities?: readonly ActivityImplementation<readonly never[], unknown>[];
+  /** Workflow tasks processed at once (default 4). */
+  maxConcurrentWorkflowTasks?: number;
+  /** Activity attempts run at once (default 8). */
+  maxConcurrentActivityTasks?: number;
+  /** Warm workflow runs kept between tasks (default 100; 0 always replays cold). */
+  stickyCacheSize?: number;
+  /** The long-poll timeout the worker asks for, in seconds. The Server's default when omitted. */
+  pollTimeoutSeconds?: number;
+  /**
+   * On shutdown, how long running activities may finish before their signal
+   * aborts with reason `worker_shutdown` (default 10,000 ms).
+   */
+  activityShutdownGraceMs?: number;
+  /** How `LongValue`s decode for workflow and activity code (default `number`). */
+  longs?: LongDecoding;
+  logger?: WorkerLogger;
+}
+
+export interface WorkerRunOptions {
+  /** Aborting this signal shuts the worker down gracefully. */
+  signal?: AbortSignal;
+}
+
+/** What registration returned. */
+export interface Registration {
+  readonly workerId: string;
+  readonly registrationToken: string;
+  readonly heartbeatIntervalSeconds: number;
+  readonly serverCapabilities: Record<string, unknown>;
+}
+
+interface WorkflowTask {
+  task_id: string;
+  workflow_id: string;
+  run_id: string;
+  workflow_type: string;
+  workflow_task_attempt: number;
+  lease_owner: string;
+  arguments?: unknown;
+  history_events: HistoryEvent[];
+  next_history_page_token?: string | null;
+}
+
+interface ActivityTask {
+  task_id: string;
+  workflow_id?: string | null;
+  run_id?: string | null;
+  workflow_type?: string | null;
+  namespace?: string;
+  activity_type: string;
+  activity_execution_id: string;
+  activity_attempt_id: string;
+  attempt_number: number;
+  lease_owner: string;
+  idempotency_key?: string | null;
+  arguments?: unknown;
+}
+
+const NOOP_LOGGER: WorkerLogger = {};
+const MAX_BACKOFF_MS = 30_000;
+const MIN_HEARTBEAT_SECONDS = 1;
+
+function randomId(): string {
+  const random = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID;
+  if (typeof random === 'function') {
+    return random.call((globalThis as { crypto: unknown }).crypto);
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function positiveInteger(name: string, value: number | undefined, fallback: number, minimum = 1): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new TypeError(`${name} must be an integer of at least ${minimum}`);
+  }
+  return value;
+}
+
+/** Resolves after `ms`, or early when `signal` aborts. Never rejects. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted === true) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+function backoff(attempt: number): number {
+  const base = Math.min(MAX_BACKOFF_MS, 250 * 2 ** Math.min(attempt, 10));
+  return base / 2 + Math.random() * (base / 2);
+}
+
+/** Whether a request failure is worth retrying (network, 5xx, 429). */
+function retryable(error: unknown): boolean {
+  if (error instanceof TransportError) {
+    return error.code !== 'aborted';
+  }
+  if (error instanceof ServerError) {
+    return error.status >= 500 || error.status === 429 || error.status === 408;
+  }
+  return false;
+}
+
+/** Translates one engine step into a workflow-task command, encoding payloads at the wire boundary. */
+export function toWireCommand(command: Command): Record<string, unknown> {
+  const wire: Record<string, unknown> = { ...command };
+  switch (command.type) {
+    case 'schedule_activity':
+      wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
+      break;
+    case 'complete_workflow':
+      wire['result'] = toEnvelope(command['result'] ?? null);
+      break;
+    case 'fail_workflow': {
+      const exception: Record<string, unknown> = {
+        type: command['exception_type'] ?? 'Error',
+        message: command['message'],
+        non_retryable: command['non_retryable'] === true,
+      };
+      if (command['details'] !== undefined) {
+        exception['details'] = toEnvelope(command['details']);
+      }
+      delete wire['details'];
+      wire['exception_type'] = exception['type'];
+      wire['exception'] = exception;
+      wire['non_retryable'] = command['non_retryable'] === true;
+      break;
+    }
+    default:
+      break;
+  }
+  return wire;
+}
+
+/**
+ * The capabilities the engine may use. The worker masks the ones whose
+ * worker-side contract it does not implement yet, so the engine refuses those
+ * shapes with a typed refusal instead of sending them.
+ */
+function engineCapabilities(server: Record<string, unknown>): ServerCapabilities {
+  const capabilities: ServerCapabilities = {};
+  const pairs = server['selection_member_pairs'];
+  if (Array.isArray(pairs)) {
+    capabilities.selection_member_pairs = pairs as ReadonlyArray<readonly [string, string]>;
+  }
+  // Cancellation scopes need the cooperative_cancellation worker capability,
+  // which this worker does not declare yet: scopes stay refused.
+  return capabilities;
+}
+
+/** A worker for one task queue. Call `run()` and abort its signal to stop. */
+export class Worker {
+  readonly workerId: string;
+  readonly taskQueue: string;
+  readonly #transport: HttpTransport;
+  readonly #options: WorkerOptions;
+  readonly #workflows = new Map<string, WorkflowDefinition<readonly unknown[], unknown>>();
+  readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
+  readonly #logger: WorkerLogger;
+  readonly #cache: RunCache;
+  #registration: Registration | null = null;
+  #registering: Promise<Registration> | null = null;
+  #running = false;
+  #stop: AbortController | null = null;
+  #activityControllers = new Set<AbortController>();
+  #activeWorkflowTasks = 0;
+  #activeActivityTasks = 0;
+
+  constructor(options: WorkerOptions) {
+    this.#transport = new HttpTransport(options);
+    this.#options = options;
+    if (typeof options.taskQueue !== 'string' || options.taskQueue === '') {
+      throw new TypeError('a worker needs a task queue');
+    }
+    this.taskQueue = options.taskQueue;
+    this.workerId = options.workerId ?? `ts-${randomId()}`;
+    this.#logger = options.logger ?? NOOP_LOGGER;
+    for (const definition of options.workflows ?? []) {
+      if (definition === null || typeof definition !== 'object' || definition.kind !== 'workflow') {
+        throw new TypeError('options.workflows takes definitions from defineWorkflow(name, run)');
+      }
+      if (this.#workflows.has(definition.name)) {
+        throw new TypeError(`workflow ${definition.name} is registered twice`);
+      }
+      this.#workflows.set(definition.name, definition as unknown as WorkflowDefinition<readonly unknown[], unknown>);
+    }
+    for (const implementation of options.activities ?? []) {
+      if (implementation === null || typeof implementation !== 'object' || implementation.kind !== 'activity-implementation') {
+        throw new TypeError('options.activities takes implementations from implementActivity(reference, run)');
+      }
+      if (this.#activities.has(implementation.name)) {
+        throw new TypeError(`activity ${implementation.name} is registered twice`);
+      }
+      this.#activities.set(implementation.name, implementation as unknown as ActivityImplementation<readonly unknown[], unknown>);
+    }
+    if (this.#workflows.size === 0 && this.#activities.size === 0) {
+      throw new TypeError('a worker needs at least one workflow or activity');
+    }
+    positiveInteger('maxConcurrentWorkflowTasks', options.maxConcurrentWorkflowTasks, 4);
+    positiveInteger('maxConcurrentActivityTasks', options.maxConcurrentActivityTasks, 8);
+    this.#cache = new RunCache(positiveInteger('stickyCacheSize', options.stickyCacheSize, 100, 0));
+  }
+
+  /** The current registration, once `run()` has registered. */
+  get registration(): Registration | null {
+    return this.#registration;
+  }
+
+  /** Stops the worker as if its run signal had aborted. */
+  shutdown(): void {
+    this.#stop?.abort();
+  }
+
+  /**
+   * Registers, polls until the signal aborts, then drains: in-flight
+   * workflow tasks finish, running activities get the grace period and then
+   * an aborted signal, and the worker deregisters. Resolves when it is done.
+   */
+  async run(options: WorkerRunOptions = {}): Promise<void> {
+    if (this.#running) {
+      throw new Error('this worker is already running');
+    }
+    this.#running = true;
+    const stop = new AbortController();
+    this.#stop = stop;
+    const external = options.signal;
+    const onAbort = (): void => {
+      stop.abort();
+    };
+    if (external?.aborted === true) {
+      stop.abort();
+    } else {
+      external?.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      await this.#register(stop.signal);
+      if (stop.signal.aborted) {
+        return;
+      }
+      const loops: Promise<void>[] = [this.#heartbeatLoop(stop.signal)];
+      if (this.#workflows.size > 0) {
+        loops.push(
+          this.#pollLoop(
+            'workflow',
+            positiveInteger('maxConcurrentWorkflowTasks', this.#options.maxConcurrentWorkflowTasks, 4),
+            stop.signal,
+            (signal) => this.#pollWorkflowTask(signal),
+            (task) => this.#handleWorkflowTask(task),
+          ),
+        );
+      }
+      if (this.#activities.size > 0) {
+        loops.push(
+          this.#pollLoop(
+            'activity',
+            positiveInteger('maxConcurrentActivityTasks', this.#options.maxConcurrentActivityTasks, 8),
+            stop.signal,
+            (signal) => this.#pollActivityTask(signal),
+            (task) => this.#handleActivityTask(task),
+            () => this.#drainActivities(),
+          ),
+        );
+      }
+      await Promise.all(loops);
+    } finally {
+      external?.removeEventListener('abort', onAbort);
+      this.#cache.clear();
+      await this.#deregister();
+      this.#running = false;
+      this.#stop = null;
+    }
+  }
+
+  // ------------------------------------------------------------ registration
+
+  async #register(signal: AbortSignal): Promise<Registration> {
+    if (this.#registering !== null) {
+      return this.#registering;
+    }
+    this.#registering = (async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const answer = await this.#transport.request<Record<string, unknown>>('register worker', '/worker/register', {
+            plane: 'worker',
+            body: this.#registrationBody(),
+            signal,
+          });
+          const token = answer['registration_token'];
+          if (typeof token !== 'string' || token === '') {
+            throw new TransportError('register worker', 'invalid_response', 'registration returned no registration_token');
+          }
+          const interval = answer['heartbeat_interval_seconds'];
+          const capabilities = answer['server_capabilities'];
+          this.#registration = Object.freeze({
+            workerId: this.workerId,
+            registrationToken: token,
+            heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
+            serverCapabilities: capabilities !== null && typeof capabilities === 'object' ? (capabilities as Record<string, unknown>) : {},
+          });
+          this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
+          return this.#registration;
+        } catch (error) {
+          if (signal.aborted || !retryable(error)) {
+            throw error;
+          }
+          this.#logger.warn?.('worker registration failed; retrying', { error: String(error) });
+          await sleep(backoff(attempt), signal);
+          if (signal.aborted) {
+            throw error;
+          }
+        }
+      }
+    })();
+    try {
+      return await this.#registering;
+    } finally {
+      this.#registering = null;
+    }
+  }
+
+  #registrationBody(): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      worker_id: this.workerId,
+      task_queue: this.taskQueue,
+      runtime: 'typescript',
+      supported_workflow_types: [...this.#workflows.keys()],
+      supported_activity_types: [...this.#activities.keys()],
+      capabilities: ['lease_registration_token', 'parallel_group_policies'],
+      capability_manifest: {
+        local_activities: { supported: false },
+        worker_sessions: { supported: false },
+        sticky_execution: { supported: false },
+        parallel_group_policies: { supported: true, version: 1, policies: ['propagate', 'cancel_remaining', 'settle'] },
+      },
+    };
+    if (this.#options.buildId !== undefined) {
+      body['build_id'] = this.#options.buildId;
+    }
+    return body;
+  }
+
+  #token(): string {
+    if (this.#registration === null) {
+      throw new Error('the worker is not registered');
+    }
+    return this.#registration.registrationToken;
+  }
+
+  async #reregister(signal: AbortSignal, stale: string): Promise<void> {
+    if (this.#registration?.registrationToken !== stale) {
+      return;
+    }
+    this.#logger.warn?.('worker registration went stale; registering again', { workerId: this.workerId });
+    this.#cache.clear();
+    await this.#register(signal);
+  }
+
+  async #deregister(): Promise<void> {
+    const registration = this.#registration;
+    if (registration === null) {
+      return;
+    }
+    this.#registration = null;
+    const timeout = new AbortController();
+    const timer = setTimeout(() => {
+      timeout.abort();
+    }, 5_000);
+    try {
+      await this.#transport.request('deregister worker', `/worker/registrations/${segment(this.workerId)}/deregister`, {
+        plane: 'worker',
+        body: { registration_token: registration.registrationToken },
+        signal: timeout.signal,
+      });
+    } catch (error) {
+      this.#logger.warn?.('worker deregistration failed', { error: String(error) });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #heartbeatLoop(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      await sleep((this.#registration?.heartbeatIntervalSeconds ?? 10) * 1000, signal);
+      if (signal.aborted || this.#registration === null) {
+        return;
+      }
+      const token = this.#registration.registrationToken;
+      try {
+        await this.#transport.request('worker heartbeat', '/worker/heartbeat', {
+          plane: 'worker',
+          body: {
+            worker_id: this.workerId,
+            registration_token: token,
+            task_queues: [this.taskQueue],
+            active_slots: this.#activeWorkflowTasks + this.#activeActivityTasks,
+          },
+          signal,
+        });
+      } catch (error) {
+        if (signal.aborted) {
+          return;
+        }
+        if (error instanceof ServerError && (error.reason === 'stale_worker_registration' || error.reason === 'lease_credential_mismatch' || error.status === 404)) {
+          await this.#reregister(signal, token).catch((cause: unknown) => {
+            this.#logger.error?.('worker registration failed', { error: String(cause) });
+          });
+        } else {
+          this.#logger.warn?.('worker heartbeat failed', { error: String(error) });
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ polling
+
+  async #pollLoop<T>(
+    kind: string,
+    slots: number,
+    stop: AbortSignal,
+    poll: (signal: AbortSignal) => Promise<T | null>,
+    handle: (task: T) => Promise<void>,
+    drain?: () => Promise<void>,
+  ): Promise<void> {
+    const inflight = new Set<Promise<void>>();
+    let failures = 0;
+    while (!stop.aborted) {
+      while (inflight.size >= slots && !stop.aborted) {
+        await Promise.race([...inflight, new Promise<void>((resolve) => stop.addEventListener('abort', () => resolve(), { once: true }))]);
+      }
+      if (stop.aborted) {
+        break;
+      }
+      let task: T | null;
+      try {
+        task = await poll(stop);
+        failures = 0;
+      } catch (error) {
+        if (stop.aborted) {
+          break;
+        }
+        failures++;
+        this.#logger.warn?.(`${kind} poll failed`, { error: String(error) });
+        if (error instanceof ServerError && !retryable(error) && error.status !== 409 && error.status !== 404) {
+          // A refusal that will not change (authentication, protocol) stops the loop.
+          if (error.status === 401 || error.status === 403 || error.reason === 'unsupported_protocol_version') {
+            throw error;
+          }
+        }
+        await sleep(backoff(failures), stop);
+        continue;
+      }
+      if (task === null) {
+        continue;
+      }
+      const running = handle(task)
+        .catch((error: unknown) => {
+          this.#logger.error?.(`${kind} task failed`, { error: String(error) });
+        })
+        .finally(() => {
+          inflight.delete(running);
+        });
+      inflight.add(running);
+    }
+    if (drain !== undefined && inflight.size > 0) {
+      await drain();
+    }
+    await Promise.allSettled([...inflight]);
+  }
+
+  async #pollWorkflowTask(signal: AbortSignal): Promise<WorkflowTask | null> {
+    const token = this.#token();
+    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
+    if (this.#options.pollTimeoutSeconds !== undefined) {
+      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
+    }
+    if (this.#options.buildId !== undefined) {
+      body['build_id'] = this.#options.buildId;
+    }
+    const answer = await this.#transport.request<Record<string, unknown>>('poll workflow tasks', '/worker/workflow-tasks/poll', {
+      plane: 'worker',
+      body,
+      signal,
+    });
+    this.#observeCapabilities(answer);
+    if (answer['poll_status'] === 'stale_worker_registration') {
+      await this.#reregister(signal, token);
+      return null;
+    }
+    const task = answer['task'];
+    return task !== null && typeof task === 'object' ? (task as WorkflowTask) : null;
+  }
+
+  async #pollActivityTask(signal: AbortSignal): Promise<ActivityTask | null> {
+    const token = this.#token();
+    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
+    if (this.#options.pollTimeoutSeconds !== undefined) {
+      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
+    }
+    if (this.#options.buildId !== undefined) {
+      body['build_id'] = this.#options.buildId;
+    }
+    const answer = await this.#transport.request<Record<string, unknown>>('poll activity tasks', '/worker/activity-tasks/poll', {
+      plane: 'worker',
+      body,
+      signal,
+    });
+    if (answer['poll_status'] === 'stale_worker_registration') {
+      await this.#reregister(signal, token);
+      return null;
+    }
+    const task = answer['task'];
+    return task !== null && typeof task === 'object' ? (task as ActivityTask) : null;
+  }
+
+  #observeCapabilities(answer: Record<string, unknown>): void {
+    const capabilities = answer['server_capabilities'];
+    if (this.#registration !== null && capabilities !== null && typeof capabilities === 'object') {
+      this.#registration = Object.freeze({ ...this.#registration, serverCapabilities: capabilities as Record<string, unknown> });
+    }
+  }
+
+  // ----------------------------------------------------------- workflow tasks
+
+  async #fullHistory(task: WorkflowTask): Promise<HistoryEvent[]> {
+    const events = Array.isArray(task.history_events) ? [...task.history_events] : [];
+    let token = task.next_history_page_token ?? null;
+    while (typeof token === 'string' && token !== '') {
+      const page = await this.#transport.request<Record<string, unknown>>(
+        'read workflow task history',
+        `/worker/workflow-tasks/${segment(task.task_id)}/history`,
+        {
+          plane: 'worker',
+          body: {
+            lease_owner: task.lease_owner,
+            workflow_task_attempt: task.workflow_task_attempt,
+            registration_token: this.#token(),
+            next_history_page_token: token,
+          },
+        },
+      );
+      const more = page['history_events'];
+      if (!Array.isArray(more)) {
+        throw new TransportError('read workflow task history', 'invalid_response', 'a history page has no history_events');
+      }
+      events.push(...(more as HistoryEvent[]));
+      const next = page['next_history_page_token'];
+      token = typeof next === 'string' ? next : null;
+    }
+    return events;
+  }
+
+  #newRun(definition: WorkflowDefinition<readonly unknown[], unknown>, task: WorkflowTask): WorkflowRun {
+    const longs = this.#options.longs ?? 'number';
+    return new WorkflowRun(definition, {
+      input: decodeArguments(task.arguments, { longs }),
+      capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
+      decodePayload: (payload) => fromEnvelope(payload, { longs }),
+    });
+  }
+
+  async #handleWorkflowTask(task: WorkflowTask): Promise<void> {
+    this.#activeWorkflowTasks++;
+    try {
+      await this.#processWorkflowTask(task);
+    } finally {
+      this.#activeWorkflowTasks--;
+    }
+  }
+
+  async #processWorkflowTask(task: WorkflowTask): Promise<void> {
+    const definition = this.#workflows.get(task.workflow_type);
+    if (definition === undefined) {
+      await this.#failWorkflowTask(task, { type: 'WorkflowNotRegistered', message: `workflow type ${task.workflow_type} is not registered on this worker` });
+      return;
+    }
+    let result: ActivationResult;
+    let run: WorkflowRun | undefined;
+    try {
+      const history = await this.#fullHistory(task);
+      run = this.#cache.take(task.run_id);
+      if (run !== undefined) {
+        try {
+          result = await run.activate(history);
+        } catch (error) {
+          // A warm run that cannot take this history (for example after a
+          // task retry) is dropped, and the task replays cold once.
+          this.#logger.debug?.('warm run could not take the task; replaying cold', { runId: task.run_id, error: String(error) });
+          run.dispose();
+          run = this.#newRun(definition, task);
+          result = await run.activate(history);
+        }
+      } else {
+        run = this.#newRun(definition, task);
+        result = await run.activate(history);
+      }
+    } catch (error) {
+      run?.dispose();
+      const report = error instanceof CodecError
+        ? { type: 'PayloadDecodeFailure', message: error.message }
+        : { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error) };
+      await this.#failWorkflowTask(task, report);
+      return;
+    }
+    if (result.outcome === 'refused') {
+      run.dispose();
+      await this.#failWorkflowTask(task, { type: `WorkflowRefusal:${result.refusal.kind}`, message: result.refusal.message });
+      return;
+    }
+    if (result.outcome === 'nondeterminism') {
+      run.dispose();
+      // The Server holds a replay-blocked run for repair instead of retrying it.
+      await this.#failWorkflowTask(task, { type: 'NondeterminismError', message: result.nondeterminism.message, reason: 'workflow_nondeterministic' });
+      return;
+    }
+    let commands: Record<string, unknown>[];
+    try {
+      commands = result.steps.filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => toWireCommand(step.command));
+    } catch (error) {
+      run.dispose();
+      if (error instanceof CodecError) {
+        await this.#failWorkflowTask(task, { type: 'PayloadEncodeFailure', message: error.message });
+        return;
+      }
+      throw error;
+    }
+    if (commands.length === 0 && result.outcome === 'open') {
+      // The workflow waits on something history has not recorded yet. Tell
+      // the Server, so it releases the claim without an empty completion.
+      this.#cache.set(task.run_id, run);
+      await this.#failWorkflowTask(task, { type: 'WorkflowTaskWaitingForHistory', message: 'Workflow task waiting for scheduled history.' });
+      return;
+    }
+    try {
+      await this.#transport.request('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
+        plane: 'worker',
+        body: {
+          lease_owner: task.lease_owner,
+          workflow_task_attempt: task.workflow_task_attempt,
+          registration_token: this.#token(),
+          commands,
+        },
+      });
+    } catch (error) {
+      run.dispose();
+      throw error;
+    }
+    if (result.outcome === 'open') {
+      this.#cache.set(task.run_id, run);
+    } else {
+      run.dispose();
+    }
+  }
+
+  async #failWorkflowTask(task: WorkflowTask, failure: { type: string; message: string; reason?: string }): Promise<void> {
+    this.#logger.warn?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...failure });
+    const report: Record<string, unknown> = { type: failure.type, message: failure.message === '' ? failure.type : failure.message };
+    if (failure.reason !== undefined) {
+      report['reason'] = failure.reason;
+    }
+    await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
+      plane: 'worker',
+      body: {
+        lease_owner: task.lease_owner,
+        workflow_task_attempt: task.workflow_task_attempt,
+        registration_token: this.#token(),
+        failure: report,
+      },
+    });
+  }
+
+  // ----------------------------------------------------------- activity tasks
+
+  async #drainActivities(): Promise<void> {
+    const grace = this.#options.activityShutdownGraceMs ?? 10_000;
+    if (this.#activeActivityTasks > 0 && grace > 0) {
+      const deadline = Date.now() + grace;
+      while (this.#activeActivityTasks > 0 && Date.now() < deadline) {
+        await sleep(Math.min(50, deadline - Date.now()));
+      }
+    }
+    for (const controller of this.#activityControllers) {
+      controller.abort(new ActivityStopped('worker_shutdown', 'the worker is shutting down'));
+    }
+  }
+
+  async #handleActivityTask(task: ActivityTask): Promise<void> {
+    this.#activeActivityTasks++;
+    const controller = new AbortController();
+    this.#activityControllers.add(controller);
+    try {
+      await this.#runActivity(task, controller);
+    } finally {
+      this.#activityControllers.delete(controller);
+      this.#activeActivityTasks--;
+    }
+  }
+
+  async #runActivity(task: ActivityTask, controller: AbortController): Promise<void> {
+    const implementation = this.#activities.get(task.activity_type);
+    if (implementation === undefined) {
+      await this.#failActivity(task, { type: 'ActivityNotRegistered', message: `activity type ${task.activity_type} is not registered on this worker`, non_retryable: false });
+      return;
+    }
+    let args: unknown[];
+    try {
+      args = decodeArguments(task.arguments, { longs: this.#options.longs ?? 'number' });
+    } catch (error) {
+      if (error instanceof CodecError) {
+        await this.#failActivity(task, { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'decode_failure' });
+        return;
+      }
+      throw error;
+    }
+    const info: ActivityInfo = Object.freeze({
+      activityType: task.activity_type,
+      taskId: task.task_id,
+      activityExecutionId: task.activity_execution_id,
+      activityAttemptId: task.activity_attempt_id,
+      attemptNumber: task.attempt_number,
+      workflowId: task.workflow_id ?? null,
+      runId: task.run_id ?? null,
+      workflowType: task.workflow_type ?? null,
+      namespace: task.namespace ?? this.#transport.namespace,
+      taskQueue: this.taskQueue,
+      idempotencyKey: task.idempotency_key ?? null,
+    });
+    const context: ActivityContext = Object.freeze({
+      info,
+      signal: controller.signal,
+      heartbeat: (progress?: HeartbeatOptions) => this.#heartbeatActivity(task, controller, progress),
+    });
+    let value: unknown;
+    try {
+      value = await implementation.run(context, ...args);
+    } catch (error) {
+      const stopped = controller.signal.aborted ? (controller.signal.reason as ActivityStopped | undefined) : undefined;
+      if (stopped instanceof ActivityStopped && stopped.reason === 'lease_lost') {
+        // The Server already gave the attempt away; nothing to report.
+        return;
+      }
+      if (stopped instanceof ActivityStopped && stopped.reason === 'worker_shutdown' && !(error instanceof ApplicationFailure)) {
+        await this.#failActivity(task, {
+          type: 'worker_lost',
+          message: 'The worker stopped before the activity produced an outcome',
+          non_retryable: false,
+          details: toEnvelope({ reason: 'worker_lost', cause: 'worker_shutdown' }),
+        });
+        return;
+      }
+      await this.#failActivity(task, failureReport(error, 'TypeScriptActivityFailure'));
+      return;
+    }
+    let result;
+    try {
+      result = toEnvelope(value === undefined ? null : value);
+    } catch (error) {
+      if (error instanceof CodecError) {
+        await this.#failActivity(task, { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'malformed_output' });
+        return;
+      }
+      throw error;
+    }
+    await this.#reportActivity(task, 'complete', { result });
+  }
+
+  async #heartbeatActivity(task: ActivityTask, controller: AbortController, progress: HeartbeatOptions = {}): Promise<void> {
+    if (controller.signal.aborted) {
+      return;
+    }
+    const body: Record<string, unknown> = {
+      activity_attempt_id: task.activity_attempt_id,
+      lease_owner: task.lease_owner,
+      registration_token: this.#token(),
+    };
+    for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
+      if (progress[key] !== undefined) {
+        body[key] = progress[key];
+      }
+    }
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.#transport.request<Record<string, unknown>>('record activity heartbeat', `/worker/activity-tasks/${segment(task.task_id)}/heartbeat`, {
+        plane: 'worker',
+        body,
+      });
+    } catch (error) {
+      if (error instanceof ServerError && error.status === 409) {
+        this.#stopActivity(controller, 'lease_lost', `the Server refused the heartbeat (${error.reason})`);
+        return;
+      }
+      throw error;
+    }
+    if (answer['cancel_requested'] === true) {
+      this.#stopActivity(controller, 'cancelled', 'the activity was cancelled');
+    } else if (answer['can_continue'] === false) {
+      this.#stopActivity(controller, 'lease_lost', `the attempt can no longer continue (${String(answer['reason'] ?? 'unknown')})`);
+    }
+  }
+
+  #stopActivity(controller: AbortController, reason: ActivityStopReason, message: string): void {
+    if (!controller.signal.aborted) {
+      controller.abort(new ActivityStopped(reason, message));
+    }
+  }
+
+  async #failActivity(task: ActivityTask, failure: FailureReport): Promise<void> {
+    await this.#reportActivity(task, 'fail', { failure });
+  }
+
+  async #reportActivity(task: ActivityTask, action: 'complete' | 'fail', fields: Record<string, unknown>): Promise<void> {
+    try {
+      await this.#transport.request(`${action} activity task`, `/worker/activity-tasks/${segment(task.task_id)}/${action}`, {
+        plane: 'worker',
+        body: {
+          activity_attempt_id: task.activity_attempt_id,
+          lease_owner: task.lease_owner,
+          registration_token: this.#token(),
+          ...fields,
+        },
+      });
+    } catch (error) {
+      if (error instanceof ServerError && error.status === 409) {
+        // The attempt was already closed, cancelled or reassigned.
+        this.#logger.warn?.(`activity ${action} was refused`, { taskId: task.task_id, reason: error.reason });
+        return;
+      }
+      throw error;
+    }
+  }
+}
+
+export { WORKER_PROTOCOL_VERSION };
