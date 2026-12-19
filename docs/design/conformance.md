@@ -7,9 +7,10 @@ to a commit with its SHA-256 in `fixtures/manifest.json`
 (`npm run fixtures:verify` checks them; `scripts/refresh-fixtures.ts` moves
 them). `npm test` runs every suite marked `pass` below. Suites that need a
 running Server are run against one elsewhere, as noted. The live suites run
-the published npm release, `@durable-workflow/sdk@0.1.1`, installed with
-`scripts/conformance/install.sh npm:0.1.1`, and their 0.1.1 receipts are in
-[`conformance/receipts/0.1.1`](../../conformance/receipts/0.1.1).
+the published npm release, `@durable-workflow/sdk@0.1.2`, installed with
+`scripts/conformance/install.sh npm:0.1.2`, and their 0.1.2 receipts are in
+[`conformance/receipts/0.1.2`](../../conformance/receipts/0.1.2). The 0.1.1
+receipts stay in [`conformance/receipts/0.1.1`](../../conformance/receipts/0.1.1).
 
 ## Status per suite
 
@@ -18,7 +19,7 @@ the published npm release, `@durable-workflow/sdk@0.1.1`, installed with
 | `async-ordering` | pass | `test/workflow/corpus.test.ts` runs every scenario turn by turn, warm and cold, and each upgrade; `test/workflow/randomized-replay.test.ts` and `test/workflow/unhandled-rejection.test.ts` replay the same corpus. See [authoring-model.md](authoring-model.md). |
 | `cancellation` | not applicable | The fixtures record how published Temporal, Restate and DBOS releases behave under cancellation, with Python workers on each engine. They compare other engines and run no Durable Workflow SDK. |
 | `command-keys` | not run | A transport control for SDK and CLI adapters: a loopback proxy that drops the response to one committed request. `handle.update` and `client.signalWithStart` send a durable `request_id` (random unless `requestId` is given); `client.start` sends none and relies on the workflow id and `duplicatePolicy`. An adapter would route a `Client` through the proxy against a Native Server, arm the update and signal-with-start routes, resend the same key after the dropped response, and check one admission and the original outcome; for start, that the resend with the same workflow id returns the existing run rather than a second one. This SDK has no command-keys adapter. |
-| `cross-release-replay` | pass | 0.1.1 recorded the first TypeScript set on Native 3.68.0: the six shared families and the reorder-after-restart control, each resumed by a new process after its checkpoint and replayed offline, with `scripts/conformance/release_replay/`. It is retained in `.github` at `sets/typescript/durable-workflow-sdk/0.1.1/sqlite`. From the next release, the release comparison replays the predecessor's retained set (`rollback_window.previous_stable_releases: 1`). |
+| `cross-release-replay` | pass | `scripts/conformance/release_replay/` on Native 3.68.0. 0.1.1 recorded the first TypeScript set: the six shared families and the reorder-after-restart control, each resumed by a new process after its checkpoint and replayed offline. 0.1.2 recorded its set the same way with predecessor 0.1.1, and the release comparison passed in both directions: each release replayed the other's exports offline to the same results, resumed the other's runs after the checkpoint to the same decisions and terminal results, and reported the same reorder divergence live and offline. Both sets are retained in `.github` at `sets/typescript/durable-workflow-sdk/<version>/sqlite` (`rollback_window.previous_stable_releases: 1`). |
 | `failures` | pass | `failure-envelope-v1.json`: `test/conformance/failures.test.ts`. The installed pairwise matrix (`failures/pairwise`) passes all 8 TypeScript directions on Native 3.68.0 with the npm release, and all 20 directions of the five SDKs; see [below](#failures-installed-pairwise-matrix). The activity causes fixture (`activity-failure-causes-v1.json`, `failures/causes`) is not supported: this SDK's failure report has no `causes` list, so there is no ordered cause chain to send or compare. |
 | `lifecycle` | pass | All 7 cells of `worker-lifecycle-v1.json` pass on Native 3.68.0 with the npm release, and `check_receipts.py` accepts the receipt: `scripts/conformance/worker_lifecycle/`, run by the `worker-lifecycle` workflow. See [below](#lifecycle-worker-lifecycle-v1json). |
 | `parallel-groups` | pass | `fixtures-v1.json`: `test/conformance/parallel-groups.test.ts`. |

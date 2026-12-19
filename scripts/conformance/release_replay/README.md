@@ -3,22 +3,26 @@
 Records the [cross-release replay](https://github.com/durable-workflow/.github/tree/main/conformance/cross-release-replay)
 set of a published `@durable-workflow/sdk` release: the six shared families
 and the reorder-after-restart control, on Native Server 3.68.0 (SQLite,
-image index `sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6`).
-The workflows in [`cases.ts`](cases.ts) follow the
+image index `sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6`),
+and compares the release with its predecessor's retained set in both
+directions. The workflows in [`cases.ts`](cases.ts) follow the
 [Go fixture](https://github.com/durable-workflow/sdk-go/tree/main/scripts/conformance/release_replay)
 case for case: the same workflow, activity, signal and update names, inputs
 and results, each on its own `qualification-typescript-replay-<case>` queue.
 
 Run it with Bash, Docker, curl, Node.js 22.18 or later and Python 3.10 or
-later, from a checkout that has the release's `vVERSION` tag. Use a new
+later, from a checkout that has both releases' `vVERSION` tags. Use a new
 output directory:
 
 ```sh
-bash scripts/conformance/release_replay/run.sh ./replay-0.1.1 0.1.1
+bash scripts/conformance/release_replay/run.sh ./replay-0.1.2 0.1.2 0.1.1
 ```
 
-`run.sh` installs the release with `install.sh npm:VERSION`, then for each
-family:
+The third argument is the predecessor, the closest lower release with a
+retained set. Leave it out only for the first set of a chain, as 0.1.1 was.
+`run.sh` installs each release with `install.sh npm:VERSION` into its own
+copy of the driver, so one process imports exactly one release. It then
+records the release's set. For each family:
 
 1. **write**: a workflow worker runs the case until the event before the
    checkpoint and stops. The checkpoint event (an activity or child
@@ -52,13 +56,45 @@ sequence and command, and the command the workflow authored in its place:
 
 `corpus_set.py build` then writes `OUTPUT/set`: the six exports, the
 swapped control and `manifest.json` with the npm tarball's SHA-256, the tag
-commit, the runtime, each case's checkpoint, authored decisions and terminal
-result. The decisions follow the Go builder. A release's set goes to
-durable-workflow/.github at
+commit, the runtime, the predecessor, each case's checkpoint, authored
+decisions and terminal result. The decisions follow the Go builder. A
+release's set goes to durable-workflow/.github at
 `conformance/cross-release-replay/sets/typescript/durable-workflow-sdk/<version>/sqlite/`.
-0.1.1 is the first set, so its predecessor is null. From the next release,
-the release comparison replays the predecessor's retained set.
+
+## Release comparison
+
+With a predecessor, `run.sh` first copies the predecessor's retained set
+from durable-workflow/.github at `corpus_revision`, the commit pinned in
+`run.sh`. `corpus_set.py fetch` refuses the set unless its manifest names
+the tarball SHA-256 the registry serves, the `vVERSION` tag commit and the
+same Native image, and every export and the control match the manifest's
+digests. Move `corpus_revision` to the commit that retained the predecessor's
+set before each release. Then, on the same Native image:
+
+- **offline**: the release replays the predecessor's six retained exports to
+  their results with no new commands, and reports the retained control's
+  divergence. The predecessor does the same with the release's new exports
+  and control.
+- **upgrade**: on a new database, the predecessor writes each case and stops
+  at its checkpoint; a new process with the release completes the original
+  run. Both releases replay the completed export offline. The reorder
+  control is written by the predecessor and read live by the release.
+- **rollback**: the same with the roles swapped.
+
+`corpus_set.py compare` requires each resumed run's decision record (the
+checkpoint, every authored decision and the terminal result) to equal the
+producer's: the predecessor's retained record for upgrade, and the release's
+own for rollback. Every reorder report, live and offline, must be the
+retained `workflow_history_shape_mismatch` at the same history sequence. It
+writes `OUTPUT/compare/report.json`, and only then does `build` name the
+predecessor in the set.
+
+## Receipts
 
 [`conformance/receipts/0.1.1/release-replay`](../../../conformance/receipts/0.1.1/release-replay)
 holds the 0.1.1 run's install identity, set manifest and both reorder
-reports.
+reports. 0.1.1 is the first set, so its predecessor is null.
+[`conformance/receipts/0.1.2/release-replay`](../../../conformance/receipts/0.1.2/release-replay)
+holds the same for 0.1.2, with predecessor 0.1.1, plus the predecessor's
+identity and `comparison.json`, the release comparison report: all six
+families and the control agree offline and live in both directions.

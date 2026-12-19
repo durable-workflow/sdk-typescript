@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # Records the cross-release replay set of a published @durable-workflow/sdk
-# release on a pinned Native Server image:
+# release on a pinned Native Server image, and compares it with the
+# predecessor release:
 #
-#   bash scripts/conformance/release_replay/run.sh OUTPUT VERSION
+#   bash scripts/conformance/release_replay/run.sh OUTPUT VERSION [PREDECESSOR]
 #
-# OUTPUT must not exist. VERSION is an npm release, such as 0.1.1; this
-# checkout must have its vVERSION tag. Native runs on SQLite as the current
-# user on a loopback port, and is stopped and restarted on the same database
-# so every reader is a new process after the writer stopped. The script
-# writes OUTPUT/set, the set for
+# OUTPUT must not exist. VERSION and PREDECESSOR are npm releases, such as
+# 0.1.2 and 0.1.1; this checkout must have their vVERSION tags. Native runs
+# on SQLite as the current user on a loopback port, and is stopped and
+# restarted on the same database so every reader is a new process after the
+# writer stopped. The script writes OUTPUT/set, the set for
 # durable-workflow/.github conformance/cross-release-replay/sets/typescript/durable-workflow-sdk/VERSION/sqlite.
+#
+# With PREDECESSOR, the predecessor's set must be retained in the shared
+# corpus at corpus_revision, recorded by the same npm tarball on the same
+# Native image. Each release replays the other's exports offline, and each
+# resumes the other's live runs after the checkpoint; OUTPUT/compare/report.json
+# is the comparison, and the set names PREDECESSOR. Without it, the set is
+# the first of its chain and its predecessor is null.
 # Set RR_CONTAINER_PREFIX to name the Native container.
 set -euo pipefail
 umask 077
@@ -17,16 +25,24 @@ umask 077
 native_version=3.68.0
 image_index=sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
 image=ghcr.io/durable-workflow/server@$image_index
+# The durable-workflow/.github commit that holds the predecessor's retained set.
+corpus_revision=f6dd1b11829045ee6ca90d055bbc63b567f7b0ea
+corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revision/conformance/cross-release-replay"
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results
 
-if [[ $# -ne 2 ]]; then
-    printf 'Usage: bash run.sh OUTPUT VERSION\n' >&2
+if [[ $# -ne 2 && $# -ne 3 ]]; then
+    printf 'Usage: bash run.sh OUTPUT VERSION [PREDECESSOR]\n' >&2
     exit 2
 fi
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 out=$1
 version=$2
+predecessor=${3:-}
+if [[ -n "$predecessor" && "$predecessor" == "$version" ]]; then
+    printf 'The predecessor must be another release\n' >&2
+    exit 2
+fi
 mkdir "$out"
 out=$(cd -- "$out" && pwd -P)
 prefix=${RR_CONTAINER_PREFIX:-release-replay}
@@ -38,7 +54,23 @@ export DW_AUTH_TOKEN
 cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-sh "$here/../install.sh" "npm:$version" > "$out/identity.json"
+# Each release gets its own copy of the driver and the SDK install beside
+# it, so one process imports exactly one release.
+install_release() {
+    local release=$1 identity=$2
+    sh "$here/../install.sh" "npm:$release" > "$identity"
+    mkdir -p "$out/sdk/$release"
+    cp "$here/driver.ts" "$here/cases.ts" "$here/../package.json" "$out/sdk/$release/"
+    cp -R "$here/../node_modules" "$out/sdk/$release/node_modules"
+}
+if [[ -n "$predecessor" ]]; then
+    install_release "$predecessor" "$out/predecessor-identity.json"
+fi
+install_release "$version" "$out/identity.json"
+if [[ -n "$predecessor" ]]; then
+    python3 -I "$here/corpus_set.py" fetch "$corpus" "$out/.corpus" "$out/predecessor-identity.json" \
+        "$native_version" "$image_index"
+fi
 
 start_native() {
     docker run -d --rm --init --name "$container" --user "$(id -u):$(id -g)" \
@@ -59,36 +91,76 @@ stop_native() {
     docker stop -t 10 "$container" >/dev/null
     while docker container inspect "$container" >/dev/null 2>&1; do sleep 0.2; done
 }
-driver() { node "$here/driver.ts" "$@"; }
+# driver RELEASE COMMAND ...: the driver with that release's SDK.
+driver() { local release=$1; shift; node "$out/sdk/$release/driver.ts" "$@"; }
+# offline RELEASE LABEL CASE EXPORT: offline replay, logged for the comparison.
+offline() {
+    local line
+    line=$(driver "$1" replay "$3" "$4")
+    printf '%s\n' "$line"
+    printf '%s\t%s\t%s\n' "$2" "$1" "$line" >> "$out/compare/offline.tsv"
+}
 
-start_native server.sqlite
-for family in "${families[@]}"; do
-    mkdir -p "$out/cases/$family"
-    driver write "$family" "$out/cases/$family"
-    driver resume "$family" "$out/cases/$family"
-    driver replay "$family" "$out/cases/$family/history.json"
-done
+# run_cases WRITER READER DIR DATABASE: WRITER runs each case until its
+# checkpoint and stops; a new READER process completes the original run.
+# Both releases replay each completed export offline.
+run_cases() {
+    local writer=$1 reader=$2 dir=$3 database=$4 family cases
+    start_native "$database.sqlite"
+    for family in "${families[@]}"; do
+        mkdir -p "$dir/$family"
+        driver "$writer" write "$family" "$dir/$family"
+        driver "$reader" resume "$family" "$dir/$family"
+        driver "$reader" replay "$family" "$dir/$family/history.json"
+        if [[ "$writer" != "$reader" ]]; then driver "$writer" replay "$family" "$dir/$family/history.json"; fi
+    done
 
-# The reorder control: the writer stops once both activity results are
-# recorded. A copy of that database is the checkpoint; the original run then
-# completes, and its export with the two results swapped is the control.
-cases=$out/cases/$reorder
-mkdir -p "$cases"
-driver write "$reorder" "$cases"
-stop_native
-for suffix in '' -wal -shm; do
-    if [[ -e "$data/server.sqlite$suffix" ]]; then cp "$data/server.sqlite$suffix" "$data/checkpoint.sqlite$suffix"; fi
-done
-start_native server.sqlite
-driver resume "$reorder" "$cases"
-driver replay "$reorder" "$cases/history.json"
-stop_native
-python3 -I "$here/corpus_set.py" reorder "$data/checkpoint.sqlite" "$cases"
-start_native checkpoint.sqlite
-driver mismatch-live "$cases" > "$cases/live-report.json"
-stop_native
-driver mismatch-offline "$cases/reordered.json" > "$cases/offline-report.json"
-python3 -I "$here/corpus_set.py" confirm "$cases"
+    # The reorder control: the writer stops once both activity results are
+    # recorded. A copy of that database is the checkpoint; the original run
+    # then completes, and its export with the two results swapped is the
+    # control. A new READER worker reads the swapped checkpoint.
+    cases=$dir/$reorder
+    mkdir -p "$cases"
+    driver "$writer" write "$reorder" "$cases"
+    stop_native
+    for suffix in '' -wal -shm; do
+        if [[ -e "$data/$database.sqlite$suffix" ]]; then
+            cp "$data/$database.sqlite$suffix" "$data/$database-checkpoint.sqlite$suffix"
+        fi
+    done
+    start_native "$database.sqlite"
+    driver "$writer" resume "$reorder" "$cases"
+    driver "$writer" replay "$reorder" "$cases/history.json"
+    stop_native
+    python3 -I "$here/corpus_set.py" reorder "$data/$database-checkpoint.sqlite" "$cases"
+    start_native "$database-checkpoint.sqlite"
+    driver "$reader" mismatch-live "$cases" > "$cases/live-report.json"
+    stop_native
+    driver "$reader" mismatch-offline "$cases/reordered.json" > "$cases/offline-report.json"
+    python3 -I "$here/corpus_set.py" confirm "$cases"
+}
 
-python3 -I "$here/corpus_set.py" build "$out" "$native_version" "$image_index"
+run_cases "$version" "$version" "$out/cases" server
+
+if [[ -n "$predecessor" ]]; then
+    mkdir -p "$out/compare"
+    : > "$out/compare/offline.tsv"
+    # Offline, in both directions: the release replays the predecessor's
+    # retained set, and the predecessor replays the release's new exports.
+    for family in "${families[@]}"; do
+        offline "$version" retained "$family" "$out/.corpus/$family.json"
+        offline "$predecessor" candidate "$family" "$out/cases/$family/history.json"
+    done
+    driver "$version" mismatch-offline "$out/.corpus/controls/reorder-after-restart.json" > "$out/compare/retained-control-report.json"
+    driver "$predecessor" mismatch-offline "$out/cases/$reorder/reordered.json" > "$out/compare/candidate-control-report.json"
+    # Live, in both directions: upgrade (the predecessor writes, the release
+    # resumes) and rollback (the release writes, the predecessor resumes),
+    # each on its own database.
+    run_cases "$predecessor" "$version" "$out/compare/upgrade" upgrade
+    run_cases "$version" "$predecessor" "$out/compare/rollback" rollback
+    python3 -I "$here/corpus_set.py" compare "$out"
+    python3 -I "$here/corpus_set.py" build "$out" "$native_version" "$image_index" "$out/predecessor-identity.json"
+else
+    python3 -I "$here/corpus_set.py" build "$out" "$native_version" "$image_index"
+fi
 printf 'Set: %s\n' "$out/set"
