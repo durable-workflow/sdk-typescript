@@ -18,7 +18,9 @@ async function sourceFiles(directory: string): Promise<string[]> {
 test('the package cannot be published by accident', async () => {
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   assert.equal(manifest.name, '@durable-workflow/sdk');
-  assert.equal(manifest.private, true);
+  // Publishable: release.yml publishes only from a v* tag through npm trusted
+  // publishing, and no npm token exists, so a checkout cannot publish.
+  assert.notEqual(manifest.private, true);
   assert.equal(manifest.type, 'module');
   assert.equal(manifest.sideEffects, false);
   assert.deepEqual(Object.keys(manifest.dependencies ?? {}), [], 'the SDK has no runtime dependencies');
