@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="The Durable Workflow TypeScript SDK for Node.js: replayed async workflows, a bounded Avro codec, and a worker for Durable Workflow Server. Approved prototype, not yet released.">
+  <meta name="description" content="The Durable Workflow TypeScript SDK for Node.js: replayed async workflows, a bounded Avro codec, and a worker for Durable Workflow Server.">
   <link rel="canonical" href="https://typescript.durable-workflow.com/">
   <title>Durable Workflow for TypeScript</title>
   <style>
@@ -31,7 +31,6 @@
     pre { overflow-x: auto; padding: .85rem 1.15rem; border-radius: .5rem; background: #25213c; color: #f3edff; }
     code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .94em; }
     footer { border-top: 1px solid #e4def5; padding-block: 1.1rem; }
-    .notice { max-width: 40rem; padding: .85rem 1.1rem; border-left: 4px solid #7861d4; border-radius: .3rem; background: #fff; }
   </style>
 </head>
 <body>
@@ -45,22 +44,20 @@
         <p class="category">TypeScript SDK</p>
         <h1 id="ts-title">Durable workflows in TypeScript.</h1>
         <p class="intro">Write workflows as ordinary <code>async</code> functions, run activities and workers against Durable Workflow Server, and replay recorded histories with the same code. It runs directly on Node.js type stripping, with no bundler, sandbox or decorators.</p>
-        <p class="notice"><strong>Approved prototype, not yet released.</strong> The package name <code>@durable-workflow/sdk</code> is reserved on npm, but there is no usable release yet. Releases will be published from GitHub Actions through npm trusted publishing, after packaging and cross-SDK conformance qualification.</p>
         <div class="actions">
-          <a class="primary" href="https://github.com/durable-workflow/sdk-typescript">Follow the SDK on GitHub</a>
-          <a href="https://github.com/durable-workflow/.github/issues/763">Read the delivery plan</a>
+          <a class="primary" href="https://github.com/durable-workflow/sdk-typescript">Get started on GitHub</a>
         </div>
       </section>
     </div>
     <div class="shell details">
-      <section aria-labelledby="status-title">
-        <h2 id="status-title">Status</h2>
-        <p>The authoring model is proven. Across 1,000 randomized replays of the shared async-ordering corpus, command order is deterministic. Workflows left suspended don't leak, and losing race branches never raise unhandled rejections.</p>
-        <p>The worker, client and wider workflow surface are being built and tested against a real Durable Workflow Server.</p>
+      <section aria-labelledby="model-title">
+        <h2 id="model-title">Deterministic by design</h2>
+        <p>Concurrent steps use the SDK's <code>all</code>, <code>allSettled</code>, <code>race</code> and <code>any</code>, so command order never depends on timing. Suspended workflows release their memory, and a losing branch never raises an unhandled rejection.</p>
+        <p>Payloads use the shared Avro codec with explicit decode limits, and wire names are explicit strings, never derived from function names.</p>
       </section>
       <section aria-labelledby="sdks-title">
         <h2 id="sdks-title">Other SDKs</h2>
-        <p>Released first-party SDKs are available today for <a href="https://go.durable-workflow.com/">Go</a>, <a href="https://php.durable-workflow.com/">PHP</a>, <a href="https://python.durable-workflow.com/">Python</a> and <a href="https://rust.durable-workflow.com/">Rust</a>. They share one wire protocol, so a TypeScript worker will interoperate with all of them.</p>
+        <p>First-party SDKs are also available for <a href="https://go.durable-workflow.com/">Go</a>, <a href="https://php.durable-workflow.com/">PHP</a>, <a href="https://python.durable-workflow.com/">Python</a> and <a href="https://rust.durable-workflow.com/">Rust</a>. They share one wire protocol, so TypeScript and other SDK workers interoperate.</p>
       </section>
     </div>
   </main>
