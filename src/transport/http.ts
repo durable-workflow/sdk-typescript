@@ -1,0 +1,225 @@
+// The HTTP transport for the worker protocol and the control plane.
+//
+// It uses only the global `fetch`, `AbortSignal`, `TextEncoder` and
+// `TextDecoder`, so client code that imports it stays portable to edge
+// runtimes. Every response body is read through the bounded reader, so an
+// oversized answer is refused before it is parsed.
+
+import { readBodyWithLimit } from '../codec/body.ts';
+import { DEFAULT_MAX_RESPONSE_BYTES } from '../codec/limits.ts';
+
+/** The worker protocol version this SDK speaks. */
+export const WORKER_PROTOCOL_VERSION = '1.20';
+/** The control-plane API version this SDK speaks. */
+export const CONTROL_PLANE_VERSION = '2';
+
+const WORKER_PROTOCOL_HEADER = 'X-Durable-Workflow-Protocol-Version';
+const CONTROL_PLANE_HEADER = 'X-Durable-Workflow-Control-Plane-Version';
+/** Refusal bodies are small; a large one is cut, not buffered. */
+const MAX_ERROR_BYTES = 64 * 1024;
+
+export type FetchFunction = (input: string, init: RequestInit) => Promise<Response>;
+
+export interface TransportOptions {
+  /** The Server base URL, for example `http://localhost:8080`, without the `/api` suffix. */
+  endpoint: string;
+  /** The namespace sent as `X-Namespace` (default `default`). */
+  namespace?: string;
+  /** A bearer token. It is sent to `endpoint` only. */
+  token?: string | undefined;
+  /** A `fetch` implementation; the global one by default. */
+  fetch?: FetchFunction;
+  /** The largest response body accepted, default 32 MiB. */
+  maxResponseBytes?: number;
+}
+
+export type Plane = 'worker' | 'control';
+
+export interface RequestOptions {
+  plane: Plane;
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  body?: unknown;
+  query?: Record<string, string | number | boolean | undefined>;
+  signal?: AbortSignal;
+}
+
+/** The Server answered with a non-2xx status. */
+export class ServerError extends Error {
+  /** The operation that failed, for example `poll workflow tasks`. */
+  readonly operation: string;
+  readonly status: number;
+  /** The Server's `reason` (or `code`), or `request_refused` when it sent none. */
+  readonly reason: string;
+  /** The Server's minimum retry delay in seconds, when it sent one. */
+  readonly retryAfterSeconds: number | null;
+  /** The parsed refusal body, when it was JSON. */
+  readonly body: Record<string, unknown> | null;
+
+  constructor(operation: string, status: number, reason: string, message: string, body: Record<string, unknown> | null, retryAfterSeconds: number | null) {
+    super(`${operation}: HTTP ${status} (${reason})${message === '' ? '' : `: ${message}`}`);
+    this.name = 'ServerError';
+    this.operation = operation;
+    this.status = status;
+    this.reason = reason;
+    this.body = body;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+/** The request never produced a usable answer: a network failure, an invalid body, or an abort. */
+export class TransportError extends Error {
+  readonly operation: string;
+  readonly code: 'request_failed' | 'invalid_response' | 'response_too_large' | 'aborted';
+
+  constructor(operation: string, code: TransportError['code'], message: string, cause?: unknown) {
+    super(`${operation}: ${code}: ${message}`, cause === undefined ? undefined : { cause });
+    this.name = 'TransportError';
+    this.operation = operation;
+    this.code = code;
+  }
+}
+
+function checkEndpoint(endpoint: string): string {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new TypeError('the Durable Workflow endpoint must be an HTTP or HTTPS base URL');
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    throw new TypeError('the Durable Workflow endpoint must be an HTTP or HTTPS base URL without credentials, query or fragment');
+  }
+  const base = url.toString().replace(/\/+$/, '');
+  if (base.endsWith('/api')) {
+    throw new TypeError('the Durable Workflow endpoint must omit the SDK-owned /api suffix');
+  }
+  return base;
+}
+
+/** Sends versioned JSON requests to one Server and namespace. */
+export class HttpTransport {
+  readonly endpoint: string;
+  readonly namespace: string;
+  readonly #token: string | undefined;
+  readonly #fetch: FetchFunction;
+  readonly #maxResponseBytes: number;
+
+  constructor(options: TransportOptions) {
+    this.endpoint = checkEndpoint(options.endpoint);
+    this.namespace = options.namespace ?? 'default';
+    if (this.namespace === '') {
+      throw new TypeError('the namespace must not be empty');
+    }
+    this.#token = options.token;
+    const fetchFunction = options.fetch ?? (globalThis.fetch as FetchFunction | undefined);
+    if (typeof fetchFunction !== 'function') {
+      throw new TypeError('no fetch implementation is available; pass options.fetch');
+    }
+    this.#fetch = fetchFunction;
+    this.#maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  }
+
+  /** Sends one request and returns the parsed JSON answer. */
+  async request<T = Record<string, unknown>>(operation: string, path: string, options: RequestOptions): Promise<T> {
+    const method = options.method ?? (options.body === undefined ? 'GET' : 'POST');
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'X-Namespace': this.namespace,
+    };
+    if (options.plane === 'worker') {
+      headers[WORKER_PROTOCOL_HEADER] = WORKER_PROTOCOL_VERSION;
+    } else {
+      headers[CONTROL_PLANE_HEADER] = CONTROL_PLANE_VERSION;
+    }
+    if (this.#token !== undefined && this.#token !== '') {
+      headers['Authorization'] = `Bearer ${this.#token}`;
+    }
+    const init: RequestInit = { method, headers, redirect: 'manual' };
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(options.body);
+    }
+    if (options.signal !== undefined) {
+      init.signal = options.signal;
+    }
+    let url = `${this.endpoint}/api${path}`;
+    if (options.query !== undefined) {
+      const search = new URLSearchParams();
+      for (const [key, value] of Object.entries(options.query)) {
+        if (value !== undefined) {
+          search.set(key, String(value));
+        }
+      }
+      const text = search.toString();
+      if (text !== '') {
+        url += `?${text}`;
+      }
+    }
+    let response: Response;
+    try {
+      response = await this.#fetch(url, init);
+    } catch (error) {
+      if (options.signal?.aborted === true) {
+        throw new TransportError(operation, 'aborted', 'the request was aborted', error);
+      }
+      throw new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
+    }
+    const ok = response.status >= 200 && response.status < 300;
+    let bytes: Uint8Array;
+    try {
+      bytes = await readBodyWithLimit(response, { maxBytes: ok ? this.#maxResponseBytes : MAX_ERROR_BYTES });
+    } catch (error) {
+      if (options.signal?.aborted === true) {
+        throw new TransportError(operation, 'aborted', 'the request was aborted', error);
+      }
+      if (error instanceof Error && error.name === 'ResponseTooLargeError') {
+        if (!ok) {
+          throw new ServerError(operation, response.status, 'request_refused', 'the refusal body was too large to read', null, null);
+        }
+        throw new TransportError(operation, 'response_too_large', error.message, error);
+      }
+      throw new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
+    }
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    let parsed: unknown = null;
+    if (text.trim() !== '') {
+      try {
+        parsed = JSON.parse(text);
+      } catch (error) {
+        if (ok) {
+          throw new TransportError(operation, 'invalid_response', 'the Server answered with a body that is not JSON', error);
+        }
+      }
+    }
+    if (!ok) {
+      const body = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+      const reason = typeof body?.['reason'] === 'string' && body['reason'] !== ''
+        ? body['reason']
+        : typeof body?.['code'] === 'string' && body['code'] !== ''
+          ? body['code']
+          : 'request_refused';
+      const message = typeof body?.['message'] === 'string' ? body['message'] : '';
+      const retry = body?.['retry_after_seconds'];
+      throw new ServerError(
+        operation,
+        response.status,
+        reason,
+        message,
+        body,
+        typeof retry === 'number' && Number.isFinite(retry) && retry > 0 ? retry : null,
+      );
+    }
+    if (parsed === null || typeof parsed !== 'object') {
+      throw new TransportError(operation, 'invalid_response', 'the Server answered without a JSON object');
+    }
+    return parsed as T;
+  }
+}
+
+/** Percent-encodes one path segment. */
+export function segment(value: string): string {
+  if (typeof value !== 'string' || value === '') {
+    throw new TypeError('a path segment must be a non-empty string');
+  }
+  return encodeURIComponent(value);
+}
