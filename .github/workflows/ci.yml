@@ -262,6 +262,59 @@ jobs:
           npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
           timeout 180 npm test
 
+  consumer-workerd:
+    name: Consumer Cloudflare Workers
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      server:
+        # Native Server 3.68.0 (SQLite), pinned by digest.
+        image: ghcr.io/durable-workflow/server@sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
+        env:
+          DW_AUTH_DRIVER: token
+          DW_AUTH_TOKEN: ci-workerd-token
+        ports:
+          - 127.0.0.1:8080:8080
+    env:
+      DW_SERVER_URL: http://127.0.0.1:8080
+      DW_SERVER_TOKEN: ci-workerd-token
+    defaults:
+      run:
+        working-directory: test/consumers/workerd
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: test/consumers/workerd/package-lock.json
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack
+      - name: Install wrangler and the packed SDK
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
+          node node_modules/wrangler/bin/wrangler.js --version
+      - name: Wait for the Server
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent "$DW_SERVER_URL/api/ready" > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent "$DW_SERVER_URL/api/ready" > /dev/null
+      - name: Start, query, signal and read a result from a Worker in workerd
+        run: timeout 600 npm test
+      - name: Show the Server log
+        if: ${{ failure() }}
+        env:
+          SERVER_CONTAINER: ${{ job.services.server.id }}
+        run: docker logs --tail 300 "$SERVER_CONTAINER"
+
   # Tier 2: Bun and Deno run in their official images, pinned by digest.
   consumer-bun:
     name: Consumer Bun (tier 2)

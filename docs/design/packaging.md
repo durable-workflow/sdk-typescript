@@ -132,11 +132,12 @@ imported module namespaces and:
 | | `vite` | Node.js 24, Vite 8 | An SSR build with the SDK inlined (`ssr.noExternal`) and minified, run on Node.js through the smoke test with no open handles; and a minified browser build of the client and workflow entries that fails on any Node.js built-in Vite would have to stub, and must load and work afterwards. |
 | `Consumer Vitest and Jest` | `vitest` | Node.js 24, Vitest 5 | A TypeScript test, with the SDK inlined through Vite's transform, ending with no open handles. |
 | | `jest` | Node.js 24, Jest 30 | An ES module test and a CommonJS test that `require()`s the package, both under `--detectOpenHandles --runInBand`. A handle left open keeps Jest running, which the runner turns into a failure. |
+| `Consumer Cloudflare Workers` | `workerd` | workerd through `wrangler dev` (wrangler 4.170.0), Node.js 24, Native Server 3.68.0 | A Worker whose `fetch` handler imports `/client` and `/workflow` (resolved through the `workerd` condition by wrangler's bundler) starts a workflow on a real Native Server, queries it, signals it, reads its result and queries it again. A Node.js worker from the same tarball serves the workflow. `wrangler.jsonc` sets no `compatibility_flags`, and its compatibility date (2026-06-01) is before workerd started defining Node.js globals by default, so the Worker checks that `process` and `Buffer` are undefined and that `navigator.userAgent` is `Cloudflare-Workers`. A second pass repeats the run at a current compatibility date. |
 | `Consumer Bun` | `bun` | `oven/bun:1.5.0` | `bun install` of the tarball, ESM, `require()`, and a TypeScript `bun test`, each exiting on its own. |
 | `Consumer Deno` | `deno` | `denoland/deno:2.9.9` | The package from `node_modules`, run from TypeScript with network access limited to `127.0.0.1`, and `deno check` against the shipped declarations. |
 
 `Target branch qualification` requires `Packed tarball` and the Node.js,
-bundler and test-runner consumers. Bun and Deno run on every change but do
+bundler, test-runner and Cloudflare Workers consumers. Bun and Deno run on every change but do
 not gate the branch. Each fixture's npm downloads are cached by
 `actions/setup-node` keyed on its lockfile.
 
@@ -154,6 +155,11 @@ not gate the branch. Each fixture's npm downloads are cached by
 - **Deno** `deno install` links a `file:` tarball dependency instead of
   unpacking it, so the fixture installs the tarball with npm and Deno loads
   it from `node_modules`. A registry install has no such step.
+- **Cloudflare Workers** throws `Illegal invocation` when its global
+  `fetch` is called as a method of any object but the global one. The
+  transport therefore calls the default `fetch` as `globalThis.fetch(...)`
+  and a supplied `fetch` option with no receiver. The workerd consumer
+  found this; the static Edge check cannot.
 - **TypeScript** consumers need `moduleResolution` `nodenext`, `node16` or
   `bundler`, which read the `exports` map. The declarations use only types
   from the ES and DOM libraries, so Edge and browser projects need no

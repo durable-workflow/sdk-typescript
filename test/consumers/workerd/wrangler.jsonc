@@ -1,0 +1,15 @@
+// The Worker under test. There is deliberately no `compatibility_flags`
+// entry: the SDK client must run on plain workerd, without nodejs_compat or
+// any other Node.js compatibility layer. run.mjs checks this file before
+// starting.
+//
+// The compatibility date is before the one where workerd started defining
+// Node.js globals such as `process` and `Buffer` by default (between
+// 2026-06-01 and 2026-09-01), so the Worker sees only Web APIs. run.mjs
+// runs a second pass with a current date as well.
+{
+  "name": "durable-workflow-sdk-workerd-consumer",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": false
+}
