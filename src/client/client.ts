@@ -565,46 +565,61 @@ export class WorkflowHandle<Result = unknown> {
         continue;
       }
       if (description.status === 'completed' && description.closedReason === 'continued') {
-        if (options.followContinueAsNew === false) {
-          throw new WorkflowContinuedAsNewError(this.workflowId, description.runId);
-        }
-        const current = describeAnswer(await this.#request('describe workflow', `/workflows/${segment(this.workflowId)}`, undefined, options.signal));
-        runId = current.runId !== description.runId ? current.runId : null;
-        if (runId === null) {
-          await wait(interval, options.signal);
-        }
+        runId = await this.#continuedRun(description, interval, options);
         continue;
       }
       if (description.status === 'completed') {
         return (await this.client.read(answer['output_envelope'] ?? null)) as Result;
       }
-      const failure = answer['failure'];
-      const record = failure !== null && typeof failure === 'object' ? (failure as Record<string, unknown>) : null;
-      if (description.status === 'failed' && description.closedReason === 'timed_out') {
-        // Native closes a run whose deadline expired as failed, with the
-        // timeout kind as the failure's reason.
-        const kind = text(record?.['timeout_kind']) ?? text(record?.['reason']);
-        throw new WorkflowClosedError(
-          this.workflowId,
-          description.runId,
-          description.status,
-          description.closedReason,
-          `workflow ${this.workflowId} timed out${kind === null ? '' : ` (${kind})`}`,
-          kind,
-        );
-      }
-      if (description.status === 'failed') {
-        const message = text(record?.['message']) ?? text(answer['error']) ?? `workflow ${this.workflowId} failed`;
-        throw new WorkflowFailedError(this.workflowId, description.runId, message, record);
-      }
-      throw new WorkflowClosedError(
+      throw this.#closedError(description, answer);
+    }
+  }
+
+  /**
+   * The run a continued run continued as, or null (after one poll interval)
+   * while the current run is still the continued one. Throws when the
+   * options do not follow continue-as-new.
+   */
+  async #continuedRun(description: WorkflowDescription, interval: number, options: ResultOptions): Promise<string | null> {
+    if (options.followContinueAsNew === false) {
+      throw new WorkflowContinuedAsNewError(this.workflowId, description.runId);
+    }
+    const current = describeAnswer(await this.#request('describe workflow', `/workflows/${segment(this.workflowId)}`, undefined, options.signal));
+    const runId = current.runId !== description.runId ? current.runId : null;
+    if (runId === null) {
+      await wait(interval, options.signal);
+    }
+    return runId;
+  }
+
+  /** The error for a run that closed other than completed: failed, timed out, cancelled or terminated. */
+  #closedError(description: WorkflowDescription, answer: Record<string, unknown>): WorkflowClosedError | WorkflowFailedError {
+    const failure = answer['failure'];
+    const record = failure !== null && typeof failure === 'object' ? (failure as Record<string, unknown>) : null;
+    if (description.status === 'failed' && description.closedReason === 'timed_out') {
+      // Native closes a run whose deadline expired as failed, with the
+      // timeout kind as the failure's reason.
+      const kind = text(record?.['timeout_kind']) ?? text(record?.['reason']);
+      return new WorkflowClosedError(
         this.workflowId,
         description.runId,
         description.status,
         description.closedReason,
-        `workflow ${this.workflowId} closed as ${description.status}${description.closedReason === null ? '' : ` (${description.closedReason})`}`,
+        `workflow ${this.workflowId} timed out${kind === null ? '' : ` (${kind})`}`,
+        kind,
       );
     }
+    if (description.status === 'failed') {
+      const message = text(record?.['message']) ?? text(answer['error']) ?? `workflow ${this.workflowId} failed`;
+      return new WorkflowFailedError(this.workflowId, description.runId, message, record);
+    }
+    return new WorkflowClosedError(
+      this.workflowId,
+      description.runId,
+      description.status,
+      description.closedReason,
+      `workflow ${this.workflowId} closed as ${description.status}${description.closedReason === null ? '' : ` (${description.closedReason})`}`,
+    );
   }
 
   /** Sends a signal with its arguments. */
@@ -651,10 +666,7 @@ export class WorkflowHandle<Result = unknown> {
     try {
       answer = await this.#request('update workflow', this.#path(`/update/${segment(name)}`), body, options.signal);
     } catch (error) {
-      if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'rejected' || error.body['update_status'] === 'failed')) {
-        throw this.#updateFailure(error.body);
-      }
-      throw error;
+      throw this.#updateError(error);
     }
     const updateId = text(answer['update_id']);
     for (;;) {
@@ -665,23 +677,32 @@ export class WorkflowHandle<Result = unknown> {
       if (updateId === null) {
         throw new WorkflowUpdateFailedError(this.workflowId, null, 'the Server accepted the update without an update id', null);
       }
-      // The outcome read waits on the Server for up to UPDATE_WAIT_SECONDS.
-      const read: { plane: 'control'; query: Record<string, string | number>; signal?: AbortSignal } = {
-        plane: 'control',
-        query: { wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS },
-      };
-      if (options.signal !== undefined) {
-        read.signal = options.signal;
-      }
-      try {
-        answer = await this.client.transport.request('read workflow update', `/workflows/${segment(this.workflowId)}/updates/${segment(updateId)}`, read);
-      } catch (error) {
-        if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'failed' || error.body['update_status'] === 'rejected')) {
-          throw this.#updateFailure(error.body);
-        }
-        throw error;
-      }
+      answer = await this.#readUpdate(updateId, options.signal);
     }
+  }
+
+  /** Reads an update's outcome, waiting on the Server for up to UPDATE_WAIT_SECONDS. */
+  async #readUpdate(updateId: string, signal: AbortSignal | undefined): Promise<Record<string, unknown>> {
+    const read: { plane: 'control'; query: Record<string, string | number>; signal?: AbortSignal } = {
+      plane: 'control',
+      query: { wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS },
+    };
+    if (signal !== undefined) {
+      read.signal = signal;
+    }
+    try {
+      return await this.client.transport.request('read workflow update', `/workflows/${segment(this.workflowId)}/updates/${segment(updateId)}`, read);
+    } catch (error) {
+      throw this.#updateError(error);
+    }
+  }
+
+  /** A refusal that reports a failed or rejected update as `WorkflowUpdateFailedError`; any other error as is. */
+  #updateError(error: unknown): unknown {
+    if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'rejected' || error.body['update_status'] === 'failed')) {
+      return this.#updateFailure(error.body);
+    }
+    return error;
   }
 
   async #updateOutcome(answer: Record<string, unknown>): Promise<{ done: false } | { done: true; value: unknown }> {

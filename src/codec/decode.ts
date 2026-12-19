@@ -142,6 +142,13 @@ export class Reader {
       }
       scale *= 128;
     }
+    return this.bigLong(pos, unsigned);
+  }
+
+  /** The rest of a long whose first seven bytes (at `pos`) gave `unsigned` and continue. */
+  bigLong(pos: number, unsigned: number): number | bigint {
+    const data = this.data;
+    const end = data.length;
     let big = BigInt(unsigned);
     for (let shift = 49n; shift < 70n; shift += 7n) {
       if (pos >= end) {
@@ -159,6 +166,39 @@ export class Reader {
       }
     }
     throw framingError('Avro long exceeds 64 bits');
+  }
+
+  /** Reads a BooleanValue's byte, 0 or 1. */
+  boolean(): boolean {
+    if (this.remaining() < 1) {
+      throw framingError(truncated);
+    }
+    const byte = this.data[this.pos++]!;
+    if (byte > 1) {
+      throw framingError(`invalid Avro boolean byte 0x${byte.toString(16).padStart(2, '0')}`);
+    }
+    return byte === 1;
+  }
+
+  /** Reads a DoubleValue's eight little-endian bytes, which must be finite. */
+  double(): number {
+    if (this.remaining() < 8) {
+      throw framingError(truncated);
+    }
+    const double = this.view.getFloat64(this.pos, true);
+    this.pos += 8;
+    if (!Number.isFinite(double)) {
+      throw framingError('Avro Value doubles must be finite');
+    }
+    return double;
+  }
+
+  /** Reads a BytesValue into a copy of its bytes. */
+  bytes(): Uint8Array {
+    const length = this.length();
+    const bytes = this.data.slice(this.pos, this.pos + length);
+    this.pos += length;
+    return bytes;
   }
 
   /** Reads a bytes or string length and checks it against the input. */
@@ -255,6 +295,16 @@ export function decodeValue(frame: Uint8Array, options?: DecodeOptions): Payload
   }
   // A plain view, so slices of a Buffer are plain Uint8Arrays too.
   const data = new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
+  checkFrameHeader(data);
+  const decoder = new ValueDecoder(new Reader(data, FRAME_HEADER_LENGTH, maxValues), maxDepth, bigint);
+  do {
+    decoder.step();
+  } while (decoder.next());
+  return decoder.result;
+}
+
+/** Refuses a frame without the single-object magic and the Value schema fingerprint. */
+function checkFrameHeader(data: Uint8Array): void {
   if (data.length < FRAME_HEADER_LENGTH || data[0] !== FRAME_HEADER[0] || data[1] !== FRAME_HEADER[1]) {
     throw framingError('expected Avro single-object magic c301');
   }
@@ -264,116 +314,126 @@ export function decodeValue(frame: Uint8Array, options?: DecodeOptions): Payload
     }
     throw new CodecError('unsupported_payload_schema', `unknown CRC-64-AVRO fingerprint ${hex(data.subarray(2, FRAME_HEADER_LENGTH))}`);
   }
-  const reader = new Reader(data, FRAME_HEADER_LENGTH, maxValues);
-  const stack: Container[] = [];
-  let result: Decoded = null;
+}
 
-  const emit = (value: Decoded): void => {
-    const parent = stack[stack.length - 1];
+/** The state of one datum's decode: the reader, the open containers and the result. */
+class ValueDecoder {
+  readonly reader: Reader;
+  readonly maxDepth: number;
+  readonly bigint: boolean;
+  readonly stack: Container[] = [];
+  result: Decoded = null;
+
+  constructor(reader: Reader, maxDepth: number, bigint: boolean) {
+    this.reader = reader;
+    this.maxDepth = maxDepth;
+    this.bigint = bigint;
+  }
+
+  /** Hands a finished value to the innermost open container, or makes it the result. */
+  emit(value: Decoded): void {
+    const parent = this.stack[this.stack.length - 1];
     if (parent === undefined) {
-      result = value;
+      this.result = value;
     } else if (parent.map) {
       parent.entries.push([parent.key, value]);
     } else {
       parent.items.push(value);
     }
-  };
+  }
 
-  for (;;) {
+  /** Reads one value: a scalar is emitted, an array or map is opened. */
+  step(): void {
+    const reader = this.reader;
     reader.count();
     const branch = reader.long();
     switch (branch) {
       case BRANCH_NULL:
-        emit(null);
+        this.emit(null);
         break;
-      case BRANCH_BOOLEAN: {
-        if (reader.remaining() < 1) {
-          throw framingError(truncated);
-        }
-        const byte = data[reader.pos++]!;
-        if (byte > 1) {
-          throw framingError(`invalid Avro boolean byte 0x${byte.toString(16).padStart(2, '0')}`);
-        }
-        emit(byte === 1);
+      case BRANCH_BOOLEAN:
+        this.emit(reader.boolean());
         break;
-      }
-      case BRANCH_LONG: {
-        const long = reader.long();
-        if (bigint) {
-          emit(BigInt(long));
-        } else if (typeof long === 'bigint') {
-          throw new CodecError(
-            'unsafe_integer',
-            `LongValue ${long} is outside ±(2^53−1); decode with { longs: 'bigint' } or a field adapter`,
-          );
-        } else {
-          emit(long);
-        }
+      case BRANCH_LONG:
+        this.emit(this.longValue(reader.long()));
         break;
-      }
-      case BRANCH_DOUBLE: {
-        if (reader.remaining() < 8) {
-          throw framingError(truncated);
-        }
-        const double = reader.view.getFloat64(reader.pos, true);
-        reader.pos += 8;
-        if (!Number.isFinite(double)) {
-          throw framingError('Avro Value doubles must be finite');
-        }
-        emit(double);
+      case BRANCH_DOUBLE:
+        this.emit(reader.double());
         break;
-      }
-      case BRANCH_BYTES: {
-        const length = reader.length();
-        emit(data.slice(reader.pos, reader.pos + length));
-        reader.pos += length;
+      case BRANCH_BYTES:
+        this.emit(reader.bytes());
         break;
-      }
       case BRANCH_STRING:
-        emit(reader.text());
+        this.emit(reader.text());
         break;
       case BRANCH_ARRAY:
       case BRANCH_MAP:
-        if (stack.length >= maxDepth) {
-          throw framingError(`Avro Value nesting exceeds ${maxDepth} levels`);
+        if (this.stack.length >= this.maxDepth) {
+          throw framingError(`Avro Value nesting exceeds ${this.maxDepth} levels`);
         }
-        stack.push({ map: branch === BRANCH_MAP, items: [], entries: [], key: '', left: 0, start: 0, size: -1 });
+        this.stack.push({ map: branch === BRANCH_MAP, items: [], entries: [], key: '', left: 0, start: 0, size: -1 });
         break;
       default:
         throw framingError(`invalid Value union branch ${branch}`);
     }
+  }
 
-    // Find the next value to read: the next item of the innermost open
-    // container, after closing every container that has ended.
+  /** A LongValue in the decode's long mode. */
+  longValue(long: number | bigint): number | bigint {
+    if (this.bigint) {
+      return BigInt(long);
+    }
+    if (typeof long === 'bigint') {
+      throw new CodecError(
+        'unsafe_integer',
+        `LongValue ${long} is outside ±(2^53−1); decode with { longs: 'bigint' } or a field adapter`,
+      );
+    }
+    return long;
+  }
+
+  /**
+   * Finds the next value to read: the next item of the innermost open
+   * container, after closing every container that has ended. False once the
+   * datum has ended, with nothing after it.
+   */
+  next(): boolean {
     for (;;) {
-      const top = stack[stack.length - 1];
+      const top = this.stack[this.stack.length - 1];
       if (top === undefined) {
-        if (reader.remaining() !== 0) {
-          throw framingError(`${reader.remaining()} trailing bytes after Avro Value datum`);
+        if (this.reader.remaining() !== 0) {
+          throw framingError(`${this.reader.remaining()} trailing bytes after Avro Value datum`);
         }
-        return result;
+        return false;
       }
-      if (top.left === 0) {
-        if (top.size >= 0 && reader.pos - top.start !== top.size) {
-          throw framingError(`Avro block declared ${top.size} bytes but its items used ${reader.pos - top.start}`);
-        }
-        const { count, size } = reader.block();
-        if (count === 0) {
-          stack.pop();
-          emit(top.map ? Object.fromEntries(top.entries) : top.items);
-          continue;
-        }
-        top.left = count;
-        top.start = reader.pos;
-        top.size = size;
+      if (top.left === 0 && !this.nextBlock(top)) {
+        continue;
       }
       top.left--;
       if (top.map) {
-        reader.count();
-        top.key = reader.text();
+        this.reader.count();
+        top.key = this.reader.text();
       }
-      break;
+      return true;
     }
+  }
+
+  /** Reads the container's next block header; false when it closed the container. */
+  nextBlock(top: Container): boolean {
+    const reader = this.reader;
+    if (top.size >= 0 && reader.pos - top.start !== top.size) {
+      throw framingError(`Avro block declared ${top.size} bytes but its items used ${reader.pos - top.start}`);
+    }
+    const { count, size } = reader.block();
+    if (count === 0) {
+      this.stack.pop();
+      this.emit(top.map ? Object.fromEntries(top.entries) : top.items);
+      return false;
+    }
+    top.left = count;
+    top.start = reader.pos;
+    top.size = size;
+    return true;
   }
 }
 

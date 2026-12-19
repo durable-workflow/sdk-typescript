@@ -79,6 +79,73 @@ type Node =
   | { readonly branch: typeof BRANCH_ARRAY; readonly items: Node[] }
   | { readonly branch: typeof BRANCH_MAP; readonly entries: [Uint8Array, Node][] };
 
+/** The text of a JSON string's UTF-8 bytes, refusing invalid UTF-8. */
+function decodedString(bytes: Uint8Array): { text: string; bytes: Uint8Array } {
+  let decoded: string;
+  try {
+    decoded = utf8Decoder.decode(bytes);
+  } catch {
+    throw refuse('invalid_datum', 'a JSON string is not valid UTF-8');
+  }
+  return { text: decoded, bytes };
+}
+
+/** The byte a one-character JSON escape stands for, by the character after the backslash. */
+const SIMPLE_ESCAPES: ReadonlyMap<number, number> = new Map([
+  [0x22, 0x22],
+  [0x5c, 0x5c],
+  [0x2f, 0x2f],
+  [0x62, 0x08],
+  [0x66, 0x0c],
+  [0x6e, 0x0a],
+  [0x72, 0x0d],
+  [0x74, 0x09],
+]);
+
+/**
+ * Writes the escape at `pos` (a backslash) to `out` as UTF-8 and returns the
+ * position after it.
+ */
+function readEscape(text: Uint8Array, pos: number, out: ByteWriter): number {
+  if (pos + 1 >= text.length) {
+    throw refuse('invalid_datum', 'unterminated JSON string');
+  }
+  const escape = text[pos + 1]!;
+  if (escape === 0x75) {
+    return readUnicodeEscape(text, pos + 2, out);
+  }
+  const byte = SIMPLE_ESCAPES.get(escape);
+  if (byte === undefined) {
+    throw refuse('invalid_datum', 'invalid JSON string escape');
+  }
+  out.byte(byte);
+  return pos + 2;
+}
+
+/**
+ * Writes the `\u` escape whose four hex digits start at `pos`, joined with
+ * the low surrogate escape after a high one, and returns the position after it.
+ */
+function readUnicodeEscape(text: Uint8Array, pos: number, out: ByteWriter): number {
+  let code = hex4(text, pos);
+  pos += 4;
+  if (code >= 0xd800 && code < 0xdc00) {
+    if (pos + 1 >= text.length || text[pos] !== 0x5c || text[pos + 1] !== 0x75) {
+      throw refuse('invalid_datum', 'unpaired surrogate escape');
+    }
+    const low = hex4(text, pos + 2);
+    pos += 6;
+    if (low < 0xdc00 || low > 0xdfff) {
+      throw refuse('invalid_datum', 'unpaired surrogate escape');
+    }
+    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+  } else if (code >= 0xdc00 && code <= 0xdfff) {
+    throw refuse('invalid_datum', 'unpaired surrogate escape');
+  }
+  appendUtf8(out, code);
+  return pos;
+}
+
 /** A fixed-shape cursor over Avro JSON text, as the Server reads it. */
 class JsonReader {
   readonly text: Uint8Array;
@@ -122,53 +189,17 @@ class JsonReader {
     let node: Node;
     switch (field) {
       case 'boolean':
-        if (this.literal('true')) {
-          node = { branch: BRANCH_BOOLEAN, value: true };
-        } else if (this.literal('false')) {
-          node = { branch: BRANCH_BOOLEAN, value: false };
-        } else {
-          throw refuse('invalid_datum', 'BooleanValue needs true or false');
-        }
+        node = this.booleanValue();
         break;
-      case 'long': {
-        const token = this.number();
-        if (!jsonLong.test(token)) {
-          throw refuse('invalid_long', 'LongValue needs a JSON integer');
-        }
-        const big = BigInt(token);
-        if (big < INT64_MIN || big > INT64_MAX) {
-          throw refuse('invalid_long', 'LongValue is outside the signed 64-bit range');
-        }
-        node = { branch: BRANCH_LONG, value: big };
+      case 'long':
+        node = this.longValue();
         break;
-      }
-      case 'double': {
-        const token = this.number();
-        if (!jsonNumber.test(token)) {
-          throw refuse('invalid_double', 'DoubleValue needs a JSON number');
-        }
-        // An underflow reads as a signed zero, as the Server's reader does.
-        const value = Number(token);
-        if (!Number.isFinite(value)) {
-          throw refuse('invalid_double', 'DoubleValue must be finite');
-        }
-        node = { branch: BRANCH_DOUBLE, value };
+      case 'double':
+        node = this.doubleValue();
         break;
-      }
-      case 'bytes': {
-        const { text } = this.string();
-        const octets = new Uint8Array(text.length);
-        let length = 0;
-        for (const character of text) {
-          const code = character.codePointAt(0)!;
-          if (code > 0xff) {
-            throw refuse('invalid_bytes', 'BytesValue code points must be U+0000 to U+00FF');
-          }
-          octets[length++] = code;
-        }
-        node = { branch: BRANCH_BYTES, value: octets.subarray(0, length) };
+      case 'bytes':
+        node = this.bytesValue();
         break;
-      }
       case 'string':
         node = { branch: BRANCH_STRING, value: this.string().bytes };
         break;
@@ -180,6 +211,59 @@ class JsonReader {
     }
     this.expect(0x7d);
     return node;
+  }
+
+  /** The body of a BooleanValue: `true` or `false`. */
+  booleanValue(): Node {
+    if (this.literal('true')) {
+      return { branch: BRANCH_BOOLEAN, value: true };
+    }
+    if (this.literal('false')) {
+      return { branch: BRANCH_BOOLEAN, value: false };
+    }
+    throw refuse('invalid_datum', 'BooleanValue needs true or false');
+  }
+
+  /** The body of a LongValue: a JSON integer in the signed 64-bit range. */
+  longValue(): Node {
+    const token = this.number();
+    if (!jsonLong.test(token)) {
+      throw refuse('invalid_long', 'LongValue needs a JSON integer');
+    }
+    const big = BigInt(token);
+    if (big < INT64_MIN || big > INT64_MAX) {
+      throw refuse('invalid_long', 'LongValue is outside the signed 64-bit range');
+    }
+    return { branch: BRANCH_LONG, value: big };
+  }
+
+  /** The body of a DoubleValue: a finite JSON number. */
+  doubleValue(): Node {
+    const token = this.number();
+    if (!jsonNumber.test(token)) {
+      throw refuse('invalid_double', 'DoubleValue needs a JSON number');
+    }
+    // An underflow reads as a signed zero, as the Server's reader does.
+    const value = Number(token);
+    if (!Number.isFinite(value)) {
+      throw refuse('invalid_double', 'DoubleValue must be finite');
+    }
+    return { branch: BRANCH_DOUBLE, value };
+  }
+
+  /** The body of a BytesValue: a JSON string of code points U+0000 to U+00FF, one per byte. */
+  bytesValue(): Node {
+    const { text } = this.string();
+    const octets = new Uint8Array(text.length);
+    let length = 0;
+    for (const character of text) {
+      const code = character.codePointAt(0)!;
+      if (code > 0xff) {
+        throw refuse('invalid_bytes', 'BytesValue code points must be U+0000 to U+00FF');
+      }
+      octets[length++] = code;
+    }
+    return { branch: BRANCH_BYTES, value: octets.subarray(0, length) };
   }
 
   array(depth: number): Node {
@@ -256,66 +340,12 @@ class JsonReader {
       const c = text[pos]!;
       if (c === 0x22) {
         this.pos = pos + 1;
-        const bytes = out.finish();
-        let decoded: string;
-        try {
-          decoded = utf8Decoder.decode(bytes);
-        } catch {
-          throw refuse('invalid_datum', 'a JSON string is not valid UTF-8');
-        }
-        return { text: decoded, bytes };
+        return decodedString(out.finish());
       }
       if (c < 0x20) {
         throw refuse('invalid_datum', 'a JSON string holds a raw control character');
       }
-      if (pos + 1 >= text.length) {
-        throw refuse('invalid_datum', 'unterminated JSON string');
-      }
-      const escape = text[pos + 1]!;
-      pos += 2;
-      switch (escape) {
-        case 0x22:
-        case 0x5c:
-        case 0x2f:
-          out.byte(escape);
-          break;
-        case 0x62:
-          out.byte(0x08);
-          break;
-        case 0x66:
-          out.byte(0x0c);
-          break;
-        case 0x6e:
-          out.byte(0x0a);
-          break;
-        case 0x72:
-          out.byte(0x0d);
-          break;
-        case 0x74:
-          out.byte(0x09);
-          break;
-        case 0x75: {
-          let code = hex4(text, pos);
-          pos += 4;
-          if (code >= 0xd800 && code < 0xdc00) {
-            if (pos + 1 >= text.length || text[pos] !== 0x5c || text[pos + 1] !== 0x75) {
-              throw refuse('invalid_datum', 'unpaired surrogate escape');
-            }
-            const low = hex4(text, pos + 2);
-            pos += 6;
-            if (low < 0xdc00 || low > 0xdfff) {
-              throw refuse('invalid_datum', 'unpaired surrogate escape');
-            }
-            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-          } else if (code >= 0xdc00 && code <= 0xdfff) {
-            throw refuse('invalid_datum', 'unpaired surrogate escape');
-          }
-          appendUtf8(out, code);
-          break;
-        }
-        default:
-          throw refuse('invalid_datum', 'invalid JSON string escape');
-      }
+      pos = readEscape(text, pos, out);
     }
   }
 
