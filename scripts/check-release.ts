@@ -9,8 +9,7 @@
 // and exits 1.
 //
 // The release workflow runs this before building and again on the tarball
-// it publishes. The package stays "private": true until a release flips it,
-// so a tag pushed while it is still private is refused here.
+// it publishes. A manifest marked "private": true is refused too.
 
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -62,7 +61,7 @@ export function checkRelease(tagRef: string, manifest: Record<string, unknown>):
     problems.push('0.0.0 is the placeholder that reserved the package name and cannot be published again');
   }
   if (manifest['private'] !== false && manifest['private'] !== undefined) {
-    problems.push('package.json has "private": true; flip it to false in the release change before tagging');
+    problems.push('package.json has "private": true; set it to false before tagging');
   }
   if (problems.length > 0) {
     throw new ReleaseRefused(problems);

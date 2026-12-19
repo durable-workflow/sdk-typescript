@@ -2,9 +2,8 @@ name: Release
 
 # Publishes @durable-workflow/sdk to npm when a v* tag is pushed. Publication
 # uses npm trusted publishing (OIDC) from the `npm` environment, which only
-# deploys v* tags, so there is no npm token anywhere. The package stays
-# "private": true between releases; the release change flips it and sets the
-# version, and scripts/check-release.ts refuses a tag that doesn't match.
+# deploys v* tags, so there is no npm token anywhere. A release change sets the
+# version, and scripts/check-release.ts refuses a tag that doesn't match it.
 
 on:
   push:

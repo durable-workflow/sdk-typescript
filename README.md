@@ -172,8 +172,8 @@ decodePayload(blob, { longs: 'bigint' }); // { id: 42n, ratio: 7, tags: ['a'] }
 
 Sources are `.ts` files with erasable syntax only, so Node.js 22.18+ runs
 them directly for the tests. The published package is the `tsc` build of
-those sources. `package.json` is marked `private`, which makes an accidental
-`npm publish` from a checkout fail.
+those sources. Releases are published only by the `release.yml` workflow from a
+`v*` tag, through npm trusted publishing; there is no npm token.
 
 ```bash
 npm ci --ignore-scripts

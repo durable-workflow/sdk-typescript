@@ -33,7 +33,7 @@ through the `prepack` script, so a tarball always holds a fresh build.
 | `engines.node` | `>=22.18.0` | The first Node.js 22 release that strips types by default, which the repository's tests rely on. |
 | `files` | `dist`, `src` | The build, plus the sources that the declaration maps point into. `npm pack` adds `package.json`, `README.md` and `LICENSE`. |
 | `dependencies` | none | The SDK has no runtime dependencies. |
-| `private` | `true` | Guards against an accidental `npm publish` from a checkout. A release flips it (see [Releasing](#releasing)). |
+| `private` | `false` | Publishing happens only from a `v*` tag in `release.yml`, through npm trusted publishing; no npm token exists, so a checkout cannot publish (see [Releasing](#releasing)). |
 
 No module uses top-level `await`, so the whole graph loads synchronously and
 `require(esm)` works.
@@ -191,14 +191,14 @@ pushed. It has no manual trigger and holds no npm token:
 3. **GitHub release** (`contents: write`). The same validated tarball is
    attached to a release for the tag, with generated notes.
 
-The package stays `"private": true` between releases. A release is one
-change that sets `version` (in `package.json` and in `src/version.ts`, which
-the tests keep equal) and flips `private` to `false`; the tag is pushed
-after it merges. A tag pushed while `private` is `true` stops at the first
-step, before anything is built.
+A release is one change that sets `version` (in `package.json` and in
+`src/version.ts`, which the tests keep equal) and adds its `CHANGELOG.md`
+entry; the tag is pushed after it merges. A tag that doesn't match the
+version stops at the first step, before anything is built.
 
 On every change, the CI `Publish dry run` job packs the package with an
 unpublishable prerelease version (npm refuses a dry run over the published
-`0.0.0` placeholder), checks that `scripts/check-release.ts` refuses the
-tarball because it is private, and runs `npm publish --dry-run` on it.
+`0.0.0` placeholder), checks that `scripts/check-release.ts` accepts the
+tarball for its own tag and refuses it for another, and runs
+`npm publish --dry-run` on it.
 `Target branch qualification` requires that job.

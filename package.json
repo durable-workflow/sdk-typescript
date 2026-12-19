@@ -1,7 +1,7 @@
 {
   "name": "@durable-workflow/sdk",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "private": false,
   "description": "TypeScript client and worker SDK for Durable Workflow",
   "license": "MIT",
   "repository": {

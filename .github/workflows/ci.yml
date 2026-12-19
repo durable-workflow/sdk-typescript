@@ -147,12 +147,14 @@ jobs:
         run: npm version --no-git-tag-version "0.0.0-dry-run.$RUN_ID.$RUN_ATTEMPT"
       - name: Build with tsc and pack
         run: test/consumers/pack.sh
-      - name: The release check refuses the tarball while the package is private
+      - name: The release check accepts the tarball only for its own tag
         run: |
           set -euo pipefail
-          version=$(node -p 'require("./test/consumers/.pack/package/package.json").version')
-          if node scripts/check-release.ts "refs/tags/v$version" test/consumers/.pack/package/package.json; then
-            echo "check-release accepted a private package" >&2
+          tarball_manifest=test/consumers/.pack/package/package.json
+          version=$(node -p "require('./$tarball_manifest').version")
+          node scripts/check-release.ts "refs/tags/v$version" "$tarball_manifest"
+          if node scripts/check-release.ts "refs/tags/v999.0.0" "$tarball_manifest"; then
+            echo "check-release accepted a tag that differs from the tarball version" >&2
             exit 1
           fi
       - name: npm publish --dry-run on the packed tarball
