@@ -165,6 +165,10 @@ export interface ServerCapabilities {
   selection_member_pairs?: ReadonlyArray<readonly [string, string]>;
   /** Whether and how the Server supports cancellation scopes. */
   cancellation_scopes?: CancellationScopeCapability;
+  /** Whether the Server applies `upsert_memo` (`workflow_memo_updates`). */
+  memo_upserts?: boolean;
+  /** Whether the Server applies `upsert_search_attributes` (`typed_search_attributes`). */
+  search_attribute_upserts?: boolean;
 }
 
 /**
@@ -257,6 +261,8 @@ export const RECORD_EVENTS: ReadonlySet<string> = new Set([
   'ChildWorkflowScheduled',
   'SideEffectRecorded',
   'VersionMarkerRecorded',
+  'SearchAttributesUpserted',
+  'MemoUpserted',
   'WorkflowCompleted',
   'WorkflowFailed',
   'WorkflowContinuedAsNew',
@@ -280,7 +286,12 @@ export function isRecordEvent(event: HistoryEvent): boolean {
 }
 
 /** Commands that create no workflow task. A completion must carry a blocking or terminal command with them. */
-export const NON_BLOCKING_COMMANDS: ReadonlySet<string> = new Set(['record_side_effect', 'record_version_marker']);
+export const NON_BLOCKING_COMMANDS: ReadonlySet<string> = new Set([
+  'record_side_effect',
+  'record_version_marker',
+  'upsert_memo',
+  'upsert_search_attributes',
+]);
 
 /** Events that settle a durable operation. */
 export const WAKE_EVENTS: ReadonlySet<string> = new Set([

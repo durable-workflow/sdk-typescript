@@ -77,8 +77,9 @@ Encoding failures:
   does not declare it);
 - the flat capabilities `lease_registration_token`,
   `parallel_group_policies`, `query_tasks`, `workflow_updates`,
-  `condition_wait_update_settlement`, `cooperative_cancellation` and
-  `activity_cancellation_acknowledgement`, plus `update_validation_tasks`
+  `condition_wait_update_settlement`, `cooperative_cancellation`,
+  `activity_cancellation_acknowledgement`, `memo_upserts` and
+  `typed_search_attributes`, plus `update_validation_tasks`
   when a workflow type declares an update validator;
 - `workflow_command_contracts`: for each workflow type, the signal, query
   and update names its definition declares
@@ -163,8 +164,8 @@ precedes their records and replay runs the handler first. Update handlers
 must settle before the workflow goes quiet; one that awaits a durable call
 is refused with `update_handler_not_settled`.
 
-Native creates no task for a completion that holds only `record_side_effect`
-and `record_version_marker`. When a task produces only those, the engine
+Native creates no task for a completion that holds only `record_side_effect`,
+`record_version_marker`, `upsert_memo` and `upsert_search_attributes`. When a task produces only those, the engine
 keeps them for the next task's blocking or terminal command, and the worker
 fails the task with `WorkflowTaskWaitingForHistory`.
 
