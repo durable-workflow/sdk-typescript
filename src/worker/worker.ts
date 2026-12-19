@@ -623,9 +623,14 @@ export class Worker {
     this.#registering = (async () => {
       for (let attempt = 0; ; attempt++) {
         try {
+          const body = this.#registrationBody();
+          const avroJson = this.#workflows.size > 0 ? await this.#transport.avroJsonResponsesFlag() : null;
+          if (avroJson !== null) {
+            (body['capabilities'] as string[]).push(avroJson);
+          }
           const answer = await this.#transport.request<Record<string, unknown>>('register worker', '/worker/register', {
             plane: 'worker',
-            body: this.#registrationBody(),
+            body,
             signal,
           });
           const token = answer['registration_token'];

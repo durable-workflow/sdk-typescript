@@ -73,7 +73,17 @@ inlines the references in any other value, such as a history read for an
 offline replay. Failures are `ExternalPayloadError` with a stable `code`.
 [Payloads](payloads.md) has the rules.
 
+## Avro JSON payloads
+
+With `avroJson: true`, the signal-with-start signal input and the update
+input go as Avro JSON (`{"codec":"avro-json","value":…}`) when the Server
+advertises the route, and Avro JSON in answers is read back as binary.
+Native turns these routes off by default, so without its
+`DW_AVRO_JSON_*` switches everything stays binary. Signals sent with
+`handle.signal` carry no request key and stay binary. A route the answering
+instance refuses with `unsupported_payload_codec` is resent binary.
+[Payloads](payloads.md#avro-json-payloads) has the rules.
+
 ## Not implemented
 
-Workflow listing, schedule history, message streams and the Avro JSON
-payload transport.
+Workflow listing, schedule history and message streams.

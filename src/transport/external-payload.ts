@@ -11,6 +11,9 @@
 // entry stays portable to browsers and edge runtimes.
 
 import { HttpTransport, ServerError, TransportError } from './http.ts';
+import { serverAtLeast } from './version.ts';
+
+export { serverAtLeast };
 
 const REFERENCE_SCHEMA = 'durable-workflow.v2.runtime-external-payload-reference.v1';
 const TRANSPORT_SCHEMA = 'durable-workflow.v2.runtime-external-payload-transport.v1';
@@ -225,28 +228,6 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
     hex += byte.toString(16).padStart(2, '0');
   }
   return hex;
-}
-
-/** Whether a Server release version, as discovery reports it, is at least `release`. A pre-release of that release is older. */
-export function serverAtLeast(version: string, release: readonly [number, number, number]): boolean {
-  const [withoutBuild = ''] = version.split('+');
-  const dash = withoutBuild.indexOf('-');
-  const core = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
-  const parts = core.split('.');
-  if (parts.length !== 3) {
-    return false;
-  }
-  for (let index = 0; index < 3; index++) {
-    const part = parts[index]!;
-    if (!/^(0|[1-9][0-9]*)$/.test(part)) {
-      return false;
-    }
-    const number = Number(part);
-    if (number !== release[index]) {
-      return number > release[index]!;
-    }
-  }
-  return dash === -1;
 }
 
 interface CompletionContext {
