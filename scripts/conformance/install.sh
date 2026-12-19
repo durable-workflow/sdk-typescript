@@ -57,6 +57,7 @@ case ${1:-} in
 esac
 case $revision in
   *[!0-9a-f]*|'') echo "SOURCE_REVISION must be a 40-character commit" >&2; exit 2 ;;
+  *) ;;
 esac
 if [ ${#revision} -ne 40 ]; then
   echo "SOURCE_REVISION must be a 40-character commit" >&2

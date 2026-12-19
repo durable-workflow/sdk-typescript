@@ -204,27 +204,42 @@ export class HttpTransport {
     const method = options.method ?? (options.body === undefined ? 'GET' : 'POST');
     const body = options.body;
     if (this.#avroJson !== null && method === 'POST' && body !== null && typeof body === 'object' && !Array.isArray(body)) {
-      const route = avroJsonRoute(path, body as Record<string, unknown>);
-      if (route !== null && route.slots.length > 0) {
-        const discovery = await this.#avroJson.discovery(() => this.#discover());
-        if (this.#avroJson.available(discovery, route.member)) {
-          const text = avroJsonBody(body as Record<string, unknown>, route, discovery.payloadBytes, route.completion ? discovery.completionBytes : discovery.payloadBytes);
-          if (text !== null) {
-            try {
-              return await this.#requestJson<T>(operation, path, method, text, options);
-            } catch (error) {
-              if (!(error instanceof ServerError && unsupportedPayloadCodec(error.status, error.body))) {
-                throw error;
-              }
-              // The answering instance has the switch off and wrote nothing:
-              // resend as binary, and stay binary until the next discovery read.
-              this.#avroJson.refuse(route.member);
-            }
-          }
-        }
+      const answer = await this.#requestAvroJson<T>(this.#avroJson, operation, path, body as Record<string, unknown>, options);
+      if (answer !== null) {
+        return answer.value;
       }
     }
     return this.#requestJson<T>(operation, path, method, body === undefined ? undefined : JSON.stringify(body), options);
+  }
+
+  /**
+   * Sends a POST with its payloads as Avro JSON when the route carries any
+   * and the Server takes them; `null` to send it as binary instead.
+   */
+  async #requestAvroJson<T>(state: AvroJsonState, operation: string, path: string, body: Record<string, unknown>, options: RequestOptions): Promise<{ value: T } | null> {
+    const route = avroJsonRoute(path, body);
+    if (route === null || route.slots.length === 0) {
+      return null;
+    }
+    const discovery = await state.discovery(() => this.#discover());
+    if (!state.available(discovery, route.member)) {
+      return null;
+    }
+    const text = avroJsonBody(body, route, discovery.payloadBytes, route.completion ? discovery.completionBytes : discovery.payloadBytes);
+    if (text === null) {
+      return null;
+    }
+    try {
+      return { value: await this.#requestJson<T>(operation, path, 'POST', text, options) };
+    } catch (error) {
+      if (!(error instanceof ServerError && unsupportedPayloadCodec(error.status, error.body))) {
+        throw error;
+      }
+      // The answering instance has the switch off and wrote nothing:
+      // resend as binary, and stay binary until the next discovery read.
+      state.refuse(route.member);
+      return null;
+    }
   }
 
   async #requestJson<T>(operation: string, path: string, method: string, body: string | undefined, options: RequestOptions): Promise<T> {
@@ -235,20 +250,13 @@ export class HttpTransport {
       headers['Content-Type'] = 'application/json';
       init.body = body;
     }
-    let url = `${this.endpoint}/api${path}`;
-    if (options.query !== undefined) {
-      const search = new URLSearchParams();
-      for (const [key, value] of Object.entries(options.query)) {
-        if (value !== undefined) {
-          search.set(key, String(value));
-        }
-      }
-      const text = search.toString();
-      if (text !== '') {
-        url += `?${text}`;
-      }
-    }
+    const url = `${this.endpoint}/api${path}${queryString(options.query)}`;
     const { bytes } = await this.#send(operation, url, init, options.signal, this.#maxResponseBytes);
+    return this.#parseAnswer<T>(operation, bytes);
+  }
+
+  /** The JSON object of an answer body, with any Avro JSON payloads turned back into binary envelopes. */
+  #parseAnswer<T>(operation: string, bytes: Uint8Array): T {
     let text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
     if (this.#avroJson !== null) {
       try {
@@ -324,32 +332,54 @@ export class HttpTransport {
       const send = this.#fetch;
       response = await send(url, init);
     } catch (error) {
-      if (signal?.aborted === true) {
-        throw new TransportError(operation, 'aborted', 'the request was aborted', error);
-      }
-      throw new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
+      throw failedRequest(operation, signal, error);
     }
     const ok = response.status >= 200 && response.status < 300;
     let bytes: Uint8Array;
     try {
       bytes = await readBodyWithLimit(response, { maxBytes: ok ? maxBytes : MAX_ERROR_BYTES });
     } catch (error) {
-      if (signal?.aborted === true) {
-        throw new TransportError(operation, 'aborted', 'the request was aborted', error);
-      }
-      if (error instanceof Error && error.name === 'ResponseTooLargeError') {
-        if (!ok) {
-          throw new ServerError(operation, response.status, 'request_refused', 'the refusal body was too large to read', null, null);
-        }
-        throw new TransportError(operation, 'response_too_large', error.message, error);
-      }
-      throw new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
+      throw unreadBody(operation, response.status, ok, signal, error);
     }
     if (!ok) {
       throw refusal(operation, response.status, bytes);
     }
     return { status: response.status, headers: response.headers, bytes };
   }
+}
+
+/** The query string (with its `?`) of a request's query values, or `''` when there are none. */
+function queryString(query: RequestOptions['query']): string {
+  if (query === undefined) {
+    return '';
+  }
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) {
+      search.set(key, String(value));
+    }
+  }
+  const text = search.toString();
+  return text === '' ? '' : `?${text}`;
+}
+
+/** The error for a request that failed or was aborted before it was answered. */
+function failedRequest(operation: string, signal: AbortSignal | undefined, error: unknown): TransportError {
+  if (signal?.aborted === true) {
+    return new TransportError(operation, 'aborted', 'the request was aborted', error);
+  }
+  return new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
+}
+
+/** The error for an answer whose body could not be read within its limit. */
+function unreadBody(operation: string, status: number, ok: boolean, signal: AbortSignal | undefined, error: unknown): Error {
+  if (signal?.aborted !== true && error instanceof Error && error.name === 'ResponseTooLargeError') {
+    if (!ok) {
+      return new ServerError(operation, status, 'request_refused', 'the refusal body was too large to read', null, null);
+    }
+    return new TransportError(operation, 'response_too_large', error.message, error);
+  }
+  return failedRequest(operation, signal, error);
 }
 
 /** The Server's refusal body as a {@link ServerError}. */

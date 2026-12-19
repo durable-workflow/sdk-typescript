@@ -86,17 +86,22 @@ export function decodeBase64(text: string): Uint8Array {
       count = 0;
     }
   }
+  writePaddedGroup(out, o, bits, padding);
+  return out;
+}
+
+/** Writes the bytes of a padded last group at `o`, refusing non-zero unused bits. */
+function writePaddedGroup(out: Uint8Array, o: number, bits: number, padding: number): void {
   if (padding === 2) {
     if ((bits & 0x0f) !== 0) {
       throw framingError('base64 text has non-zero padding bits');
     }
-    out[o++] = bits >>> 4;
+    out[o] = bits >>> 4;
   } else if (padding === 1) {
     if ((bits & 0x03) !== 0) {
       throw framingError('base64 text has non-zero padding bits');
     }
-    out[o++] = bits >>> 10;
-    out[o++] = (bits >>> 2) & 0xff;
+    out[o] = bits >>> 10;
+    out[o + 1] = (bits >>> 2) & 0xff;
   }
-  return out;
 }

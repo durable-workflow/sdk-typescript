@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2 - 2026-12-19
+
+- Request ids, default worker ids and the Avro JSON wire nonce always come
+  from the Web Crypto API: `crypto.randomUUID()`, or a version 4 UUID built
+  from `crypto.getRandomValues()` where only that exists. The SDK no longer
+  falls back to `Math.random()` for them. It throws if the runtime has neither.
+- A local activity's deadline wait always handles a rejection of the
+  activity's promise, so it can't leave a rejection unhandled.
+
 ## 0.1.1 - 2026-12-19
 
 The first release of `@durable-workflow/sdk` on npm. The `v0.1.0` tag exists,

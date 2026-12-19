@@ -407,34 +407,75 @@ async function timed<T>(operation: string, ms: number, send: (signal: AbortSigna
 /** A Server refusal or a transport failure as an {@link ExternalPayloadError}. */
 function transferError(operation: string, error: unknown): unknown {
   if (error instanceof ServerError) {
-    const body = error.body;
-    const typed = TYPED_CODES.has(error.reason) ? (error.reason as ExternalPayloadErrorCode) : null;
-    const status = error.status;
-    const code: ExternalPayloadErrorCode =
-      typed ??
-      (status === 401 || status === 403
-        ? 'external_payload_unauthorized'
-        : status === 404
-          ? 'external_payload_not_found'
-          : status === 410
-            ? 'external_payload_expired'
-            : status === 413
-              ? 'external_payload_oversized'
-              : status >= 500 || status === 429
-                ? 'external_payload_unavailable'
-                : 'external_payload_unsupported');
-    const retryable = typeof body?.['retryable'] === 'boolean' ? body['retryable'] : status === 503 || status === 429;
-    return new ExternalPayloadError(operation, code, typed === null ? `${error.reason}: ${error.message}` : error.message, {
-      status,
-      retryable,
-      retryAfterSeconds: error.retryAfterSeconds,
-      cause: error,
-    });
+    return serverTransferError(operation, error);
   }
   if (error instanceof TransportError && error.code !== 'aborted') {
     return new ExternalPayloadError(operation, 'external_payload_unavailable', error.message, { retryable: true, cause: error });
   }
   return error;
+}
+
+/** The external payload error code for an HTTP status the Server gave no typed reason with. */
+function statusCode(status: number): ExternalPayloadErrorCode {
+  switch (status) {
+    case 401:
+    case 403:
+      return 'external_payload_unauthorized';
+    case 404:
+      return 'external_payload_not_found';
+    case 410:
+      return 'external_payload_expired';
+    case 413:
+      return 'external_payload_oversized';
+    default:
+      return status >= 500 || status === 429 ? 'external_payload_unavailable' : 'external_payload_unsupported';
+  }
+}
+
+/** A storage driver's Server refusal as an `ExternalPayloadError`, typed by its reason or else its status. */
+function serverTransferError(operation: string, error: ServerError): ExternalPayloadError {
+  const body = error.body;
+  const typed = TYPED_CODES.has(error.reason) ? (error.reason as ExternalPayloadErrorCode) : null;
+  const status = error.status;
+  const code = typed ?? statusCode(status);
+  const retryable = typeof body?.['retryable'] === 'boolean' ? body['retryable'] : status === 503 || status === 429;
+  return new ExternalPayloadError(operation, code, typed === null ? `${error.reason}: ${error.message}` : error.message, {
+    status,
+    retryable,
+    retryAfterSeconds: error.retryAfterSeconds,
+    cause: error,
+  });
+}
+
+/** An inline payload that may be stored by reference: its slot, its original value and its blob. */
+interface OffloadCandidate {
+  readonly slot: PayloadSlot;
+  readonly original: unknown;
+  readonly blob: string;
+}
+
+/**
+ * Replaces the largest candidates (sorted largest first) with placeholders:
+ * every one over the threshold or the per-payload limit, then more until the
+ * body measures at most `bodyLimit`. Returns how many it replaced.
+ */
+function selectForReference(candidates: readonly OffloadCandidate[], threshold: number, perPayload: number, size: () => number, bodyLimit: number): number {
+  let selected = 0;
+  const mark = (): void => {
+    const candidate = candidates[selected]!;
+    candidate.slot.holder[candidate.slot.key] = placeholder(candidate.blob.length);
+    selected++;
+  };
+  while (selected < candidates.length && (candidates[selected]!.blob.length > threshold || candidates[selected]!.blob.length > perPayload)) {
+    mark();
+  }
+  while (size() > bodyLimit) {
+    if (selected === candidates.length) {
+      throw new ExternalPayloadError('store external payload', 'payload_too_large', `the request is larger than the Server's limit of ${bodyLimit} bytes even with every payload stored by reference`);
+    }
+    mark();
+  }
+  return selected;
 }
 
 /** A refusal from a namespace whose storage drains: a completion upload may retry it once. */
@@ -709,7 +750,7 @@ export class ExternalPayloads {
     const operation = 'store external payload';
     const candidates = slots
       .map((slot) => ({ slot, original: slot.holder[slot.key], blob: inlineBlob(slot.holder[slot.key]) }))
-      .filter((candidate): candidate is { slot: PayloadSlot; original: unknown; blob: string } => candidate.blob !== null)
+      .filter((candidate): candidate is OffloadCandidate => candidate.blob !== null)
       .sort((left, right) => right.blob.length - left.blob.length);
     if (candidates.length === 0) {
       return;
@@ -725,42 +766,33 @@ export class ExternalPayloads {
     if (!policy.configured && candidates[0]!.blob.length <= perPayload && size() <= bodyLimit) {
       return;
     }
-    let selected = 0;
-    const mark = (): void => {
-      const candidate = candidates[selected]!;
-      candidate.slot.holder[candidate.slot.key] = placeholder(candidate.blob.length);
-      selected++;
-    };
     try {
-      while (selected < candidates.length && (candidates[selected]!.blob.length > threshold || candidates[selected]!.blob.length > perPayload)) {
-        mark();
-      }
-      while (size() > bodyLimit) {
-        if (selected === candidates.length) {
-          throw new ExternalPayloadError(operation, 'payload_too_large', `the request is larger than the Server's limit of ${bodyLimit} bytes even with every payload stored by reference`);
-        }
-        mark();
-      }
+      const selected = selectForReference(candidates, threshold, perPayload, size, bodyLimit);
       if (selected === 0) {
         return;
       }
       if (!policy.available || !policy.uploadable) {
         throw new ExternalPayloadError(operation, 'external_payload_unavailable', 'a payload must be stored by reference, but the namespace has no available external payload storage', { retryable: true });
       }
-      const uploaded = new Map<string, unknown>();
-      for (const candidate of candidates.slice(0, selected)) {
-        let reference = uploaded.get(candidate.blob);
-        if (reference === undefined) {
-          reference = await this.upload(candidate.blob, owner);
-          uploaded.set(candidate.blob, reference);
-        }
-        candidate.slot.holder[candidate.slot.key] = { codec: 'avro', external_payload: reference };
-      }
+      await this.#storeByReference(candidates.slice(0, selected), owner);
     } catch (error) {
       for (const candidate of candidates) {
         candidate.slot.holder[candidate.slot.key] = candidate.original;
       }
       throw error;
+    }
+  }
+
+  /** Uploads each selected blob once and puts its reference in every slot that holds it. */
+  async #storeByReference(selected: readonly OffloadCandidate[], owner: UploadOwner): Promise<void> {
+    const uploaded = new Map<string, unknown>();
+    for (const candidate of selected) {
+      let reference = uploaded.get(candidate.blob);
+      if (reference === undefined) {
+        reference = await this.upload(candidate.blob, owner);
+        uploaded.set(candidate.blob, reference);
+      }
+      candidate.slot.holder[candidate.slot.key] = { codec: 'avro', external_payload: reference };
     }
   }
 
