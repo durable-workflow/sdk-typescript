@@ -1,0 +1,29 @@
+{
+  "name": "@durable-workflow/sdk",
+  "version": "0.0.0",
+  "private": true,
+  "description": "TypeScript SDK for Durable Workflow (approved prototype; not published)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/durable-workflow/sdk-typescript.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "fixtures:verify": "node scripts/refresh-fixtures.ts --verify",
+    "fixtures:refresh": "node scripts/refresh-fixtures.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "6.0.3"
+  }
+}
