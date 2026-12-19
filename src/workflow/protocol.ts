@@ -89,10 +89,40 @@ export interface DeliverScopeStep {
   scope_id: string;
   /** The kind of durable call the cancellation is delivered at, for example `activity` or `timer`. */
   call_kind: string;
+  /** A `parallel` boundary's leaf count. Omitted when 1. */
+  sequence_span?: number;
+  /** A `selection_handle` boundary's operation range. Omitted for other kinds. */
+  operation_sequence?: number;
+  operation_sequence_span?: number;
+}
+
+/**
+ * Commits the commands a task authored before a cancellation scope opens, so
+ * the scope's opening takes the next sequence. Native records them as if the
+ * task had completed with them; the completion then leaves them out.
+ */
+export interface CheckpointStep {
+  kind: 'route';
+  route: 'cancellation-scopes/checkpoint';
+  checkpoint_id: string;
+  start_sequence: number;
+  /** The commands the checkpoint carried, in sequence order. */
+  commands: Array<{ sequence: number; command: Command }>;
+}
+
+/** Delivers the run's cooperative cancellation request at a root-scope await. */
+export interface DeliverRunCancellationStep {
+  kind: 'route';
+  route: 'deliver-cancellation';
+  sequence: number;
+  call_kind: string;
+  sequence_span?: number;
+  operation_sequence?: number;
+  operation_sequence_span?: number;
 }
 
 /** One durable action a worker sends, in order. */
-export type Step = CommandStep | OpenScopeStep | DeliverScopeStep;
+export type Step = CommandStep | OpenScopeStep | DeliverScopeStep | CheckpointStep | DeliverRunCancellationStep;
 
 /** The Server's `cancellation_scopes` capability. */
 export interface CancellationScopeCapability {
@@ -102,6 +132,10 @@ export interface CancellationScopeCapability {
   member_kinds?: readonly string[];
   /** The call kinds a scope cancellation can be delivered at; when present, delivery at any other kind is refused. */
   delivery_call_kinds?: readonly string[];
+  /** Activity cancellation policies a scoped activity may use. */
+  activity_cancellation_policies?: readonly string[];
+  /** Child cancellation policies a scoped child may use. */
+  child_cancellation_policies?: readonly string[];
 }
 
 /** The parts of `server_capabilities` the authoring core reads. */
@@ -134,13 +168,39 @@ export interface WorkflowTaskRoutes {
     /** The scope id the Server assigned. */
     scope_id: string;
   };
-  /** Prepares delivery of a scope cancellation at an await (`cancellation-scopes/deliver`). */
+  /**
+   * Prepares and delivers a scope's cancellation at a boundary. Resolves
+   * `{ delivered: false }` while Native waits for a child to close; the task
+   * then ends with no steps and the next one delivers again.
+   */
   deliverScope(request: {
     sequence: number;
     scope_id: string;
     request_id: string;
     call_kind: string;
+    sequence_span: number;
+    operation_sequence: number | null;
+    operation_sequence_span: number;
+  }): Promise<{ delivered: boolean } | void> | { delivered: boolean } | void;
+  /** Commits the commands authored before a scope opens. Needed only when a task authors steps before a scope. */
+  checkpoint?(request: {
+    checkpoint_id: string;
+    start_sequence: number;
+    commands: Command[];
   }): Promise<void> | void;
+  /**
+   * Delivers the run's cooperative cancellation at a root-scope await.
+   * `{ delivered: false }` means Native released the task while it waits for
+   * a child or an activity; the worker reports nothing for it.
+   */
+  deliverRunCancellation?(request: {
+    request_id: string;
+    sequence: number;
+    call_kind: string;
+    sequence_span: number;
+    operation_sequence: number | null;
+    operation_sequence_span: number;
+  }): Promise<{ delivered: boolean }> | { delivered: boolean };
 }
 
 /** Fields that place a command in an all-group or a selection. */
@@ -168,6 +228,7 @@ export const RECORD_EVENTS: ReadonlySet<string> = new Set([
   'ScopeCancellationRequested',
   'SelectionOperationCancelled',
   'CancellationScopeDeliveryPrepared',
+  'CooperativeCancellationDelivered',
   'SignalWaitOpened',
   'ConditionWaitOpened',
   'ChildWorkflowScheduled',
@@ -185,6 +246,12 @@ export const WAIT_TIMER_KINDS: ReadonlySet<string> = new Set(['condition_timeout
 export function isRecordEvent(event: HistoryEvent): boolean {
   if (event.event_type === 'TimerScheduled' && WAIT_TIMER_KINDS.has(String(event.payload['timer_kind']))) {
     return false;
+  }
+  if (event.event_type === 'WorkflowCancelled') {
+    // After a delivered cooperative cancellation Native closes the run as
+    // cancelled for the workflow's own terminal command.
+    const cleanup = event.payload['cancellation_cleanup'];
+    return cleanup !== null && cleanup !== undefined;
   }
   return RECORD_EVENTS.has(event.event_type);
 }
@@ -209,12 +276,22 @@ export const WAKE_EVENTS: ReadonlySet<string> = new Set([
   'ChildRunFailed',
   'ChildRunCancelled',
   'ChildRunTerminated',
+  'SignalWaitCancelled',
+  'ConditionWaitCancelled',
+  'CancellationScopeRequested',
+  'CooperativeCancellationRequested',
 ]);
 
 /** Events that carry no decision for the workflow. */
 export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
-  'CancellationScopeRequested',
+  // A scope delivery records its fences and receipts; the workflow observes
+  // the delivery itself, at the boundary its CancellationScopeDeliveryPrepared
+  // names.
   'CancellationScopeDelivered',
+  'CancellationScopeRequestConflicted',
+  'ChildCancellationRequested',
+  'ChildCancellationResolved',
+  'ActivityCancellationAcknowledged',
   // Native records each activity attempt, heartbeat and retry; only the
   // activity's final outcome wakes the workflow.
   'ActivityStarted',

@@ -43,8 +43,10 @@ export {
 } from './errors.ts';
 export type {
   CancellationScopeCapability,
+  CheckpointStep,
   Command,
   CommandStep,
+  DeliverRunCancellationStep,
   DeliverScopeStep,
   HistoryEvent,
   OpenScopeStep,
@@ -54,7 +56,10 @@ export type {
   WorkflowTaskRoutes,
 } from './protocol.ts';
 export {
+  type ActivityCancellationPolicy,
+  type ActivityOptions,
   type ActivityReference,
+  type ActivityRetryPolicy,
   defineActivity,
   defineQuery,
   defineSignal,
@@ -66,5 +71,6 @@ export {
   type WorkflowDefinition,
   type WorkflowFunction,
   type WorkflowMessages,
+  withActivityOptions,
 } from './references.ts';
 export { RunCache } from './cache.ts';

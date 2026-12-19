@@ -1,0 +1,257 @@
+// Cancellation scopes and cooperative run cancellation in the replay engine:
+// the scope-opening checkpoint, delivery boundaries (an activity, a parallel
+// group, a selection handle), held and released deliveries, the run's own
+// cooperative cancellation, scoped member admission, and cold replay of each
+// recorded history.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  type ActivationResult,
+  CancelledError,
+  defineActivity,
+  defineSignal,
+  defineWorkflow,
+  replay,
+  type ScopeContext,
+  type Step,
+  type WorkflowContext,
+  type WorkflowDefinition,
+  type WorkflowTaskRoutes,
+  withActivityOptions,
+} from '../../src/index.ts';
+import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { drive, type History, options } from './support.ts';
+
+const a = defineActivity<[], string>('test.a');
+const b = defineActivity<[], string>('test.b');
+const stop = defineSignal<[]>('test.stop');
+
+function workflow(run: (ctx: WorkflowContext) => Promise<unknown>) {
+  return defineWorkflow('test.cancellation', run, { signals: [stop] }) as WorkflowDefinition<readonly unknown[], unknown>;
+}
+
+function names(steps: readonly Step[]): string[] {
+  return steps.map((step) => (step.kind === 'route' ? step.route : step.command.type));
+}
+
+function result(outcome: ActivationResult | undefined): unknown {
+  assert.ok(outcome !== undefined);
+  assert.equal(outcome.outcome, 'completed', JSON.stringify(outcome));
+  return outcome.outcome === 'completed' ? outcome.result : undefined;
+}
+
+function outcome(error: unknown): string {
+  return error instanceof CancelledError ? `cancelled:${String(error.reason)}` : `other:${String(error)}`;
+}
+
+/** Replays the recorded history cold and checks it sends nothing new. */
+async function replaysClean(definition: WorkflowDefinition<readonly unknown[], unknown>, history: History): Promise<void> {
+  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
+  assert.notEqual(replayed.outcome, 'refused', JSON.stringify(replayed));
+  assert.deepEqual(replayed.steps, []);
+}
+
+/** A workflow whose scope a `stop` signal cancels while `body` awaits. */
+function cancelledBySignal(body: (scope: ScopeContext) => PromiseLike<unknown>) {
+  return workflow(async (ctx) => {
+    let current: ScopeContext | null = null;
+    ctx.setSignalHandler(stop, () => current?.cancel('stop'));
+    const inScope = await ctx.cancellationScope(async (scope) => {
+      current = scope;
+      return body(scope);
+    });
+    const cleanup = await ctx.activity(b);
+    return { inScope, cleanup };
+  });
+}
+
+describe('cancellation scopes', () => {
+  test('a scope opened after other commands in the same task checkpoints them first', async () => {
+    const routes = stubRoutes();
+    const definition = workflow(async (ctx) => {
+      const tick = ctx.sleep(5);
+      const inScope = await ctx.cancellationScope(async (scope) => {
+        const work = scope.activity(a);
+        await tick;
+        scope.cancel('tick');
+        return work.then(() => 'finished', outcome);
+      });
+      return inScope;
+    });
+    const { results, history } = await drive(definition, [(h) => h.fire(1), () => undefined], options({ routes }));
+    assert.equal(routes.checkpoints, 1);
+    const first = results[0]?.steps ?? [];
+    assert.deepEqual(names(first), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
+    assert.deepEqual(first[0], {
+      kind: 'route',
+      route: 'cancellation-scopes/checkpoint',
+      checkpoint_id: 'ts:scope-prefix:1',
+      start_sequence: 1,
+      commands: [{ sequence: 1, command: { type: 'start_timer', delay_seconds: 5 } }],
+    });
+    assert.equal(first[1]?.kind === 'route' && 'sequence' in first[1] ? first[1].sequence : null, 2);
+    assert.deepEqual(names(results[1]?.steps ?? []), ['request_scope_cancellation']);
+    assert.deepEqual(names(results[2]?.steps ?? []), ['cancellation-scopes/deliver', 'complete_workflow']);
+    assert.equal(result(results[2]), 'cancelled:tick');
+    await replaysClean(definition, history);
+  });
+
+  test('a scope after a signal wait in the same task is refused', async () => {
+    const { results } = await drive(
+      workflow(async (ctx) => {
+        const waiting = ctx.waitForSignal(stop);
+        await ctx.cancellationScope(async (scope) => scope.activity(a));
+        await waiting;
+      }),
+      [],
+    );
+    const first = results[0] as ActivationResult;
+    assert.equal(first.outcome, 'refused');
+    if (first.outcome === 'refused') {
+      assert.equal(first.refusal.kind, 'unsupported_operation');
+      assert.equal(first.refusal.capability, 'cancellation_scopes');
+    }
+  });
+
+  test('a scope cancelled while the workflow awaits a race is delivered at the selection handle', async () => {
+    const definition = cancelledBySignal((scope) => scope.race({ work: scope.activity(a), tick: scope.sleep(60) }).then(() => 'finished', outcome));
+    const { results, history } = await drive(definition, [(h) => h.signal('test.stop'), () => undefined, (h) => h.complete(6, 'B')]);
+    assert.deepEqual(names(results[1]?.steps ?? []), ['request_scope_cancellation']);
+    const delivery = results[2]?.steps ?? [];
+    // The request took sequence 4; the handle takes 5 and the cleanup 6.
+    assert.deepEqual(delivery[0], {
+      kind: 'route',
+      route: 'cancellation-scopes/deliver',
+      scope_id: 'scope-1',
+      sequence: 5,
+      call_kind: 'selection_handle',
+      operation_sequence: 2,
+      operation_sequence_span: 2,
+    });
+    assert.deepEqual(names(delivery), ['cancellation-scopes/deliver', 'schedule_activity']);
+    assert.equal(delivery[1]?.kind === 'command' ? delivery[1].sequence : null, 6);
+    assert.deepEqual(result(results[3]), { inScope: 'cancelled:stop', cleanup: 'B' });
+    await replaysClean(definition, history);
+  });
+
+  test('a scope cancelled while the workflow awaits a group is delivered at the parallel boundary', async () => {
+    const definition = cancelledBySignal((scope) => scope.all([scope.activity(a), scope.sleep(60)]).then(() => 'finished', outcome));
+    const { results, history } = await drive(definition, [(h) => h.signal('test.stop'), () => undefined, (h) => h.complete(5, 'B')]);
+    assert.deepEqual(results[2]?.steps[0], { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: 'scope-1', sequence: 2, call_kind: 'parallel', sequence_span: 2 });
+    assert.deepEqual(result(results[3]), { inScope: 'cancelled:stop', cleanup: 'B' });
+    await replaysClean(definition, history);
+  });
+
+  test('a scoped signal wait is delivered at the signal boundary', async () => {
+    const definition = cancelledBySignal((scope) => scope.waitForSignal(defineSignal<[]>('test.never')).then(() => 'signalled', outcome));
+    const { results, history } = await drive(definition, [(h) => h.signal('test.stop'), () => undefined, (h) => h.complete(4, 'B')]);
+    const delivery = results[2]?.steps[0];
+    assert.equal(delivery?.kind === 'route' && 'call_kind' in delivery ? delivery.call_kind : null, 'signal');
+    assert.deepEqual(result(results[3]), { inScope: 'cancelled:stop', cleanup: 'B' });
+    await replaysClean(definition, history);
+  });
+
+  test('a delivery the Server holds (an activity has not acknowledged its stop) sends nothing and is retried next task', async () => {
+    const routes: WorkflowTaskRoutes = { ...stubRoutes(), deliverScope: () => ({ delivered: false }) };
+    const waited = withActivityOptions(a, { cancellationPolicy: 'wait_cancellation_completed' });
+    const definition = cancelledBySignal((scope) => scope.activity(waited).then(() => 'finished', outcome));
+    const { results } = await drive(definition, [(h) => h.signal('test.stop'), () => undefined], options({ routes }));
+    const held = results[2] as ActivationResult;
+    assert.equal(held.outcome, 'open');
+    assert.deepEqual(held.steps, []);
+  });
+
+  test('activity cancellation policies are sent with the call, and abandon needs a schedule-to-close timeout', async () => {
+    assert.throws(() => defineActivity('test.abandoned', { cancellationPolicy: 'abandon' }), /scheduleToCloseTimeout/);
+    const abandoned = withActivityOptions(a, { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 30, retryPolicy: { maxAttempts: 3, backoffSeconds: [1, 5] } });
+    const { results } = await drive(
+      workflow(async (ctx) => ctx.cancellationScope(async (scope) => scope.activity(abandoned))),
+      [],
+    );
+    const command = results[0]?.steps.find((step) => step.kind === 'command');
+    assert.deepEqual(command?.kind === 'command' ? command.command : null, {
+      type: 'schedule_activity',
+      activity_type: 'test.a',
+      arguments: [],
+      schedule_to_close_timeout: 30,
+      retry_policy: { max_attempts: 3, backoff_seconds: [1, 5] },
+      cancellation_policy: 'abandon',
+      cancellation_scope_id: 'scope-1',
+    });
+  });
+
+  test('a scoped member the Server does not admit is refused before anything is sent', async () => {
+    const base = capabilities();
+    const limited = {
+      ...base,
+      cancellation_scopes: { ...(base.cancellation_scopes as NonNullable<typeof base.cancellation_scopes>), activity_cancellation_policies: ['try_cancel'] },
+    };
+    const abandoned = withActivityOptions(a, { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 30 });
+    const { results } = await drive(
+      workflow(async (ctx) => ctx.cancellationScope(async (scope) => scope.activity(abandoned))),
+      [],
+      options({ capabilities: limited }),
+    );
+    const first = results[0] as ActivationResult;
+    assert.equal(first.outcome, 'refused', JSON.stringify(first));
+    assert.deepEqual(first.steps, []);
+  });
+
+  test('a child in a group inside a scope is refused', async () => {
+    const child = defineWorkflow('test.child', async () => 'child');
+    const { results } = await drive(
+      workflow(async (ctx) => ctx.cancellationScope(async (scope) => scope.all([(m) => m.child(child), (m) => m.child(child)]))),
+      [],
+    );
+    const first = results[0] as ActivationResult;
+    assert.equal(first.outcome, 'refused', JSON.stringify(first));
+  });
+});
+
+describe('cooperative run cancellation', () => {
+  const definition = workflow(async (ctx) => {
+    let aborted = false;
+    ctx.signal.addEventListener('abort', () => {
+      aborted = true;
+    });
+    try {
+      await ctx.sleep(600);
+      return 'slept';
+    } catch (error) {
+      const cleanup = await ctx.activity(a);
+      return { caught: outcome(error), cleanup, aborted };
+    }
+  });
+
+  test('is delivered at the root await; cleanup runs and the run completes', async () => {
+    const routes = stubRoutes();
+    for (const mode of ['warm', 'cold'] as const) {
+      const { results, history } = await drive(
+        definition,
+        [(h) => h.requestRunCancellation('operator'), (h) => h.complete(2, 'cleaned')],
+        options({ routes }),
+        mode,
+      );
+      const delivered = results[1]?.steps ?? [];
+      assert.deepEqual(delivered[0], { kind: 'route', route: 'deliver-cancellation', sequence: 1, call_kind: 'timer' });
+      assert.deepEqual(names(delivered), ['deliver-cancellation', 'schedule_activity']);
+      assert.equal(delivered[1]?.kind === 'command' ? delivered[1].sequence : null, 2);
+      assert.deepEqual(result(results[2]), { caught: 'cancelled:operator', cleanup: 'cleaned', aborted: true });
+      // Native records the timer's fence before the delivery.
+      const types = history.events.map((event) => event.event_type);
+      assert.ok(types.indexOf('TimerCancelled') < types.indexOf('CooperativeCancellationDelivered'));
+      await replaysClean(definition, history);
+    }
+  });
+
+  test('a delivery whose claim Native released reports nothing', async () => {
+    const routes: WorkflowTaskRoutes = { ...stubRoutes(), deliverRunCancellation: () => ({ delivered: false }) };
+    const { results } = await drive(definition, [(h) => h.requestRunCancellation()], options({ routes }));
+    const released = results[1] as ActivationResult;
+    assert.equal(released.outcome, 'released');
+    assert.deepEqual(released.steps, []);
+  });
+});

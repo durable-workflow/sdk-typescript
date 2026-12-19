@@ -12,7 +12,7 @@ import { HttpTransport, segment, ServerError, TransportError, type TransportOpti
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
-import type { Command, HistoryEvent, ServerCapabilities, Step, TaskClaim } from '../workflow/protocol.ts';
+import type { Command, HistoryEvent, ServerCapabilities, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import {
   type ActivityContext,
@@ -100,6 +100,7 @@ interface WorkflowTask {
   workflow_update_id?: string | null;
   condition_wait_id?: string | null;
   open_wait_id?: string | null;
+  lease_expires_at?: string | null;
 }
 
 interface QueryTask {
@@ -259,10 +260,55 @@ function engineCapabilities(server: Record<string, unknown>): ServerCapabilities
   if (Array.isArray(pairs)) {
     capabilities.selection_member_pairs = pairs as ReadonlyArray<readonly [string, string]>;
   }
-  // Cancellation scopes need the cooperative_cancellation worker capability,
-  // which this worker does not declare yet: scopes stay refused.
+  // Scopes need cooperative cancellation on this worker's claims, the
+  // version 1 contract and its four routes.
+  const scopes = server['cancellation_scopes'];
+  if (server['cooperative_cancellation'] === true && scopes !== null && typeof scopes === 'object') {
+    const block = scopes as Record<string, unknown>;
+    const routes = Array.isArray(block['routes']) ? (block['routes'] as unknown[]) : [];
+    const list = (field: string): readonly string[] | undefined =>
+      Array.isArray(block[field]) ? (block[field] as unknown[]).filter((entry): entry is string => typeof entry === 'string') : undefined;
+    if (
+      block['supported'] === true &&
+      block['version'] === 1 &&
+      block['worker_capability'] === 'cooperative_cancellation' &&
+      ['open', 'checkpoint', 'prepare', 'deliver'].every((route) => routes.includes(route))
+    ) {
+      const capability: NonNullable<ServerCapabilities['cancellation_scopes']> = { supported: true };
+      const memberKinds = list('member_kinds');
+      const deliveryKinds = list('delivery_call_kinds');
+      const activityPolicies = list('activity_cancellation_policies');
+      const childPolicies = list('child_cancellation_policies');
+      capabilities.cancellation_scopes = {
+        ...capability,
+        ...(memberKinds === undefined ? {} : { member_kinds: memberKinds }),
+        ...(deliveryKinds === undefined ? {} : { delivery_call_kinds: deliveryKinds }),
+        ...(activityPolicies === undefined ? {} : { activity_cancellation_policies: activityPolicies }),
+        ...(childPolicies === undefined ? {} : { child_cancellation_policies: childPolicies }),
+      };
+    }
+  }
   return capabilities;
 }
+
+/** Refusals that mean this workflow task claim is no longer the current one. */
+const CLAIM_LOST = new Set(['workflow_task_attempt_mismatch', 'lease_owner_mismatch', 'lease_expired', 'stale_worker_registration', 'run_closed', 'task_not_found']);
+
+function claimLost(error: unknown): boolean {
+  return error instanceof ServerError && (error.status === 409 || error.status === 404) && CLAIM_LOST.has(error.reason);
+}
+
+/** The delivery-pending reasons after which a scope delivery is retried within the claim. */
+const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
+/**
+ * How long a scope delivery waits within one claim for an activity to
+ * acknowledge its stop when the claim names no lease expiry. With one, it
+ * waits until five seconds before the lease expires, as Go does: Native does
+ * not wake a run whose held scope delivery is acknowledged after the claim
+ * ended.
+ */
+const STOP_PENDING_BUDGET_MS = 25_000;
+const STOP_PENDING_LEASE_MARGIN_MS = 5_000;
 
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
 export class Worker {
@@ -454,7 +500,15 @@ export class Worker {
       runtime: 'typescript',
       supported_workflow_types: [...this.#workflows.keys()],
       supported_activity_types: [...this.#activities.keys()],
-      capabilities: ['lease_registration_token', 'parallel_group_policies', 'query_tasks', 'workflow_updates', 'condition_wait_update_settlement'],
+      capabilities: [
+        'lease_registration_token',
+        'parallel_group_policies',
+        'query_tasks',
+        'workflow_updates',
+        'condition_wait_update_settlement',
+        'cooperative_cancellation',
+        'activity_cancellation_acknowledgement',
+      ],
       workflow_command_contracts: this.#commandContracts(),
       capability_manifest: {
         local_activities: { supported: false },
@@ -807,28 +861,44 @@ export class Worker {
     try {
       const history = await this.#fullHistory(task);
       const claim = taskClaim(task);
+      const routes = this.#taskRoutes(task);
       run = this.#cache.take(task.run_id);
       if (run !== undefined) {
         try {
-          result = await run.activate(history, claim);
+          result = await run.activate(history, claim, routes);
         } catch (error) {
+          if (claimLost(error)) {
+            throw error;
+          }
           // A warm run that cannot take this history (for example after a
           // task retry) is dropped, and the task replays cold once.
           this.#logger.debug?.('warm run could not take the task; replaying cold', { runId: task.run_id, error: String(error) });
           run.dispose();
           run = this.#newRun(definition, task);
-          result = await run.activate(history, claim);
+          result = await run.activate(history, claim, routes);
         }
       } else {
         run = this.#newRun(definition, task);
-        result = await run.activate(history, claim);
+        result = await run.activate(history, claim, routes);
       }
     } catch (error) {
       run?.dispose();
+      if (claimLost(error)) {
+        // Another attempt holds the task now (a cancellation route found
+        // this claim superseded); it reports the task, so this one does not.
+        this.#logger.debug?.('workflow task claim was superseded', { runId: task.run_id, reason: (error as ServerError).reason });
+        return;
+      }
       const report = error instanceof CodecError
         ? { type: 'PayloadDecodeFailure', message: error.message }
         : { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error) };
       await this.#failWorkflowTask(task, report);
+      return;
+    }
+    if (result.outcome === 'released') {
+      // Native released the claim while the run's cancellation waits for a
+      // child or an activity; there is nothing to report.
+      this.#cache.set(task.run_id, run);
       return;
     }
     if (result.outcome === 'refused') {
@@ -879,6 +949,64 @@ export class Worker {
     } else {
       run.dispose();
     }
+  }
+
+  /** The synchronous routes the engine calls while it holds this task's claim. */
+  #taskRoutes(task: WorkflowTask): WorkflowTaskRoutes {
+    const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
+        plane: 'worker',
+        body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
+      });
+    const pending = (error: unknown): boolean =>
+      error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
+    return {
+      openScope: async (request) => {
+        const answer = await route('open cancellation scope', 'cancellation-scopes/open', request);
+        const scopeId = answer['scope_id'];
+        if (answer['opened'] !== true || typeof scopeId !== 'string' || scopeId === '' || answer['sequence'] !== request.sequence) {
+          throw new TransportError('open cancellation scope', 'invalid_response', 'the Server did not confirm the scope opening');
+        }
+        return { scope_id: scopeId };
+      },
+      checkpoint: async (request) => {
+        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', {
+          checkpoint_id: request.checkpoint_id,
+          start_sequence: request.start_sequence,
+          commands: request.commands.map((command) => toWireCommand(command)),
+        });
+        if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + request.commands.length) {
+          throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
+        }
+      },
+      deliverScope: async (request) => {
+        try {
+          await route('prepare scope delivery', 'cancellation-scopes/prepare', request);
+          const expires = task.lease_expires_at === undefined || task.lease_expires_at === null ? Number.NaN : Date.parse(task.lease_expires_at);
+          const deadline = Number.isFinite(expires) ? expires - STOP_PENDING_LEASE_MARGIN_MS : Date.now() + STOP_PENDING_BUDGET_MS;
+          for (let attempt = 0; ; attempt++) {
+            const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', request);
+            if (answer['delivered'] === true) {
+              return { delivered: true };
+            }
+            if (answer['reason'] !== STOP_PENDING || Date.now() >= deadline) {
+              this.#logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason: answer['reason'] });
+              return { delivered: false };
+            }
+            await sleep(Math.min(100 * 2 ** attempt, 1_000));
+          }
+        } catch (error) {
+          if (pending(error)) {
+            return { delivered: false };
+          }
+          throw error;
+        }
+      },
+      deliverRunCancellation: async (request) => {
+        const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
+        return { delivered: answer['delivered'] === true };
+      },
+    };
   }
 
   async #failWorkflowTask(task: WorkflowTask, failure: { type: string; message: string; reason?: string }): Promise<void> {
@@ -964,6 +1092,11 @@ export class Worker {
       value = await implementation.run(context, ...args);
     } catch (error) {
       const stopped = controller.signal.aborted ? (controller.signal.reason as ActivityStopped | undefined) : undefined;
+      if (stopped instanceof ActivityStopped && stopped.reason === 'cancelled') {
+        // The Server closed the cancelled attempt; it takes no failure.
+        await this.#acknowledgeStop(task);
+        return;
+      }
       if (stopped instanceof ActivityStopped && stopped.reason === 'lease_lost') {
         // The Server already gave the attempt away; nothing to report.
         return;
@@ -978,6 +1111,12 @@ export class Worker {
         return;
       }
       await this.#failActivity(task, failureReport(error, 'TypeScriptActivityFailure'));
+      return;
+    }
+    const stopped = controller.signal.aborted ? (controller.signal.reason as ActivityStopped | undefined) : undefined;
+    if (stopped instanceof ActivityStopped && stopped.reason === 'cancelled') {
+      // The Server already closed the cancelled attempt; it takes no result.
+      await this.#acknowledgeStop(task);
       return;
     }
     let result;
@@ -1024,6 +1163,35 @@ export class Worker {
       this.#stopActivity(controller, 'cancelled', 'the activity was cancelled');
     } else if (answer['can_continue'] === false) {
       this.#stopActivity(controller, 'lease_lost', `the attempt can no longer continue (${String(answer['reason'] ?? 'unknown')})`);
+    }
+  }
+
+  /**
+   * A cancelled activity whose policy is `wait_cancellation_completed` holds
+   * its scope's delivery until the worker reports that the function stopped.
+   * The attempt's status names the request to acknowledge.
+   */
+  async #acknowledgeStop(task: ActivityTask): Promise<void> {
+    const fence = { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: this.#token() };
+    try {
+      const status = await this.#transport.request<Record<string, unknown>>('read activity status', `/worker/activity-tasks/${segment(task.task_id)}/status`, {
+        plane: 'worker',
+        body: fence,
+      });
+      const receipt = status['cancellation_acknowledgement'];
+      if (receipt === null || typeof receipt !== 'object') {
+        return;
+      }
+      const { request_id: requestId, callback_state: state } = receipt as Record<string, unknown>;
+      if (typeof requestId !== 'string' || state !== 'unknown') {
+        return;
+      }
+      await this.#transport.request('acknowledge activity cancellation', `/worker/activity-tasks/${segment(task.task_id)}/acknowledge-cancellation`, {
+        plane: 'worker',
+        body: { ...fence, request_id: requestId },
+      });
+    } catch (error) {
+      this.#logger.warn?.('could not acknowledge the activity stop', { taskId: task.task_id, error: error instanceof Error ? error.message : String(error) });
     }
   }
 
