@@ -467,6 +467,7 @@ async function sigtermCell(terminal: boolean): Promise<Record<string, unknown>> 
       timeline[kind] = elapsed();
       return event;
     };
+    await read('claim');
     await read(terminal ? 'outcome_selected' : 'callback_started');
     timeline['sigterm'] = elapsed();
     child.process.kill('SIGTERM');
@@ -476,6 +477,7 @@ async function sigtermCell(terminal: boolean): Promise<Record<string, unknown>> 
       await read('report_released');
     }
     await read('outcome_recorded');
+    await read('deregistered');
     const stopped = await child.next('worker_stopped');
     const exit = await child.exited;
     timeline['exit'] = elapsed();
