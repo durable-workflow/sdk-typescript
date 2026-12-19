@@ -233,7 +233,42 @@ describe('Workflow tasks', () => {
     );
     await running(worker(server, { activities: [] }), async () => {
       const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'PayloadDecodeFailure');
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'PayloadDecodeFailure');
+      assert.equal(report['reason'], 'payload_type_mismatch');
+      assert.equal(report['sequence'], undefined);
+    });
+  });
+
+  test('a history payload this worker cannot decode fails the task as payload_type_mismatch at its event, without the value', async () => {
+    const longMax = 2n ** 63n - 1n;
+    const events: Array<[string, Record<string, unknown>]> = [
+      ['StartAccepted', { outcome: 'started_new' }],
+      ['WorkflowStarted', {}],
+      ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet' }],
+      ['ActivityStarted', { sequence: 1 }],
+      ['ActivityCompleted', { sequence: 1, result: toEnvelope(longMax) }],
+    ];
+    const server = new FakeServer();
+    server.workflowTasks.push(workflowTask({ run: 'r6b', type: 'test.workflow', arguments: encodeArguments(['x']), events }));
+    await running(worker(server, { activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal(failure?.body['lease_owner'], 'worker-1');
+      assert.equal(failure?.body['workflow_task_attempt'], 1);
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'PayloadDecodeFailure');
+      assert.equal(report['reason'], 'payload_type_mismatch');
+      assert.equal(report['sequence'], 5);
+      assert.match(String(report['message']), /unsafe_integer in ActivityCompleted at history sequence 5/);
+      assert.doesNotMatch(String(report['message']), /9223372036854775807/);
+    });
+    // A worker that decodes longs as bigints binds the same value.
+    const compatible = new FakeServer();
+    compatible.workflowTasks.push(workflowTask({ run: 'r6c', type: 'test.workflow', arguments: encodeArguments(['x']), events }));
+    await running(worker(compatible, { activities: [], longs: 'bigint' }), async () => {
+      const [completion] = await compatible.until('/complete');
+      const [terminal] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual(fromEnvelope(terminal?.['result'], { longs: 'bigint' }), { greeting: longMax });
     });
   });
 

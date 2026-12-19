@@ -19,12 +19,14 @@
 // sent, and replay that would send a step other than the recorded one stops
 // with a nondeterminism error. Either way the task fails, not the run.
 
+import { CodecError } from '../codec/errors.ts';
 import { ApplicationFailure, classifyFailure } from '../failure.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle } from './durable-promise.ts';
 import {
   ActivityFailure,
   CancelledError,
   ChildWorkflowFailure,
+  HistoryPayloadError,
   NondeterminismError,
   type Refusal,
   WorkflowShapeError,
@@ -2128,22 +2130,44 @@ class RunCore {
     if (this.#handledUpdates.has(updateId)) {
       return;
     }
+    const handler = this.#updateHandlers.get(name);
+    // The arguments are decoded before the handler runs. Replaying an
+    // update history records as applied with arguments this worker cannot
+    // decode fails the task at the update's UpdateAccepted, so a compatible
+    // worker resumes the run; a live or recorded-failed update fails as
+    // update_argument_decode_failed, with no value in the message.
+    let args: unknown[] | null = null;
+    if (handler !== undefined) {
+      const accepted = this.#findEvent('UpdateAccepted', (payload) => payload['update_id'] === updateId);
+      try {
+        args = this.#recordedArgs(argumentsPayload, accepted);
+      } catch (error) {
+        if (mode === 'applied' || !(error instanceof CodecError)) {
+          throw error;
+        }
+      }
+    }
     this.#handledUpdates.add(updateId);
     const outcome: UpdateOutcome = { settled: false, ok: false, value: undefined };
     // The reply goes before any step the handler makes, so Native records
     // UpdateApplied first and replay runs the handler before matching them.
     this.#slots.push({ type: 'update', updateId, name, outcome, mode, recordedSequence });
-    const handler = this.#updateHandlers.get(name);
     if (handler === undefined) {
       outcome.settled = true;
       outcome.value = new ApplicationFailure(`the workflow has no handler for update ${name}`, {
         type: 'UpdateHandlerNotRegistered',
         nonRetryable: true,
       });
+    } else if (args === null) {
+      outcome.settled = true;
+      outcome.value = new ApplicationFailure(`the arguments of update ${name} could not be decoded`, {
+        type: 'update_argument_decode_failed',
+        nonRetryable: true,
+      });
     } else {
       let result: unknown;
       try {
-        result = handler(...this.#recordedArgs(argumentsPayload));
+        result = handler(...args);
       } catch (error) {
         result = Promise.reject(error);
       }
@@ -2256,8 +2280,8 @@ class RunCore {
     return sequence;
   }
 
-  #recordedArgs(payload: unknown): unknown[] {
-    const value = this.#recordedValue(payload ?? null);
+  #recordedArgs(payload: unknown, event?: HistoryEvent): unknown[] {
+    const value = this.#recordedValue(payload ?? null, event);
     if (Array.isArray(value)) {
       return [...(value as unknown[])];
     }
@@ -2275,10 +2299,10 @@ class RunCore {
     const received = this.#findEvent('SignalReceived', (candidate) => candidate['signal_id'] === signalId);
     let args: unknown[];
     if (received !== undefined) {
-      args = this.#recordedArgs(received.payload['arguments']);
+      args = this.#recordedArgs(received.payload['arguments'], received);
     } else {
       // SignalApplied's value is the one argument, the argument list, or true for none.
-      const value = this.#recordedValue(payload['value'] ?? null);
+      const value = this.#recordedValue(payload['value'] ?? null, event);
       args = Array.isArray(value) ? [...(value as unknown[])] : value === true || value === null ? [] : [value];
     }
     const sequence = payload['sequence'];
@@ -2334,7 +2358,7 @@ class RunCore {
           return false;
         }
         this.#appliedSignals.add(claim.signalId);
-        const args = this.#recordedArgs(received.payload['arguments']);
+        const args = this.#recordedArgs(received.payload['arguments'], received);
         const waitId = received.payload['signal_wait_id'];
         for (const op of this.#messageWaits) {
           if (op.kind === 'signal' && op.identity !== null && op.identity === waitId && !inspect(op.promise).settled) {
@@ -2623,9 +2647,9 @@ class RunCore {
       // settles here, at its recorded outcome.
       this.#locals.delete(sequence as number);
       if (type === 'ActivityCompleted') {
-        settle(local.promise, true, this.#recordedValue(payload['result'] ?? null));
+        settle(local.promise, true, this.#recordedValue(payload['result'] ?? null, event));
       } else if (type === 'ActivityFailed' || type === 'ActivityTimedOut') {
-        settle(local.promise, false, recordedActivityFailure(type, payload, local.activityType, (value) => this.#recordedValue(value)));
+        settle(local.promise, false, recordedActivityFailure(type, payload, local.activityType, (value) => this.#recordedValue(value, event)));
       } else {
         settle(local.promise, false, new CancelledError(`${local.label} was cancelled`, 'root', null));
       }
@@ -2639,18 +2663,18 @@ class RunCore {
     }
     switch (type) {
       case 'ActivityCompleted': {
-        settle(op.promise, true, this.#recordedValue(payload['result']));
+        settle(op.promise, true, this.#recordedValue(payload['result'], event));
         break;
       }
       case 'ActivityFailed':
       case 'ActivityTimedOut':
-        settle(op.promise, false, recordedActivityFailure(type, payload, String(op.fields['activity_type']), (value) => this.#recordedValue(value)));
+        settle(op.promise, false, recordedActivityFailure(type, payload, String(op.fields['activity_type']), (value) => this.#recordedValue(value, event)));
         break;
       case 'TimerFired':
         settle(op.promise, true, undefined);
         break;
       case 'ChildRunCompleted':
-        settle(op.promise, true, this.#recordedValue(payload['output'] ?? payload['result'] ?? null));
+        settle(op.promise, true, this.#recordedValue(payload['output'] ?? payload['result'] ?? null, event));
         break;
       case 'ChildRunFailed':
       case 'ChildRunCancelled':
@@ -2848,7 +2872,7 @@ class RunCore {
             { kind: 'command', sequence: null, command: { type: 'complete_workflow', result: slot.result } },
             null,
             (event) =>
-              (event.event_type === 'WorkflowCompleted' && deepEqual(this.#recordedValue(event.payload['output']), slot.result)) ||
+              (event.event_type === 'WorkflowCompleted' && deepEqual(this.#recordedValue(event.payload['output'], event), slot.result)) ||
               this.#cancelledClose(event)
                 ? null
                 : `the workflow completed with a different result than history records`,
@@ -2897,7 +2921,7 @@ class RunCore {
         this.#nondeterministic(`the workflow recorded a side effect where history records ${recorded.event_type}`, typeof at === 'number' ? at : null, recorded.event_type);
         return false;
       }
-      value = this.#recordedValue(recorded.payload['result'] ?? null);
+      value = this.#recordedValue(recorded.payload['result'] ?? null, recorded);
     } else {
       try {
         value = slot.fn();
@@ -3057,9 +3081,24 @@ class RunCore {
     return true;
   }
 
-  #recordedValue(payload: unknown): unknown {
+  /**
+   * Decodes a recorded payload. A codec refusal of a payload that `event`
+   * carries becomes a {@link HistoryPayloadError} at that event, which fails
+   * the task as `payload_type_mismatch`.
+   */
+  #recordedValue(payload: unknown, event?: HistoryEvent): unknown {
     const decode = this.#options.decodePayload;
-    return decode === undefined ? payload : decode(payload);
+    if (decode === undefined) {
+      return payload;
+    }
+    try {
+      return decode(payload);
+    } catch (error) {
+      if (event !== undefined && error instanceof CodecError && !(error instanceof HistoryPayloadError)) {
+        throw new HistoryPayloadError(event.event_type, event.sequence, error);
+      }
+      throw error;
+    }
   }
 
   #scopeField(scope: ScopeState): Record<string, unknown> {

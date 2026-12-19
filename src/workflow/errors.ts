@@ -1,6 +1,8 @@
 // Errors that workflow code observes, and the refusal record a workflow task
 // reports when the authored shape cannot be sent.
 
+import { CodecError } from '../codec/errors.ts';
+
 /**
  * Why the SDK refused an authored shape. Every refusal happens before a
  * step is sent, and fails the workflow task rather than the workflow run.
@@ -131,6 +133,29 @@ export class ActivityFailure extends Error {
     this.nonRetryable = details.nonRetryable === true;
     this.timeoutKind = details.timeoutKind ?? null;
     this.details = details.details;
+  }
+}
+
+/**
+ * A recorded history payload that this run cannot decode, for example a
+ * `LongValue` past ±(2^53−1) for a worker that decodes longs as numbers.
+ * It is a {@link CodecError} with the codec's `code`; `eventType` and
+ * `sequence` name the history event that carries the payload. The worker
+ * fails the workflow task with reason `payload_type_mismatch` at that
+ * sequence, and the Server retries the task, so a compatible worker resumes
+ * the run. The message names the code and the event, never the payload.
+ */
+export class HistoryPayloadError extends CodecError {
+  /** The type of the history event that carries the payload. */
+  readonly eventType: string;
+  /** The event's position in the run's history. */
+  readonly sequence: number;
+
+  constructor(eventType: string, sequence: number, cause: CodecError) {
+    super(cause.code, `the ${eventType} payload at history sequence ${sequence} cannot be decoded`, '', cause);
+    this.name = 'HistoryPayloadError';
+    this.eventType = eventType;
+    this.sequence = sequence;
   }
 }
 

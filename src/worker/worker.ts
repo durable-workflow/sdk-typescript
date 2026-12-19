@@ -17,6 +17,7 @@ import { HttpTransport, segment, ServerError, TransportError, type TransportOpti
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
+import { HistoryPayloadError } from '../workflow/errors.ts';
 import type {
   Command,
   HistoryEvent,
@@ -94,6 +95,14 @@ export interface WorkerOptions extends TransportOptions {
 export interface WorkerRunOptions {
   /** Aborting this signal shuts the worker down gracefully. */
   signal?: AbortSignal;
+}
+
+/** The failure object of `POST /worker/workflow-tasks/{id}/fail`. */
+interface WorkflowTaskFault {
+  type: string;
+  message: string;
+  reason?: string;
+  sequence?: number;
 }
 
 /** What registration returned. */
@@ -1160,8 +1169,10 @@ export class Worker {
     }
     let result: ActivationResult;
     let run: WorkflowRun | undefined;
+    let events: HistoryEvent[] = [];
     try {
-      const history = await this.#payloads.resolve(await this.#fullHistory(task));
+      events = await this.#fullHistory(task);
+      const history = await this.#payloads.resolve(structuredClone(events));
       await this.#resolvePayloads(task, ['arguments']);
       const claim = taskClaim(task);
       const routes = this.#taskRoutes(task);
@@ -1192,12 +1203,7 @@ export class Worker {
         this.#logger.debug?.('workflow task claim was superseded', { runId: task.run_id, reason: (error as ServerError).reason });
         return;
       }
-      const report = error instanceof CodecError
-        ? { type: 'PayloadDecodeFailure', message: error.message }
-        : error instanceof ExternalPayloadError
-          ? { type: 'ExternalPayloadFailure', message: error.message }
-          : { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error) };
-      await this.#failWorkflowTask(task, report);
+      await this.#failWorkflowTask(task, await this.#workflowTaskFault(error, events));
       return;
     }
     if (result.outcome === 'released') {
@@ -1639,11 +1645,66 @@ export class Worker {
     }
   }
 
-  async #failWorkflowTask(task: WorkflowTask, failure: { type: string; message: string; reason?: string }): Promise<void> {
+  /**
+   * The failure a workflow task reports for an error thrown before its
+   * commands were built. A payload this worker cannot decode, or an external
+   * payload whose bytes do not match its reference, is `payload_type_mismatch`
+   * with the history position of the event that carries it, as Go reports;
+   * the message names the codec code and the event, never the payload.
+   */
+  async #workflowTaskFault(error: unknown, events: readonly HistoryEvent[]): Promise<WorkflowTaskFault> {
+    if (error instanceof HistoryPayloadError) {
+      return {
+        type: 'PayloadDecodeFailure',
+        message: `workflow history payload could not be decoded: ${error.code} in ${error.eventType} at history sequence ${error.sequence}`,
+        reason: 'payload_type_mismatch',
+        sequence: error.sequence,
+      };
+    }
+    if (error instanceof CodecError) {
+      return { type: 'PayloadDecodeFailure', message: `workflow arguments could not be decoded: ${error.code}`, reason: 'payload_type_mismatch' };
+    }
+    if (error instanceof ExternalPayloadError) {
+      if (error.code !== 'external_payload_integrity_mismatch') {
+        return { type: 'ExternalPayloadFailure', message: error.message };
+      }
+      const event = await this.#unresolvableEvent(events);
+      const fault: WorkflowTaskFault = {
+        type: 'ExternalPayloadFailure',
+        message: `external payload failed verification: ${error.code}${event === null ? '' : ` in ${event.event_type} at history sequence ${event.sequence}`}`,
+        reason: 'payload_type_mismatch',
+      };
+      if (event !== null) {
+        fault.sequence = event.sequence;
+      }
+      return fault;
+    }
+    return { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error) };
+  }
+
+  /** The first history event whose external payloads do not resolve, or null. Verified payloads are cached, so only the failing one is fetched again. */
+  async #unresolvableEvent(events: readonly HistoryEvent[]): Promise<HistoryEvent | null> {
+    for (const event of events) {
+      try {
+        await this.#payloads.resolve(structuredClone(event));
+      } catch (error) {
+        if (error instanceof ExternalPayloadError) {
+          return event;
+        }
+        throw error;
+      }
+    }
+    return null;
+  }
+
+  async #failWorkflowTask(task: WorkflowTask, failure: WorkflowTaskFault): Promise<void> {
     this.#logger.warn?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...failure });
     const report: Record<string, unknown> = { type: failure.type, message: failure.message === '' ? failure.type : failure.message };
     if (failure.reason !== undefined) {
       report['reason'] = failure.reason;
+    }
+    if (failure.sequence !== undefined) {
+      report['sequence'] = failure.sequence;
     }
     await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
       plane: 'worker',

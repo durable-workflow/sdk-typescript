@@ -19,6 +19,6 @@ export {
   WorkflowRun,
   type WorkflowRunOptions,
 } from '../workflow/engine.ts';
-export { NondeterminismError, type Refusal, type RefusalKind } from '../workflow/errors.ts';
+export { HistoryPayloadError, NondeterminismError, type Refusal, type RefusalKind } from '../workflow/errors.ts';
 export type { HistoryEvent, Step } from '../workflow/protocol.ts';
 export { RunCache } from '../workflow/cache.ts';
