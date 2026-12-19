@@ -382,6 +382,25 @@ function placeholder(size: number): ExternalPayloadEnvelope {
 
 const encoder = new TextEncoder();
 
+/** The UTF-8 length of a well-formed or lone-surrogate string, without encoding it. */
+function utf8Length(text: string): number {
+  let length = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) {
+      length += 1;
+    } else if (code < 0x800) {
+      length += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length && (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00) {
+      length += 4;
+      index++;
+    } else {
+      length += 3;
+    }
+  }
+  return length;
+}
+
 function mediaType(headers: Headers): string {
   return (headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
 }
@@ -721,8 +740,8 @@ export class ExternalPayloads {
     const bodyLimit = limit === 'completion' ? policy.completionBytes : policy.requestBytes;
     const perPayload = policy.requestBytes;
     const threshold = this.#threshold ?? policy.threshold;
-    const size = (): number => encoder.encode(JSON.stringify(body)).byteLength;
-    if (!policy.configured && this.#threshold === undefined && candidates[0]!.blob.length <= perPayload && size() <= bodyLimit) {
+    const size = (): number => utf8Length(JSON.stringify(body));
+    if (!policy.configured && candidates[0]!.blob.length <= perPayload && size() <= bodyLimit) {
       return;
     }
     let selected = 0;
