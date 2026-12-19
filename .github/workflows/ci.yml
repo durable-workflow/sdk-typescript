@@ -90,7 +90,8 @@ jobs:
           done
           curl --fail --silent "$DW_SERVER_URL/api/ready"
           echo
-          curl --fail --silent -H "Authorization: Bearer $DW_SERVER_TOKEN" "$DW_SERVER_URL/api/cluster/info" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const info=JSON.parse(s);console.log(`Native Server ${info.version} (${info.implementation})`);})'
+          curl --fail --silent -H "Authorization: Bearer $DW_SERVER_TOKEN" -o "$RUNNER_TEMP/cluster-info.json" "$DW_SERVER_URL/api/cluster/info"
+          jq -r '"Native Server \(.version) (\(.implementation))"' "$RUNNER_TEMP/cluster-info.json"
       - name: Run the integration suite against the Server
         run: npm run test:integration
       - name: Show the Server log
@@ -351,18 +352,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: "24"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: sdk-tarball
           path: test/consumers/.pack
-      # deno install links a file: tarball instead of unpacking it, so npm
-      # installs the tarball into node_modules for Deno to load.
-      - name: Install the packed SDK into node_modules
+      # deno install links a file: tarball instead of unpacking it, so the
+      # tarball this run built is unpacked into node_modules for Deno to load.
+      # The SDK has no dependencies, so nothing is resolved from a registry.
+      - name: Unpack the packed SDK into node_modules
         working-directory: test/consumers/deno
-        run: npm install --no-package-lock --ignore-scripts --no-audit --no-fund
+        run: |
+          mkdir -p node_modules/@durable-workflow/sdk
+          tar -xzf ../.pack/durable-workflow-sdk.tgz -C node_modules/@durable-workflow/sdk --strip-components=1
+          node_modules_manifest=node_modules/@durable-workflow/sdk/package.json
+          test -f "$node_modules_manifest"
+          if grep -q '"dependencies"' "$node_modules_manifest"; then
+            echo "the SDK gained dependencies; install them from a lockfile" >&2
+            exit 1
+          fi
       - name: deno run and deno check
         run: >-
           docker run --rm -v "$GITHUB_WORKSPACE/test/consumers:/consumers" -w /consumers/deno "$DENO_IMAGE"

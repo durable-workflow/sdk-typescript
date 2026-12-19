@@ -21,6 +21,8 @@ import { cpSync, existsSync, lstatSync, readdirSync, readFileSync, rmSync, write
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { compareCodeUnits, confineToRepo } from './repo.ts';
+
 const SITE = join(dirname(fileURLToPath(import.meta.url)), '..', 'site');
 
 /** The shared chrome every page receives. */
@@ -117,7 +119,7 @@ function htmlFiles(directory: string): string[] {
     if (entry.isDirectory()) files.push(...htmlFiles(path));
     else if (entry.name.endsWith('.html')) files.push(path);
   }
-  return files.sort();
+  return files.sort(compareCodeUnits);
 }
 
 /** Replaces the analytics placeholder with the site token, when one is given. */
@@ -166,7 +168,7 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
   const args = process.argv.slice(2);
   const requireToken = args.includes('--require-analytics-token');
   const positional = args.filter((arg) => !arg.startsWith('--'));
-  const out = resolve(positional[0] ?? join(SITE, 'build'));
+  const out = confineToRepo(positional[0] ?? join(SITE, 'build'));
   const count = buildSite(out, { token: process.env['CLOUDFLARE_WEB_ANALYTICS_TOKEN'], requireToken });
   console.log(`Applied the shared identity to ${count} pages in ${relative(process.cwd(), out) || '.'}.`);
 }

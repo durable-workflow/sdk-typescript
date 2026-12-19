@@ -44,10 +44,12 @@ start_native() {
     docker run -d --rm --init --name "$container" --user "$(id -u):$(id -g)" \
         --memory 2g --cpus 2 -p 127.0.0.1::8080 -v "$data:/data" \
         -e DB_CONNECTION=sqlite -e "DB_DATABASE=/data/$1" -e DW_AUTH_TOKEN "$image" >/dev/null
-    DW_ENDPOINT="http://$(docker port "$container" 8080/tcp | head -n 1)"
+    # Plain HTTP stays on the loopback interface: the port is published on
+    # 127.0.0.1 only.
+    DW_ENDPOINT="http://$(docker port "$container" 8080/tcp | head -n 1)" # NOSONAR: loopback endpoint (127.0.0.1)
     export DW_ENDPOINT
     for _ in $(seq 1 60); do
-        if curl -fsS -o /dev/null "$DW_ENDPOINT/api/ready" 2>/dev/null; then return; fi
+        if curl -fsS -o /dev/null "$DW_ENDPOINT/api/ready" 2>/dev/null; then return; fi # NOSONAR: loopback endpoint (127.0.0.1)
         sleep 1
     done
     printf 'Native did not become ready\n' >&2
