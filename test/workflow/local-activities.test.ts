@@ -1,0 +1,371 @@
+// Local activities: the worker's route runs the attempts during the task, the
+// engine records the report as record_local_activity and workflow code
+// continues in the same task; replay settles the call from the recorded
+// events without running it. Driven warm and cold through the scripted
+// Server, each followed by a cold replay of the full history.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  type ActivationResult,
+  ActivityFailure,
+  type CommandStep,
+  defineActivity,
+  defineWorkflow,
+  type HistoryEvent,
+  type LocalActivityReport,
+  type LocalActivityRequest,
+  replay,
+  type ServerCapabilities,
+  type WorkflowDefinition,
+  WorkflowRun,
+  type WorkflowRunOptions,
+  type WorkflowTaskRoutes,
+  withActivityOptions,
+} from '../../src/index.ts';
+import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { drive, type History } from './support.ts';
+
+type Definition = WorkflowDefinition<readonly unknown[], unknown>;
+
+const charge = defineActivity<[number], number>('test.charge');
+const ship = defineActivity<[number], string>('test.ship');
+const flaky = defineActivity<[], string>('test.flaky', { retryPolicy: { maxAttempts: 3, backoffSeconds: [1, 2] }, startToCloseTimeout: 10 });
+
+function localCapabilities(): ServerCapabilities {
+  return { ...capabilities(), local_activities: { supported: true } };
+}
+
+interface LocalRoutes extends WorkflowTaskRoutes {
+  requests: LocalActivityRequest[];
+}
+
+/** Routes whose local activity route answers with `answer`, after a macrotask, as a real worker would. */
+function localRoutes(answer: (request: LocalActivityRequest) => LocalActivityReport): LocalRoutes {
+  const routes: LocalRoutes = {
+    ...stubRoutes(),
+    requests: [],
+    async runLocalActivity(request) {
+      routes.requests.push(request);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return answer(request);
+    },
+  };
+  return routes;
+}
+
+function runOptions(routes: WorkflowTaskRoutes, extra: WorkflowRunOptions = {}): WorkflowRunOptions {
+  return { capabilities: localCapabilities(), routes, ...extra };
+}
+
+function completed(result: unknown, attempts = 1): LocalActivityReport {
+  const reports: LocalActivityReport['attempts'] = [];
+  for (let number = 1; number < attempts; number++) {
+    reports.push({ attempt_id: `a${number}`, attempt_number: number, outcome: 'failed', duration_ms: 2, message: 'try again', exception_type: 'Transient', non_retryable: false, retry_reason: 'failure', backoff_seconds: number, heartbeats: [] });
+  }
+  reports.push({ attempt_id: `a${attempts}`, attempt_number: attempts, outcome: 'completed', duration_ms: 3, heartbeats: [{ elapsed_ms: 1, details: { current: 1 } }] });
+  return { outcome: 'completed', attempts: reports, result };
+}
+
+function commands(result: ActivationResult | undefined): CommandStep['command'][] {
+  return (result?.steps ?? []).filter((step): step is CommandStep => step.kind === 'command').map((step) => step.command);
+}
+
+function sequencesOf(result: ActivationResult | undefined): Array<number | null> {
+  return (result?.steps ?? []).filter((step): step is CommandStep => step.kind === 'command').map((step) => step.sequence);
+}
+
+async function replayed(definition: Definition, history: History): Promise<ActivationResult> {
+  // No routes: a full replay must never need to run a local activity.
+  const result = await replay(definition, history.events, { capabilities: localCapabilities() });
+  assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
+  assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
+  assert.deepEqual(result.steps, [], 'a full replay sends nothing new');
+  return result;
+}
+
+function refusal(result: ActivationResult | undefined): { kind: string; message: string } | undefined {
+  return result?.outcome === 'refused' ? result.refusal : undefined;
+}
+
+async function firstTask(definition: Definition, routes: WorkflowTaskRoutes, extra: WorkflowRunOptions = {}): Promise<ActivationResult> {
+  const run = new WorkflowRun(definition, runOptions(routes, extra));
+  try {
+    return await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
+  } finally {
+    run.dispose();
+  }
+}
+
+for (const mode of ['warm', 'cold'] as const) {
+  describe(`local activities (${mode})`, () => {
+    test('runs in the task, records record_local_activity and lets workflow code continue in the same task', async () => {
+      const definition = defineWorkflow('test.local.continue', async (ctx) => {
+        const charged = await ctx.localActivity(charge, 21);
+        const shipped = await ctx.activity(ship, charged);
+        return { charged, shipped };
+      });
+      const routes = localRoutes((request) => completed((request.arguments[0] as number) * 2));
+      const { results, history } = await drive(definition as Definition, [(h) => h.complete(2, 'shipped-42')], runOptions(routes), mode);
+      assert.equal(routes.requests.length, 1, 'the local activity runs once, never on replay');
+      assert.deepEqual(routes.requests[0], { sequence: 1, activity_type: 'test.charge', arguments: [21], start_to_close_timeout: 3600 });
+      assert.deepEqual(sequencesOf(results[0]), [1, 2]);
+      const [record, schedule] = commands(results[0]);
+      assert.deepEqual(record, {
+        type: 'record_local_activity',
+        activity_type: 'test.charge',
+        arguments: [21],
+        start_to_close_timeout: 3600,
+        ...completed(42),
+      });
+      assert.deepEqual(schedule, { type: 'schedule_activity', activity_type: 'test.ship', arguments: [42] });
+      assert.equal(results[1]?.outcome, 'completed');
+      assert.deepEqual(results[1]?.outcome === 'completed' ? results[1].result : null, { charged: 42, shipped: 'shipped-42' });
+      const local = history.events.filter((event) => event.payload['sequence'] === 1).map((event) => event.event_type);
+      assert.deepEqual(local, ['ActivityScheduled', 'ActivityStarted', 'ActivityHeartbeatRecorded', 'ActivityCompleted']);
+      await replayed(definition as Definition, history);
+    });
+
+    test('several local activities run one after another in one task, retries and all', async () => {
+      const definition = defineWorkflow('test.local.chain', async (ctx) => {
+        const first = await ctx.localActivity(flaky);
+        const second = await ctx.localActivity(charge, 1);
+        await ctx.sleep(5);
+        return `${first}:${second}`;
+      });
+      const routes = localRoutes((request) => (request.activity_type === 'test.flaky' ? completed('ok', 3) : completed(2)));
+      const { results, history } = await drive(definition as Definition, [(h) => h.fire(3)], runOptions(routes), mode);
+      assert.equal(routes.requests.length, 2);
+      assert.deepEqual(routes.requests[0], {
+        sequence: 1,
+        activity_type: 'test.flaky',
+        arguments: [],
+        start_to_close_timeout: 10,
+        retry_policy: { max_attempts: 3, backoff_seconds: [1, 2] },
+      });
+      assert.deepEqual(sequencesOf(results[0]), [1, 2, 3]);
+      assert.deepEqual(commands(results[0]).map((command) => command.type), ['record_local_activity', 'record_local_activity', 'start_timer']);
+      assert.equal((commands(results[0])[0]?.['attempts'] as unknown[]).length, 3);
+      assert.ok(history.events.some((event) => event.event_type === 'ActivityRetryScheduled'));
+      assert.deepEqual(results[1]?.outcome === 'completed' ? results[1].result : null, 'ok:2');
+      await replayed(definition as Definition, history);
+    });
+
+    test('a failure and a timeout reject with the same ActivityFailure live and on replay', async () => {
+      const observed: unknown[] = [];
+      const definition = defineWorkflow('test.local.failures', async (ctx) => {
+        const outcomes: unknown[] = [];
+        for (const amount of [1, 2]) {
+          try {
+            await ctx.localActivity(charge, amount);
+          } catch (error) {
+            assert.ok(error instanceof ActivityFailure);
+            outcomes.push({ message: error.message, type: error.failureType, nonRetryable: error.nonRetryable, timeout: error.timeoutKind, activity: error.activityType });
+          }
+        }
+        observed.push(outcomes);
+        await ctx.sleep(1);
+        return outcomes;
+      });
+      const routes = localRoutes((request) =>
+        request.arguments[0] === 1
+          ? {
+              outcome: 'failed',
+              attempts: [{ attempt_id: 'f1', attempt_number: 1, outcome: 'failed', duration_ms: 1, message: ' declined\n', exception_type: 'CardDeclined', non_retryable: true, heartbeats: [] }],
+              message: ' declined\n',
+              exception_type: 'CardDeclined',
+              non_retryable: true,
+              failure_details: { codec: 'avro', blob: 'AA==' },
+            }
+          : {
+              outcome: 'timed_out',
+              attempts: [{ attempt_id: 't1', attempt_number: 1, outcome: 'timed_out', duration_ms: 1000, message: 'local activity exceeded its start-to-close timeout', exception_type: 'LocalActivityTimeout', non_retryable: false, timeout_kind: 'start_to_close', heartbeats: [] }],
+              message: 'local activity exceeded its start-to-close timeout',
+              exception_type: 'LocalActivityTimeout',
+              non_retryable: false,
+              timeout_kind: 'start_to_close',
+            },
+      );
+      const { results, history } = await drive(definition as Definition, [(h) => h.fire(3)], runOptions(routes), mode);
+      const expected = [
+        { message: 'declined', type: 'CardDeclined', nonRetryable: true, timeout: null, activity: 'test.charge' },
+        { message: 'local activity exceeded its start-to-close timeout', type: 'LocalActivityTimeout', nonRetryable: false, timeout: 'start_to_close', activity: 'test.charge' },
+      ];
+      assert.deepEqual(observed[0], expected);
+      const [failed, timedOut] = commands(results[0]);
+      assert.equal(failed?.['message'], 'declined', 'the message is trimmed as Native records it');
+      assert.deepEqual(failed?.['failure_details'], { codec: 'avro', blob: 'AA==' });
+      assert.equal(timedOut?.['timeout_kind'], 'start_to_close');
+      assert.equal(timedOut?.['failure_details'], undefined);
+      assert.deepEqual(results[1]?.outcome === 'completed' ? results[1].result : null, expected);
+      const replay = await replayed(definition as Definition, history);
+      assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, expected);
+      assert.deepEqual(observed.at(-1), expected);
+    });
+
+    test('a local activity after a signal runs in the signal task', async () => {
+      const definition = defineWorkflow('test.local.signal', async (ctx) => {
+        const [amount] = await ctx.waitForSignal('charge');
+        return ctx.localActivity(charge, amount as number);
+      });
+      const routes = localRoutes((request) => completed((request.arguments[0] as number) + 1));
+      const { results, history } = await drive(definition as Definition, [(h) => h.signal('charge', [9])], runOptions(routes), mode);
+      assert.equal(routes.requests.length, 1);
+      assert.deepEqual(commands(results[1]).map((command) => command.type), ['record_local_activity', 'complete_workflow']);
+      assert.deepEqual(sequencesOf(results[1]), [2, null]);
+      assert.equal(results[1]?.outcome === 'completed' ? results[1].result : null, 10);
+      await replayed(definition as Definition, history);
+    });
+  });
+}
+
+describe('local activity replay', () => {
+  test('replay settles from history and never calls the route', async () => {
+    const definition = defineWorkflow('test.local.replay', async (ctx) => ctx.localActivity(charge, 3));
+    const routes = localRoutes(() => completed(6));
+    const { history } = await drive(definition as Definition, [], runOptions(routes));
+    assert.equal(routes.requests.length, 1);
+    const again = localRoutes(() => {
+      throw new Error('replay ran the local activity');
+    });
+    const result = await replay(definition as Definition, history.events, runOptions(again));
+    assert.equal(result.outcome, 'completed');
+    assert.equal(result.outcome === 'completed' ? result.result : null, 6);
+    assert.equal(again.requests.length, 0);
+  });
+
+  test('a recorded result passes through decodePayload, live and on replay', async () => {
+    const definition = defineWorkflow('test.local.decode', async (ctx) => ctx.localActivity(charge, 3));
+    const decodePayload = (payload: unknown): unknown => (payload !== null && typeof payload === 'object' && 'wrapped' in payload ? payload.wrapped : payload);
+    const routes = localRoutes(() => completed({ wrapped: 6 }));
+    const { results, history } = await drive(definition as Definition, [], runOptions(routes, { decodePayload }));
+    assert.equal(results[0]?.outcome === 'completed' ? results[0].result : null, 6);
+    const result = await replay(definition as Definition, history.events, { decodePayload });
+    assert.equal(result.outcome === 'completed' ? result.result : null, 6);
+  });
+
+  test('a remote activity where history records a local one is nondeterministic, and the other way round', async () => {
+    const local = defineWorkflow('test.local.swap', async (ctx) => ctx.localActivity(charge, 1));
+    const remote = defineWorkflow('test.local.swap', async (ctx) => ctx.activity(charge, 1));
+    const { history: localHistory } = await drive(local as Definition, [], runOptions(localRoutes(() => completed(2))));
+    const swapped = await replay(remote as Definition, localHistory.events, runOptions(localRoutes(() => completed(2))));
+    assert.equal(swapped.outcome, 'nondeterminism');
+    assert.match(swapped.outcome === 'nondeterminism' ? swapped.nondeterminism.message : '', /local activity test\.charge/);
+
+    const { history: remoteHistory } = await drive(remote as Definition, [(h) => h.complete(1, 2)], runOptions(localRoutes(() => completed(2))));
+    const routes = localRoutes(() => completed(2));
+    const back = await replay(local as Definition, remoteHistory.events, runOptions(routes));
+    assert.equal(back.outcome, 'nondeterminism');
+    assert.equal(back.outcome === 'nondeterminism' ? back.nondeterminism.at_sequence : null, 1);
+    assert.equal(routes.requests.length, 0);
+  });
+
+  test('a changed activity type is nondeterministic', async () => {
+    const before = defineWorkflow('test.local.changed', async (ctx) => ctx.localActivity(charge, 1));
+    const after = defineWorkflow('test.local.changed', async (ctx) => ctx.localActivity(ship, 1));
+    const { history } = await drive(before as Definition, [], runOptions(localRoutes(() => completed(2))));
+    const result = await replay(after as Definition, history.events, runOptions(localRoutes(() => completed('x'))));
+    assert.equal(result.outcome, 'nondeterminism');
+    assert.equal(result.outcome === 'nondeterminism' ? result.nondeterminism.recorded_event_type : null, 'ActivityScheduled');
+  });
+
+  test('a recorded local activity without its outcome is refused: it was started through the prepared routes', async () => {
+    const definition = defineWorkflow('test.local.started', async (ctx) => ctx.localActivity(charge, 1));
+    const events: HistoryEvent[] = [
+      { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+      { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'test.charge', execution_mode: 'local', local_activity: true } },
+      { sequence: 3, event_type: 'ActivityStarted', payload: { sequence: 1, activity_type: 'test.charge', execution_mode: 'local', local_activity: true } },
+    ];
+    const routes = localRoutes(() => completed(2));
+    const result = await new WorkflowRun(definition as Definition, runOptions(routes)).activate(events);
+    assert.equal(refusal(result)?.kind, 'unsupported_history_event');
+    assert.equal(routes.requests.length, 0, 'the started attempt is not run again here');
+  });
+
+  test('without the route (a query task) a local activity at the frontier stays pending and nothing is sent', async () => {
+    const definition = defineWorkflow('test.local.query', async (ctx) => {
+      let state = 'before';
+      ctx.setQueryHandler('state', () => state);
+      await ctx.localActivity(charge, 1);
+      state = 'after';
+    });
+    const run = new WorkflowRun(definition as Definition, { capabilities: localCapabilities() });
+    try {
+      const result = await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
+      assert.deepEqual(result, { outcome: 'open', steps: [] });
+      assert.deepEqual(run.query('state'), { found: true, value: 'before' });
+    } finally {
+      run.dispose();
+    }
+  });
+});
+
+describe('refused local activity shapes', () => {
+  const cases: Array<[string, (ctx: Parameters<Parameters<typeof defineWorkflow>[1]>[0]) => Promise<unknown>, string, RegExp]> = [
+    ['in a cancellation scope', (ctx) => ctx.cancellationScope((scope) => scope.localActivity(charge, 1)), 'unsupported_operation', /cancellation scope/],
+    ['as an all-group member', (ctx) => ctx.all([ctx.localActivity(charge, 1), ctx.activity(charge, 2)]), 'unsupported_group_member', /local activity/],
+    ['as a race member', (ctx) => ctx.race({ a: ctx.localActivity(charge, 1), b: ctx.sleep(5) }), 'unsupported_group_member', /local activity/],
+    ['with a task queue', (ctx) => ctx.localActivity(withActivityOptions(charge, { taskQueue: 'elsewhere' }), 1), 'unsupported_operation', /task queue/],
+    ['with a schedule-to-start timeout', (ctx) => ctx.localActivity(withActivityOptions(charge, { scheduleToStartTimeout: 5 }), 1), 'unsupported_operation', /schedule-to-start/],
+    ['with cancellation policy abandon', (ctx) => ctx.localActivity(withActivityOptions(charge, { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 60 }), 1), 'unsupported_operation', /abandon/],
+    ['with more than 100 attempts', (ctx) => ctx.localActivity(withActivityOptions(charge, { retryPolicy: { maxAttempts: 101 } }), 1), 'unsupported_operation', /at most 100/],
+    ['with more backoff entries than retries', (ctx) => ctx.localActivity(withActivityOptions(charge, { retryPolicy: { maxAttempts: 2, backoffSeconds: [1, 2] } }), 1), 'unsupported_operation', /backoff entries/],
+    ['with a backoff past a day', (ctx) => ctx.localActivity(withActivityOptions(charge, { retryPolicy: { maxAttempts: 2, backoffSeconds: [86_401] } }), 1), 'unsupported_operation', /86400/],
+    ['with repeated non-retryable types', (ctx) => ctx.localActivity(withActivityOptions(charge, { retryPolicy: { maxAttempts: 2, nonRetryableErrorTypes: ['A', 'A'] } }), 1), 'unsupported_operation', /repeat/],
+    ['with schedule-to-close shorter than start-to-close', (ctx) => ctx.localActivity(withActivityOptions(charge, { startToCloseTimeout: 10, scheduleToCloseTimeout: 5 }), 1), 'unsupported_operation', /shorter/],
+    ['with a heartbeat timeout past start-to-close', (ctx) => ctx.localActivity(withActivityOptions(charge, { startToCloseTimeout: 10, heartbeatTimeout: 20 }), 1), 'unsupported_operation', /heartbeat timeout/],
+  ];
+  for (const [name, body, kind, message] of cases) {
+    test(`${name} is refused before anything runs or is sent`, async () => {
+      const routes = localRoutes(() => completed(1));
+      const result = await firstTask(defineWorkflow(`test.local.refused.${name}`, async (ctx) => body(ctx)) as Definition, routes);
+      assert.equal(refusal(result)?.kind, kind, JSON.stringify(result));
+      assert.match(refusal(result)?.message ?? '', message);
+      assert.equal(routes.requests.length, 0);
+    });
+  }
+
+  test('a Server without the local_activities capability refuses it before it runs', async () => {
+    const routes = localRoutes(() => completed(1));
+    const result = await firstTask(defineWorkflow('test.local.nocap', async (ctx) => ctx.localActivity(charge, 1)) as Definition, routes, { capabilities: capabilities() });
+    assert.equal(refusal(result)?.kind, 'unsupported_capability');
+    assert.equal(result.outcome === 'refused' ? result.refusal.capability : null, 'local_activities');
+    assert.equal(routes.requests.length, 0);
+  });
+
+  test('a scope opened after a local activity in the same task is refused, as Native cannot checkpoint it', async () => {
+    const routes = localRoutes(() => completed(1));
+    const definition = defineWorkflow('test.local.then-scope', async (ctx) => {
+      await ctx.localActivity(charge, 1);
+      return ctx.cancellationScope(() => ctx.sleep(1));
+    });
+    const result = await firstTask(definition as Definition, routes);
+    assert.equal(refusal(result)?.kind, 'unsupported_operation');
+    assert.match(refusal(result)?.message ?? '', /record_local_activity/);
+  });
+
+  test('explicit timeouts replace the default and are sent with the report', async () => {
+    const routes = localRoutes(() => completed(1));
+    const definition = defineWorkflow('test.local.timeouts', async (ctx) =>
+      ctx.localActivity(withActivityOptions(charge, { heartbeatTimeout: 2, scheduleToCloseTimeout: 30, retryPolicy: { maxAttempts: 2, nonRetryableErrorTypes: ['Fatal'] } }), 1),
+    );
+    const result = await firstTask(definition as Definition, routes);
+    assert.equal(result.outcome, 'completed');
+    assert.deepEqual(routes.requests[0], {
+      sequence: 1,
+      activity_type: 'test.charge',
+      arguments: [1],
+      schedule_to_close_timeout: 30,
+      heartbeat_timeout: 2,
+      retry_policy: { max_attempts: 2, non_retryable_error_types: ['Fatal'] },
+    });
+  });
+
+  test('a malformed route report fails the task instead of being sent', async () => {
+    const routes: LocalRoutes = { ...stubRoutes(), requests: [], runLocalActivity: async () => ({ outcome: 'completed', attempts: [] }) };
+    const run = new WorkflowRun(defineWorkflow('test.local.malformed', async (ctx) => ctx.localActivity(charge, 1)) as Definition, runOptions(routes));
+    await assert.rejects(run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]), /without an outcome and its attempts/);
+    assert.equal(run.disposed, true);
+  });
+});

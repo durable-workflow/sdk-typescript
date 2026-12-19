@@ -90,6 +90,7 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | `ctx.upsertMemo(entries)` | `upsert_memo` with `entries`, an Avro payload envelope of the map (`null` deletes a key). Native records `MemoUpserted` at the command's sequence. Keys match `^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$`. Needs `server_capabilities.workflow_memo_updates`; refused with `unsupported_capability` otherwise. |
 | `ctx.upsertSearchAttributes(attributes, types)` | `upsert_search_attributes` with plain JSON `attributes` (`null` clears one) and optional `attribute_types` (`string`, `keyword`, `keyword_list`, `int`, `float`, `bool`, `datetime`). Native records `SearchAttributesUpserted`. Each name must be registered in the namespace. Needs `server_capabilities.typed_search_attributes`. |
 | `ctx.sideEffect(fn)` | `record_side_effect` with `fn()`'s value. Replay returns the recorded value and does not call `fn`. |
+| `ctx.localActivity(ref, ...args)` | `record_local_activity`, sent after the worker ran the activity's attempts in its own process during the task. Settles with the result, or rejects with an `ActivityFailure`, before workflow code continues. Replay settles it from the recorded `ActivityScheduled` (`execution_mode: local`) and terminal event, and does not run it. See [Local activities](#local-activities). |
 | `ctx.getVersion(changeId, min, max)`, `ctx.patched(changeId)` | `record_version_marker` with `max` at the frontier. Replay uses a recorded marker, and returns `DEFAULT_VERSION` (-1) without a marker when history recorded another step there. `patched(id)` is `getVersion(id, -1, 1) === 1`. |
 | `ctx.continueAsNew(args, { workflowType, taskQueue })` | `continue_as_new`, a terminal command. The returned promise never settles. |
 
@@ -406,6 +407,125 @@ task that receives the signal or wakes the condition; replay checks it
 against the recorded `SelectionResolved` and reports nondeterminism if they
 differ.
 
+## Local activities
+
+`ctx.localActivity(ref, ...args)` follows Native's `local_activities`
+contract, version 1, the way the Go and Rust SDKs run a local activity
+outside a cancellation scope.
+
+**Running.** The call claims a slot like any durable call and takes the next
+authored sequence when the workflow goes quiet. The engine then calls the
+task's `runLocalActivity` route and waits for it: the worker runs every
+attempt in its own process during the workflow task (see
+[worker.md](worker.md#local-activities)) and returns a report. The engine
+sends the report as `record_local_activity` with `activity_type`,
+`arguments`, the timeouts, `retry_policy`, `outcome`, the ordered `attempts`
+(`attempt_id`, `attempt_number`, `outcome`, `duration_ms`, the failure
+fields, `retry_reason`, `backoff_seconds` and `heartbeats`) and the result
+or the failure. The call settles with the report, so workflow code goes on in
+the same task and its next steps take the following sequences. Several local
+activities can run one after another in one task. Native records the command
+as `ActivityScheduled`, an `ActivityStarted` per attempt,
+`ActivityHeartbeatRecorded`, `ActivityRetryScheduled` between attempts, and
+`ActivityCompleted`, `ActivityFailed` or `ActivityTimedOut`, all with
+`execution_mode: local` and `local_activity: true`. It creates no activity
+task.
+
+**What workflow code sees.** The result goes through the run's
+`decodePayload` in the task that runs the activity too, so workflow code gets
+the value replay returns. A failure is built from the fields Native records
+on the terminal event, with the message and type trimmed as Native trims
+them, so the `ActivityFailure` (`message`, `failureType`, `nonRetryable`,
+`timeoutKind`) is the same live and on replay.
+
+**Replay.** A recorded `ActivityScheduled` with the local marker is matched
+at the call's sequence by activity type. A remote activity where history
+records a local one, or the reverse, is a nondeterminism error. The call
+settles when replay reaches the terminal event, and the route is never
+called for it. Without the route (a query task, update validation, offline
+`replay()`) a local activity at the frontier stays pending and nothing runs.
+
+**Options.** The reference's `ActivityOptions` apply:
+
+- `startToCloseTimeout` bounds each attempt, `scheduleToCloseTimeout` the
+  whole execution with its retries and backoff, and `heartbeatTimeout` the
+  gap between heartbeats. The worker enforces them. With none of the three
+  set, each attempt gets a 3,600-second start-to-close timeout, the default
+  in Go and Rust.
+- `retryPolicy` allows at most 100 attempts, at most `maxAttempts - 1`
+  backoff entries of at most 86,400 seconds each, and no repeated
+  non-retryable type.
+- `cancellationPolicy` `try_cancel` and `wait_cancellation_completed` are
+  accepted and change nothing, as in Go, because a local activity runs only
+  in the root scope.
+
+These are refused with `unsupported_operation` (capability
+`local_activities`) before the activity runs, because Native would refuse
+the report only after the activity had run:
+
+- a `taskQueue` and a `scheduleToStartTimeout`, which the contract's
+  `routing.rejected_options` names (`queue`, `schedule_to_start_timeout`;
+  its `connection` and `worker_session` have no TypeScript option);
+- `cancellationPolicy: 'abandon'`: a local activity cannot outlive the task
+  that runs it;
+- a schedule-to-close timeout shorter than the start-to-close timeout, a
+  heartbeat timeout longer than it, and a retry policy past the limits above.
+
+**Retries.** The contract lets a retry wait out its backoff through the
+next workflow task's `available_at` (`retry.backoff:
+durable_workflow_task_available_at`). That applies to the prepared local
+activity routes, which admit and record each attempt as it happens, so a
+retry ends the task. For a local activity outside a scope, Go and Rust run
+every attempt in one task, wait out each backoff in the worker while they
+renew the task's lease, and report every attempt in one command. This SDK
+does the same, so a long backoff holds the workflow task; use
+`ctx.activity` for long retry schedules.
+
+**Cold replay.** Native writes a local activity's schedule, attempts and
+outcome in the one completion that carries `record_local_activity`, so a
+history this SDK produced never holds a started attempt without its outcome.
+A worker lost before that completion leaves nothing recorded: the task's
+lease expires, Native's repair reclaims the task, and the next task runs the
+activity again from attempt 1. A local activity must therefore be
+idempotent. The contract's rule for a started attempt with no terminal event
+(a retry with `retry_reason: cold_replay`) belongs to attempts started
+through the prepared routes. History like that is refused with
+`unsupported_history_event`, because continuing it needs those routes.
+
+**Refused shapes, and why:**
+
+- **In a cancellation scope** (`unsupported_operation`). Native admits a
+  local activity into a scope only through the prepared local activity
+  routes (`local-activities/prepare`, `outcome`, `recover` and the others),
+  which admit each attempt before its callback runs and record each outcome
+  as it happens. A plain `record_local_activity` cannot join a scope, which
+  the Server also states where it fences cancellation cleanup. This SDK does
+  not use the prepared routes, so it refuses a scoped local activity, as Go
+  does without them. A scope or run cancellation is therefore never
+  delivered at a local activity: the call settles inside the task that runs
+  it, so it is never the await a delivery reaches. The run's cooperative
+  cancellation is delivered at the next await after it.
+- **As a combinator member** (`unsupported_group_member`). A group or a
+  selection needs leaves that Native admits together and settles later; a
+  local activity settles inside the task that runs it. The Server's
+  `prepared_local_activity_groups` admits local leaves only through the
+  prepared routes, which is also the only way Go offers it.
+- **Without the Server's `local_activities` capability**
+  (`unsupported_capability`).
+- **A scope opened after a local activity in the same task**
+  (`unsupported_operation`), because a scope-prefix checkpoint cannot carry
+  `record_local_activity`.
+
+**Where this differs from Go and Rust:**
+
+- An activity type the worker does not register fails the workflow task, so
+  a fixed deployment resumes the run. Go and Rust record a non-retryable
+  `ActivityNotRegistered` failure instead.
+- The worker declares local activities whenever it runs a workflow type. Go
+  and Rust need a worker option to turn them on.
+- Replay compares the recorded activity type. Go also compares the
+  arguments and the retry policy.
+
 ## Known limits
 
 - **Update handlers cannot await durable calls**
@@ -433,10 +553,12 @@ differ.
 - **Side-effect values** are recorded as Avro payload values, and replay
   returns the decoded value. A side effect should return a value the codec
   round-trips unchanged; `undefined` is recorded as `null`.
-- Search attributes, memos, local activities and message streams are not
-  implemented.
+- **Local activities run in the root scope, outside combinators.** A scoped
+  or grouped local activity is refused; see
+  [Local activities](#local-activities).
+- Message streams are not implemented.
 - The engine takes history and returns steps; the worker
   ([worker.md](worker.md)) feeds it Native histories and sends its steps.
-  Routes for scope open, checkpoint and delivery, and for the run's
-  cancellation delivery, are injected. The engine tests use a
+  Routes for scope open, checkpoint and delivery, for the run's
+  cancellation delivery, and for running a local activity, are injected. The engine tests use a
   scripted stand-in for the Server.

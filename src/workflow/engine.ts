@@ -38,6 +38,7 @@ import {
   type HistoryEvent,
   INFORMATION_EVENTS,
   isRecordEvent,
+  type LocalActivityReport,
   NON_BLOCKING_COMMANDS,
   START_PREFIX_EVENTS,
   selectionKind,
@@ -49,6 +50,7 @@ import {
   type WorkflowTaskRoutes,
 } from './protocol.ts';
 import {
+  type ActivityOptions,
   type ActivityReference,
   type QueryReference,
   type SignalReference,
@@ -60,6 +62,15 @@ import {
 
 const MAX_GROUP_SIZE = 1000;
 const MAX_SCOPE_REASON_LENGTH = 1000;
+
+/**
+ * The start-to-close timeout of a local activity that sets no start-to-close,
+ * schedule-to-close or heartbeat timeout, as the Go and Rust SDKs default it.
+ */
+const DEFAULT_LOCAL_START_TO_CLOSE_SECONDS = 3600;
+/** Native's limits on a `record_local_activity` report. */
+const MAX_LOCAL_ATTEMPTS = 100;
+const MAX_LOCAL_BACKOFF_SECONDS = 86_400;
 
 type OpKind = 'activity' | 'timer' | 'signal' | 'condition' | 'child';
 
@@ -238,6 +249,7 @@ type Slot =
   | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean }
   | { type: 'side-effect'; promise: DurablePromise<unknown>; fn: () => unknown }
   | { type: 'upsert'; command: Command; event: 'MemoUpserted' | 'SearchAttributesUpserted'; label: string }
+  | { type: 'local'; promise: DurablePromise<unknown>; activityType: string; args: unknown[]; fields: Record<string, unknown>; label: string }
   | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number }
   | {
       type: 'update';
@@ -638,6 +650,152 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** PHP's `trim`, which Native applies to a local activity's message and failure type before it records them. */
+function phpTrim(value: string): string {
+  return value.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, '');
+}
+
+/** Whether a recorded `ActivityScheduled` is a local activity's. */
+function isLocalRecord(payload: Record<string, unknown>): boolean {
+  return payload['local_activity'] === true || payload['execution_mode'] === 'local';
+}
+
+/** The local activity a recorded event names, for nondeterminism messages. */
+function recordedLabel(event: HistoryEvent): string {
+  if (event.event_type === 'ActivityScheduled') {
+    return `${isLocalRecord(event.payload) ? 'local activity' : 'activity'} ${String(event.payload['activity_type'])}`;
+  }
+  return event.event_type;
+}
+
+/**
+ * The `record_local_activity` fields a local activity's options set, or the
+ * reason the options cannot be sent. A local activity runs in the workflow
+ * worker, so the options that route a task (`taskQueue`,
+ * `scheduleToStartTimeout`) do not apply, and Native refuses a report that
+ * breaks its timeout ordering or retry limits after the activity has run.
+ */
+function localActivityFields(options: Readonly<ActivityOptions> | undefined): { fields: Record<string, unknown> } | { refusal: string } {
+  const fields: Record<string, unknown> = {};
+  const given = options ?? {};
+  if (given.taskQueue !== undefined) {
+    return { refusal: 'it sets a task queue; a local activity runs in the workflow worker and takes no queue' };
+  }
+  if (given.scheduleToStartTimeout !== undefined) {
+    return { refusal: 'it sets a schedule-to-start timeout; a local activity is never queued' };
+  }
+  if (given.cancellationPolicy === 'abandon') {
+    return { refusal: "it sets cancellationPolicy 'abandon'; a local activity cannot outlive the workflow task that runs it" };
+  }
+  const start = given.startToCloseTimeout;
+  const close = given.scheduleToCloseTimeout;
+  const heartbeat = given.heartbeatTimeout;
+  if (start !== undefined && close !== undefined && close < start) {
+    return { refusal: `its schedule-to-close timeout (${close}s) is shorter than its start-to-close timeout (${start}s)` };
+  }
+  if (start !== undefined && heartbeat !== undefined && heartbeat > start) {
+    return { refusal: `its heartbeat timeout (${heartbeat}s) is longer than its start-to-close timeout (${start}s)` };
+  }
+  if (start === undefined && close === undefined && heartbeat === undefined) {
+    fields['start_to_close_timeout'] = DEFAULT_LOCAL_START_TO_CLOSE_SECONDS;
+  }
+  for (const [value, field] of [
+    [start, 'start_to_close_timeout'],
+    [close, 'schedule_to_close_timeout'],
+    [heartbeat, 'heartbeat_timeout'],
+  ] as const) {
+    if (value !== undefined) {
+      fields[field] = value;
+    }
+  }
+  const retry = given.retryPolicy;
+  if (retry !== undefined) {
+    const attempts = retry.maxAttempts ?? 1;
+    if (attempts > MAX_LOCAL_ATTEMPTS) {
+      return { refusal: `it allows ${attempts} attempts; Native records at most ${MAX_LOCAL_ATTEMPTS} for a local activity` };
+    }
+    const backoff = retry.backoffSeconds ?? [];
+    if (backoff.length > attempts - 1) {
+      return { refusal: `its retry policy lists ${backoff.length} backoff entries for ${attempts - 1} possible retries` };
+    }
+    if (backoff.some((seconds) => seconds > MAX_LOCAL_BACKOFF_SECONDS)) {
+      return { refusal: `a backoff entry exceeds ${MAX_LOCAL_BACKOFF_SECONDS} seconds` };
+    }
+    const types = retry.nonRetryableErrorTypes ?? [];
+    if (new Set(types.map(phpTrim)).size !== types.length || types.some((type) => phpTrim(type) === '')) {
+      return { refusal: 'its non-retryable error types repeat a type or name an empty one' };
+    }
+    const policy: Record<string, unknown> = { max_attempts: attempts };
+    if (retry.backoffSeconds !== undefined) {
+      policy['backoff_seconds'] = [...retry.backoffSeconds];
+    }
+    if (retry.nonRetryableErrorTypes !== undefined) {
+      policy['non_retryable_error_types'] = [...retry.nonRetryableErrorTypes];
+    }
+    fields['retry_policy'] = policy;
+  }
+  return { fields };
+}
+
+const LOCAL_OUTCOMES: ReadonlySet<string> = new Set(['completed', 'failed', 'timed_out']);
+
+/**
+ * Checks a local activity route's report and returns the command fields it
+ * sets, with the message and failure type trimmed as Native records them.
+ */
+function localReportFields(report: LocalActivityReport): Record<string, unknown> {
+  if (report === null || typeof report !== 'object' || !LOCAL_OUTCOMES.has(report.outcome) || !Array.isArray(report.attempts) || report.attempts.length === 0) {
+    throw new Error('the local activity route returned a report without an outcome and its attempts');
+  }
+  const last = report.attempts[report.attempts.length - 1];
+  if (last === undefined || last === null || last.outcome !== report.outcome) {
+    throw new Error("the local activity route's last attempt does not end with the report's outcome");
+  }
+  const fields: Record<string, unknown> = { outcome: report.outcome, attempts: report.attempts };
+  if (report.outcome === 'completed') {
+    if (!('result' in report)) {
+      throw new Error('the local activity route reported a completion without a result');
+    }
+    fields['result'] = report.result ?? null;
+    return fields;
+  }
+  const message = typeof report.message === 'string' ? phpTrim(report.message) : '';
+  if (message === '') {
+    throw new Error('the local activity route reported a failure without a message');
+  }
+  fields['message'] = message;
+  const type = typeof report.exception_type === 'string' ? phpTrim(report.exception_type) : '';
+  if (type !== '') {
+    fields['exception_type'] = type;
+  }
+  fields['non_retryable'] = report.non_retryable === true;
+  if (report.outcome === 'timed_out') {
+    if (typeof report.timeout_kind !== 'string') {
+      throw new Error('the local activity route reported a timeout without its kind');
+    }
+    fields['timeout_kind'] = report.timeout_kind;
+  } else if (report.failure_details !== undefined && report.failure_details !== null) {
+    fields['failure_details'] = report.failure_details;
+  }
+  return fields;
+}
+
+/**
+ * The terminal event payload Native records for a failed or timed-out local
+ * activity, so the failure workflow code sees live equals the one replay
+ * builds from history.
+ */
+function localFailurePayload(fields: Record<string, unknown>): Record<string, unknown> {
+  if (fields['outcome'] === 'timed_out') {
+    return { message: fields['message'], exception_class: fields['exception_type'] ?? null, timeout_kind: fields['timeout_kind'] };
+  }
+  const payload: Record<string, unknown> = { message: fields['message'], exception_type: fields['exception_type'] ?? null, non_retryable: fields['non_retryable'] === true };
+  if (fields['failure_details'] !== undefined) {
+    payload['exception'] = { details: fields['failure_details'], details_payload_codec: 'avro' };
+  }
+  return payload;
+}
+
 /** The state of one workflow run as a worker replays it. Not exported from the package. */
 class RunCore {
   readonly #options: WorkflowRunOptions;
@@ -686,6 +844,9 @@ class RunCore {
   #groupsByHandle = new WeakMap<DurablePromise<unknown>, CombinatorState>();
   #conditionOrdinal = 0;
   #versions = new Map<string, DurablePromise<unknown>>();
+  /** Local activities by sequence, until history's terminal event for them is applied. */
+  #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
+  #localPromises = new WeakSet<DurablePromise<unknown>>();
   #resettle = false;
   #closed = false;
   #disposed = false;
@@ -819,6 +980,7 @@ class RunCore {
         this.#apply(event);
         await this.#settleTurn();
       }
+      this.#checkLocalOutcomes();
     } catch (error) {
       if (error instanceof WorkflowShapeError) {
         this.#refuse(error);
@@ -837,6 +999,30 @@ class RunCore {
       throw new Error('the workflow run was disposed during the task');
     }
     return this.#result();
+  }
+
+  /**
+   * Native records a local activity's schedule, attempts and outcome in one
+   * completion, so a recorded local activity whose outcome history lacks was
+   * started through the prepared local activity routes, by another SDK.
+   * Continuing it would need those routes.
+   */
+  #checkLocalOutcomes(): void {
+    if (this.#poisoned() || this.#disposed || this.#halt !== null || this.#cursor < this.#history.length) {
+      return;
+    }
+    for (const [sequence, local] of this.#locals) {
+      if (local.acknowledged && !inspect(local.promise).settled) {
+        this.#refuse(
+          new WorkflowShapeError(
+            'unsupported_history_event',
+            `history records ${local.label} at sequence ${sequence} without its outcome; this SDK records a local activity's attempts and outcome together and cannot continue an attempt started through the prepared local activity routes`,
+            'local_activities',
+          ),
+        );
+        return;
+      }
+    }
   }
 
   dispose(): void {
@@ -868,6 +1054,7 @@ class RunCore {
     this.#updateValidators.clear();
     this.#messageWaits.clear();
     this.#versions.clear();
+    this.#locals.clear();
     this.#claim = null;
   }
 
@@ -1196,6 +1383,14 @@ class RunCore {
         state.held = true;
         this.#memberSettled(combinator, state, true, true);
         return;
+      }
+      if (op === undefined && this.#localPromises.has(member as DurablePromise<unknown>)) {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'unsupported_group_member',
+            `${combinator.label} member ${index} is a local activity; it runs and settles inside the workflow task, so Native has no group or selection leaf for it. Await it before or after the combinator`,
+          ),
+        );
       }
       if (op === undefined) {
         throw this.#poison(
@@ -1719,6 +1914,33 @@ class RunCore {
       event: kind === 'memo' ? 'MemoUpserted' : 'SearchAttributesUpserted',
       label: kind === 'memo' ? 'a memo upsert' : 'a search-attribute upsert',
     });
+  }
+
+  createLocalActivity(scope: ScopeState, activityType: string, args: readonly unknown[], options: Readonly<ActivityOptions> | undefined): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const label = `local activity ${activityType}`;
+    if (!scope.root) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_operation',
+          `${label} was called in a cancellation scope; Native admits a local activity into a scope only through its prepared local activity routes, which this SDK does not use. Call it outside the scope`,
+          'local_activities',
+        ),
+      );
+    }
+    const checked = localActivityFields(options);
+    if ('refusal' in checked) {
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot be sent: ${checked.refusal}`, 'local_activities'));
+    }
+    const promise = this.#track(new DurablePromise<unknown>());
+    this.#localPromises.add(promise);
+    if (this.#delivered(scope)) {
+      settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
+      return promise;
+    }
+    this.#slots.push({ type: 'local', promise, activityType, args: [...args], fields: checked.fields, label });
+    this.#waitables.add({ promise, label });
+    return promise;
   }
 
   getVersion(changeId: string, min: number, max: number): DurablePromise<unknown> {
@@ -2299,6 +2521,20 @@ class RunCore {
       default:
         break;
     }
+    const local = type.startsWith('Activity') && typeof sequence === 'number' ? this.#locals.get(sequence) : undefined;
+    if (local !== undefined) {
+      // A local activity the task ran settled when it ran; one replayed
+      // settles here, at its recorded outcome.
+      this.#locals.delete(sequence as number);
+      if (type === 'ActivityCompleted') {
+        settle(local.promise, true, this.#recordedValue(payload['result'] ?? null));
+      } else if (type === 'ActivityFailed' || type === 'ActivityTimedOut') {
+        settle(local.promise, false, recordedActivityFailure(type, payload, local.activityType));
+      } else {
+        settle(local.promise, false, new CancelledError(`${local.label} was cancelled`, 'root', null));
+      }
+      return;
+    }
     const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
     const kind: OpKind = type.startsWith('Activity') ? 'activity' : type.startsWith('Child') ? 'child' : 'timer';
     if (op === undefined || op.kind !== kind) {
@@ -2392,7 +2628,9 @@ class RunCore {
                   ? 'request_scope_cancellation'
                   : slot.type === 'update'
                     ? 'complete_update'
-                    : null;
+                    : slot.type === 'local'
+                      ? 'record_local_activity'
+                      : null;
       if (type !== null && (NOT_CHECKPOINTABLE.has(type) || type === 'a signal or condition wait')) {
         closer = type;
       }
@@ -2481,6 +2719,11 @@ class RunCore {
           break;
         case 'upsert':
           if (!this.#commitUpsert(slot)) {
+            return;
+          }
+          break;
+        case 'local':
+          if (!(await this.#commitLocal(slot))) {
             return;
           }
           break;
@@ -2607,6 +2850,67 @@ class RunCore {
     return true;
   }
 
+  /**
+   * A local activity. Replay takes the recorded `ActivityScheduled` and waits
+   * for its terminal event. At the frontier the worker's route runs every
+   * attempt now, during the task, and the call settles with the report before
+   * workflow code continues; the report is sent as `record_local_activity`,
+   * which Native records as the activity's schedule, attempts and outcome.
+   */
+  async #commitLocal(slot: Extract<Slot, { type: 'local' }>): Promise<boolean> {
+    const recorded = this.#nextRecord();
+    const base: Command = { type: 'record_local_activity', activity_type: slot.activityType, arguments: slot.args, ...slot.fields };
+    const match = (sequence: number) => (event: HistoryEvent): string | null =>
+      event.event_type === 'ActivityScheduled' && event.payload['sequence'] === sequence && isLocalRecord(event.payload) && event.payload['activity_type'] === slot.activityType
+        ? null
+        : `the workflow ran ${slot.label} at sequence ${sequence}, where history records ${recordedLabel(event)}`;
+    if (recorded !== undefined) {
+      if (recorded.event_type !== 'ActivityScheduled' || !isLocalRecord(recorded.payload) || recorded.payload['activity_type'] !== slot.activityType) {
+        const at = recorded.payload['sequence'];
+        this.#nondeterministic(`the workflow ran ${slot.label}, where history records ${recordedLabel(recorded)}`, typeof at === 'number' ? at : null, recorded.event_type);
+        return false;
+      }
+      const sequence = this.#allocate();
+      const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
+      this.#locals.set(sequence, local);
+      this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), () => {
+        local.acknowledged = true;
+      });
+      return true;
+    }
+    const run = this.#routes?.runLocalActivity;
+    if (run === undefined) {
+      // A query or update validation replays without running anything; the
+      // call stays pending at the frontier, as a side effect's would not.
+      return true;
+    }
+    if (this.#options.capabilities?.local_activities?.supported !== true) {
+      this.#refuse(
+        new WorkflowShapeError('unsupported_capability', `${slot.label} needs the Server's local_activities capability, which it does not advertise`, 'local_activities'),
+      );
+      return false;
+    }
+    const sequence = this.#allocate();
+    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields });
+    if (this.#disposed) {
+      return false;
+    }
+    const fields = localReportFields(report);
+    const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
+    this.#locals.set(sequence, local);
+    this.#push({ kind: 'command', sequence, command: { ...base, ...fields } }, sequence, match(sequence), () => {
+      local.acknowledged = true;
+    });
+    if (fields['outcome'] === 'completed') {
+      settle(slot.promise, true, this.#recordedValue(fields['result']));
+    } else {
+      const eventType = fields['outcome'] === 'timed_out' ? 'ActivityTimedOut' : 'ActivityFailed';
+      settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType));
+    }
+    this.#resettle = true;
+    return true;
+  }
+
   #commitVersion(slot: Extract<Slot, { type: 'version' }>): boolean {
     const recorded = this.#nextRecord();
     const recordedAt = recorded?.payload['sequence'];
@@ -2683,6 +2987,9 @@ class RunCore {
       const payload = event.payload;
       if (event.event_type !== eventType || payload['sequence'] !== sequence) {
         return `the workflow scheduled ${op.label} at sequence ${sequence}, where history records ${event.event_type}`;
+      }
+      if (op.kind === 'activity' && isLocalRecord(payload)) {
+        return `the workflow scheduled ${op.label} at sequence ${sequence}, where history records local activity ${String(payload['activity_type'])}`;
       }
       if (op.kind === 'activity' && payload['activity_type'] !== op.fields['activity_type']) {
         return `the workflow scheduled ${op.label}, where history records activity ${String(payload['activity_type'])}`;
@@ -3554,6 +3861,43 @@ export class WorkflowContext {
           reference as ActivityReference<readonly unknown[], unknown>,
           args,
         ),
+      () => run.inert(),
+    ) as DurablePromise<Result>;
+  }
+
+  /**
+   * Runs an activity in this workflow worker, during the workflow task,
+   * without an activity task. The worker must register the activity's
+   * implementation. It runs every attempt now, retrying and enforcing the
+   * timeouts from the reference's options, and the call settles before
+   * workflow code continues. The outcome is recorded as
+   * `record_local_activity`; replay returns it without running the
+   * activity again.
+   *
+   * A worker lost before the task completes runs the activity again, so it
+   * must be idempotent, and it should be short: the workflow task holds its
+   * lease until the activity finishes. Use {@link WorkflowContext.activity}
+   * for long work. A failure or timeout rejects with an
+   * {@link ActivityFailure}.
+   *
+   * The options may not set a task queue, a schedule-to-start timeout or
+   * cancellation policy `abandon`. With no timeout set, each attempt gets a
+   * one-hour start-to-close timeout. A local activity cannot be called in a
+   * cancellation scope or be a combinator member; those shapes are refused.
+   */
+  localActivity<Args extends readonly unknown[], Result>(
+    reference: ActivityReference<Args, Result>,
+    ...args: Args
+  ): DurablePromise<Result> {
+    const run = core(this);
+    return guarded(
+      run,
+      () => {
+        if (reference === null || typeof reference !== 'object' || reference.kind !== 'activity') {
+          throw new TypeError('ctx.localActivity() takes a reference from defineActivity(name)');
+        }
+        return run.createLocalActivity(scopeOf.get(this) as ScopeState, wireName('activity', reference.name), args, reference.options);
+      },
       () => run.inert(),
     ) as DurablePromise<Result>;
   }
