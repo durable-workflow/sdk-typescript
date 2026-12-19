@@ -168,12 +168,14 @@ jobs:
           mkdir -p .release-check
           tar -xzf "$tarball" -C .release-check package/package.json
           node scripts/check-release.ts "$RELEASE_REF" .release-check/package/package.json
+      # The ./ matters: npm reads a bare dir/file.tgz as a GitHub owner/repo
+      # shorthand and tries to clone it.
       - name: Publish with provenance through trusted publishing
         env:
           DIST_TAG: ${{ needs.build.outputs.dist-tag }}
         run: >-
           npm publish --provenance --access public --tag "$DIST_TAG"
-          isolated-npm-tarball/durable-workflow-sdk.tgz
+          ./isolated-npm-tarball/durable-workflow-sdk.tgz
 
   github-release:
     name: GitHub release
