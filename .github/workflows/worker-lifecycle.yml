@@ -1,0 +1,80 @@
+name: Worker lifecycle
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/worker-lifecycle.yml
+      - scripts/conformance/worker_lifecycle/**
+      - scripts/conformance/install.sh
+      - scripts/conformance/identity.ts
+      - scripts/conformance/support.ts
+      - scripts/conformance/package.json
+      - src/worker/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-lifecycle-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lifecycle:
+    name: Qualify every worker lifecycle case on the packed SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      server:
+        # Native Server 3.68.0 (SQLite), pinned by digest, with a 4-second
+        # activity lease so the recovery cases wait out one lease.
+        image: ghcr.io/durable-workflow/server@sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
+        env:
+          DW_AUTH_DRIVER: token
+          DW_AUTH_TOKEN: ci-lifecycle-token
+          DW_ACTIVITY_TASK_TIMEOUT: "4"
+        ports:
+          - 127.0.0.1:8080:8080
+    env:
+      DW_ENDPOINT: http://127.0.0.1:8080
+      DW_AUTH_TOKEN: ci-lifecycle-token
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: durable-workflow/.github
+          ref: f0f484a603187f6898be946b3694e9ff6a342815
+          path: .lifecycle-corpus
+          sparse-checkout: |
+            conformance/lifecycle
+            conformance/failures
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build with tsc and pack
+        run: test/consumers/pack.sh
+      - name: Run every case against the packed tarball
+        # The receipt names the commit the tarball was built from: the
+        # checked-out HEAD (a pull request's merge commit).
+        run: |
+          test "$(git -C .lifecycle-corpus rev-parse HEAD)" = f0f484a603187f6898be946b3694e9ff6a342815
+          bash scripts/conformance/worker_lifecycle/run-lifecycle.sh \
+            "$RUNNER_TEMP/typescript-worker-lifecycle.json" .lifecycle-corpus \
+            test/consumers/.pack/durable-workflow-sdk.tgz
+      - name: Retain the checked receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: ${{ runner.temp }}/typescript-worker-lifecycle.json
+      - name: Show the Server log
+        if: ${{ failure() }}
+        env:
+          SERVER_CONTAINER: ${{ job.services.server.id }}
+        run: docker logs --tail 300 "$SERVER_CONTAINER"

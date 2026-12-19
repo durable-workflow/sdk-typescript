@@ -63,6 +63,13 @@
       "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
       "source": "conformance/payload-protection/vectors-v1.json",
       "sha256": "a8fa564f734a216820813e97b191d33c0b046fd18064bc715afedb7f87eb6944"
+    },
+    {
+      "path": "fixtures/lifecycle/worker-lifecycle-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "f0f484a603187f6898be946b3694e9ff6a342815",
+      "source": "conformance/lifecycle/worker-lifecycle-v1.json",
+      "sha256": "22ccc7cb685e8a329e386f491cb2502c4a99806dedb7b64409a83d3c60b85897"
     }
   ]
 }
