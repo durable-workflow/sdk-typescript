@@ -3,10 +3,14 @@
 // avro/limits_test.go checks.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
 import { decodePayload, decodeValue, DEFAULT_MAX_VALUES, encodeValue, MAX_DEPTH } from '../../src/index.ts';
 import { base64, frame, nestedArrayFrame, nestedMapFrame, nullArrayFrame, throwsCode } from './helpers.ts';
+
+const stackDepthFixture = join(import.meta.dirname, 'fixtures', 'stack-depth.ts');
 
 test('the defaults are the ones every SDK shares', () => {
   assert.equal(DEFAULT_MAX_VALUES, 1_048_576);
@@ -170,62 +174,24 @@ describe('depth limit', () => {
   });
 
   test('decoding and encoding use the same stack at 1,024 levels as at one', () => {
-    // Find how deep the call stack can already be while a one-level payload
-    // still decodes, then decode the 1,024-level payload there. A codec that
-    // recursed once per level would need a thousand more frames.
-    const shallow = [nestedArrayFrame(1), nestedMapFrame(1)] as const;
-    const deep = [nestedArrayFrame(MAX_DEPTH), nestedMapFrame(MAX_DEPTH)] as const;
-    const shallowValue = decodeValue(shallow[0]);
-    const deepValue = decodeValue(deep[0]);
-    const work = (frames: readonly [Uint8Array, Uint8Array], value: unknown) => () => {
-      decodeValue(frames[0]);
-      decodeValue(frames[1]);
-      encodeValue(value);
-    };
-    const atDepth = (n: number, action: () => void): boolean => {
-      const descend = (left: number): void => {
-        if (left > 0) {
-          descend(left - 1);
-        } else {
-          action();
-        }
-      };
-      try {
-        descend(n);
-        return true;
-      } catch (error) {
-        if (error instanceof RangeError) {
-          return false;
-        }
-        throw error;
-      }
-    };
-    // Warm both paths up so they run at the same tier as below.
-    for (let i = 0; i < 200; i++) {
-      work(shallow, shallowValue)();
-      work(deep, deepValue)();
-    }
-    let low = 0;
-    let high = 1;
-    while (atDepth(high, work(shallow, shallowValue))) {
-      low = high;
-      high *= 2;
-    }
-    while (high - low > 1) {
-      const middle = Math.floor((low + high) / 2);
-      if (atDepth(middle, work(shallow, shallowValue))) {
-        low = middle;
-      } else {
-        high = middle;
-      }
-    }
-    assert.ok(low > 1000, `the stack holds only ${low} frames`);
-    // The margin absorbs JIT tiering noise in the probe's own frames, which
-    // was more than 64 frames on a loaded CI runner. 512 probe frames are
-    // still half the 1,024 decoder frames a recursive decoder would need, and
-    // each of those is larger than a probe frame.
-    const margin = 512;
-    assert.ok(atDepth(low - margin, work(deep, deepValue)), `the 1,024-level payload overflowed at depth ${low - margin}`);
+    // The fixture finds how deep the call stack can already be while the
+    // codec still handles a one-level payload, and the same for the
+    // 1,024-level payload. A codec that recursed once per level would lose
+    // at least 1,024 frames of headroom on the deep payload. The optimizing
+    // tiers are off in the child, so a function's frame never changes size
+    // mid-measurement and the result is exact rather than subject to JIT
+    // tiering; recursion depth is a property of the code, not of the tier.
+    const child = spawnSync(process.execPath, ['--no-opt', '--no-maglev', '--no-sparkplug', stackDepthFixture], {
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const { shallow, deep, recursive } = JSON.parse(child.stdout.trim().split('\n').at(-1) ?? '{}') as Record<string, number>;
+    assert.ok(typeof shallow === 'number' && shallow > MAX_DEPTH, `the stack holds only ${String(shallow)} probe frames`);
+    assert.ok(typeof deep === 'number' && shallow - deep <= 16, `the 1,024-level payload took ${shallow - Number(deep)} more frames than one level`);
+    // Negative control: a walk that recurses once per level loses well over
+    // 1,024 frames, so the measurement can see recursion.
+    assert.ok(typeof recursive === 'number' && shallow - recursive >= MAX_DEPTH, `the recursive control lost only ${shallow - Number(recursive)} frames`);
   });
 
   test('the encoder writes 1,024 levels and refuses 1,025', () => {
