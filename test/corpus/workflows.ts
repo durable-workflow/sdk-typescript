@@ -26,7 +26,7 @@ export interface Jitter {
 export function jitter(random?: () => number): Jitter {
   const hops = async (count: number): Promise<void> => {
     for (let hop = 0; hop < count; hop++) {
-      await null;
+      await Promise.resolve();
     }
   };
   if (random === undefined) {

@@ -89,6 +89,7 @@ describe('Worker registration and lifecycle', () => {
     await running(worker(server, { workflows: [] }), async () => {
       await server.until('/worker/register', 2);
     });
+    assert.ok(server.calls('/worker/register').length >= 2);
   });
 
   test('rejects a worker with nothing to run, and duplicate names', () => {

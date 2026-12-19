@@ -65,7 +65,7 @@ const cases: Record<string, Body> = {
   group: async (ctx, hold) => {
     const values = await ctx.all([
       async (m) => {
-        await null;
+        await Promise.resolve();
         const value = await m.activity(work);
         hold();
         return value;
