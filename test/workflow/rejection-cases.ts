@@ -106,7 +106,7 @@ const targeted: Array<[string, () => Promise<void>]> = [
       const definition = workflow('rejection.refused-member', async (ctx) => {
         await ctx.all([
           (async () => {
-            await null;
+            await Promise.resolve();
             throw new Error('the refused member fails on its own');
           })() as never,
           ctx.activity(b),
