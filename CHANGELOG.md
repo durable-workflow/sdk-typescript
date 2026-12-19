@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.1.0 - 2026-12-19
+## 0.1.1 - 2026-12-19
+
+The first release of `@durable-workflow/sdk` on npm. The `v0.1.0` tag exists,
+but its release workflow stopped before publishing, so 0.1.0 is not on npm;
+0.1.1 has the same code.
+
+## 0.1.0 - 2026-12-19 (not published)
 
 The first release of `@durable-workflow/sdk`, the TypeScript client and worker
 SDK for Durable Workflow Server.
