@@ -11,6 +11,7 @@
 // envelopes here, and the replay engine only sees values.
 
 import { CodecError } from '../codec/errors.ts';
+import { SDK_IDENTITY } from '../version.ts';
 import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
@@ -671,6 +672,7 @@ export class Worker {
       worker_id: this.workerId,
       task_queue: this.taskQueue,
       runtime: 'typescript',
+      sdk_version: SDK_IDENTITY,
       supported_workflow_types: [...this.#workflows.keys()],
       supported_activity_types: [...this.#activities.keys()],
       capabilities: [

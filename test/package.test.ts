@@ -4,6 +4,8 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { SDK_VERSION } from '../src/index.ts';
+
 const root = join(import.meta.dirname, '..');
 
 async function sourceFiles(directory: string): Promise<string[]> {
@@ -38,4 +40,9 @@ test('every vendored fixture matches its pinned SHA-256', async () => {
     const digest = createHash('sha256').update(await readFile(join(root, entry.path))).digest('hex');
     assert.equal(digest, entry.sha256, `${entry.path} differs from ${entry.repository}@${entry.commit}`);
   }
+});
+
+test('SDK_VERSION matches the package version', async () => {
+  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  assert.equal(SDK_VERSION, manifest.version, 'a release sets the same version in package.json and src/version.ts');
 });

@@ -192,7 +192,8 @@ pushed. It has no manual trigger and holds no npm token:
    attached to a release for the tag, with generated notes.
 
 The package stays `"private": true` between releases. A release is one
-change that sets `version` and flips `private` to `false`; the tag is pushed
+change that sets `version` (in `package.json` and in `src/version.ts`, which
+the tests keep equal) and flips `private` to `false`; the tag is pushed
 after it merges. A tag pushed while `private` is `true` stops at the first
 step, before anything is built.
 

@@ -11,6 +11,7 @@ import {
   encodeArguments,
   fromEnvelope,
   implementActivity,
+  SDK_VERSION,
   toEnvelope,
   Worker,
   type WorkerOptions,
@@ -57,6 +58,7 @@ describe('Worker registration and lifecycle', () => {
     await running(worker(server), async (stop) => {
       const [registration] = await server.until('/worker/register');
       assert.equal(registration?.body['runtime'], 'typescript');
+      assert.equal(registration?.body['sdk_version'], `durable-workflow-typescript/${SDK_VERSION}`);
       assert.deepEqual(registration?.body['supported_workflow_types'], ['test.workflow']);
       assert.deepEqual(registration?.body['supported_activity_types'], ['test.greet']);
       assert.deepEqual((registration?.body['capability_manifest'] as Record<string, unknown>)['parallel_group_policies'], {
