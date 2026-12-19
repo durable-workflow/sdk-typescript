@@ -1,0 +1,256 @@
+name: Release
+
+# Publishes @durable-workflow/sdk to npm when a v* tag is pushed. Publication
+# uses npm trusted publishing (OIDC) from the `npm` environment, which only
+# deploys v* tags, so there is no npm token anywhere. The package stays
+# "private": true between releases; the release change flips it and sets the
+# version, and scripts/check-release.ts refuses a tag that doesn't match.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, test and pack
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact-digest: ${{ steps.handoff.outputs.artifact-digest }}
+      artifact-id: ${{ steps.handoff.outputs.artifact-id }}
+      dist-tag: ${{ steps.release.outputs.dist_tag }}
+      source-run-attempt: ${{ github.run_attempt }}
+      source-run-id: ${{ github.run_id }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Check the tag against package.json
+        id: release
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          node scripts/check-release.ts "$RELEASE_REF" package.json > release-identity.txt
+          cat release-identity.txt
+          cat release-identity.txt >> "$GITHUB_OUTPUT"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify the vendored contract fixtures
+        run: npm run fixtures:verify
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build with tsc and pack
+        run: test/consumers/pack.sh
+      - name: Check that no Edge entry reaches a Node.js built-in (tarball)
+        run: node scripts/check-edge-imports.ts test/consumers/.pack/package
+      - name: Check the packed manifest
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: node scripts/check-release.ts "$RELEASE_REF" test/consumers/.pack/package/package.json
+      - name: Dry-run the publish of the packed tarball
+        env:
+          DIST_TAG: ${{ steps.release.outputs.dist_tag }}
+        run: npm publish --dry-run --access public --tag "$DIST_TAG" test/consumers/.pack/durable-workflow-sdk.tgz
+      - name: Stage the tarball for the handoff
+        run: |
+          set -euo pipefail
+          cp test/consumers/.pack/durable-workflow-sdk.tgz durable-workflow-sdk.tgz
+          sha256sum durable-workflow-sdk.tgz
+      - name: Upload the tarball as one immutable file
+        id: handoff
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: durable-workflow-sdk.tgz
+
+  publish:
+    name: Publish to npm
+    needs: [build]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: "0"
+          persist-credentials: "false"
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: isolated-npm-tarball
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.build.outputs.source-run-id }}
+      - name: Validate the exact tarball handoff
+        env:
+          ARTIFACT_DIRECTORY: isolated-npm-tarball
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact-digest }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+          EXPECTED_SOURCE_RUN_ATTEMPT: ${{ needs.build.outputs.source-run-attempt }}
+          EXPECTED_SOURCE_RUN_ID: ${{ needs.build.outputs.source-run-id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'producer artifact digest is not an exact SHA-256 digest\n' >&2
+            exit 1
+          fi
+          for identity in "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"; do
+            if [[ ! "$identity" =~ ^[1-9][0-9]*$ ]]; then
+              printf 'producer artifact identity is invalid\n' >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$ARTIFACT_DIRECTORY" =~ ^isolated-[a-z0-9][a-z0-9._-]*$ ]]; then
+            printf 'artifact validation directory is unsafe\n' >&2
+            exit 1
+          fi
+          mapfile -d '' entries < <(
+            /usr/bin/find "$ARTIFACT_DIRECTORY" -mindepth 1 -maxdepth 1 -print0
+          )
+          if [ "${#entries[@]}" -ne 1 ] || [ ! -f "${entries[0]}" ] || [ -L "${entries[0]}" ]; then
+            printf 'artifact handoff must contain exactly one regular file\n' >&2
+            exit 1
+          fi
+          observed_digest="$(/usr/bin/sha256sum "${entries[0]}")"
+          observed_digest="${observed_digest%% *}"
+          if [ "$observed_digest" != "$EXPECTED_ARTIFACT_DIGEST" ]; then
+            printf 'artifact digest mismatch: expected %s, got %s\n' \
+              "$EXPECTED_ARTIFACT_DIGEST" "$observed_digest" >&2
+            exit 1
+          fi
+          printf 'validated artifact %s from run %s attempt %s\n' \
+            "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Require npm 11.5.1 or later and Node.js 22.14 or later for trusted publishing
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          node -e '
+            const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+            const [npmMajor, npmMinor, npmPatch] = process.argv[1].split(".").map(Number);
+            if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 14)) throw new Error("Node.js 22.14 or later is required");
+            if (npmMajor < 11 || (npmMajor === 11 && (npmMinor < 5 || (npmMinor === 5 && npmPatch < 1)))) throw new Error("npm 11.5.1 or later is required");
+          ' "$(npm --version)"
+      - name: Check the tarball's manifest against the tag
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          tarball=isolated-npm-tarball/durable-workflow-sdk.tgz
+          test -f "$tarball"
+          mkdir -p .release-check
+          tar -xzf "$tarball" -C .release-check package/package.json
+          node scripts/check-release.ts "$RELEASE_REF" .release-check/package/package.json
+      - name: Publish with provenance through trusted publishing
+        env:
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+        run: >-
+          npm publish --provenance --access public --tag "$DIST_TAG"
+          isolated-npm-tarball/durable-workflow-sdk.tgz
+
+  github-release:
+    name: GitHub release
+    needs: [build, publish]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: "0"
+          persist-credentials: "false"
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: isolated-release-tarball
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.build.outputs.source-run-id }}
+      - name: Validate the exact tarball handoff
+        env:
+          ARTIFACT_DIRECTORY: isolated-release-tarball
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact-digest }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+          EXPECTED_SOURCE_RUN_ATTEMPT: ${{ needs.build.outputs.source-run-attempt }}
+          EXPECTED_SOURCE_RUN_ID: ${{ needs.build.outputs.source-run-id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'producer artifact digest is not an exact SHA-256 digest\n' >&2
+            exit 1
+          fi
+          for identity in "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"; do
+            if [[ ! "$identity" =~ ^[1-9][0-9]*$ ]]; then
+              printf 'producer artifact identity is invalid\n' >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$ARTIFACT_DIRECTORY" =~ ^isolated-[a-z0-9][a-z0-9._-]*$ ]]; then
+            printf 'artifact validation directory is unsafe\n' >&2
+            exit 1
+          fi
+          mapfile -d '' entries < <(
+            /usr/bin/find "$ARTIFACT_DIRECTORY" -mindepth 1 -maxdepth 1 -print0
+          )
+          if [ "${#entries[@]}" -ne 1 ] || [ ! -f "${entries[0]}" ] || [ -L "${entries[0]}" ]; then
+            printf 'artifact handoff must contain exactly one regular file\n' >&2
+            exit 1
+          fi
+          observed_digest="$(/usr/bin/sha256sum "${entries[0]}")"
+          observed_digest="${observed_digest%% *}"
+          if [ "$observed_digest" != "$EXPECTED_ARTIFACT_DIGEST" ]; then
+            printf 'artifact digest mismatch: expected %s, got %s\n' \
+              "$EXPECTED_ARTIFACT_DIGEST" "$observed_digest" >&2
+            exit 1
+          fi
+          printf 'validated artifact %s from run %s attempt %s\n' \
+            "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"
+      - name: Create the GitHub release with the published tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          prerelease=()
+          if [ "$DIST_TAG" = next ]; then prerelease=(--prerelease); fi
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            "${prerelease[@]}" \
+            "isolated-release-tarball/durable-workflow-sdk.tgz#durable-workflow-sdk-$VERSION.tgz"
