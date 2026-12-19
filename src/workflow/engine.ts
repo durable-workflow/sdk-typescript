@@ -384,6 +384,33 @@ export interface AllOptions {
   onFailure?: 'propagate' | 'cancel_remaining';
 }
 
+/** What {@link WorkflowRun.validateUpdate} found. */
+export type UpdateValidation =
+  | {
+      /** No validator is set for the update. */
+      found: false;
+    }
+  | {
+      /** A validator ran. */
+      found: true;
+      /** What the validator threw, when it rejected the update. Absent when it approved. */
+      rejection?: unknown;
+      /** Why the validator could not be run to a verdict (it was async or made a durable call). */
+      fault?: string;
+    };
+
+/** Options for `ctx.setUpdateHandler()`. */
+export interface UpdateHandlerOptions<Args extends readonly unknown[]> {
+  /**
+   * Runs before Native accepts the update, against the workflow's state
+   * replayed from history, and throws to reject it. A rejected update is
+   * never delivered to the handler. It must return synchronously, must not
+   * make durable calls, and its changes to workflow state are discarded.
+   * The update must be listed in `defineWorkflow(..., { updateValidators })`.
+   */
+  validator?: (...args: Args) => void;
+}
+
 /** Options for `ctx.waitForSignal()`. */
 export interface SignalWaitOptions {
   /** Whole seconds to wait before resolving with `null`. */
@@ -626,6 +653,7 @@ class RunCore {
   #signalHandlers = new Map<string, HandlerFunction>();
   #queryHandlers = new Map<string, HandlerFunction>();
   #updateHandlers = new Map<string, HandlerFunction>();
+  #updateValidators = new Map<string, HandlerFunction>();
   #messageWaits = new Set<OpState>();
   /** Conditions that already held when created: they settled at once and sent nothing. */
   #heldConditions = new WeakSet<DurablePromise<unknown>>();
@@ -812,6 +840,7 @@ class RunCore {
     this.#signalHandlers.clear();
     this.#queryHandlers.clear();
     this.#updateHandlers.clear();
+    this.#updateValidators.clear();
     this.#messageWaits.clear();
     this.#versions.clear();
     this.#claim = null;
@@ -1430,11 +1459,18 @@ class RunCore {
     return promise;
   }
 
-  setHandler(kind: 'signal' | 'query' | 'update', name: string, handler: HandlerFunction | undefined): void {
+  setHandler(kind: 'signal' | 'query' | 'update', name: string, handler: HandlerFunction | undefined, validator?: HandlerFunction): void {
     if (this.#disposed) {
       return;
     }
     const handlers = kind === 'signal' ? this.#signalHandlers : kind === 'query' ? this.#queryHandlers : this.#updateHandlers;
+    if (kind === 'update') {
+      if (handler === undefined || validator === undefined) {
+        this.#updateValidators.delete(name);
+      } else {
+        this.#updateValidators.set(name, validator);
+      }
+    }
     if (handler === undefined) {
       handlers.delete(name);
       return;
@@ -1687,6 +1723,41 @@ class RunCore {
       throw new TypeError(`the handler for query ${name} returned a promise; query handlers return their answer synchronously`);
     }
     return { found: true, value: value === undefined ? null : value };
+  }
+
+  /**
+   * Runs the validator set for update `name` against the replayed state.
+   * Returns the rejection when it throws. A validator cannot make durable
+   * calls, and must return synchronously.
+   */
+  validateUpdate(name: string, args: readonly unknown[]): UpdateValidation {
+    if (this.#disposed) {
+      throw new Error('the workflow run was disposed');
+    }
+    const validator = this.#updateValidators.get(name);
+    if (validator === undefined) {
+      return { found: false };
+    }
+    const refused = this.#refusal;
+    const durableCall = (): UpdateValidation => ({ found: true, fault: `the validator for update ${name} made a durable call; validators only read workflow state` });
+    let value: unknown;
+    try {
+      value = validator(...args);
+    } catch (error) {
+      if (error instanceof WorkflowShapeError || this.#refusal !== refused) {
+        return durableCall();
+      }
+      return { found: true, rejection: error };
+    }
+    if (this.#refusal !== refused) {
+      // The durable call was refused and swallowed by the call's guard.
+      return durableCall();
+    }
+    if (isThenable(value)) {
+      Promise.resolve(value).catch(() => undefined);
+      return { found: true, fault: `the validator for update ${name} returned a promise; validators return synchronously` };
+    }
+    return { found: true };
   }
 
   #applyUpdate(updateId: string, name: string, argumentsPayload: unknown, mode: 'live' | 'applied' | 'failed', recordedSequence: number | null): void {
@@ -3343,12 +3414,13 @@ function setMessageHandler(
   kind: 'signal' | 'query' | 'update',
   reference: { kind: string; name: string } | string,
   handler: HandlerFunction | undefined,
+  validator?: HandlerFunction,
 ): void {
   const name = messageName(kind, reference);
   if (handler !== undefined && typeof handler !== 'function') {
     throw new TypeError(`a ${kind} handler is a function, or undefined to remove it`);
   }
-  core(context).setHandler(kind, name, handler);
+  core(context).setHandler(kind, name, handler, validator);
 }
 
 function childWorkflowType(workflow: { kind: string; name: string } | string, options: ChildWorkflowOptions): string {
@@ -3597,13 +3669,18 @@ export class WorkflowContext {
   /**
    * Handles an update. The handler may change state and returns the update's
    * result, or throws to fail it. It may be async, but it cannot await a
-   * durable call: it must settle before the workflow goes quiet.
+   * durable call: it must settle before the workflow goes quiet. An optional
+   * `validator` can reject the update before Native accepts it.
    */
   setUpdateHandler<Args extends readonly unknown[], Result>(
     update: UpdateReference<Args, Result> | string,
     handler: ((...args: Args) => Result | PromiseLike<Result>) | undefined,
+    options: UpdateHandlerOptions<Args> = {},
   ): void {
-    setMessageHandler(this, 'update', update, handler as HandlerFunction | undefined);
+    if (options === null || typeof options !== 'object' || (options.validator !== undefined && typeof options.validator !== 'function')) {
+      throw new TypeError('ctx.setUpdateHandler() options.validator is a function');
+    }
+    setMessageHandler(this, 'update', update, handler as HandlerFunction | undefined, options.validator as HandlerFunction | undefined);
   }
 
   /** Starts a child workflow and resolves with its result, or rejects with a ChildWorkflowFailure. */
@@ -3807,6 +3884,14 @@ export class WorkflowRun {
     value: unknown;
   } {
     return this.#core.query(name, args);
+  }
+
+  /**
+   * Runs the update validator the workflow set for `name`, as an update
+   * validation task does after replaying the run's history.
+   */
+  validateUpdate(name: string, args: readonly unknown[] = []): UpdateValidation {
+    return this.#core.validateUpdate(name, args);
   }
 
   /** Releases the run. Pending durable promises are dropped without running workflow code. */

@@ -136,6 +136,8 @@ export interface WorkflowDefinition<Args extends readonly unknown[] = readonly u
   readonly queries: readonly string[];
   /** The update names declared for this type. */
   readonly updates: readonly string[];
+  /** The updates whose validator runs before Native accepts them. */
+  readonly updateValidators: readonly string[];
 }
 
 /** The signals, queries and updates a workflow type accepts, passed to {@link defineWorkflow}. */
@@ -146,6 +148,12 @@ export interface WorkflowMessages {
   queries?: ReadonlyArray<QueryReference<readonly unknown[], unknown>>;
   /** Updates the workflow handles. Native refuses an update the worker did not declare. */
   updates?: ReadonlyArray<UpdateReference<readonly unknown[], unknown>>;
+  /**
+   * Updates (also listed in `updates`) whose validator, set with
+   * `ctx.setUpdateHandler(ref, handler, { validator })`, Native runs before
+   * it accepts them.
+   */
+  updateValidators?: ReadonlyArray<UpdateReference<readonly unknown[], unknown>>;
 }
 
 function messageNames(kind: 'signal' | 'query' | 'update', references: ReadonlyArray<{ kind: string; name: string }> | undefined): readonly string[] {
@@ -313,12 +321,20 @@ export function defineWorkflow<Args extends readonly unknown[], Result>(
   if (typeof run !== 'function') {
     throw new TypeError('defineWorkflow(name, run) needs the workflow function as its second argument');
   }
+  const updates = messageNames('update', messages.updates);
+  const updateValidators = messageNames('update', messages.updateValidators);
+  for (const validated of updateValidators) {
+    if (!updates.includes(validated)) {
+      throw new TypeError(`defineWorkflow() updateValidators names update ${validated}, which updates does not list`);
+    }
+  }
   return Object.freeze({
     kind: 'workflow',
     name: checked,
     run,
     signals: messageNames('signal', messages.signals),
     queries: messageNames('query', messages.queries),
-    updates: messageNames('update', messages.updates),
+    updates,
+    updateValidators,
   });
 }

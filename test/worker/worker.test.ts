@@ -5,6 +5,8 @@ import {
   ActivityStopped,
   ApplicationFailure,
   defineActivity,
+  defineSignal,
+  defineUpdate,
   defineWorkflow,
   encodeArguments,
   fromEnvelope,
@@ -394,6 +396,83 @@ describe('Activity tasks', () => {
       assert.equal((lost?.body['failure'] as Record<string, unknown>)['type'], 'worker_lost');
       assert.equal(server.calls('/activity-tasks/at-q/complete').length, 1);
       assert.equal(server.calls('/deregister').length, 1);
+    });
+  });
+});
+
+describe('Worker update validation tasks', () => {
+  const deposit = defineSignal<[number]>('test.deposit');
+  const spend = defineUpdate<[number], number>('test.spend');
+  const wallet = defineWorkflow(
+    'test.wallet',
+    async (ctx) => {
+      let balance = 0;
+      ctx.setSignalHandler(deposit, (amount) => {
+        balance += amount;
+      });
+      ctx.setUpdateHandler(spend, (amount) => (balance -= amount), {
+        validator: (amount) => {
+          if (amount > balance) {
+            throw new ApplicationFailure(`only ${balance} left`, { type: 'InsufficientFunds' });
+          }
+        },
+      });
+      await ctx.waitForSignal(deposit);
+      return balance;
+    },
+    { signals: [deposit], updates: [spend], updateValidators: [spend] },
+  );
+
+  function validationTask(id: string, amount: number): Record<string, unknown> {
+    return {
+      task_kind: 'update_validation',
+      update_validation_task_id: id,
+      update_id: id,
+      update_validation_attempt: 1,
+      workflow_type: 'test.wallet',
+      update_name: 'test.spend',
+      update_arguments: encodeArguments([amount]),
+      workflow_arguments: encodeArguments([]),
+      lease_owner: 'worker-1',
+      history_events: [
+        { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+        { sequence: 2, event_type: 'SignalReceived', payload: { signal_id: 's1', signal_name: 'test.deposit', signal_wait_id: 'signal-command:s1', arguments: encodeArguments([5]) } },
+        { sequence: 3, event_type: 'SignalApplied', payload: { signal_id: 's1', signal_name: 'test.deposit', value: 5 } },
+      ],
+    };
+  }
+
+  test('declares the validator, advertises the capability, and approves or rejects against the replayed state', async () => {
+    const server = new FakeServer();
+    server.validationTasks.push(validationTask('v-ok', 5), validationTask('v-no', 6));
+    await running(worker(server, { workflows: [wallet], activities: [] }), async () => {
+      const [registration] = await server.until('/worker/register');
+      assert.ok((registration?.body['capabilities'] as string[]).includes('update_validation_tasks'));
+      const contracts = registration?.body['workflow_command_contracts'] as Record<string, Record<string, unknown>>;
+      assert.deepEqual(contracts['test.wallet']?.['update_validators'], ['test.spend']);
+      const [approve] = await server.until('/worker/update-validation-tasks/v-ok/approve');
+      assert.deepEqual(approve?.body, { lease_owner: 'worker-1', update_validation_attempt: 1, registration_token: server.token });
+      const [reject] = await server.until('/worker/update-validation-tasks/v-no/reject');
+      assert.deepEqual(reject?.body['failure'], { message: 'only 5 left', type: 'InsufficientFunds' });
+    });
+  });
+
+  test('a worker without validators neither advertises nor polls for validation tasks', async () => {
+    const server = new FakeServer();
+    await running(worker(server), async () => {
+      const [registration] = await server.until('/worker/register');
+      assert.ok(!(registration?.body['capabilities'] as string[]).includes('update_validation_tasks'));
+      await server.until('/worker/workflow-tasks/poll');
+      assert.equal(server.calls('/worker/update-validation-tasks/poll').length, 0);
+    });
+  });
+
+  test('a task for an update without a validator is reported as a worker failure', async () => {
+    const server = new FakeServer();
+    server.validationTasks.push({ ...validationTask('v-x', 1), update_name: 'test.unknown' });
+    await running(worker(server, { workflows: [wallet], activities: [] }), async () => {
+      const [reject] = await server.until('/worker/update-validation-tasks/v-x/reject');
+      assert.equal((reject?.body['failure'] as Record<string, unknown>)['reason'], 'update_validation_worker_failed');
     });
   });
 });

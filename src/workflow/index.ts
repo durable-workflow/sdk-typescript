@@ -29,6 +29,8 @@ export {
   SelectionHandle,
   type SelectionResult,
   type SignalWaitOptions,
+  type UpdateHandlerOptions,
+  type UpdateValidation,
   WorkflowContext,
   WorkflowRun,
   type WorkflowRunOptions,
