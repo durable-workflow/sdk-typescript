@@ -389,12 +389,12 @@ jobs:
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [test, typecheck, docs, pack, publish-dry-run, consumer-node, consumer-bundlers, consumer-test-runners]
+    needs: [test, typecheck, docs, pack, publish-dry-run, consumer-node, consumer-bundlers, consumer-test-runners, consumer-workerd]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       # Bun and Deno are tier 2 and do not gate the branch.
-      - name: Require every Node cell, the typecheck, the API reference, the publish dry run and the tier-1 consumers
+      - name: Require every Node cell, the typecheck, the API reference, the publish dry run and the tier-1 consumers, including Cloudflare Workers
         env:
           TEST_RESULT: ${{ needs.test.result }}
           TYPECHECK_RESULT: ${{ needs.typecheck.result }}
@@ -404,6 +404,7 @@ jobs:
           CONSUMER_NODE_RESULT: ${{ needs.consumer-node.result }}
           CONSUMER_BUNDLERS_RESULT: ${{ needs.consumer-bundlers.result }}
           CONSUMER_TEST_RUNNERS_RESULT: ${{ needs.consumer-test-runners.result }}
+          CONSUMER_WORKERD_RESULT: ${{ needs.consumer-workerd.result }}
         run: |
           test "$TEST_RESULT" = success
           test "$TYPECHECK_RESULT" = success
@@ -413,3 +414,4 @@ jobs:
           test "$CONSUMER_NODE_RESULT" = success
           test "$CONSUMER_BUNDLERS_RESULT" = success
           test "$CONSUMER_TEST_RUNNERS_RESULT" = success
+          test "$CONSUMER_WORKERD_RESULT" = success
