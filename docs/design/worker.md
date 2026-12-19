@@ -187,3 +187,6 @@ their work here:
   grace period.
 - `test/integration/*.integration.ts`: the same worker against a real Native
   Server, run with `npm run test:integration` when `DW_SERVER_URL` is set.
+  The CI job `Native Server integration` runs it against Native Server
+  3.68.0 (SQLite, pinned by digest) as a service container on every pull
+  request and push to `main`.

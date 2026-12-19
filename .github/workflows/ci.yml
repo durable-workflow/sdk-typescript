@@ -57,6 +57,48 @@ jobs:
       - name: Typecheck with erasable syntax only
         run: npm run typecheck
 
+  integration:
+    name: Native Server integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      server:
+        # Native Server 3.68.0 (SQLite), pinned by digest.
+        image: ghcr.io/durable-workflow/server@sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
+        env:
+          DW_AUTH_DRIVER: token
+          DW_AUTH_TOKEN: ci-integration-token
+        ports:
+          - 127.0.0.1:8080:8080
+    env:
+      DW_SERVER_URL: http://127.0.0.1:8080
+      DW_SERVER_TOKEN: ci-integration-token
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Wait for the Server
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent "$DW_SERVER_URL/api/ready" > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent "$DW_SERVER_URL/api/ready"
+          echo
+          curl --fail --silent -H "Authorization: Bearer $DW_SERVER_TOKEN" "$DW_SERVER_URL/api/cluster/info" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const info=JSON.parse(s);console.log(`Native Server ${info.version} (${info.implementation})`);})'
+      - name: Run the integration suite against the Server
+        run: npm run test:integration
+      - name: Show the Server log
+        if: ${{ failure() }}
+        env:
+          SERVER_CONTAINER: ${{ job.services.server.id }}
+        run: docker logs --tail 300 "$SERVER_CONTAINER"
+
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
