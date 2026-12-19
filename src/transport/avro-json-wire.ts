@@ -11,6 +11,7 @@
 // internal/transport/avro_json.go.
 
 import { avroJsonToPayload, payloadToAvroJson } from '../codec/avro-json.ts';
+import { randomUUID } from '../random.ts';
 import { serverAtLeast } from './version.ts';
 
 /** The ingress discovery members, under the top-level `capabilities` of `GET /api/cluster/info`. */
@@ -155,11 +156,6 @@ export function utf8Length(text: string): number {
   return length;
 }
 
-function randomNonce(): string {
-  const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
-  return typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
-}
-
 /**
  * The Avro JSON datum of an exact inline binary envelope, or `null` to keep
  * it binary: an external reference, another shape, a frame the codec
@@ -214,7 +210,8 @@ function replaceAt(node: unknown, path: readonly Step[], convert: (value: unknow
  * converted body over `budget` that its binary form was not already over.
  */
 export function avroJsonBody(body: Record<string, unknown>, route: AvroJsonRoute, payloadLimit: number, budget: number): string | null {
-  const nonce = randomNonce();
+  // Unguessable, so no string in the body can pose as a placeholder.
+  const nonce = randomUUID();
   const datums: string[] = [];
   let converted: unknown = body;
   for (const slot of route.slots) {
