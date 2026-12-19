@@ -17,7 +17,18 @@ import { HttpTransport, segment, ServerError, TransportError, type TransportOpti
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
-import type { Command, HistoryEvent, ServerCapabilities, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
+import type {
+  Command,
+  HistoryEvent,
+  LocalActivityAttemptReport,
+  LocalActivityHeartbeatReport,
+  LocalActivityReport,
+  LocalActivityRequest,
+  ServerCapabilities,
+  Step,
+  TaskClaim,
+  WorkflowTaskRoutes,
+} from '../workflow/protocol.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import {
   type ActivityContext,
@@ -114,6 +125,7 @@ interface WorkflowTask {
   condition_wait_id?: string | null;
   open_wait_id?: string | null;
   lease_expires_at?: string | null;
+  cancellation_request?: unknown;
 }
 
 interface QueryTask {
@@ -261,6 +273,9 @@ export function toWireCommand(command: Command): Record<string, unknown> {
     case 'schedule_activity':
     case 'start_child_workflow':
     case 'continue_as_new':
+    case 'record_local_activity':
+      // A local activity's `result` and `failure_details` are already the
+      // envelopes the worker encoded when it ran the activity.
       wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
       break;
     case 'complete_workflow':
@@ -339,6 +354,14 @@ function engineCapabilities(server: Record<string, unknown>): ServerCapabilities
       };
     }
   }
+  // Local activities need the version 1 contract and its command.
+  const local = server['local_activities'];
+  if (local !== null && typeof local === 'object') {
+    const block = local as Record<string, unknown>;
+    if (block['supported'] === true && block['version'] === 1 && block['command_type'] === 'record_local_activity') {
+      capabilities.local_activities = { supported: true };
+    }
+  }
   return capabilities;
 }
 
@@ -346,8 +369,84 @@ function engineCapabilities(server: Record<string, unknown>): ServerCapabilities
 const CLAIM_LOST = new Set(['workflow_task_attempt_mismatch', 'lease_owner_mismatch', 'lease_expired', 'stale_worker_registration', 'run_closed', 'task_not_found']);
 
 function claimLost(error: unknown): boolean {
-  return error instanceof ServerError && (error.status === 409 || error.status === 404) && CLAIM_LOST.has(error.reason);
+  return error instanceof LocalClaimLost || (error instanceof ServerError && (error.status === 409 || error.status === 404) && CLAIM_LOST.has(error.reason));
 }
+
+/**
+ * The workflow task's claim ended while a local activity ran: its lease could
+ * not be renewed, the run's cancellation arrived, or the worker shut down.
+ * Nothing is reported; the Server reclaims the task once its lease expires,
+ * and the next task runs the local activity again.
+ */
+class LocalClaimLost extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LocalClaimLost';
+  }
+}
+
+/** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
+const LOCAL_LEASE_RENEWAL_MS = 1_000;
+/** Native's limit on the heartbeat reports of one `record_local_activity`. */
+const MAX_LOCAL_HEARTBEATS = 1000;
+/** Native's limit on a local activity's encoded `failure_details`. */
+const MAX_LOCAL_FAILURE_DETAILS_BYTES = 65_536;
+/** The protocol version from which Native accepts `local_activities`. */
+const LOCAL_ACTIVITIES_PROTOCOL_VERSION = '1.18';
+
+/** PHP's `trim`, which Native applies to a local attempt's message and type. */
+function phpTrim(value: string): string {
+  return value.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, '');
+}
+
+/** The backoff after attempt `number` (from one): the policy's entry, the last one repeating, or none. */
+function localBackoff(policy: LocalActivityRequest['retry_policy'], number: number): number {
+  const list = policy?.backoff_seconds ?? [];
+  return list.length === 0 ? 0 : (list[Math.min(number, list.length) - 1] as number);
+}
+
+/**
+ * A local attempt's id: the same for a retried completion of the same task
+ * attempt, as Go and Rust derive it (a SHA-256 of the task, its attempt, the
+ * command and the attempt number).
+ */
+async function localAttemptId(taskId: string, taskAttempt: number, sequence: number, number: number): Promise<string> {
+  const source = `${taskId}\u0000${taskAttempt}\u0000${sequence}\u0000${number}`;
+  const subtle = (globalThis as { crypto?: { subtle?: { digest?: (algorithm: string, data: Uint8Array) => Promise<ArrayBuffer> } } }).crypto?.subtle;
+  if (typeof subtle?.digest !== 'function') {
+    return source.replaceAll('\u0000', ':').slice(0, 255);
+  }
+  const digest = new Uint8Array(await subtle.digest('SHA-256', new TextEncoder().encode(source)));
+  return [...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Resolves with the promise's value, or null once `ms` pass or `signal` aborts. Never rejects. */
+function within<T>(promise: Promise<T>, ms: number, signal: AbortSignal): Promise<{ value: T } | null> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(null);
+      return;
+    }
+    const finish = (value: { value: T } | null): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', aborted);
+      resolve(value);
+    };
+    const aborted = (): void => {
+      finish(null);
+    };
+    const timer = setTimeout(aborted, Math.max(0, ms));
+    signal.addEventListener('abort', aborted, { once: true });
+    promise.then((value) => {
+      finish({ value });
+    });
+  });
+}
+
+type LocalAttempt =
+  | { kind: 'completed'; result: unknown; heartbeats: LocalActivityHeartbeatReport[] }
+  | { kind: 'failed'; failure: FailureReport; heartbeats: LocalActivityHeartbeatReport[] }
+  | { kind: 'timed_out'; timeoutKind: string; heartbeats: LocalActivityHeartbeatReport[] };
 
 /** The delivery-pending reasons after which a scope delivery is retried within the claim. */
 const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
@@ -379,6 +478,9 @@ export class Worker {
   #running = false;
   #stop: AbortController | null = null;
   #activityControllers = new Set<AbortController>();
+  /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
+  #localControllers = new Set<AbortController>();
+  #localStopping = false;
   #activeWorkflowTasks = 0;
   #activeActivityTasks = 0;
 
@@ -438,6 +540,7 @@ export class Worker {
       throw new Error('this worker is already running');
     }
     this.#running = true;
+    this.#localStopping = false;
     const stop = new AbortController();
     this.#stop = stop;
     const external = options.signal;
@@ -463,6 +566,7 @@ export class Worker {
             stop.signal,
             (signal) => this.#pollWorkflowTask(signal),
             (task) => this.#handleWorkflowTask(task),
+            () => this.#drainLocalActivities(),
           ),
         );
       }
@@ -577,7 +681,8 @@ export class Worker {
       ],
       workflow_command_contracts: this.#commandContracts(),
       capability_manifest: {
-        local_activities: { supported: false },
+        // A worker that runs workflows can run their local activities.
+        local_activities: { supported: this.#workflows.size > 0, minimum_protocol_version: LOCAL_ACTIVITIES_PROTOCOL_VERSION },
         worker_sessions: { supported: false },
         sticky_execution: { supported: false },
         parallel_group_policies: { supported: true, version: 1, policies: ['propagate', 'cancel_remaining', 'settle'] },
@@ -585,6 +690,9 @@ export class Worker {
     };
     if (this.#validates()) {
       (body['capabilities'] as string[]).push('update_validation_tasks');
+    }
+    if (this.#workflows.size > 0) {
+      (body['capabilities'] as string[]).push('local_activities');
     }
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
@@ -1206,6 +1314,28 @@ export class Worker {
         const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
         return { delivered: answer['delivered'] === true };
       },
+      runLocalActivity: async (request) => {
+        // Renews the claim's lease. A refusal, or a run cancellation the claim
+        // did not carry, ends the claim: the cancellation reaches the run
+        // through the next task, as in Go.
+        const renew = async (): Promise<void> => {
+          let answer: Record<string, unknown>;
+          try {
+            answer = await route('heartbeat workflow task', 'heartbeat', {});
+          } catch (error) {
+            throw new LocalClaimLost(`the workflow task lease could not be renewed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          if (answer['renewed'] !== true) {
+            throw new LocalClaimLost('the Server did not renew the workflow task lease');
+          }
+          const requested = answer['cancellation_request'];
+          const carried = task.cancellation_request;
+          if (requested !== undefined && requested !== null && (carried === undefined || carried === null)) {
+            throw new LocalClaimLost("the run's cancellation was requested while a local activity ran");
+          }
+        };
+        return this.#runLocalActivity(task, request, renew);
+      },
     };
   }
 
@@ -1253,6 +1383,253 @@ export class Worker {
       }
     }
     await this.#payloads.offload(body, slots, 'completion', { kind: 'workflow' });
+  }
+
+  // ---------------------------------------------------------- local activities
+
+  /**
+   * Runs every attempt of one local activity in this process, renewing the
+   * workflow task's lease, and reports how it ended. Retries wait out their
+   * backoff here, within the schedule-to-close timeout, as Go and Rust do.
+   */
+  async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, renew: () => Promise<void>): Promise<LocalActivityReport> {
+    const implementation = this.#activities.get(request.activity_type);
+    if (implementation === undefined) {
+      throw new Error(
+        `local activity ${request.activity_type} is not registered on this worker; a local activity runs in the workflow worker, so register its implementation with implementActivity there`,
+      );
+    }
+    const encoded = encodeArguments(request.arguments);
+    const policy = request.retry_policy;
+    const maxAttempts = Math.max(1, policy?.max_attempts ?? 1);
+    const total = request.schedule_to_close_timeout === undefined ? null : Date.now() + request.schedule_to_close_timeout * 1000;
+    const attempts: LocalActivityAttemptReport[] = [];
+    let budget = MAX_LOCAL_HEARTBEATS;
+    for (let number = 1; ; number++) {
+      if (this.#localStopping) {
+        throw new LocalClaimLost('the worker is shutting down');
+      }
+      await renew();
+      const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
+      const startedAt = Date.now();
+      const attempt: LocalAttempt =
+        total !== null && startedAt >= total
+          ? { kind: 'timed_out', timeoutKind: 'schedule_to_close', heartbeats: [] }
+          : await this.#localAttempt(task, request, implementation, encoded, number, attemptId, total, budget, renew);
+      budget -= attempt.heartbeats.length;
+      const report: LocalActivityAttemptReport = {
+        attempt_id: attemptId,
+        attempt_number: number,
+        outcome: 'completed',
+        duration_ms: Math.max(0, Date.now() - startedAt),
+        heartbeats: attempt.heartbeats,
+      };
+      if (attempt.kind === 'completed') {
+        attempts.push(report);
+        await renew();
+        return { outcome: 'completed', attempts, result: attempt.result };
+      }
+      const failure: FailureReport =
+        attempt.kind === 'failed'
+          ? attempt.failure
+          : { type: 'LocalActivityTimeout', message: `local activity exceeded its ${attempt.timeoutKind.replaceAll('_', '-')} timeout`, non_retryable: false };
+      const type = phpTrim(failure.type) === '' ? 'TypeScriptActivityFailure' : phpTrim(failure.type);
+      const message = phpTrim(failure.message) === '' ? type : phpTrim(failure.message);
+      const nonRetryable = failure.non_retryable || (policy?.non_retryable_error_types?.includes(type) ?? false);
+      const timeoutKind = attempt.kind === 'timed_out' ? attempt.timeoutKind : null;
+      report.outcome = timeoutKind === null ? 'failed' : 'timed_out';
+      report.message = message;
+      report.exception_type = type;
+      report.non_retryable = nonRetryable;
+      if (timeoutKind !== null) {
+        report.timeout_kind = timeoutKind;
+      }
+      if (number < maxAttempts && !nonRetryable && timeoutKind !== 'schedule_to_close') {
+        const backoff = localBackoff(policy, number);
+        report.retry_reason = timeoutKind === null ? 'failure' : 'timeout';
+        report.backoff_seconds = backoff;
+        attempts.push(report);
+        await this.#localBackoffWait(backoff * 1000, total, renew);
+        continue;
+      }
+      attempts.push(report);
+      await renew();
+      const terminal: LocalActivityReport = { outcome: report.outcome, attempts, message, exception_type: type, non_retryable: nonRetryable };
+      if (timeoutKind !== null) {
+        terminal.timeout_kind = timeoutKind;
+      } else if (failure.details !== undefined && JSON.stringify(failure.details).length <= MAX_LOCAL_FAILURE_DETAILS_BYTES) {
+        terminal.failure_details = failure.details;
+      }
+      return terminal;
+    }
+  }
+
+  /** Runs one attempt until it settles, a timeout passes, or the claim ends. A timed-out attempt's signal aborts and its outcome is discarded. */
+  async #localAttempt(
+    task: WorkflowTask,
+    request: LocalActivityRequest,
+    implementation: ActivityImplementation<readonly unknown[], unknown>,
+    encoded: unknown,
+    number: number,
+    attemptId: string,
+    total: number | null,
+    budget: number,
+    renew: () => Promise<void>,
+  ): Promise<LocalAttempt> {
+    const controller = new AbortController();
+    this.#localControllers.add(controller);
+    const started = Date.now();
+    const beats = { active: true, last: started, elapsed: 0, reports: [] as LocalActivityHeartbeatReport[], overflow: false };
+    const info: ActivityInfo = Object.freeze({
+      activityType: request.activity_type,
+      taskId: task.task_id,
+      activityExecutionId: `local:${task.run_id}:${request.sequence}`,
+      activityAttemptId: attemptId,
+      attemptNumber: number,
+      workflowId: task.workflow_id,
+      runId: task.run_id,
+      workflowType: task.workflow_type,
+      namespace: this.#transport.namespace,
+      taskQueue: this.taskQueue,
+      idempotencyKey: null,
+      local: true,
+    });
+    const context: ActivityContext = Object.freeze({
+      info,
+      signal: controller.signal,
+      heartbeat: async (progress: HeartbeatOptions = {}): Promise<void> => {
+        if (!beats.active || controller.signal.aborted) {
+          return;
+        }
+        if (beats.reports.length >= budget) {
+          beats.overflow = true;
+          throw new Error(`local_activity_heartbeat_limit_exceeded: a local activity records at most ${MAX_LOCAL_HEARTBEATS} heartbeats`);
+        }
+        const now = Date.now();
+        beats.elapsed = Math.max(beats.elapsed, now - started);
+        const details: Record<string, unknown> = {};
+        for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
+          if (progress[key] !== undefined) {
+            details[key] = progress[key];
+          }
+        }
+        beats.reports.push(Object.keys(details).length === 0 ? { elapsed_ms: beats.elapsed } : { elapsed_ms: beats.elapsed, details });
+        beats.last = now;
+      },
+    });
+    const close = (): LocalActivityHeartbeatReport[] => {
+      beats.active = false;
+      this.#localControllers.delete(controller);
+      return beats.reports;
+    };
+    let args: unknown[];
+    try {
+      args = decodeArguments(encoded, { longs: this.#options.longs ?? 'number' });
+    } catch (error) {
+      if (error instanceof CodecError) {
+        return { kind: 'failed', failure: { type: 'ActivityCodecError', message: error.message, non_retryable: true }, heartbeats: close() };
+      }
+      close();
+      throw error;
+    }
+    const settled = new Promise<{ ok: true; value: unknown } | { ok: false; error: unknown }>((resolve) => {
+      Promise.resolve()
+        .then(() => implementation.run(context, ...args))
+        .then(
+          (value) => {
+            resolve({ ok: true, value });
+          },
+          (error: unknown) => {
+            resolve({ ok: false, error });
+          },
+        );
+    });
+    const attemptDeadline = request.start_to_close_timeout === undefined ? null : started + request.start_to_close_timeout * 1000;
+    try {
+      for (;;) {
+        const heartbeatDeadline = request.heartbeat_timeout === undefined ? null : beats.last + request.heartbeat_timeout * 1000;
+        let next: number | null = null;
+        let kind = '';
+        for (const [at, candidate] of [
+          [total, 'schedule_to_close'],
+          [attemptDeadline, 'start_to_close'],
+          [heartbeatDeadline, 'heartbeat'],
+        ] as const) {
+          if (at !== null && (next === null || at < next)) {
+            next = at;
+            kind = candidate;
+          }
+        }
+        const wait = next === null ? LOCAL_LEASE_RENEWAL_MS : Math.min(next - Date.now(), LOCAL_LEASE_RENEWAL_MS);
+        const outcome = await within(settled, wait, controller.signal);
+        if (outcome !== null) {
+          const heartbeats = close();
+          if (beats.overflow) {
+            return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
+          }
+          if (!outcome.value.ok) {
+            return { kind: 'failed', failure: failureReport(outcome.value.error, 'TypeScriptActivityFailure'), heartbeats };
+          }
+          try {
+            return { kind: 'completed', result: toEnvelope(outcome.value.value === undefined ? null : outcome.value.value), heartbeats };
+          } catch (error) {
+            if (error instanceof CodecError) {
+              return { kind: 'failed', failure: { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'malformed_output' }, heartbeats };
+            }
+            throw error;
+          }
+        }
+        if (controller.signal.aborted) {
+          throw new LocalClaimLost('the worker shut down while a local activity ran');
+        }
+        if (next !== null && Date.now() >= next) {
+          if (kind === 'heartbeat' && request.heartbeat_timeout !== undefined && beats.last + request.heartbeat_timeout * 1000 > Date.now()) {
+            continue;
+          }
+          controller.abort(new ActivityStopped('timed_out', `the local activity exceeded its ${kind.replaceAll('_', '-')} timeout`));
+          return { kind: 'timed_out', timeoutKind: kind, heartbeats: close() };
+        }
+        try {
+          await renew();
+        } catch (error) {
+          controller.abort(new ActivityStopped('lease_lost', error instanceof Error ? error.message : String(error)));
+          throw error;
+        }
+      }
+    } finally {
+      close();
+    }
+  }
+
+  /** Waits out a retry's backoff, renewing the lease, until the schedule-to-close deadline at the latest. */
+  async #localBackoffWait(ms: number, total: number | null, renew: () => Promise<void>): Promise<void> {
+    const wake = Math.min(Date.now() + ms, total ?? Number.POSITIVE_INFINITY);
+    const controller = new AbortController();
+    this.#localControllers.add(controller);
+    try {
+      while (Date.now() < wake) {
+        await sleep(Math.min(wake - Date.now(), LOCAL_LEASE_RENEWAL_MS), controller.signal);
+        if (controller.signal.aborted) {
+          throw new LocalClaimLost('the worker shut down during a local activity retry backoff');
+        }
+        await renew();
+      }
+    } finally {
+      this.#localControllers.delete(controller);
+    }
+  }
+
+  /** On shutdown, gives running local attempts the activity grace period, then stops them and abandons their tasks. */
+  async #drainLocalActivities(): Promise<void> {
+    const grace = this.#options.activityShutdownGraceMs ?? 10_000;
+    const deadline = Date.now() + grace;
+    while (this.#localControllers.size > 0 && Date.now() < deadline) {
+      await sleep(Math.min(50, deadline - Date.now()));
+    }
+    this.#localStopping = true;
+    for (const controller of this.#localControllers) {
+      controller.abort(new ActivityStopped('worker_shutdown', 'the worker is shutting down'));
+    }
   }
 
   async #failWorkflowTask(task: WorkflowTask, failure: { type: string; message: string; reason?: string }): Promise<void> {
@@ -1332,6 +1709,7 @@ export class Worker {
       namespace: task.namespace ?? this.#transport.namespace,
       taskQueue: this.taskQueue,
       idempotencyKey: task.idempotency_key ?? null,
+      local: false,
     });
     const context: ActivityContext = Object.freeze({
       info,

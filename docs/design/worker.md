@@ -7,8 +7,9 @@ choices as the Go and Rust SDKs.
 ## Portability
 
 `src/transport`, `src/worker` and `src/client` use only global `fetch`,
-`AbortController`, `AbortSignal`, `setTimeout`, `TextDecoder`,
-`URLSearchParams` and `crypto.randomUUID`. Nothing under `src/` imports a
+`AbortController`, `AbortSignal`, `setTimeout`, `TextDecoder`, `TextEncoder`,
+`URLSearchParams`, `crypto.randomUUID` and `crypto.subtle.digest` (a local
+attempt's id falls back to a plain id where it is missing). Nothing under `src/` imports a
 `node:` module, so the client can be bundled for edge runtimes and the worker
 runs wherever those Web APIs exist. Tests may use `node:` modules.
 `scripts/check-edge-imports.ts` enforces this on the sources, the build and
@@ -47,6 +48,8 @@ Workflow and activity code only see values. The worker converts at the edge:
 | `ChildRunCompleted.output`, `SideEffectRecorded.result` | in | `fromEnvelope` |
 | `schedule_activity`, `start_child_workflow` and `continue_as_new` `arguments` | out | `encodeArguments` |
 | `complete_workflow.result`, `complete_update.result`, `record_side_effect.result`, activity `result`, query `result_envelope` | out | `toEnvelope` |
+| `record_local_activity` `arguments` | out | `encodeArguments` |
+| `record_local_activity` `result` and `failure_details` | out | `toEnvelope` when the worker runs the activity; the engine reads the result back through `decodePayload` |
 | failure `details` | out | `toEnvelope` |
 
 The codec reads inline `{"codec":"avro","blob":…}` envelopes. Before a task
@@ -88,8 +91,10 @@ Encoding failures:
 
 - `runtime: "typescript"`, the workflow and activity wire names, and the
   optional `build_id`;
-- the `capability_manifest` that protocol 1.18+ requires: `local_activities`,
-  `worker_sessions` and `sticky_execution` declared unsupported, and
+- the `capability_manifest` that protocol 1.18+ requires: `local_activities`
+  supported with `minimum_protocol_version: 1.18` when the worker runs any
+  workflow type (and unsupported otherwise), `worker_sessions` and
+  `sticky_execution` declared unsupported, and
   `parallel_group_policies` version 1 with `propagate`, `cancel_remaining`
   and `settle` (Native refuses a policy-carrying group from a worker that
   does not declare it);
@@ -98,7 +103,9 @@ Encoding failures:
   `condition_wait_update_settlement`, `cooperative_cancellation`,
   `activity_cancellation_acknowledgement`, `memo_upserts` and
   `typed_search_attributes`, plus `update_validation_tasks`
-  when a workflow type declares an update validator;
+  when a workflow type declares an update validator, and `local_activities`
+  when the worker runs a workflow type (Native refuses a registration whose
+  flat capability and manifest entry disagree);
 - `workflow_command_contracts`: for each workflow type, the signal, query
   and update names its definition declares
   (`defineWorkflow(name, run, { signals, queries, updates, updateValidators })`),
@@ -254,6 +261,62 @@ A route refused with `workflow_task_attempt_mismatch`, `lease_owner_mismatch`,
 `task_not_found` means another attempt holds the task now; the worker drops
 the run and reports nothing.
 
+## Local activities
+
+The worker passes `local_activities` to the engine only when the Server
+advertises the version 1 contract with `command_type:
+record_local_activity`. When the engine calls the task's `runLocalActivity`
+route (see [authoring-model.md](authoring-model.md#local-activities)), the
+worker:
+
+1. Fails the workflow task if this worker does not register the activity's
+   implementation, and encodes the arguments, so a codec refusal fails the
+   task before anything runs. The function gets the arguments decoded again,
+   as an activity task would.
+2. Before each attempt, renews the claim with `POST
+   /worker/workflow-tasks/{id}/heartbeat`, then calls the function with an
+   `ActivityContext` whose `info.local` is `true`, `taskId` is the workflow
+   task, `activityAttemptId` is a SHA-256 of the task id, the task attempt,
+   the command's sequence and the attempt number (as Go and Rust derive it),
+   `activityExecutionId` is `local:<run id>:<sequence>` and `idempotencyKey`
+   is `null`. `heartbeat(progress)` keeps `{ elapsed_ms, details }` with the
+   attempt and resolves at once; past 1,000 heartbeats in one command it
+   rejects, and the attempt fails as the non-retryable
+   `LocalActivityHeartbeatLimit`.
+3. While the attempt runs, renews the lease every second, as Go and Rust do,
+   and enforces the timeouts. At a deadline the attempt's signal aborts with
+   `ActivityStopped` reason `timed_out`, and the attempt is reported
+   `timed_out` with its `timeout_kind` (`start_to_close`,
+   `schedule_to_close` or `heartbeat`) and type `LocalActivityTimeout`; the
+   function's eventual outcome is discarded. A schedule-to-close deadline
+   that passes before an attempt starts is reported as a timed-out attempt
+   without calling the function.
+4. Classifies the outcome as an activity task does: a returned value is
+   encoded (a codec refusal is the non-retryable `ActivityCodecError`), and a
+   throw reports its type, message, `non_retryable` and encoded details. A
+   type in the policy's `non_retryable_error_types` is non-retryable.
+5. Retries while attempts remain, the failure is retryable and it was not a
+   schedule-to-close timeout. The attempt gets `retry_reason` `failure` or
+   `timeout` and `backoff_seconds` from the policy (the last entry repeats;
+   no list means 0), and the worker waits out the backoff, renewing the
+   lease, until the schedule-to-close deadline at the latest.
+6. Renews once more and returns the report: the attempts and the encoded
+   result, or the terminal message, type, `non_retryable`, `timeout_kind`
+   and, for a failure, `failure_details` of at most 64 KiB.
+
+**A lost claim.** A renewal that fails, is refused, does not answer
+`renewed: true`, or carries a `cancellation_request` the task's claim did not
+carry ends the claim, as in Go. The attempt's signal aborts with `lease_lost`
+and the worker reports nothing for the task: no completion, no failure.
+Native's repair reclaims the task once its lease expires, and the next task
+runs the local activity again; a new run cancellation reaches the run
+through that task.
+
+**Shutdown.** Running local attempts and backoffs get
+`activityShutdownGraceMs`. After that their signals abort with
+`worker_shutdown`, their tasks are abandoned the same way, and no new local
+attempt starts.
+
 ## Activity tasks
 
 `implementActivity(reference, fn)` pairs an activity reference with its
@@ -307,7 +370,11 @@ Aborting the run signal:
 These worker-side contracts are not declared, so the Server never routes
 their work here:
 
-- local activities, worker sessions and the sticky history suffix;
+- worker sessions and the sticky history suffix;
+- the prepared local activity routes and the `prepared_local_activities`
+  capabilities, which a scoped or grouped local activity needs; those
+  shapes are refused instead (see
+  [authoring-model.md](authoring-model.md#local-activities));
 - the Avro JSON payload transport;
 - activity-workflow continuations and carried polls.
 
@@ -335,6 +402,20 @@ their work here:
   race members, condition reopenings in a race, conditions in all-groups,
   and the refused wait shapes, warm and cold, each followed by a cold
   replay.
+- `test/workflow/local-activities.test.ts`: local activities run through
+  the scripted route, warm and cold, each followed by a cold replay that
+  never calls the route: a completion followed by more steps in the same
+  task, a chain with retries, failures and timeouts that reject with the
+  same `ActivityFailure` live and on replay, a local activity after a
+  signal, nondeterminism between local and remote activities, a recorded
+  local activity without its outcome, the pending call without a route, and
+  every refused shape and option.
+- `test/worker/local-activities.test.ts`: the worker's side against the fake
+  Server: the declared capability, a completed attempt with heartbeats and
+  lease renewals, retries with backoff, a non-retryable failure with
+  details, a start-to-close timeout, an unregistered activity, a Server
+  without the capability, and the claims abandoned on a refused renewal, a
+  run cancellation and shutdown.
 - `test/worker/worker.test.ts`: the worker against a scripted fake Server
   (`test/worker/fake-server.ts`): registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,
@@ -349,7 +430,10 @@ their work here:
   wait and a scoped child; abandon; a stop acknowledgement) and the run's
   cooperative cancellation, signal and condition waits (several at once,
   timed signal waits, races between waits, children, a child group and a
-  timer, and a condition in an all-group), update validators (an approval
+  timer, and a condition in an all-group), local activities (completions,
+  a retry with backoff, a non-retryable failure, a timeout and heartbeats,
+  on a warm worker and on one that replays every task cold, without running
+  a recorded local activity again), update validators (an approval
   and a rejection against replayed state), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server

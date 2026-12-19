@@ -6,9 +6,13 @@ import { type ActivityReference, wireName } from '../workflow/references.ts';
 export interface ActivityInfo {
   /** The activity's wire name. */
   readonly activityType: string;
-  /** The activity task id. */
+  /** The activity task id; for a local activity, the id of the workflow task that runs it. */
   readonly taskId: string;
-  /** The activity execution id, shared by every attempt of the activity. */
+  /**
+   * The activity execution id, shared by every attempt of the activity. A
+   * local activity has no execution until its outcome is recorded, so this
+   * is `local:<run id>:<sequence>` for one.
+   */
   readonly activityExecutionId: string;
   /** This attempt's id. */
   readonly activityAttemptId: string;
@@ -24,8 +28,10 @@ export interface ActivityInfo {
   readonly namespace: string;
   /** The task queue the worker polls. */
   readonly taskQueue: string;
-  /** The attempt's idempotency key; stable across retries of the same activity. */
+  /** The attempt's idempotency key; stable across retries of the same activity. Null for a local activity. */
   readonly idempotencyKey: string | null;
+  /** Whether the attempt is a local activity, run in the workflow worker during a workflow task. */
+  readonly local: boolean;
 }
 
 /** The progress a heartbeat reports; every field is optional. */
@@ -49,7 +55,9 @@ export type ActivityStopReason =
   /** The worker is shutting down. */
   | 'worker_shutdown'
   /** The Server no longer recognises this attempt's lease (timed out or reassigned). */
-  | 'lease_lost';
+  | 'lease_lost'
+  /** A local attempt passed its start-to-close, schedule-to-close or heartbeat timeout; its outcome is discarded. */
+  | 'timed_out';
 
 /** The error an activity's `signal.reason` carries. */
 export class ActivityStopped extends Error {
@@ -75,7 +83,9 @@ export interface ActivityContext {
   /**
    * Records a heartbeat. The Server's answer tells the worker whether the
    * attempt was cancelled, which aborts `signal`. Resolves once the Server
-   * has answered.
+   * has answered. A local activity's heartbeat is kept with its attempt and
+   * recorded with its outcome; it resolves at once, and rejects once the
+   * activity has recorded 1,000 heartbeats.
    */
   heartbeat(progress?: HeartbeatOptions): Promise<void>;
 }

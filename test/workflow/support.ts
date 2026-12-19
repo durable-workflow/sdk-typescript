@@ -427,6 +427,9 @@ export class History {
         case 'upsert_search_attributes':
           this.add('SearchAttributesUpserted', { sequence, attributes: command['attributes'], attribute_types: command['attribute_types'] ?? null });
           break;
+        case 'record_local_activity':
+          this.#recordLocal(sequence as number, command);
+          break;
         case 'record_version_marker':
           this.add('VersionMarkerRecorded', {
             sequence,
@@ -450,6 +453,71 @@ export class History {
       }
     }
     return this;
+  }
+
+  /**
+   * A local activity's report, recorded as Native's record_local_activity
+   * writes it: the schedule, each attempt's start, heartbeats and retry, and
+   * the terminal event, all marked execution_mode local.
+   */
+  #recordLocal(sequence: number, command: Record<string, unknown>): void {
+    this.#commands.set(sequence, command);
+    const base = {
+      execution_mode: 'local',
+      local_activity: true,
+      activity_execution_id: `local-${sequence}`,
+      activity_class: command['activity_type'],
+      activity_type: command['activity_type'],
+      sequence,
+    };
+    this.add('ActivityScheduled', { ...base, activity: { status: 'pending', execution_mode: 'local', retry_policy: command['retry_policy'] ?? null } });
+    const attempts = command['attempts'] as Array<Record<string, unknown>>;
+    attempts.forEach((attempt, index) => {
+      const identity = { activity_attempt_id: `attempt-${sequence}-${index + 1}`, worker_attempt_id: attempt['attempt_id'] ?? null, attempt_number: attempt['attempt_number'] };
+      this.add('ActivityStarted', { ...base, ...identity });
+      for (const beat of (attempt['heartbeats'] as Array<Record<string, unknown>> | undefined) ?? []) {
+        this.add('ActivityHeartbeatRecorded', { ...base, ...identity, ...(beat['details'] === undefined ? {} : { progress: beat['details'] }) });
+      }
+      if (index < attempts.length - 1) {
+        this.add('ActivityRetryScheduled', {
+          ...base,
+          ...identity,
+          retry_after_attempt: attempt['attempt_number'],
+          message: attempt['message'],
+          exception_type: attempt['exception_type'] ?? null,
+          retry_reason: attempt['retry_reason'],
+          retry_backoff_seconds: attempt['backoff_seconds'] ?? 0,
+        });
+      }
+    });
+    switch (command['outcome']) {
+      case 'completed':
+        this.add('ActivityCompleted', { ...base, result: command['result'], payload_codec: 'avro' });
+        break;
+      case 'timed_out':
+        this.add('ActivityTimedOut', {
+          ...base,
+          failure_id: `failure-${sequence}`,
+          failure_category: 'timeout',
+          timeout_kind: command['timeout_kind'],
+          message: command['message'],
+          exception_class: command['exception_type'] ?? null,
+          activity: { exception: JSON.stringify({ message: command['message'] }) },
+        });
+        break;
+      default:
+        this.add('ActivityFailed', {
+          ...base,
+          failure_id: `failure-${sequence}`,
+          failure_category: 'application',
+          message: command['message'],
+          exception_type: command['exception_type'] ?? null,
+          non_retryable: command['non_retryable'] === true,
+          ...(command['failure_details'] === undefined ? {} : { exception: { details: command['failure_details'], details_payload_codec: 'avro' } }),
+          activity: { exception: JSON.stringify({ message: command['message'] }) },
+        });
+        break;
+    }
   }
 
   /** The fences a delivery records for its boundary's open activities and timers. */

@@ -155,6 +155,12 @@ export interface CancellationScopeCapability {
   child_cancellation_policies?: readonly string[];
 }
 
+/** The Server's `local_activities` capability, as the worker passes it to the engine. */
+export interface LocalActivitiesCapability {
+  /** Whether the Server records `record_local_activity` from this worker; local activities run only when this is `true`. */
+  supported: boolean;
+}
+
 /** The parts of `server_capabilities` the authoring core reads. */
 export interface ServerCapabilities {
   /**
@@ -169,6 +175,94 @@ export interface ServerCapabilities {
   memo_upserts?: boolean;
   /** Whether the Server applies `upsert_search_attributes` (`typed_search_attributes`). */
   search_attribute_upserts?: boolean;
+  /** Whether the Server records local activities (`record_local_activity`). */
+  local_activities?: LocalActivitiesCapability;
+}
+
+/** A local activity's retry policy, as `record_local_activity` carries it. */
+export interface LocalActivityRetryPolicy {
+  /** Attempts in all, including the first (at most 100). */
+  max_attempts: number;
+  /** Whole seconds to wait before each retry; the last entry repeats. */
+  backoff_seconds?: number[];
+  /** Failure types that are never retried. */
+  non_retryable_error_types?: string[];
+}
+
+/** What the engine asks the worker to run for one local activity at the frontier. */
+export interface LocalActivityRequest {
+  /** The authored sequence the `record_local_activity` command takes. */
+  sequence: number;
+  /** The activity's wire name. */
+  activity_type: string;
+  /** The activity's arguments, as workflow code passed them. */
+  arguments: unknown[];
+  /** Seconds one attempt may run. */
+  start_to_close_timeout?: number;
+  /** Seconds the whole execution may take, retries and backoff included. */
+  schedule_to_close_timeout?: number;
+  /** Seconds an attempt may go without a heartbeat. */
+  heartbeat_timeout?: number;
+  /** How failed attempts are retried; one attempt when omitted. */
+  retry_policy?: LocalActivityRetryPolicy;
+}
+
+/** One heartbeat a local attempt recorded. */
+export interface LocalActivityHeartbeatReport {
+  /** Milliseconds from the attempt's start. Never decreases within an attempt. */
+  elapsed_ms: number;
+  /** The heartbeat's progress object, if any. */
+  details?: Record<string, unknown>;
+}
+
+/** One attempt of a local activity, in the order the worker ran them. */
+export interface LocalActivityAttemptReport {
+  /** The worker's id for the attempt, unique within the report. */
+  attempt_id?: string;
+  /** The one-based attempt number. */
+  attempt_number: number;
+  /** How the attempt ended. Only the last attempt may be `completed`. */
+  outcome: 'completed' | 'failed' | 'timed_out';
+  /** How long the attempt ran, in milliseconds. */
+  duration_ms?: number;
+  /** The failure message of a failed or timed-out attempt. */
+  message?: string;
+  /** The failure type of a failed or timed-out attempt. */
+  exception_type?: string;
+  /** Whether the failure was non-retryable. */
+  non_retryable?: boolean;
+  /** For a timed-out attempt: `start_to_close`, `schedule_to_close` or `heartbeat`. */
+  timeout_kind?: string;
+  /** For an attempt that was retried: `failure` or `timeout`. */
+  retry_reason?: string;
+  /** For an attempt that was retried: the backoff before the next attempt, in whole seconds. */
+  backoff_seconds?: number;
+  /** The heartbeats the attempt recorded. */
+  heartbeats?: LocalActivityHeartbeatReport[];
+}
+
+/**
+ * How a local activity ended: the `record_local_activity` fields after the
+ * ones the engine sets. `result` and `failure_details` are payloads in the
+ * form the run's `decodePayload` reads, as history records them.
+ */
+export interface LocalActivityReport {
+  /** The last attempt's outcome. */
+  outcome: 'completed' | 'failed' | 'timed_out';
+  /** Every attempt, in order; the last one's outcome is `outcome`. */
+  attempts: LocalActivityAttemptReport[];
+  /** The result payload of a completed local activity. */
+  result?: unknown;
+  /** The failure message of a failed or timed-out local activity. */
+  message?: string;
+  /** The failure type of a failed or timed-out local activity. */
+  exception_type?: string;
+  /** Whether the failure was non-retryable. */
+  non_retryable?: boolean;
+  /** For a timed-out local activity, the timeout kind. */
+  timeout_kind?: string;
+  /** The encoded details of a failed local activity's `ApplicationFailure`. */
+  failure_details?: unknown;
 }
 
 /**
@@ -203,6 +297,14 @@ export interface WorkflowTaskRoutes {
     operation_sequence: number | null;
     operation_sequence_span: number;
   }): Promise<DeliveryAnswer | void> | DeliveryAnswer | void;
+  /**
+   * Runs a local activity's attempts in the worker's process and reports how
+   * it ended. The engine records the report as `record_local_activity` and
+   * settles the call with it. Without this route (query tasks, update
+   * validation, offline replay) a local activity at the frontier stays
+   * pending and nothing runs.
+   */
+  runLocalActivity?(request: LocalActivityRequest): Promise<LocalActivityReport>;
   /** Commits the commands authored before a scope opens. Needed only when a task authors steps before a scope. */
   checkpoint?(request: {
     checkpoint_id: string;

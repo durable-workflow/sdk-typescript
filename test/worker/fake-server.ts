@@ -33,6 +33,9 @@ export class FakeServer {
     if (answer !== undefined) {
       return new Response(JSON.stringify(answer.body), { status: answer.status });
     }
+    if (/^\/worker\/workflow-tasks\/[^/]+\/heartbeat$/.test(path)) {
+      return this.#json({ renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString(), task_status: 'leased' });
+    }
     if (path === '/worker/register') {
       return this.#json({ worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: this.capabilities });
     }

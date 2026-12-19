@@ -210,6 +210,11 @@ by status. The SDK adds `external_payload_completion_unsupported`,
 - Failure `details`, heartbeat `details`, schedule inputs and
   `signal_external_workflow` arguments stay inline, as in Go: Native's
   reference resolution covers only the payloads listed under Writing.
+- A local activity's `record_local_activity` `arguments`, `result` and
+  `failure_details` stay inline. Native accepts references for the
+  arguments and result, and this SDK does not store them. A recorded
+  reference in a local activity's history events is resolved like any
+  other before replay.
 
 ## Tests
 
