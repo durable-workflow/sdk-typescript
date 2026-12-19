@@ -11,7 +11,13 @@ that directory. The decision record follows the Go builder
 
   corpus_set.py reorder DATABASE CASE_DIR      swap the two checkpoint results in a stopped Native's SQLite copy
   corpus_set.py confirm CASE_DIR               the live reader saw the reordered checkpoint prefix
-  corpus_set.py build OUTPUT RUNTIME_VERSION IMAGE_INDEX
+  corpus_set.py fetch CORPUS DEST IDENTITY RUNTIME_VERSION IMAGE_INDEX
+                                               copy and verify the predecessor's retained set
+  corpus_set.py compare OUTPUT                 compare the release with its predecessor
+  corpus_set.py build OUTPUT RUNTIME_VERSION IMAGE_INDEX [PREDECESSOR_IDENTITY]
+
+CORPUS is the cross-release-replay directory of a durable-workflow/.github
+checkout, or its raw.githubusercontent.com URL at a pinned commit.
 """
 
 from contextlib import closing
@@ -22,6 +28,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import urllib.request
 
 PACKAGE = "@durable-workflow/sdk"
 REGISTRY = "npm"
@@ -214,10 +221,164 @@ def artifact(identity):
             "artifact_sha256": identity["tarball_sha256"]}
 
 
-def build(output, runtime_version, image_index):
+def release_key(version):
+    match = RELEASE.fullmatch(version)
+    require(match is not None, f"{version} is not an npm release")
+    return tuple(int(part) for part in match.groups())
+
+
+# ------------------------------------------------------------ release comparison
+
+def set_path(version):
+    return f"sets/typescript/{PACKAGE_KEY}/{version}/{BACKEND}"
+
+
+def read_corpus(corpus, relative):
+    if corpus.startswith("https://"):
+        require(corpus.startswith("https://raw.githubusercontent.com/durable-workflow/.github/"),
+                "the corpus URL must name durable-workflow/.github on raw.githubusercontent.com")
+        with urllib.request.urlopen(f"{corpus}/{relative}", timeout=60) as response:  # noqa: S310 (fixed https host)
+            return response.read()
+    return (Path(corpus) / relative).read_bytes()
+
+
+def fetch(corpus, destination, identity_path, runtime_version, image_index):
+    """Copy the predecessor's retained set and check it was recorded by the same tarball on the same Native."""
+    identity = read_json(identity_path)
+    base = set_path(identity["version"])
+    destination = Path(destination)
+    (destination / "controls").mkdir(parents=True)
+    body = read_corpus(corpus, f"{base}/manifest.json")
+    (destination / "manifest.json").write_bytes(body)
+    manifest = json.loads(body)
+    require(manifest.get("schema") == SET_SCHEMA and manifest.get("sdk") == "typescript"
+            and manifest.get("package_key") == PACKAGE_KEY,
+            f"the retained {identity['version']} set is not a TypeScript set")
+    require(manifest["artifact"] == artifact(identity),
+            f"the retained {identity['version']} set was recorded by another tarball than the registry serves")
+    require(manifest["source_revision"] == identity["source_revision"],
+            f"the retained {identity['version']} set names another source revision than the v{identity['version']} tag")
+    require(manifest["runtime"] == {"kind": "native", "backend": BACKEND, "version": runtime_version,
+                                    "image_index": image_index},
+            f"the retained {identity['version']} set was recorded on another Native image")
+    require(sorted(manifest["cases"]) == sorted(FAMILIES), "the retained set does not hold the six families")
+    for family in FAMILIES:
+        body = read_corpus(corpus, f"{base}/{family}.json")
+        require(sha256(body).hexdigest() == manifest["cases"][family]["sha256"],
+                f"the retained {family} export differs from its manifest")
+        (destination / f"{family}.json").write_bytes(body)
+    body = read_corpus(corpus, f"{base}/controls/{REORDER}.json")
+    require(sha256(body).hexdigest() == manifest["controls"][REORDER]["sha256"],
+            "the retained reorder control differs from its manifest")
+    (destination / "controls" / f"{REORDER}.json").write_bytes(body)
+
+
+def case_record(case_dir):
+    case_dir = Path(case_dir)
+    child = case_dir / "child.history.json"
+    return decision_record(
+        read_json(case_dir / "history.json"),
+        read_json(case_dir / CHECKPOINT_FILE)["checkpoint_history_sequence"],
+        read_json(child) if child.exists() else None,
+    )
+
+
+def from_checkpoint(record):
+    """The decisions with the checkpoint or a later event as their last input, and the terminal result."""
+    checkpoint = record["checkpoint_history_sequence"]
+    return {
+        "checkpoint_history_sequence": checkpoint,
+        "decisions": [decision for decision in record["decisions"] if decision["history_sequence"] >= checkpoint],
+        "terminal": record["terminal"],
+    }
+
+
+def report_fields(report):
+    return {field: report[field] for field in ("type", "history_sequence", "recorded", "replayed")}
+
+
+def compare(output):
+    """Each release resumed the other's runs to the same records, and replayed the other's exports offline."""
+    output = Path(output)
+    identity = read_json(output / "identity.json")
+    previous = read_json(output / "predecessor-identity.json")
+    require(release_key(previous["version"]) < release_key(identity["version"]),
+            "the predecessor must be a lower release")
+    retained = read_json(output / ".corpus" / "manifest.json")
+    candidate = {family: case_record(output / "cases" / family) for family in FAMILIES}
+    # upgrade: the predecessor wrote and the release resumed, so the records
+    # must equal the predecessor's retained ones; rollback: the release wrote
+    # and the predecessor resumed, so they must equal the release's own.
+    producers = {
+        "upgrade": (previous, identity, {family: retained["cases"][family] for family in FAMILIES}),
+        "rollback": (identity, previous, candidate),
+    }
+    live = {}
+    for direction, (writer, reader, expected) in producers.items():
+        cases = {}
+        for family in FAMILIES:
+            observed = case_record(output / "compare" / direction / family)
+            want = {key: expected[family][key] for key in ("checkpoint_history_sequence", "decisions", "terminal")}
+            require(observed == want, f"{direction} {family}: the resumed run's record differs from the "
+                    f"{writer['version']} producer's")
+            tail = from_checkpoint(observed)
+            cases[family] = {"checkpoint_history_sequence": tail["checkpoint_history_sequence"],
+                             "decisions_from_checkpoint": len(tail["decisions"]),
+                             "terminal": tail["terminal"]["status"]}
+        control = output / "compare" / direction / REORDER_CASE
+        mine = report_fields(read_json(control / "live-report.json"))
+        require(mine == report_fields(read_json(control / "offline-report.json"))
+                and mine == retained["controls"][REORDER]["expected"],
+                f"{direction}: the {reader['version']} reader's reorder report differs from the retained one")
+        live[direction] = {"writer": writer["version"], "reader": reader["version"], "cases": cases,
+                           "reorder_after_restart": {"live": mine, "offline": mine}}
+
+    offline = {"retained": set(), "candidate": set()}
+    for line in (output / "compare" / "offline.tsv").read_text(encoding="utf-8").splitlines():
+        label, release, report = line.split("\t")
+        report = json.loads(report)
+        require(report.get("offline_replay") == "completed", f"offline replay of {report.get('case')} did not complete")
+        reader = identity if label == "retained" else previous
+        require(release == reader["version"], f"the {label} exports were replayed by {release}")
+        offline[label].add(report["case"])
+    require(offline == {"retained": set(FAMILIES), "candidate": set(FAMILIES)},
+            "offline replay did not cover the six families in both directions")
+    expected = retained["controls"][REORDER]["expected"]
+    require(report_fields(read_json(output / "compare" / "retained-control-report.json")) == expected,
+            "the release reports a different divergence on the retained reorder control")
+    require(report_fields(read_json(output / "compare" / "candidate-control-report.json"))
+            == report_fields(read_json(output / "cases" / REORDER_CASE / "offline-report.json")),
+            "the predecessor reports a different divergence on the release's reorder control")
+
+    write_json(output / "compare" / "report.json", {
+        "schema": "durable-workflow.typescript-release-comparison.v1",
+        "candidate": artifact(identity) | {"source_revision": identity["source_revision"]},
+        "predecessor": artifact(previous) | {"source_revision": previous["source_revision"]},
+        "retained_predecessor_set": {"path": set_path(previous["version"]),
+                                     "manifest_sha256": digest(output / ".corpus" / "manifest.json")},
+        "offline": {
+            "candidate_replays_retained": {"cases": list(FAMILIES), "reorder_after_restart": expected},
+            "predecessor_replays_candidate": {
+                "cases": list(FAMILIES),
+                "reorder_after_restart": report_fields(read_json(output / "compare" / "candidate-control-report.json")),
+            },
+        },
+        "live": live,
+        "result": "pass",
+    })
+
+
+def build(output, runtime_version, image_index, predecessor_identity=None):
     """Assemble the release's set from a passing run."""
     output = Path(output)
     identity = read_json(output / "identity.json")
+    predecessor = None
+    if predecessor_identity is not None:
+        predecessor = artifact(read_json(predecessor_identity))
+        require(release_key(predecessor["version"]) < release_key(identity["version"]),
+                "the predecessor must be a lower release")
+        require(read_json(output / "compare" / "report.json")["result"] == "pass",
+                "the release comparison did not pass")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image_index), "the Native image index must be a sha256 digest")
     destination = output / "set"
     (destination / "controls").mkdir(parents=True)
@@ -248,7 +409,7 @@ def build(output, runtime_version, image_index):
         "artifact": artifact(identity),
         "source_revision": identity["source_revision"],
         # The first set of a package has no predecessor to compare against.
-        "predecessor": None,
+        "predecessor": predecessor,
         "runtime": {"kind": "native", "backend": BACKEND, "version": runtime_version, "image_index": image_index},
         "cases": cases,
         "controls": {REORDER: {"sha256": digest(control), "expected": expected}},
@@ -262,8 +423,14 @@ def main(arguments):
             reorder(database, case_dir)
         case ["confirm", case_dir]:
             confirm(case_dir)
+        case ["fetch", corpus, destination, identity, runtime_version, image_index]:
+            fetch(corpus, destination, identity, runtime_version, image_index)
+        case ["compare", output]:
+            compare(output)
         case ["build", output, runtime_version, image_index]:
             build(output, runtime_version, image_index)
+        case ["build", output, runtime_version, image_index, predecessor_identity]:
+            build(output, runtime_version, image_index, predecessor_identity)
         case _:
             raise SystemExit(__doc__)
 
