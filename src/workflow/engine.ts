@@ -833,6 +833,8 @@ class RunCore {
   #appliedSignals = new Set<string>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
+  /** Buffered signals by the wait identity Native gave them, for a wait that takes one when it opens. */
+  #bufferedByWait = new Map<string, { name: string; args: unknown[] }>();
   #signalHandlers = new Map<string, HandlerFunction>();
   #queryHandlers = new Map<string, HandlerFunction>();
   #updateHandlers = new Map<string, HandlerFunction>();
@@ -945,6 +947,11 @@ class RunCore {
         if (this.#poisoned()) {
           break;
         }
+        if (this.#resettle) {
+          // An acknowledged opening settled a wait (it took a buffered signal).
+          await this.#settleTurn();
+          continue;
+        }
         if (this.#outbox.length === 0) {
           const delivery = await this.#deliverCancellation();
           if (delivery === 'delivered') {
@@ -1048,6 +1055,7 @@ class RunCore {
     this.#history = [];
     this.#definition = null;
     this.#signalBuffer.clear();
+    this.#bufferedByWait.clear();
     this.#signalHandlers.clear();
     this.#queryHandlers.clear();
     this.#updateHandlers.clear();
@@ -1721,16 +1729,65 @@ class RunCore {
   }
 
   /** A signal Native applied outside a signal wait: the handler takes it, or it waits for the next `waitForSignal`. */
-  #deliverSignal(name: string, args: unknown[], at: number | null): void {
+  #deliverSignal(name: string, args: unknown[], at: number | null, waitId: string | null = null): void {
     const handler = this.#signalHandlers.get(name);
-    if (handler !== undefined) {
+    const taker = waitId === null ? undefined : this.#waitWithIdentity(waitId, name);
+    if (taker !== undefined) {
+      // A wait whose opening took this signal's identity receives it.
+      settle(taker.promise, true, args);
+    } else if (handler !== undefined) {
       this.#invokeSignalHandler(handler, args);
     } else {
       const buffered = this.#signalBuffer.get(name) ?? [];
       buffered.push(args);
       this.#signalBuffer.set(name, buffered);
+      if (waitId !== null) {
+        this.#bufferedByWait.set(waitId, { name, args });
+      }
     }
     this.#wakeConditions(at);
+  }
+
+  /** An unsettled wait for `name` whose recorded opening took the identity `waitId`. */
+  #waitWithIdentity(waitId: string, name: string): OpState | undefined {
+    if (!waitId.startsWith('signal-command:')) {
+      return undefined;
+    }
+    for (const op of this.#messageWaits) {
+      if (op.kind === 'signal' && op.identity === waitId && op.fields['signal_name'] === name && !inspect(op.promise).settled) {
+        return op;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * A wait Native opened in the completion that applied a buffered signal
+   * takes that signal's identity (`signal-command:…`) and receives it, as in
+   * the Go SDK. Called when the wait's opening is matched.
+   */
+  #takeBufferedSignal(op: OpState): void {
+    const identity = op.identity;
+    if (op.kind !== 'signal' || identity === null || !identity.startsWith('signal-command:') || inspect(op.promise).settled) {
+      return;
+    }
+    const entry = this.#bufferedByWait.get(identity);
+    if (entry === undefined || entry.name !== op.fields['signal_name']) {
+      return;
+    }
+    this.#bufferedByWait.delete(identity);
+    const buffered = this.#signalBuffer.get(entry.name) ?? [];
+    const index = buffered.indexOf(entry.args);
+    if (index < 0) {
+      // Workflow code or a handler already took it.
+      return;
+    }
+    buffered.splice(index, 1);
+    if (buffered.length === 0) {
+      this.#signalBuffer.delete(entry.name);
+    }
+    settle(op.promise, true, entry.args);
+    this.#resettle = true;
   }
 
   /** Native closes each open condition wait whenever it applies a signal, bound to a wait or not. */
@@ -1804,6 +1861,33 @@ class RunCore {
   #wakeCondition(condition: ConditionState, at: number | null, timedOut: boolean): void {
     if (condition.done || condition.current === null) {
       return;
+    }
+    const pending = condition.current;
+    if (pending.identity === null && !timedOut) {
+      // Native has not recorded this wait's opening, so the signal was
+      // applied before the wait opened and did not close it. Re-check the
+      // predicate instead of opening a second wait: a false one keeps the
+      // wait; a true one drops it if it has not been sent.
+      let holds = false;
+      try {
+        holds = Boolean(condition.predicate());
+      } catch {
+        holds = false;
+      }
+      if (!holds) {
+        return;
+      }
+      const slot = pending.seq === null && pending.role === 'standalone' ? this.#slots.findIndex((candidate) => candidate.type === 'op' && candidate.op === pending) : -1;
+      if (slot >= 0) {
+        this.#slots.splice(slot, 1);
+        this.#messageWaits.delete(pending);
+        this.#waitables.delete(pending);
+        condition.current = null;
+        condition.done = true;
+        settle(condition.promise, true, true);
+        this.#resettle = true;
+        return;
+      }
     }
     condition.current = null;
     this.#slots.push({ type: 'condition-check', condition, at, timedOut });
@@ -2196,7 +2280,8 @@ class RunCore {
       this.#applyBoundSignal(op, name, args, recordedTime(received ?? event));
       return;
     }
-    this.#deliverSignal(name, args, recordedTime(received ?? event));
+    const waitId = payload['signal_wait_id'];
+    this.#deliverSignal(name, args, recordedTime(received ?? event), typeof waitId === 'string' ? waitId : null);
   }
 
   #applyWaitTimer(event: HistoryEvent): void {
@@ -3029,6 +3114,7 @@ class RunCore {
     }, (event) => {
       const identity = event.payload[IDENTITY_FIELD[op.kind]];
       op.identity = typeof identity === 'string' ? identity : null;
+      this.#takeBufferedSignal(op);
     });
   }
 
