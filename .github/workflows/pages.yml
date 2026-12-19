@@ -1,26 +1,56 @@
 name: TypeScript SDK Pages
 
+# Publishes https://typescript.durable-workflow.com/ from main: the landing
+# page and the TypeDoc API reference, with the shared Durable Workflow
+# header, footer and analytics. Pull requests build and check the same site
+# in CI's "API reference" job without deploying.
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'site/**'
+      - 'scripts/build-site.ts'
+      - 'scripts/check-site.ts'
+      - 'typedoc.json'
+      - 'tsconfig.json'
+      - 'tsconfig.build.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: typescript-pages
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build the TypeScript SDK Pages site
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           persist-credentials: false
-      - name: Build the landing page
-        run: bash site/build.sh "$RUNNER_TEMP/typescript-pages"
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6
         with:
-          path: ${{ runner.temp }}/typescript-pages
+          node-version: "24"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build the landing page and the API reference
+        env:
+          CLOUDFLARE_WEB_ANALYTICS_TOKEN: ${{ vars.CLOUDFLARE_WEB_ANALYTICS_TOKEN }}
+        run: npm run docs -- --require-analytics-token
+      - name: Check the shared identity, SDK order, links and snippets
+        run: npm run docs:check
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: site/build
 
   deploy:
     name: Deploy the TypeScript SDK Pages site

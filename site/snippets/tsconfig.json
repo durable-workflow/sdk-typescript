@@ -1,0 +1,14 @@
+{
+  // Type-checks the landing page's quickstart snippets against the SDK
+  // sources. `paths` stands in for the installed package, so the snippets
+  // import `@durable-workflow/sdk/...` exactly as an application would.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@durable-workflow/sdk": ["../../src/index.ts"],
+      "@durable-workflow/sdk/*": ["../../src/*/index.ts"]
+    }
+  },
+  "include": ["*.ts"],
+  "exclude": []
+}

@@ -1,3 +1,14 @@
+/**
+ * The worker: poll a task queue on Durable Workflow Server, run workflow
+ * tasks through the replay engine and activity tasks through their
+ * implementations, and drain running work on shutdown.
+ *
+ * ```ts
+ * import { Worker, implementActivity } from '@durable-workflow/sdk/worker';
+ * ```
+ *
+ * @module \@durable-workflow/sdk/worker
+ */
 export {
   type ActivityContext,
   type ActivityFunction,

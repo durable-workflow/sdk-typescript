@@ -1,6 +1,14 @@
-// Offline replay for tests and deploy checks: run a workflow definition
-// against a recorded history, with no Server and no worker, and inspect the
-// steps it would send or the nondeterminism it reports.
+/**
+ * Offline replay for tests and deploy checks: run a workflow definition
+ * against a recorded history, with no Server and no worker, and inspect the
+ * steps it would send or the nondeterminism it reports.
+ *
+ * ```ts
+ * import { replay } from '@durable-workflow/sdk/testing';
+ * ```
+ *
+ * @module \@durable-workflow/sdk/testing
+ */
 
 export {
   type ActivationResult,

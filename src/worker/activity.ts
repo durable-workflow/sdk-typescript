@@ -4,25 +4,39 @@ import { type ActivityReference, wireName } from '../workflow/references.ts';
 
 /** What the activity worker knows about the attempt it is running. */
 export interface ActivityInfo {
+  /** The activity's wire name. */
   readonly activityType: string;
+  /** The activity task id. */
   readonly taskId: string;
+  /** The activity execution id, shared by every attempt of the activity. */
   readonly activityExecutionId: string;
+  /** This attempt's id. */
   readonly activityAttemptId: string;
+  /** The attempt number, which grows with each retry. */
   readonly attemptNumber: number;
+  /** The id of the workflow that scheduled the activity, when the Server sent it. */
   readonly workflowId: string | null;
+  /** The id of the run that scheduled the activity, when the Server sent it. */
   readonly runId: string | null;
+  /** The type of the workflow that scheduled the activity, when the Server sent it. */
   readonly workflowType: string | null;
+  /** The task's namespace (the worker's namespace when the Server sent none). */
   readonly namespace: string;
+  /** The task queue the worker polls. */
   readonly taskQueue: string;
   /** The attempt's idempotency key; stable across retries of the same activity. */
   readonly idempotencyKey: string | null;
 }
 
+/** The progress a heartbeat reports; every field is optional. */
 export interface HeartbeatOptions {
   /** A short progress message. */
   message?: string;
+  /** Units of work done so far. */
   current?: number;
+  /** Total units of work expected. */
   total?: number;
+  /** The unit `current` and `total` count, for example `rows`. */
   unit?: string;
   /** JSON object or array of progress details. */
   details?: Record<string, unknown> | unknown[];
@@ -39,6 +53,7 @@ export type ActivityStopReason =
 
 /** The error an activity's `signal.reason` carries. */
 export class ActivityStopped extends Error {
+  /** Why the attempt was stopped. */
   readonly reason: ActivityStopReason;
 
   constructor(reason: ActivityStopReason, message: string) {
@@ -50,6 +65,7 @@ export class ActivityStopped extends Error {
 
 /** The context an activity implementation receives as its first argument. */
 export interface ActivityContext {
+  /** What the worker knows about this attempt. */
   readonly info: ActivityInfo;
   /**
    * Aborts when the attempt should stop: cancellation, worker shutdown or a
@@ -64,14 +80,19 @@ export interface ActivityContext {
   heartbeat(progress?: HeartbeatOptions): Promise<void>;
 }
 
+/** An activity implementation: receives the {@link ActivityContext} followed by the activity's arguments. */
 export type ActivityFunction<Args extends readonly unknown[], Result> = (
   context: ActivityContext,
   ...args: Args
 ) => Result | PromiseLike<Result>;
 
+/** An activity's wire name paired with its implementation; build one with {@link implementActivity} and register it on a {@link Worker}. */
 export interface ActivityImplementation<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  /** Always `activity-implementation`. */
   readonly kind: 'activity-implementation';
+  /** The activity's wire name. */
   readonly name: string;
+  /** The function the worker calls for each attempt. */
   readonly run: ActivityFunction<Args, Result>;
 }
 

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "name": "Durable Workflow TypeScript SDK",
+  "entryPoints": [
+    "src/client/index.ts",
+    "src/worker/index.ts",
+    "src/workflow/index.ts",
+    "src/testing/index.ts",
+    "src/index.ts"
+  ],
+  "tsconfig": "tsconfig.build.json",
+  "plugin": [
+    "./site/typedoc-plugin.mjs"
+  ],
+  "router": "durable-workflow-sdk",
+  "out": "site/build/api",
+  "readme": "none",
+  "hostedBaseUrl": "https://typescript.durable-workflow.com/api/",
+  "hideGenerator": true,
+  "lightHighlightTheme": "dark-plus",
+  "darkHighlightTheme": "dark-plus",
+  "excludePrivate": true,
+  "excludeProtected": true,
+  "excludeInternal": true,
+  "sort": [
+    "kind",
+    "alphabetical-ignoring-documents"
+  ],
+  "intentionallyNotExported": [
+    "src/client/client.ts:Name",
+    "src/workflow/engine.ts:MemberValue",
+    "src/workflow/engine.ts:SelectionMembers",
+    "src/workflow/engine.ts:SelectionValue"
+  ],
+  "validation": {
+    "notExported": true,
+    "invalidLink": true,
+    "rewrittenLink": true,
+    "notDocumented": true,
+    "unusedMergeModuleWith": true
+  },
+  "treatWarningsAsErrors": true,
+  "treatValidationWarningsAsErrors": true
+}

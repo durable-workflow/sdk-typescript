@@ -9,6 +9,8 @@ sandbox, no native addon and no decorators:
 - the Avro codec has no dependencies and enforces decode limits;
 - releases go to npm only through trusted publishing.
 
+The documentation site, <https://typescript.durable-workflow.com/>, has
+install and quickstart guidance and the API reference for each entry point.
 [docs/design/authoring-model.md](docs/design/authoring-model.md) covers the
 ordering rules, the combinators, refusals and lifetime guarantees.
 [docs/design/worker.md](docs/design/worker.md) covers the worker protocol,
@@ -180,7 +182,15 @@ npm run typecheck         # tsc --noEmit with erasableSyntaxOnly
 npm run fixtures:verify   # vendored contract fixtures match their pins
 npm run build             # tsc: dist/*.js, .d.ts and declaration maps
 npm run check:edge        # no Edge entry of dist/ reaches a node: module
+npm run docs              # TypeDoc API reference and landing page into site/build
+npm run docs:check        # shared header and footer, links and snippets on every page
 ```
+
+The site's sources are in `site/`: the landing page, the shared header and
+footer, and the quickstart files in `site/snippets/`, which `npm run
+typecheck` checks against the SDK. TypeDoc fails on any warning, so every
+public export needs a doc comment and every `{@link}` must resolve. The
+`TypeScript SDK Pages` workflow deploys the site on each push to `main`.
 
 `test/consumers/pack.sh` packs the package, and each fixture under
 `test/consumers/` installs the tarball and runs it the way one kind of

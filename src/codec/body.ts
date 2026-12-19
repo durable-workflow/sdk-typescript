@@ -6,9 +6,11 @@ import { DEFAULT_MAX_RESPONSE_BYTES } from './limits.ts';
 
 /** Anything with a WHATWG body stream, such as a fetch `Response`. */
 export interface BodySource {
+  /** The body stream, or `null` for a response with no body. */
   readonly body: ReadableStream<Uint8Array> | null;
 }
 
+/** Options for {@link readBodyWithLimit}. */
 export interface ReadBodyOptions {
   /** The most bytes the body may have, default 32 MiB (33,554,432). */
   readonly maxBytes?: number;

@@ -40,6 +40,7 @@ export type AvroJsonErrorCode =
 /** A response body larger than the caller's byte limit. */
 export type BodyErrorCode = 'response_too_large';
 
+/** Every stable code a {@link CodecError} can carry. */
 export type CodecErrorCode = FrameErrorCode | EncodeErrorCode | AvroJsonErrorCode | BodyErrorCode;
 
 /**
@@ -49,7 +50,9 @@ export type CodecErrorCode = FrameErrorCode | EncodeErrorCode | AvroJsonErrorCod
  * empty otherwise.
  */
 export class CodecError extends Error {
+  /** The stable failure code. */
   readonly code: CodecErrorCode;
+  /** Where in the encoded value the failure is, for example `.items[2].name`; empty when not applicable. */
   readonly path: string;
 
   constructor(code: CodecErrorCode, message: string, path = '', cause?: unknown) {
@@ -62,6 +65,7 @@ export class CodecError extends Error {
 
 /** A response body that grew past the byte limit before it was decoded. */
 export class ResponseTooLargeError extends CodecError {
+  /** The byte limit the body exceeded. */
   readonly limitBytes: number;
 
   constructor(limitBytes: number) {

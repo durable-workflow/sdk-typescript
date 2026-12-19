@@ -18,8 +18,10 @@ const CONTROL_PLANE_HEADER = 'X-Durable-Workflow-Control-Plane-Version';
 /** Refusal bodies are small; a large one is cut, not buffered. */
 const MAX_ERROR_BYTES = 64 * 1024;
 
+/** The `fetch` signature the transport calls. */
 export type FetchFunction = (input: string, init: RequestInit) => Promise<Response>;
 
+/** Options for {@link HttpTransport}. */
 export interface TransportOptions {
   /** The Server base URL, for example `http://localhost:8080`, without the `/api` suffix. */
   endpoint: string;
@@ -33,13 +35,20 @@ export interface TransportOptions {
   maxResponseBytes?: number;
 }
 
+/** Which API a request goes to: the worker protocol or the control plane. Each sends its own version header. */
 export type Plane = 'worker' | 'control';
 
+/** Options for one {@link HttpTransport.request}. */
 export interface RequestOptions {
+  /** The API the request goes to, which picks the version header. */
   plane: Plane;
+  /** The HTTP method (default `POST` when there is a body, otherwise `GET`). */
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  /** A value sent as the JSON request body. */
   body?: unknown;
+  /** Query-string parameters; `undefined` values are left out. */
   query?: Record<string, string | number | boolean | undefined>;
+  /** Aborts the request; an abort is a {@link TransportError} with code `aborted`. */
   signal?: AbortSignal;
 }
 
@@ -47,6 +56,7 @@ export interface RequestOptions {
 export class ServerError extends Error {
   /** The operation that failed, for example `poll workflow tasks`. */
   readonly operation: string;
+  /** The HTTP status code. */
   readonly status: number;
   /** The Server's `reason` (or `code`), or `request_refused` when it sent none. */
   readonly reason: string;
@@ -68,7 +78,9 @@ export class ServerError extends Error {
 
 /** The request never produced a usable answer: a network failure, an invalid body, or an abort. */
 export class TransportError extends Error {
+  /** The operation that failed, for example `poll workflow tasks`. */
   readonly operation: string;
+  /** The stable failure code. */
   readonly code: 'request_failed' | 'invalid_response' | 'response_too_large' | 'aborted';
 
   constructor(operation: string, code: TransportError['code'], message: string, cause?: unknown) {
@@ -98,7 +110,9 @@ function checkEndpoint(endpoint: string): string {
 
 /** Sends versioned JSON requests to one Server and namespace. */
 export class HttpTransport {
+  /** The validated base URL, without a trailing slash or the `/api` suffix. */
   readonly endpoint: string;
+  /** The namespace sent as `X-Namespace` on every request. */
   readonly namespace: string;
   readonly #token: string | undefined;
   readonly #fetch: FetchFunction;

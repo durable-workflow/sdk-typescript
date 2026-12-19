@@ -280,18 +280,39 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE/test/consumers:/consumers" -w /consumers/deno "$DENO_IMAGE"
           sh -c 'deno --version && timeout 60 deno run --allow-net=127.0.0.1 --allow-read --allow-env esm.ts && timeout 120 deno check esm.ts'
 
+  docs:
+    name: API reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      # TypeDoc treats every warning as an error: an undocumented export, a
+      # broken {@link}, or a public type that is not exported fails the job.
+      - name: Build the documentation site (TypeDoc and the landing page)
+        run: npm run docs
+      - name: Check the shared identity, SDK order, links and snippets
+        run: npm run docs:check
+
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [test, typecheck, pack, consumer-node, consumer-bundlers, consumer-test-runners]
+    needs: [test, typecheck, docs, pack, consumer-node, consumer-bundlers, consumer-test-runners]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       # Bun and Deno are tier 2 and do not gate the branch.
-      - name: Require every Node cell, the typecheck and the tier-1 consumers
+      - name: Require every Node cell, the typecheck, the API reference and the tier-1 consumers
         env:
           TEST_RESULT: ${{ needs.test.result }}
           TYPECHECK_RESULT: ${{ needs.typecheck.result }}
+          DOCS_RESULT: ${{ needs.docs.result }}
           PACK_RESULT: ${{ needs.pack.result }}
           CONSUMER_NODE_RESULT: ${{ needs.consumer-node.result }}
           CONSUMER_BUNDLERS_RESULT: ${{ needs.consumer-bundlers.result }}
@@ -299,6 +320,7 @@ jobs:
         run: |
           test "$TEST_RESULT" = success
           test "$TYPECHECK_RESULT" = success
+          test "$DOCS_RESULT" = success
           test "$PACK_RESULT" = success
           test "$CONSUMER_NODE_RESULT" = success
           test "$CONSUMER_BUNDLERS_RESULT" = success

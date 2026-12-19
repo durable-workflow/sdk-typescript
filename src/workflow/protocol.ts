@@ -4,9 +4,13 @@
 
 /** One history event in the normalised replay form. */
 export interface HistoryEvent {
+  /** The event's 1-based position in the run's history. */
   sequence: number;
+  /** The Server's event id. */
   id?: string;
+  /** The event type, for example `ActivityCompleted`. */
   event_type: string;
+  /** The event's fields. */
   payload: Record<string, unknown>;
   /** When Native recorded the event (ISO 8601). Condition reopen timeouts are measured with it. */
   recorded_at?: string | null;
@@ -18,47 +22,85 @@ export interface HistoryEvent {
  * Native records its application when the task completes.
  */
 export type TaskClaim =
-  | { kind: 'signal'; signalId: string }
-  | { kind: 'update'; updateId: string }
+  | {
+      /** A signal is to be applied. */
+      kind: 'signal';
+      /** The signal's id (`workflow_signal_id`). */
+      signalId: string;
+    }
+  | {
+      /** An update is to be applied. */
+      kind: 'update';
+      /** The update's id (`workflow_update_id`). */
+      updateId: string;
+    }
   /** An update was applied while a condition wait was open; the wait may now be resolved. */
-  | { kind: 'condition_input'; conditionWaitId: string; resumeSourceId: string };
+  | {
+      /** An input arrived for an open condition wait. */
+      kind: 'condition_input';
+      /** The open condition wait's id (`condition_wait_id`). */
+      conditionWaitId: string;
+      /** The id of the history event that brought the input (`resume_source_id`). */
+      resumeSourceId: string;
+    };
 
 /** A workflow-task completion command, exactly as the worker protocol defines it. */
 export interface Command {
+  /** The command type, for example `schedule_activity`. */
   type: string;
   [field: string]: unknown;
 }
 
+/** A step that sends one completion command. */
 export interface CommandStep {
+  /** Always `command`. */
   kind: 'command';
   /** The authored sequence the command takes, or null for one that takes none. */
   sequence: number | null;
+  /** The command sent. */
   command: Command;
 }
 
+/** A step that opens a cancellation scope through the `cancellation-scopes/open` route. */
 export interface OpenScopeStep {
+  /** Always `route`. */
   kind: 'route';
+  /** Always `cancellation-scopes/open`. */
   route: 'cancellation-scopes/open';
+  /** The authored sequence the scope takes. */
   sequence: number;
+  /** The scope id the Server assigned. */
   scope_id: string;
+  /** The parent scope's id, or `root` for the workflow's root scope. */
   parent_scope_id: string;
+  /** Whether the scope is shielded from its parent's cancellation. */
   shield_parent: boolean;
 }
 
+/** A step that delivers a scope cancellation at an await through the `cancellation-scopes/deliver` route. */
 export interface DeliverScopeStep {
+  /** Always `route`. */
   kind: 'route';
+  /** Always `cancellation-scopes/deliver`. */
   route: 'cancellation-scopes/deliver';
+  /** The sequence of the durable call the cancellation is delivered at. */
   sequence: number;
+  /** The id of the cancelled scope. */
   scope_id: string;
+  /** The kind of durable call the cancellation is delivered at, for example `activity` or `timer`. */
   call_kind: string;
 }
 
 /** One durable action a worker sends, in order. */
 export type Step = CommandStep | OpenScopeStep | DeliverScopeStep;
 
+/** The Server's `cancellation_scopes` capability. */
 export interface CancellationScopeCapability {
+  /** Whether the Server supports cancellation scopes; scopes are refused unless this is `true`. */
   supported: boolean;
+  /** The call kinds the Server admits inside a scope. */
   member_kinds?: readonly string[];
+  /** The call kinds a scope cancellation can be delivered at; when present, delivery at any other kind is refused. */
   delivery_call_kinds?: readonly string[];
 }
 
@@ -70,6 +112,7 @@ export interface ServerCapabilities {
    * SDK does.
    */
   selection_member_pairs?: ReadonlyArray<readonly [string, string]>;
+  /** Whether and how the Server supports cancellation scopes. */
   cancellation_scopes?: CancellationScopeCapability;
 }
 
@@ -79,11 +122,19 @@ export interface ServerCapabilities {
  * recorded yet.
  */
 export interface WorkflowTaskRoutes {
+  /** Opens a cancellation scope (`cancellation-scopes/open`) and returns the scope id the Server assigned. */
   openScope(request: {
     sequence: number;
     parent_scope_id: string;
     shield_parent: boolean;
-  }): Promise<{ scope_id: string }> | { scope_id: string };
+  }): Promise<{
+    /** The scope id the Server assigned. */
+    scope_id: string;
+  }> | {
+    /** The scope id the Server assigned. */
+    scope_id: string;
+  };
+  /** Prepares delivery of a scope cancellation at an await (`cancellation-scopes/deliver`). */
   deliverScope(request: {
     sequence: number;
     scope_id: string;

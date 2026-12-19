@@ -65,13 +65,16 @@
     "prepack": "npm run build",
     "check:edge": "node scripts/check-edge-imports.ts",
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p site/snippets/tsconfig.json",
     "fixtures:verify": "node scripts/refresh-fixtures.ts --verify",
     "fixtures:refresh": "node scripts/refresh-fixtures.ts",
-    "test:integration": "node --test --test-reporter=spec --test-concurrency=1 \"test/integration/**/*.integration.ts\""
+    "test:integration": "node --test --test-reporter=spec --test-concurrency=1 \"test/integration/**/*.integration.ts\"",
+    "docs": "node -e \"require('node:fs').rmSync('site/build',{recursive:true,force:true})\" && typedoc && node scripts/build-site.ts",
+    "docs:check": "node scripts/check-site.ts"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
+    "typedoc": "0.28.20",
     "typescript": "6.0.3"
   }
 }

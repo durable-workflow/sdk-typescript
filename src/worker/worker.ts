@@ -23,20 +23,29 @@ import {
   type HeartbeatOptions,
 } from './activity.ts';
 
+/** A structured logger for worker events. Every method is optional; `console` fits. */
 export interface WorkerLogger {
+  /** Routine detail, such as a warm run falling back to cold replay. */
   debug?(message: string, fields?: Record<string, unknown>): void;
+  /** Lifecycle events, such as registration. */
   info?(message: string, fields?: Record<string, unknown>): void;
+  /** Recoverable problems, such as a failed workflow task or a retried request. */
   warn?(message: string, fields?: Record<string, unknown>): void;
+  /** Failures the worker cannot recover from on its own. */
   error?(message: string, fields?: Record<string, unknown>): void;
 }
 
+/** Options for {@link Worker}: the transport options plus what the worker runs and how. */
 export interface WorkerOptions extends TransportOptions {
   /** The task queue this worker polls. */
   taskQueue: string;
   /** A stable worker id; a random one by default. */
   workerId?: string;
+  /** A build id sent as `build_id` on registration and polls. */
   buildId?: string;
+  /** The workflow definitions this worker runs, from `defineWorkflow`. */
   workflows?: readonly WorkflowDefinition<readonly never[], unknown>[];
+  /** The activity implementations this worker runs, from {@link implementActivity}. */
   activities?: readonly ActivityImplementation<readonly never[], unknown>[];
   /** Workflow tasks processed at once (default 4). */
   maxConcurrentWorkflowTasks?: number;
@@ -53,9 +62,11 @@ export interface WorkerOptions extends TransportOptions {
   activityShutdownGraceMs?: number;
   /** How `LongValue`s decode for workflow and activity code (default `number`). */
   longs?: LongDecoding;
+  /** Where worker events are logged (default none). */
   logger?: WorkerLogger;
 }
 
+/** Options for {@link Worker.run}. */
 export interface WorkerRunOptions {
   /** Aborting this signal shuts the worker down gracefully. */
   signal?: AbortSignal;
@@ -63,9 +74,13 @@ export interface WorkerRunOptions {
 
 /** What registration returned. */
 export interface Registration {
+  /** The worker id that registered. */
   readonly workerId: string;
+  /** The token every lease request carries. */
   readonly registrationToken: string;
+  /** How often the worker sends its fleet heartbeat, in seconds (10 when the Server sent no usable value). */
   readonly heartbeatIntervalSeconds: number;
+  /** The Server's `server_capabilities` answer, or an empty object. */
   readonly serverCapabilities: Record<string, unknown>;
 }
 
@@ -251,7 +266,9 @@ function engineCapabilities(server: Record<string, unknown>): ServerCapabilities
 
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
 export class Worker {
+  /** The worker id (the `workerId` option, or a random `ts-` id). */
   readonly workerId: string;
+  /** The task queue this worker polls. */
   readonly taskQueue: string;
   readonly #transport: HttpTransport;
   readonly #options: WorkerOptions;
