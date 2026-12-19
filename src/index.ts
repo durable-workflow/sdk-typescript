@@ -9,3 +9,5 @@ export const protocol = {
   /** The worker protocol the authoring core targets. */
   workerProtocolVersion: '1.20',
 } as const;
+
+export * from './codec/index.ts';

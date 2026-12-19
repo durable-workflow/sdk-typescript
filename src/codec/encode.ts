@@ -1,0 +1,334 @@
+// JavaScript value -> Avro Value single-object frame.
+//
+// The encoder keeps an explicit stack, so nesting never grows the JavaScript
+// call stack. It inspects values only with typeof, Array.isArray,
+// ArrayBuffer.isView, private-name checks, Object.getPrototypeOf,
+// Reflect.ownKeys and Object.getOwnPropertyDescriptor. It never reads a
+// property with [[Get]], so it never calls toJSON, valueOf, a getter, or a
+// Proxy's get trap on the author's behalf.
+
+import { encodeBase64 } from './base64.ts';
+import { CodecError } from './errors.ts';
+import {
+  BRANCH_ARRAY,
+  BRANCH_BOOLEAN,
+  BRANCH_BYTES,
+  BRANCH_DOUBLE,
+  BRANCH_LONG,
+  BRANCH_MAP,
+  BRANCH_NULL,
+  BRANCH_STRING,
+  ByteWriter,
+  compareBytes,
+  FRAME_HEADER,
+  INT64_MAX,
+  INT64_MIN,
+  isWellFormed,
+  utf8Bytes,
+} from './frame.ts';
+import { MAX_DEPTH } from './limits.ts';
+import { doubleOf } from './value.ts';
+
+const objectPrototype = Object.prototype;
+const arrayPrototype = Array.prototype;
+const mapPrototype = Map.prototype;
+const mapForEach = Map.prototype.forEach;
+const typedArrayPrototype: object = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+const typedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'length')!.get!;
+
+/** An array or map whose items are being written. */
+interface Container {
+  readonly object: object;
+  readonly items: unknown[];
+  /** The UTF-8 keys of a map, in the order written; null for an array. */
+  readonly keys: Uint8Array[] | null;
+  readonly names: string[] | null;
+  index: number;
+}
+
+function pathOf(stack: readonly Container[]): string {
+  let path = '';
+  for (const container of stack) {
+    const at = container.index - 1;
+    path += container.names === null ? `[${at}]` : `.${container.names[at]!}`;
+  }
+  return path;
+}
+
+function describe(prototype: object): string {
+  try {
+    const constructor = Object.getOwnPropertyDescriptor(prototype, 'constructor');
+    if (constructor !== undefined && typeof constructor.value === 'function') {
+      const name = Object.getOwnPropertyDescriptor(constructor.value, 'name');
+      if (name !== undefined && typeof name.value === 'string' && name.value !== '') {
+        return `a ${name.value} instance`;
+      }
+    }
+  } catch {
+    // A prototype that refuses inspection is described generically.
+  }
+  return 'a class instance';
+}
+
+/**
+ * Returns the Avro single-object frame of `value`: the magic `c3 01`, the
+ * Value schema fingerprint, then the datum.
+ *
+ * - `null`, and a top-level `undefined`, select the null branch.
+ * - A `boolean` selects `BooleanValue`.
+ * - A safe-integer `number` other than `-0`, or a signed 64-bit `bigint`,
+ *   selects `LongValue`; every other finite `number` selects `DoubleValue`,
+ *   as does {@link avroDouble}.
+ * - A well-formed `string` selects `StringValue`; a `Uint8Array` (a Node.js
+ *   `Buffer` included) selects `BytesValue`.
+ * - A dense array selects `ArrayValue`. A plain object (prototype
+ *   `Object.prototype` or `null`) of enumerable string-keyed data properties,
+ *   or a `Map` with string keys, selects `MapValue`, written in UTF-8 key
+ *   order.
+ *
+ * Every other value is refused with a {@link CodecError} whose `code` names
+ * the reason.
+ */
+export function encodeValue(value: unknown): Uint8Array {
+  const writer = new ByteWriter();
+  writer.raw(FRAME_HEADER);
+  const stack: Container[] = [];
+  const open = new Set<object>();
+  let current: unknown = value === undefined ? null : value;
+  for (;;) {
+    const container = writeValue(writer, current, stack, open);
+    if (container !== null) {
+      stack.push(container);
+      open.add(container.object);
+    }
+    // Move to the next item of the innermost open container, closing each
+    // container whose items are all written.
+    for (;;) {
+      const top = stack[stack.length - 1];
+      if (top === undefined) {
+        return writer.finish();
+      }
+      if (top.index < top.items.length) {
+        if (top.keys !== null) {
+          writer.lengthPrefixed(top.keys[top.index]!);
+        }
+        current = top.items[top.index++];
+        break;
+      }
+      writer.byte(0);
+      stack.pop();
+      open.delete(top.object);
+    }
+  }
+}
+
+/** Returns the base64 text of `value`'s frame, as carried in a payload envelope's blob. */
+export function encodePayload(value: unknown): string {
+  return encodeBase64(encodeValue(value));
+}
+
+/**
+ * Writes one value. A non-empty array or map writes its branch and block
+ * count and returns the container whose items follow.
+ */
+function writeValue(writer: ByteWriter, value: unknown, stack: Container[], open: Set<object>): Container | null {
+  switch (typeof value) {
+    case 'boolean':
+      writer.long(BRANCH_BOOLEAN);
+      writer.byte(value ? 1 : 0);
+      return null;
+    case 'number':
+      if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
+        writer.long(BRANCH_LONG);
+        writer.long(value);
+      } else if (Number.isFinite(value)) {
+        writer.long(BRANCH_DOUBLE);
+        writer.double(value);
+      } else {
+        throw new CodecError('non_finite_float', 'Avro Value doubles must be finite', pathOf(stack));
+      }
+      return null;
+    case 'bigint':
+      if (value < INT64_MIN || value > INT64_MAX) {
+        throw new CodecError('integer_overflow', 'a bigint must fit the signed 64-bit range', pathOf(stack));
+      }
+      writer.long(BRANCH_LONG);
+      writer.long(value);
+      return null;
+    case 'string':
+      if (!isWellFormed(value)) {
+        throw new CodecError('invalid_utf8_string', 'strings must not contain lone surrogates; use Uint8Array for binary data', pathOf(stack));
+      }
+      writer.long(BRANCH_STRING);
+      writer.text(value);
+      return null;
+    case 'undefined':
+      throw new CodecError('unsupported_value_type', 'undefined is only accepted as the whole payload; use null', pathOf(stack));
+    case 'symbol':
+      throw new CodecError('unsupported_value_type', 'a symbol is not a payload value', pathOf(stack));
+    case 'function':
+      throw new CodecError('unsupported_value_type', 'a function is not a payload value', pathOf(stack));
+    case 'object':
+      break;
+  }
+  if (value === null) {
+    writer.long(BRANCH_NULL);
+    return null;
+  }
+  const object = value as object;
+  if (ArrayBuffer.isView(object)) {
+    if (typedArrayTag.call(object) !== 'Uint8Array') {
+      throw new CodecError('unsupported_value_type', 'of the binary views only Uint8Array is a payload value', pathOf(stack));
+    }
+    const length = typedArrayLength.call(object) as number;
+    writer.long(BRANCH_BYTES);
+    writer.long(length);
+    if (length > 0) {
+      writer.reserve(length);
+      writer.bytes.set(object as Uint8Array, writer.length);
+      writer.length += length;
+    }
+    return null;
+  }
+  const double = doubleOf(object);
+  if (double !== undefined) {
+    writer.long(BRANCH_DOUBLE);
+    writer.double(double);
+    return null;
+  }
+  if (open.has(object)) {
+    throw new CodecError('cyclic_value', 'the value contains itself', pathOf(stack));
+  }
+  if (stack.length >= MAX_DEPTH) {
+    throw new CodecError('unsupported_value_type', `nesting exceeds ${MAX_DEPTH} levels`, pathOf(stack));
+  }
+  let isArray: boolean;
+  let container: Container;
+  try {
+    isArray = Array.isArray(object);
+    container = inspect(object, isArray, stack);
+  } catch (error) {
+    if (error instanceof CodecError) {
+      throw error;
+    }
+    // A revoked Proxy, or a trap that throws.
+    throw new CodecError('unsupported_value_type', 'the value could not be inspected', pathOf(stack), error);
+  }
+  writer.long(isArray ? BRANCH_ARRAY : BRANCH_MAP);
+  if (container.items.length === 0) {
+    writer.byte(0);
+    return null;
+  }
+  writer.long(container.items.length);
+  return container;
+}
+
+function inspect(object: object, isArray: boolean, stack: Container[]): Container {
+  const prototype: unknown = Object.getPrototypeOf(object);
+  if (isArray) {
+    if (prototype !== arrayPrototype) {
+      throw new CodecError('unsupported_value_type', `${describe(prototype as object)} is not a payload value`, pathOf(stack));
+    }
+    return arrayItems(object as unknown[], stack);
+  }
+  if (prototype === objectPrototype || prototype === null) {
+    return objectEntries(object, stack);
+  }
+  if (prototype === mapPrototype) {
+    return mapEntries(object as Map<unknown, unknown>, stack);
+  }
+  throw new CodecError(
+    'unsupported_value_type',
+    `${describe(prototype as object)} is not a payload value; convert it to a plain object, array or primitive first`,
+    pathOf(stack),
+  );
+}
+
+function arrayItems(array: unknown[], stack: Container[]): Container {
+  const keys = Reflect.ownKeys(array);
+  const length = keys.length - 1;
+  const items: unknown[] = new Array(length);
+  for (let i = 0; i < length; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(array, i);
+    if (descriptor === undefined) {
+      throw new CodecError('sparse_array', `the array has a hole at index ${i} or an own property that is not an index`, pathOf(stack));
+    }
+    const item = dataValue(descriptor, stack, `[${i}]`);
+    items[i] = item;
+  }
+  // ownKeys lists every index first; anything past them besides `length` is
+  // an extra own property, and a hole left an index out.
+  const lengthDescriptor = Object.getOwnPropertyDescriptor(array, 'length');
+  if (lengthDescriptor === undefined || lengthDescriptor.value !== length || keys[length] !== 'length') {
+    throw new CodecError('sparse_array', 'the array has a hole or an own property that is not an index', pathOf(stack));
+  }
+  return { object: array, items, keys: null, names: null, index: 0 };
+}
+
+function objectEntries(object: object, stack: Container[]): Container {
+  const entries: [Uint8Array, unknown, string][] = [];
+  for (const key of Reflect.ownKeys(object)) {
+    if (typeof key === 'symbol') {
+      throw new CodecError('invalid_map_key', 'an object with a symbol-keyed property is not a payload value', pathOf(stack));
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    if (descriptor === undefined) {
+      continue;
+    }
+    entries.push(entry(key, dataValue(descriptor, stack, `.${key}`), stack));
+  }
+  return mapContainer(object, entries);
+}
+
+function mapEntries(map: Map<unknown, unknown>, stack: Container[]): Container {
+  const entries: [Uint8Array, unknown, string][] = [];
+  try {
+    mapForEach.call(map, (item: unknown, key: unknown) => {
+      if (typeof key !== 'string') {
+        throw new CodecError('invalid_map_key', 'a Map payload must have only string keys', pathOf(stack));
+      }
+      if (item === undefined) {
+        throw new CodecError('unsupported_value_type', 'undefined is only accepted as the whole payload; use null', pathOf(stack) + `.${key}`);
+      }
+      entries.push(entry(key, item, stack));
+    });
+  } catch (error) {
+    if (error instanceof CodecError) {
+      throw error;
+    }
+    throw new CodecError('unsupported_value_type', 'the Map could not be read', pathOf(stack), error);
+  }
+  return mapContainer(map, entries);
+}
+
+function entry(key: string, item: unknown, stack: Container[]): [Uint8Array, unknown, string] {
+  if (!isWellFormed(key)) {
+    throw new CodecError('invalid_utf8_string', 'map keys must not contain lone surrogates', pathOf(stack));
+  }
+  return [utf8Bytes(key), item, key];
+}
+
+function mapContainer(object: object, entries: [Uint8Array, unknown, string][]): Container {
+  entries.sort((left, right) => compareBytes(left[0], right[0]));
+  return {
+    object,
+    items: entries.map((e) => e[1]),
+    keys: entries.map((e) => e[0]),
+    names: entries.map((e) => e[2]),
+    index: 0,
+  };
+}
+
+function dataValue(descriptor: PropertyDescriptor, stack: Container[], at: string): unknown {
+  if (descriptor.get !== undefined || descriptor.set !== undefined || !('value' in descriptor)) {
+    throw new CodecError('unsupported_value_type', 'an accessor property is refused, not invoked', pathOf(stack) + at);
+  }
+  if (descriptor.enumerable !== true) {
+    throw new CodecError('unsupported_value_type', 'a non-enumerable own property is not payload data', pathOf(stack) + at);
+  }
+  if (descriptor.value === undefined) {
+    throw new CodecError('unsupported_value_type', 'undefined is only accepted as the whole payload; use null', pathOf(stack) + at);
+  }
+  return descriptor.value;
+}
