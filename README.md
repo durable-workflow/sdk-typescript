@@ -67,6 +67,50 @@ A `WorkflowHandle` also sends signals, queries and updates, describes,
 cancels and terminates the run, and reads its history.
 [docs/design/client.md](docs/design/client.md) lists the routes and errors.
 
+## Signals, queries and updates
+
+A workflow declares the messages it accepts, and sets a handler or waits for
+them:
+
+```ts
+import { defineQuery, defineSignal, defineUpdate, defineWorkflow } from '@durable-workflow/sdk';
+
+const approve = defineSignal<[string]>('orders.approve');
+const status = defineQuery<[], string>('orders.status');
+const addItem = defineUpdate<[string], number>('orders.add-item');
+
+const collect = defineWorkflow(
+  'orders.collect',
+  async (ctx, orderId: string) => {
+    const items: string[] = [];
+    ctx.setQueryHandler(status, () => `${items.length} items`);
+    ctx.setUpdateHandler(addItem, (sku) => items.push(sku));
+    const [approver] = await ctx.waitForSignal(approve);
+    return { orderId, items, approver };
+  },
+  { signals: [approve], queries: [status], updates: [addItem] },
+);
+
+const handle = await client.start(collect, { workflowId: 'order-43', taskQueue: 'orders', args: ['order-43'] });
+await handle.update(addItem, ['sku-1']); // 1
+await handle.query(status); // '1 items'
+await handle.signal(approve, 'carol');
+```
+
+Workflow code can also:
+
+- wait for state with `ctx.condition(key, predicate, { timeout })`, woken
+  by signal handlers and updates;
+- start child workflows with `ctx.child(workflow, { args })`, alone or as
+  `ctx.all` members;
+- record a non-deterministic value once with `ctx.sideEffect(fn)`;
+- branch on code changes with `ctx.patched(changeId)` or
+  `ctx.getVersion(changeId, min, max)`;
+- start a fresh run with `ctx.continueAsNew(args)`.
+
+[docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
+call's protocol form and the shapes the SDK refuses.
+
 ## Payload codec
 
 Every v2 payload is a base64 Avro single-object frame of the fixed

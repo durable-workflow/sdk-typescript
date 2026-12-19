@@ -1,0 +1,459 @@
+// Signals, conditions, updates, queries, children, side effects, versions and
+// continue-as-new, driven through the scripted Server task by task, warm and
+// cold, and then replayed from the full history.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  type ActivationResult,
+  ApplicationFailure,
+  ChildWorkflowFailure,
+  type CommandStep,
+  defineActivity,
+  defineQuery,
+  defineSignal,
+  defineUpdate,
+  defineWorkflow,
+  type HistoryEvent,
+  replay,
+  type WorkflowDefinition,
+  WorkflowRun,
+} from '../../src/index.ts';
+import { drive, type History, options } from './support.ts';
+
+type Definition = WorkflowDefinition<readonly unknown[], unknown>;
+
+function commands(result: ActivationResult | undefined): CommandStep['command'][] {
+  return (result?.steps ?? []).filter((step): step is CommandStep => step.kind === 'command').map((step) => step.command);
+}
+
+function types(result: ActivationResult | undefined): string[] {
+  return commands(result).map((command) => command.type);
+}
+
+function sequencesOf(result: ActivationResult | undefined): Array<number | null> {
+  return (result?.steps ?? []).filter((step): step is CommandStep => step.kind === 'command').map((step) => step.sequence);
+}
+
+async function replayed(definition: Definition, history: History, input: unknown[] = []): Promise<ActivationResult> {
+  const result = await replay(definition, history.events, options({ input }));
+  assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
+  assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
+  assert.deepEqual(result.steps, [], 'a full replay sends nothing new');
+  return result;
+}
+
+function refusalKind(result: ActivationResult | undefined): string | undefined {
+  return result?.outcome === 'refused' ? result.refusal.kind : undefined;
+}
+
+const approve = defineSignal<[string]>('approve');
+const add = defineSignal<[number]>('add');
+const done = defineSignal<[]>('done');
+const bump = defineUpdate<[number], number>('bump');
+const ready = defineUpdate<[], string>('ready');
+const status = defineQuery<[], string>('status');
+const work = defineActivity<[string], string>('test.work');
+const oldWork = defineActivity<[], string>('test.old');
+const newWork = defineActivity<[], string>('test.new');
+
+for (const mode of ['warm', 'cold'] as const) {
+  describe(`signals and conditions (${mode})`, () => {
+    test('a signal wait resolves with the claimed signal; a second wait takes the next one', async () => {
+      const definition = defineWorkflow(
+        'test.signals',
+        async (ctx) => {
+          const [first] = await ctx.waitForSignal(approve);
+          const [second] = await ctx.waitForSignal(approve);
+          return `${first}+${second}`;
+        },
+        { signals: [approve] },
+      );
+      const { results, history } = await drive(
+        definition as Definition,
+        [(h) => h.signal('approve', ['alice']), (h) => h.signal('approve', ['bob'])],
+        options(),
+        mode,
+      );
+      assert.deepEqual(commands(results[0]), [{ type: 'open_signal_wait', signal_name: 'approve' }]);
+      assert.deepEqual(sequencesOf(results[1]), [2]);
+      assert.equal(results[2]?.outcome, 'completed');
+      assert.equal(results[2]?.outcome === 'completed' ? results[2].result : null, 'alice+bob');
+      await replayed(definition as Definition, history);
+    });
+
+    test('a signal applied while no wait could take it is kept for the next wait, which sends nothing', async () => {
+      const definition = defineWorkflow(
+        'test.buffered',
+        async (ctx) => {
+          await ctx.sleep(10);
+          const [who] = await ctx.waitForSignal(approve);
+          return who;
+        },
+        { signals: [approve] },
+      );
+      const { results, history } = await drive(definition as Definition, [(h) => h.signal('approve', ['early']), (h) => h.fire(1)], options(), mode);
+      assert.deepEqual(types(results[1]), []);
+      assert.equal(results[1]?.outcome, 'open');
+      assert.deepEqual(types(results[2]), ['complete_workflow']);
+      assert.equal(results[2]?.outcome === 'completed' ? results[2].result : null, 'early');
+      await replayed(definition as Definition, history);
+    });
+
+    test('a signal handler changes state; a false wake reopens the condition with the remaining timeout', async () => {
+      const definition = defineWorkflow(
+        'test.condition',
+        async (ctx) => {
+          let total = 0;
+          ctx.setSignalHandler(add, (amount) => {
+            total += amount;
+          });
+          const reached = await ctx.condition('total.reached', () => total >= 5, { timeout: 60 });
+          return { reached, total };
+        },
+        { signals: [add] },
+      );
+      const { results, history } = await drive(
+        definition as Definition,
+        [(h) => h.advance(10).signal('add', [2]), (h) => h.advance(10).signal('add', [3])],
+        options(),
+        mode,
+      );
+      assert.deepEqual(commands(results[0]), [
+        {
+          type: 'open_condition_wait',
+          condition_key: 'total.reached',
+          condition_definition_fingerprint: 'revision:v1:1',
+          condition_wait_occurrence_id: 'ts:condition:v1:1',
+          timeout_seconds: 60,
+        },
+      ]);
+      assert.deepEqual(commands(results[1]), [
+        {
+          type: 'open_condition_wait',
+          condition_key: 'total.reached',
+          condition_definition_fingerprint: 'revision:v1:1',
+          condition_wait_occurrence_id: 'ts:condition:v1:1',
+          timeout_seconds: 50,
+        },
+      ]);
+      assert.deepEqual(sequencesOf(results[1]), [2]);
+      assert.deepEqual(results[2]?.outcome === 'completed' ? results[2].result : null, { reached: true, total: 5 });
+      await replayed(definition as Definition, history);
+    });
+
+    test('a condition that times out resolves false', async () => {
+      const definition = defineWorkflow('test.condition-timeout', async (ctx) => ctx.condition('never', () => false, { timeout: 30 }));
+      const { results, history } = await drive(definition as Definition, [(h) => h.advance(30).conditionTimeout(1)], options(), mode);
+      assert.equal(results[1]?.outcome === 'completed' ? results[1].result : null, false);
+      await replayed(definition as Definition, history);
+    });
+  });
+
+  describe(`updates (${mode})`, () => {
+    test('a claimed update replies with its result or failure; replies alone do not move the next task\'s sequence', async () => {
+      const definition = defineWorkflow(
+        'test.updates',
+        async (ctx) => {
+          let count = 0;
+          ctx.setUpdateHandler(bump, (amount) => {
+            if (amount < 0) {
+              throw new ApplicationFailure('a bump is positive', { type: 'BadBump', nonRetryable: true });
+            }
+            count += amount;
+            return count;
+          });
+          await ctx.waitForSignal(done);
+          return count;
+        },
+        { signals: [done], updates: [bump] },
+      );
+      const { results, history } = await drive(
+        definition as Definition,
+        [(h) => h.update('bump', [2]), (h) => h.update('bump', [-1]), (h) => h.update('bump', [3]), (h) => h.signal('done')],
+        options(),
+        mode,
+      );
+      assert.deepEqual(commands(results[1]), [{ type: 'complete_update', update_id: 'update-1', result: 2 }]);
+      assert.deepEqual(sequencesOf(results[1]), [2]);
+      assert.deepEqual(commands(results[2]), [
+        { type: 'fail_update', update_id: 'update-2', message: 'a bump is positive', exception_type: 'BadBump', non_retryable: true },
+      ]);
+      assert.deepEqual(sequencesOf(results[2]), [2]);
+      assert.deepEqual(commands(results[3]), [{ type: 'complete_update', update_id: 'update-3', result: 5 }]);
+      assert.deepEqual(sequencesOf(results[3]), [2]);
+      assert.equal(results[4]?.outcome === 'completed' ? results[4].result : null, 5);
+      await replayed(definition as Definition, history);
+    });
+
+    test('a step sent with an update reply takes the next sequence, and the next task counts on from it', async () => {
+      const definition = defineWorkflow(
+        'test.update-batch',
+        async (ctx) => {
+          ctx.setUpdateHandler(bump, (amount) => {
+            void ctx.activity(work, `bumped ${amount}`);
+            return amount;
+          });
+          await ctx.waitForSignal(done);
+          await ctx.sleep(1);
+          return 'slept';
+        },
+        { updates: [bump], signals: [done] },
+      );
+      const { results, history } = await drive(
+        definition as Definition,
+        [(h) => h.update('bump', [1]), (h) => h.signal('done'), (h) => h.fire(4)],
+        options(),
+        mode,
+      );
+      assert.deepEqual(types(results[1]), ['complete_update', 'schedule_activity']);
+      assert.deepEqual(sequencesOf(results[1]), [2, 3]);
+      assert.deepEqual(sequencesOf(results[2]), [4]);
+      assert.equal(results[3]?.outcome, 'completed');
+      await replayed(definition as Definition, history);
+    });
+
+    test('an update that makes an open condition hold resolves it in the condition-input task', async () => {
+      const definition = defineWorkflow(
+        'test.update-condition',
+        async (ctx) => {
+          let isReady = false;
+          ctx.setUpdateHandler(ready, () => {
+            isReady = true;
+            return 'ok';
+          });
+          await ctx.condition('ready', () => isReady);
+          return 'done';
+        },
+        { updates: [ready] },
+      );
+      let updateId = '';
+      const { results, history } = await drive(
+        definition as Definition,
+        [
+          (h) => {
+            const claim = h.update('ready');
+            updateId = claim.kind === 'update' ? claim.updateId : '';
+            return claim;
+          },
+          (h) => h.conditionInput(updateId),
+        ],
+        options(),
+        mode,
+      );
+      assert.deepEqual(types(results[1]), ['complete_update']);
+      assert.equal(results[1]?.outcome, 'open');
+      const accepted = history.events.find((event) => event.event_type === 'UpdateAccepted') as HistoryEvent;
+      assert.deepEqual(commands(results[2]), [
+        { type: 'resolve_condition_wait', condition_wait_id: 'condition-1', satisfied: true, input_receipt_sequence: accepted.sequence },
+        { type: 'complete_workflow', result: 'done' },
+      ]);
+      await replayed(definition as Definition, history);
+    });
+  });
+
+  describe(`children, side effects, versions and continue-as-new (${mode})`, () => {
+    test('children start with their options and settle with their result or a ChildWorkflowFailure', async () => {
+      const child = defineWorkflow('test.child', async (_ctx, value: number) => value);
+      const definition = defineWorkflow('test.parent', async (ctx) => {
+        const value = await ctx.child(child, { args: [1], workflowId: 'child-a', parentClosePolicy: 'terminate', taskQueue: 'kids' });
+        try {
+          await ctx.child('test.child');
+          return 'unexpected';
+        } catch (error) {
+          return { value, failed: error instanceof ChildWorkflowFailure ? `${String(error.failureType)}:${error.message}:${error.childWorkflowId}` : String(error) };
+        }
+      });
+      const { results, history } = await drive(
+        definition as Definition,
+        [(h) => h.childCompleted(1, 7), (h) => h.childFailed(2, 'boom', 'Boom')],
+        options(),
+        mode,
+      );
+      assert.deepEqual(commands(results[0]), [
+        { type: 'start_child_workflow', workflow_type: 'test.child', arguments: [1], workflow_id: 'child-a', queue: 'kids', parent_close_policy: 'terminate' },
+      ]);
+      assert.deepEqual(results[2]?.outcome === 'completed' ? results[2].result : null, { value: 7, failed: 'Boom:boom:child-2' });
+      await replayed(definition as Definition, history);
+    });
+
+    test('children can be all-group members', async () => {
+      const child = defineWorkflow('test.child', async () => null);
+      const definition = defineWorkflow('test.children', async (ctx) => ctx.all([(m) => m.child(child), (m) => m.child(child)]));
+      const { results, history } = await drive(definition as Definition, [(h) => h.childCompleted(1, 'a').childCompleted(2, 'b')], options(), mode);
+      const [first] = commands(results[0]);
+      assert.equal(first?.['parallel_group_id'], 'parallel-children:1:2');
+      assert.equal(first?.['parallel_group_kind'], 'child');
+      assert.deepEqual(results[1]?.outcome === 'completed' ? results[1].result : null, ['a', 'b']);
+      await replayed(definition as Definition, history);
+    });
+
+    test('a side effect runs once and replays its recorded value', async () => {
+      let calls = 0;
+      const definition = defineWorkflow('test.side-effect', async (ctx) => {
+        const id = await ctx.sideEffect(() => `id-${++calls}`);
+        return ctx.activity(work, id);
+      });
+      const { results, history } = await drive(definition as Definition, [(h) => h.complete(2, 'worked')], options(), mode);
+      assert.deepEqual(commands(results[0]), [
+        { type: 'record_side_effect', result: 'id-1' },
+        { type: 'schedule_activity', activity_type: 'test.work', arguments: ['id-1'] },
+      ]);
+      assert.deepEqual(sequencesOf(results[0]), [1, 2]);
+      assert.equal(calls, 1);
+      await replayed(definition as Definition, history);
+      assert.equal(calls, 1);
+    });
+
+    test('a side effect with no blocking command goes with the next task', async () => {
+      const note = defineSignal<[]>('note');
+      const definition = defineWorkflow(
+        'test.side-effect-alone',
+        async (ctx) => {
+          ctx.setSignalHandler(note, () => {
+            void ctx.sideEffect(() => 'noted');
+          });
+          await ctx.sleep(100);
+          return 'slept';
+        },
+        { signals: [note] },
+      );
+      const { results, history } = await drive(definition as Definition, [(h) => h.signal('note'), (h) => h.fire(1)], options(), mode);
+      assert.deepEqual(types(results[1]), []);
+      assert.deepEqual(types(results[2]), ['record_side_effect', 'complete_workflow']);
+      assert.deepEqual(sequencesOf(results[2]), [2, null]);
+      await replayed(definition as Definition, history);
+    });
+
+    test('continue-as-new closes the run with the new arguments', async () => {
+      const definition = defineWorkflow('test.continue', async (ctx, round: number) => {
+        await ctx.sleep(1);
+        return ctx.continueAsNew([round + 1], { taskQueue: 'next' });
+      });
+      const { results, history } = await drive(definition as Definition, [(h) => h.fire(1)], options({ input: [1] }), mode);
+      assert.equal(results[1]?.outcome, 'continued');
+      assert.deepEqual(commands(results[1]), [{ type: 'continue_as_new', arguments: [2], queue: 'next' }]);
+      assert.deepEqual(sequencesOf(results[1]), [2]);
+      const final = await replayed(definition as Definition, history, [1]);
+      assert.equal(final.outcome, 'continued');
+    });
+  });
+}
+
+describe('versions', () => {
+  const definition = defineWorkflow('test.version', async (ctx) => {
+    const again = ctx.patched('use-new');
+    if (await ctx.patched('use-new')) {
+      assert.equal(await again, true);
+      return ctx.activity(newWork);
+    }
+    return ctx.activity(oldWork);
+  });
+
+  test('a new run records the marker at the change and takes the new path', async () => {
+    const { results, history } = await drive(definition as Definition, [(h) => h.complete(2, 'new')]);
+    assert.deepEqual(commands(results[0]), [
+      { type: 'record_version_marker', change_id: 'use-new', version: 1, min_supported: -1, max_supported: 1 },
+      { type: 'schedule_activity', activity_type: 'test.new', arguments: [] },
+    ]);
+    await replayed(definition as Definition, history);
+  });
+
+  test('history from before the change replays the old path without a marker', async () => {
+    const events: HistoryEvent[] = [
+      { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+      { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'test.old', activity_execution_id: 'a1' } },
+      { sequence: 3, event_type: 'ActivityCompleted', payload: { sequence: 1, activity_type: 'test.old', result: 'old' } },
+      { sequence: 4, event_type: 'WorkflowCompleted', payload: { output: 'old' } },
+    ];
+    const result = await replay(definition as Definition, events, options());
+    assert.equal(result.outcome, 'completed');
+    assert.deepEqual(result.steps, []);
+  });
+
+  test('a recorded version outside the supported range is nondeterministic', async () => {
+    const narrow = defineWorkflow('test.version-narrow', async (ctx) => {
+      await ctx.getVersion('use-new', 2, 3);
+      return null;
+    });
+    const events: HistoryEvent[] = [
+      { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+      { sequence: 2, event_type: 'VersionMarkerRecorded', payload: { sequence: 1, change_id: 'use-new', version: 1 } },
+    ];
+    const result = await replay(narrow as Definition, events, options());
+    assert.equal(result.outcome, 'nondeterminism');
+  });
+});
+
+describe('queries', () => {
+  test('a query handler answers from the replayed state', async () => {
+    const definition = defineWorkflow(
+      'test.query',
+      async (ctx) => {
+        let state = 'starting';
+        ctx.setQueryHandler(status, () => state);
+        await ctx.activity(work, 'x');
+        state = 'sleeping';
+        await ctx.sleep(60);
+        return state;
+      },
+      { queries: [status] },
+    );
+    const { history } = await drive(definition as Definition, [(h) => h.complete(1, 'ok')]);
+    const run = new WorkflowRun(definition as Definition, options());
+    try {
+      await run.activate(history.events);
+      assert.deepEqual(run.query('status'), { found: true, value: 'sleeping' });
+      assert.deepEqual(run.query('missing'), { found: false });
+    } finally {
+      run.dispose();
+    }
+  });
+});
+
+describe('refusals', () => {
+  async function first(run: (ctx: Parameters<Definition['run']>[0]) => Promise<unknown>): Promise<ActivationResult> {
+    const workflow = new WorkflowRun(defineWorkflow('test.refusal', run) as Definition, options());
+    try {
+      return await workflow.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
+    } finally {
+      workflow.dispose();
+    }
+  }
+
+  test('two message waits at once are refused', async () => {
+    const result = await first(async (ctx) => {
+      const signal = ctx.waitForSignal(approve);
+      void ctx.condition('other', () => false);
+      await signal;
+    });
+    assert.equal(refusalKind(result), 'concurrent_message_wait');
+  });
+
+  test('a signal wait is not a combinator member', async () => {
+    const result = await first(async (ctx) => ctx.all([ctx.waitForSignal(approve), ctx.sleep(1)]));
+    assert.equal(refusalKind(result), 'unsupported_group_member');
+  });
+
+  test('a side effect that returns a promise is refused', async () => {
+    const result = await first(async (ctx) => ctx.sideEffect(async () => 1));
+    assert.equal(refusalKind(result), 'side_effect_not_synchronous');
+  });
+
+  test('an update handler that awaits a durable call is refused', async () => {
+    const definition = defineWorkflow(
+      'test.update-await',
+      async (ctx) => {
+        ctx.setUpdateHandler(bump, async (amount) => {
+          await ctx.sleep(5);
+          return amount;
+        });
+        await ctx.waitForSignal(done);
+      },
+      { updates: [bump], signals: [done] },
+    );
+    const { results } = await drive(definition as Definition, [(h) => h.update('bump', [1])]);
+    assert.equal(refusalKind(results[1]), 'update_handler_not_settled');
+  });
+});

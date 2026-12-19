@@ -4,6 +4,10 @@ export {
   type AllOptions,
   type CancellationScopeOptions,
   type ChaosOptions,
+  type ChildWorkflowOptions,
+  type ConditionOptions,
+  type ContinueAsNewOptions,
+  DEFAULT_VERSION,
   type MacrotaskScheduler,
   type Member,
   MemberContext,
@@ -19,6 +23,7 @@ export {
 export {
   ActivityFailure,
   CancelledError,
+  ChildWorkflowFailure,
   NondeterminismError,
   type Refusal,
   type RefusalKind,
@@ -33,6 +38,7 @@ export type {
   OpenScopeStep,
   ServerCapabilities,
   Step,
+  TaskClaim,
   WorkflowTaskRoutes,
 } from './protocol.ts';
 export {
@@ -47,5 +53,6 @@ export {
   type UpdateReference,
   type WorkflowDefinition,
   type WorkflowFunction,
+  type WorkflowMessages,
 } from './references.ts';
 export { RunCache } from './cache.ts';

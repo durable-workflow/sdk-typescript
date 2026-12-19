@@ -1,4 +1,4 @@
-// Phase 1 criterion: a workflow left suspended on an unresolved await at task
+// Replay criterion: a workflow left suspended on an unresolved await at task
 // completion keeps no workflow closures alive in SDK registries or AbortSignal
 // listeners. The fixture runs in a child process with --expose-gc, so the
 // verdict does not depend on how this test runner was started.

@@ -31,7 +31,13 @@ export type RefusalKind =
   /** An operation this SDK does not implement. */
   | 'unsupported_operation'
   /** History holds an event type this SDK does not understand. */
-  | 'unsupported_history_event';
+  | 'unsupported_history_event'
+  /** A signal or condition wait was opened while another one was open. */
+  | 'concurrent_message_wait'
+  /** An update handler did not settle before the workflow went quiet, or awaited a durable call. */
+  | 'update_handler_not_settled'
+  /** A side effect function returned a promise; it must return its value synchronously. */
+  | 'side_effect_not_synchronous';
 
 export interface Refusal {
   kind: RefusalKind;
@@ -107,5 +113,38 @@ export class ActivityFailure extends Error {
     this.failureType = details.failureType ?? null;
     this.nonRetryable = details.nonRetryable === true;
     this.timeoutKind = details.timeoutKind ?? null;
+  }
+}
+
+/** A child workflow failed, was cancelled or was terminated. */
+export class ChildWorkflowFailure extends Error {
+  readonly workflowType: string;
+  /** The recorded failure type (the child's `ApplicationFailure` type or error name), if any. */
+  readonly failureType: string | null;
+  readonly nonRetryable: boolean;
+  /** `failed`, `cancelled` or `terminated`. */
+  readonly closedReason: string;
+  readonly childWorkflowId: string | null;
+  readonly childRunId: string | null;
+
+  constructor(
+    message: string,
+    workflowType: string,
+    details: {
+      failureType?: string | null;
+      nonRetryable?: boolean;
+      closedReason?: string;
+      childWorkflowId?: string | null;
+      childRunId?: string | null;
+    } = {},
+  ) {
+    super(message);
+    this.name = 'ChildWorkflowFailure';
+    this.workflowType = workflowType;
+    this.failureType = details.failureType ?? null;
+    this.nonRetryable = details.nonRetryable === true;
+    this.closedReason = details.closedReason ?? 'failed';
+    this.childWorkflowId = details.childWorkflowId ?? null;
+    this.childRunId = details.childRunId ?? null;
   }
 }

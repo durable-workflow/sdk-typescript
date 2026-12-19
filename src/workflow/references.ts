@@ -68,6 +68,33 @@ export interface WorkflowDefinition<Args extends readonly unknown[] = readonly u
   readonly kind: 'workflow';
   readonly name: string;
   readonly run: WorkflowFunction<Args, Result>;
+  /** The signal, query and update names the worker declares for this type when it registers. */
+  readonly signals: readonly string[];
+  readonly queries: readonly string[];
+  readonly updates: readonly string[];
+}
+
+export interface WorkflowMessages {
+  /** Signals the workflow waits for or handles. Native refuses a signal the worker did not declare. */
+  signals?: ReadonlyArray<SignalReference<readonly unknown[]>>;
+  queries?: ReadonlyArray<QueryReference<readonly unknown[], unknown>>;
+  updates?: ReadonlyArray<UpdateReference<readonly unknown[], unknown>>;
+}
+
+function messageNames(kind: 'signal' | 'query' | 'update', references: ReadonlyArray<{ kind: string; name: string }> | undefined): readonly string[] {
+  if (references === undefined) {
+    return Object.freeze([]);
+  }
+  if (!Array.isArray(references)) {
+    throw new TypeError(`defineWorkflow() ${kind}s is an array of ${kind} references`);
+  }
+  const names = references.map((reference) => {
+    if (reference === null || typeof reference !== 'object' || reference.kind !== kind) {
+      throw new TypeError(`defineWorkflow() ${kind}s takes references from define${kind[0]?.toUpperCase()}${kind.slice(1)}(name)`);
+    }
+    return wireName(kind, reference.name);
+  });
+  return Object.freeze([...new Set(names)]);
 }
 
 /** An activity type, called from workflow code with `ctx.activity(reference, ...args)`. */
@@ -95,14 +122,25 @@ export function defineUpdate<Args extends readonly unknown[] = readonly unknown[
   return Object.freeze({ kind: 'update', name: wireName('update', name) });
 }
 
-/** A workflow type. The first argument is its wire name, never taken from `run`. */
+/**
+ * A workflow type. The first argument is its wire name, never taken from
+ * `run`. `messages` declares the signals, queries and updates it accepts.
+ */
 export function defineWorkflow<Args extends readonly unknown[], Result>(
   name: string,
   run: WorkflowFunction<Args, Result>,
+  messages: WorkflowMessages = {},
 ): WorkflowDefinition<Args, Result> {
   const checked = wireName('workflow', name);
   if (typeof run !== 'function') {
     throw new TypeError('defineWorkflow(name, run) needs the workflow function as its second argument');
   }
-  return Object.freeze({ kind: 'workflow', name: checked, run });
+  return Object.freeze({
+    kind: 'workflow',
+    name: checked,
+    run,
+    signals: messageNames('signal', messages.signals),
+    queries: messageNames('query', messages.queries),
+    updates: messageNames('update', messages.updates),
+  });
 }

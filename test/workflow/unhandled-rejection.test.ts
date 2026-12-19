@@ -1,4 +1,4 @@
-// Phase 1 criterion: losing race members and cancelled durable promises never
+// Replay criterion: losing race members and cancelled durable promises never
 // trigger a fatal unhandledRejection under Node 22+.
 
 import assert from 'node:assert/strict';

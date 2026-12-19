@@ -8,7 +8,20 @@ export interface HistoryEvent {
   id?: string;
   event_type: string;
   payload: Record<string, unknown>;
+  /** When Native recorded the event (ISO 8601). Condition reopen timeouts are measured with it. */
+  recorded_at?: string | null;
 }
+
+/**
+ * Why the Server leased this workflow task, from the poll response's resume
+ * fields. A signal or update is applied at the end of the task's history, as
+ * Native records its application when the task completes.
+ */
+export type TaskClaim =
+  | { kind: 'signal'; signalId: string }
+  | { kind: 'update'; updateId: string }
+  /** An update was applied while a condition wait was open; the wait may now be resolved. */
+  | { kind: 'condition_input'; conditionWaitId: string; resumeSourceId: string };
 
 /** A workflow-task completion command, exactly as the worker protocol defines it. */
 export interface Command {
@@ -104,9 +117,29 @@ export const RECORD_EVENTS: ReadonlySet<string> = new Set([
   'ScopeCancellationRequested',
   'SelectionOperationCancelled',
   'CancellationScopeDeliveryPrepared',
+  'SignalWaitOpened',
+  'ConditionWaitOpened',
+  'ChildWorkflowScheduled',
+  'SideEffectRecorded',
+  'VersionMarkerRecorded',
   'WorkflowCompleted',
   'WorkflowFailed',
+  'WorkflowContinuedAsNew',
 ]);
+
+/** Timers Native starts for a timed wait. They belong to the wait, not to a `start_timer` step. */
+export const WAIT_TIMER_KINDS: ReadonlySet<string> = new Set(['condition_timeout', 'signal_timeout']);
+
+/** Whether the event records a step this worker sent. */
+export function isRecordEvent(event: HistoryEvent): boolean {
+  if (event.event_type === 'TimerScheduled' && WAIT_TIMER_KINDS.has(String(event.payload['timer_kind']))) {
+    return false;
+  }
+  return RECORD_EVENTS.has(event.event_type);
+}
+
+/** Commands that create no workflow task. A completion must carry a blocking or terminal command with them. */
+export const NON_BLOCKING_COMMANDS: ReadonlySet<string> = new Set(['record_side_effect', 'record_version_marker']);
 
 /** Events that settle a durable operation. */
 export const WAKE_EVENTS: ReadonlySet<string> = new Set([
@@ -117,6 +150,14 @@ export const WAKE_EVENTS: ReadonlySet<string> = new Set([
   'TimerFired',
   'TimerCancelled',
   'SelectionResolved',
+  'SignalApplied',
+  'ConditionWaitSatisfied',
+  'UpdateApplied',
+  'UpdateCompleted',
+  'ChildRunCompleted',
+  'ChildRunFailed',
+  'ChildRunCancelled',
+  'ChildRunTerminated',
 ]);
 
 /** Events that carry no decision for the workflow. */
@@ -134,6 +175,12 @@ export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   'StartAccepted',
   'RepairRequested',
   'ScheduleTriggered',
+  // A signal or update is recorded when it arrives and applied when the
+  // task that handles it completes; the application is what replay follows.
+  'SignalReceived',
+  'UpdateAccepted',
+  'MessageCursorAdvanced',
+  'ChildRunStarted',
 ]);
 
 /** Events Native may record before `WorkflowStarted`. */

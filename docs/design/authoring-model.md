@@ -70,12 +70,32 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
   change a wire name. A function passed where a name belongs is refused with a
   message saying so.
 - **Explicit condition keys.** `ctx.condition(key, predicate)` validates `key`
-  the same way. The prototype then refuses condition waits as
-  `unsupported_operation` (see Phase 2).
+  the same way (at most 191 characters). The key, never the predicate's
+  source text, is the wait's identity on the wire.
 - **No sandbox, decorators, compiler directives, isolates, bundler or native
   addon.** The package is erasable-syntax ESM, runs directly under Node's type
   stripping, and has no runtime dependencies. `src/` imports no `node:`
   module, so the authoring core is portable.
+
+### Messages and other durable calls
+
+| API | Protocol form |
+| --- | --- |
+| `ctx.waitForSignal(ref)` | `open_signal_wait` with `signal_name`, resolved by the `SignalApplied` that carries its sequence. Resolves with the signal's argument list. A signal Native applied earlier with no wait open and no handler set is taken without a command. |
+| `ctx.setSignalHandler(ref, handler)` | No command. Runs for each signal Native applies outside a signal wait (`SignalApplied` without a sequence). Signals delivered before the handler was set are passed to it when it is set. A throwing handler fails the workflow. |
+| `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Re-checked when Native wakes it; a false wake reopens the same logical wait with the remaining timeout. Resolves `true`, or `false` on timeout. |
+| `ctx.setUpdateHandler(ref, handler)` | `complete_update` with the handler's result, or `fail_update` with its failure. When an update makes an open condition's predicate hold, `resolve_condition_wait` in the condition-input task. |
+| `ctx.setQueryHandler(ref, handler)` | No command. A query task replays the history and calls the handler. |
+| `ctx.child(workflow, { args, workflowId, taskQueue, parentClosePolicy, ... })` | `start_child_workflow`. Settles on `ChildRunCompleted`, or rejects with a `ChildWorkflowFailure` on `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated`. A member context's `m.child()` makes a child an all-group member (`parallel_group_kind: child`). |
+| `ctx.sideEffect(fn)` | `record_side_effect` with `fn()`'s value. Replay returns the recorded value and does not call `fn`. |
+| `ctx.getVersion(changeId, min, max)`, `ctx.patched(changeId)` | `record_version_marker` with `max` at the frontier. Replay uses a recorded marker, and returns `DEFAULT_VERSION` (-1) without a marker when history recorded another step there. `patched(id)` is `getVersion(id, -1, 1) === 1`. |
+| `ctx.continueAsNew(args, { workflowType, taskQueue })` | `continue_as_new`, a terminal command. The returned promise never settles. |
+
+Workflow definitions declare the messages they accept:
+`defineWorkflow(name, run, { signals, queries, updates })`. The worker
+declares them to Native when it registers, and Native refuses a signal,
+query or update the worker did not declare. [worker.md](worker.md) describes
+how signals, updates and condition wakes are applied live and on replay.
 
 ### Combinators and their protocol forms
 
@@ -222,8 +242,8 @@ That is where the Avro Value codec (`src/codec`) plugs in, for example
 Avro results this way. A decoding error, such as `unsafe_integer` for a
 `LongValue` past ±(2^53−1), fails the task, not the workflow, and disposes
 the run so it is never reused half-applied. Decoding with `{ longs: 'bigint' }`
-accepts such values. Phase 2 decides whether a decoding error should instead
-reject the activity's promise inside workflow code.
+accepts such values. A decoding error never rejects the activity's promise
+inside workflow code.
 
 ## Corpus conformance
 
@@ -254,37 +274,31 @@ fixed, with a structural guard, in durable-workflow/.github#813.
 
 ## Known limits
 
-- **Condition and signal waits are refused** (`unsupported_operation`). Keys
-  are validated, but there is no signal delivery or condition re-evaluation
-  yet.
-- **Member branches make exactly one durable call.** Multi-step branches
-  (child-workflow-like members) are refused with `group_member_extra_call`.
+- **One message wait at a time.** A signal or condition wait opened while
+  another is open is refused with `concurrent_message_wait`, and signal and
+  condition waits are not combinator members. The `child+signal`,
+  `child+condition`, `group+signal`, `group+condition` and `signal+signal`
+  selection pairs are therefore not available.
+- **Handlers.** Update handlers cannot await durable calls
+  (`update_handler_not_settled`); there are no update validators. Query
+  handlers answer synchronously. Signal waits have no timeout; use a
+  condition with a timeout.
+- **Member branches make exactly one durable call.** Multi-step branches are
+  refused with `group_member_extra_call`.
 - **Scope delivery** is supported at a standalone activity or timer await.
   Delivery that would land on a group or selection await is refused with
-  `unsupported_delivery_boundary`.
+  `unsupported_delivery_boundary`. The worker does not declare cooperative
+  cancellation, which scopes need, so it refuses scopes with
+  `unsupported_capability`.
 - **The concurrent-await check is conservative.** A side-effect `.then` on one
   durable promise while awaiting another also counts as waiting on two, and
   is refused.
-- Only activities, timers, groups, selections and scopes are implemented. Child
-  workflows, side effects, versions, `continue_as_new`, search attributes,
-  queries and updates are not.
+- **Side-effect values** are recorded as Avro payload values, and replay
+  returns the decoded value. A side effect should return a value the codec
+  round-trips unchanged; `undefined` is recorded as `null`.
+- Search attributes, memos, local activities and message streams are not
+  implemented.
 - The engine takes history and returns steps; the worker
   ([worker.md](worker.md)) feeds it Native histories and sends its steps.
   Routes for scope open and delivery are injected. The engine tests use a
   scripted stand-in for the Server.
-
-## What Phase 2 needs
-
-1. A worker: long-poll transport, task completion, heartbeats, sticky queues
-   on top of `RunCache`, and shutdown via the worker signal. Use the codec for
-   every payload at the wire boundary, with its 32 MiB response cap.
-2. Signals, condition waits (with the explicit `condition_key`), queries and
-   updates, and the `child+signal`, `child+condition`, `group+signal`,
-   `group+condition` and `signal+signal` selection pairs that depend on them.
-3. Child workflows and multi-call member branches, then side effects, version
-   markers and `continue_as_new`.
-4. Scope delivery at group and selection boundaries, which needs a protocol
-   decision on how delivery interacts with an open group.
-5. An activity worker with `AbortSignal` cancellation and heartbeats.
-6. Cross-SDK conformance against a real Server in CI (the corpus histories are
-   synthetic), and a package publish workflow with npm trusted publishing.
