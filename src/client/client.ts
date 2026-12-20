@@ -21,6 +21,7 @@ import {
   type SchedulePage,
   scheduleListQuery,
 } from './schedules.ts';
+import { type WorkflowListOptions, type WorkflowPage, workflowListQuery, workflowPage, type WorkflowSummary } from './workflows.ts';
 import type { HistoryEvent } from '../workflow/protocol.ts';
 import {
   type QueryReference,
@@ -467,6 +468,48 @@ export class Client {
       schedules: schedules.filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === 'object').map(scheduleDescription),
       nextPageToken: text(answer['next_page_token']),
     };
+  }
+
+  /**
+   * Lists one page of the namespace's runs, newest first, with one request
+   * (`GET /api/workflows`). Filter with a visibility `query` over run fields
+   * and registered search attributes, a `workflowType` and a `status`. Pass
+   * the page's `nextPageToken` back, with the same filters, for the next
+   * page, or use {@link Client.workflows} to follow every page. Each run is
+   * an entry, so a workflow that continued as new appears once per run. A
+   * list is not a snapshot: runs that start or close between pages can move
+   * between them.
+   *
+   * Options are checked before anything is sent. The Server refuses a
+   * malformed query with a `ServerError` (status 422); an answer whose
+   * entries, count or token do not hold together is a `ServerError` with
+   * reason `invalid_workflow_list`.
+   */
+  async listWorkflows(options: WorkflowListOptions = {}): Promise<WorkflowPage> {
+    const query = workflowListQuery(options);
+    const request: { plane: 'control'; query: Record<string, string | number>; signal?: AbortSignal } = { plane: 'control', query };
+    if (options.signal !== undefined) {
+      request.signal = options.signal;
+    }
+    const answer = await this.transport.request<Record<string, unknown>>('list workflows', '/workflows', request);
+    return workflowPage(answer, options);
+  }
+
+  /**
+   * Every run the filters match, page by page, as an async iterable:
+   * `for await (const run of client.workflows({ query }))`. It reads the
+   * next page only when the loop reaches it, starting from
+   * `options.nextPageToken` when one is given.
+   */
+  async *workflows(options: WorkflowListOptions = {}): AsyncGenerator<WorkflowSummary, void, undefined> {
+    let page = await this.listWorkflows(options);
+    for (;;) {
+      yield* page.workflows;
+      if (page.nextPageToken === null) {
+        return;
+      }
+      page = await this.listWorkflows({ ...options, nextPageToken: page.nextPageToken });
+    }
   }
 
   /** A handle for an existing workflow. Without `runId` it targets the current run. */

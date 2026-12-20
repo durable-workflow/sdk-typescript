@@ -5,7 +5,7 @@
 //
 // GET /run?workflowId=...&taskQueue=...
 //   starts `workerd.greeter`, queries it until it reports `waiting`, signals
-//   it, queries it again and returns its result, as JSON.
+//   it, queries it again, lists it and returns its result, as JSON.
 
 import { Client, WorkflowFailedError } from '@durable-workflow/sdk/client';
 import { defineQuery, defineSignal } from '@durable-workflow/sdk/workflow';
@@ -43,6 +43,7 @@ async function run(url, env) {
   const result = await handle.result();
   const after = await handle.query(statusQuery);
   const description = await handle.describe();
+  const listed = await client.listWorkflows({ query: workflowId, workflowType: 'workerd.greeter', pageSize: 10 });
   return Response.json({
     runtime: {
       userAgent: globalThis.navigator?.userAgent ?? null,
@@ -57,6 +58,7 @@ async function run(url, env) {
     queryAfterResult: after,
     result,
     status: description.status,
+    listedRunIds: listed.workflows.map((run) => run.runId),
   });
 }
 

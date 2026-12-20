@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Workflow listing:** `client.listWorkflows({ query, workflowType,
+  status, pageSize, nextPageToken })` reads one page of runs from
+  `GET /api/workflows`, with the Server's visibility query over run fields
+  and registered search attributes. It returns
+  `{ workflows, nextPageToken }`, one `WorkflowSummary` per run.
+  `client.workflows(options)` is an async iterator over every page. Both use
+  only `fetch`, so they run on Edge runtimes and Cloudflare Workers too.
+  Options are checked before sending, and an answer that doesn't hold
+  together is a `ServerError` with reason `invalid_workflow_list`.
 - **Workflow identity:** workflow code reads `ctx.workflowId` and
   `ctx.runId`. Both are the same on every replay. A run that continued as
   new keeps the workflow id and has its own run id. Query handlers and

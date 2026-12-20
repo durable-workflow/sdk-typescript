@@ -5,7 +5,8 @@
 //    `workerd.greeter` on a fresh task queue of the Server at DW_SERVER_URL.
 // 3. Starts `wrangler dev`, which runs src/worker.js in workerd.
 // 4. Requests /run: the Worker starts the workflow, queries it, signals it,
-//    reads the result and queries it again, all through the SDK client.
+//    reads the result, queries it again and lists it, all through the SDK
+//    client.
 // 5. Checks the answer and stops wrangler.
 // Steps 3 to 5 run twice: at the configured compatibility date, where the
 // Worker has only Web APIs, and at a current one. Then the worker shuts down.
@@ -130,8 +131,9 @@ async function runPass({ compatibilityDate, webOnly }) {
     check(answer.queryAfterResult === 'done', `query after the result: ${answer.queryAfterResult}`);
     check(JSON.stringify(answer.result) === JSON.stringify({ greeting: 'Hello, WORKERD' }), `result ${JSON.stringify(answer.result)}`);
     check(answer.status === 'completed', `status ${answer.status}`);
+    check(Array.isArray(answer.listedRunIds) && answer.listedRunIds.includes(answer.runId), `the workflow list holds the run: ${JSON.stringify(answer.listedRunIds)}`);
     check(workerFailure === undefined, `the Node.js worker failed: ${workerFailure}`);
-    console.log(`workerd consumer (${compatibilityDate ?? 'configured date'}): start, query, signal, result and query ran in workerd`);
+    console.log(`workerd consumer (${compatibilityDate ?? 'configured date'}): start, query, signal, result, query and list ran in workerd`);
   } finally {
     if (wrangler.exitCode === null) {
       wrangler.kill('SIGTERM');
