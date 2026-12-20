@@ -287,3 +287,25 @@ test('the evidence command exits 1 and names the missing receipt', async () => {
   assert.match(accepted.stdout, /^evidence=conformance\/receipts\/1\.2\.3\/release-replay\/candidate\/evidence\.json$/m);
   assert.match(accepted.stdout, new RegExp(`^candidate_commit=${made.source}$`, 'm'));
 });
+
+test('the receipt and tarball must be the ones the candidate run uploaded', () => {
+  const made = tracked(candidate());
+  made.approve();
+  const artifact = mkdtempSync(join(tmpdir(), 'release-artifact-'));
+  candidates.push(artifact);
+  const directory = join(artifact, candidateReceiptDirectory('1.2.3'));
+  mkdirSync(directory, { recursive: true });
+  for (const [name, bytes] of Object.entries(made.receipt)) writeFileSync(join(directory, name), bytes);
+  writeFileSync(join(artifact, 'durable-workflow-sdk-1.2.3.tgz'), made.tarball);
+  const input = { root: made.root, tagRef: 'v1.2.3', tarball: made.tarball, run: made.run(), artifact };
+  assert.equal(checkReleaseEvidence(input).runId, 42);
+  writeFileSync(join(directory, 'evidence.json'), made.receipt['evidence.json']!.toString('utf8').replace('"rehearsal": false', '"rehearsal": true'));
+  assert.match(evidenceRefusal(input), /^the candidate receipt differs from the one the candidate run uploaded$/);
+  writeFileSync(join(directory, 'evidence.json'), made.receipt['evidence.json']!);
+  writeFileSync(join(artifact, 'durable-workflow-sdk-1.2.3.tgz'), 'another tarball');
+  assert.match(evidenceRefusal(input), /^the tarball differs from the one the candidate run uploaded$/);
+  const empty = mkdtempSync(join(tmpdir(), 'release-artifact-'));
+  candidates.push(empty);
+  assert.match(evidenceRefusal({ ...input, artifact: empty }),
+    /^the candidate run's artifact is missing or expired; run the Release candidate workflow again$/);
+});

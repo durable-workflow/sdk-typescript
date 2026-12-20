@@ -3,7 +3,7 @@
 // exact tarball.
 //
 //   node scripts/check-release.ts <tag-ref> <package.json>
-//   node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json>]
+//   node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json> [<artifact-dir>]]
 //
 // <tag-ref> is the pushed ref, such as refs/tags/v1.2.3 (or just v1.2.3).
 // <package.json> is the repository manifest, or the one unpacked from the
@@ -19,7 +19,10 @@
 // candidate's tarball byte for byte. <run.json> is the candidate run as the
 // GitHub API returns it (gh api repos/OWNER/REPO/actions/runs/ID); with it,
 // the run must be a successful dispatch of the Release candidate workflow
-// on main at the candidate's commit.
+// on main at the candidate's commit. <artifact-dir> is that run's
+// release-candidate-<version> artifact, downloaded; with it, the receipt
+// files must be the run's own byte for byte and its tarball the same tarball,
+// so the approval change can't alter what the run recorded.
 //
 // The release workflow runs the first form before building and again on the
 // tarball it publishes, and the second form on the tarball before publishing.
@@ -126,6 +129,8 @@ export interface EvidenceInput {
   tarball: Uint8Array;
   /** The candidate run from the GitHub API, when the caller can read it. */
   run?: Record<string, unknown>;
+  /** The candidate run's downloaded `release-candidate-<version>` artifact. */
+  artifact?: string;
   commit?: string;
 }
 
@@ -155,10 +160,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function readReceiptFile(path: string): Buffer | undefined {
+function readReceiptFile(path: string, limit = MAX_RECEIPT_BYTES): Buffer | undefined {
   try {
     const info = lstatSync(path);
-    if (!info.isFile() || info.size > MAX_RECEIPT_BYTES) {
+    if (!info.isFile() || info.size > limit) {
       return undefined;
     }
     return readFileSync(path);
@@ -271,6 +276,26 @@ function checkRun(run: Record<string, unknown>, evidence: Record<string, unknown
   }
 }
 
+/** The receipt must be the one the candidate run uploaded, with the same tarball. */
+function checkArtifact(root: string, artifact: string, version: string, directory: string, tarball: Uint8Array, problems: string[]): void {
+  const uploaded = readReceiptFile(join(artifact, `durable-workflow-sdk-${version}.tgz`), 64 * MAX_RECEIPT_BYTES);
+  if (uploaded === undefined) {
+    problems.push('the candidate run\'s artifact is missing or expired; run the Release candidate workflow again');
+    return;
+  }
+  const same = CANDIDATE_RECEIPT_FILES.every((name) => {
+    const recorded = readReceiptFile(join(artifact, directory, name));
+    const committed = readReceiptFile(join(root, directory, name));
+    return recorded !== undefined && committed !== undefined && recorded.equals(committed);
+  });
+  if (!same) {
+    problems.push('the candidate receipt differs from the one the candidate run uploaded');
+  }
+  if (sha256(uploaded) !== sha256(tarball)) {
+    problems.push('the tarball differs from the one the candidate run uploaded');
+  }
+}
+
 /**
  * Returns the evidence the release may be published on, or throws
  * {@link ReleaseRefused} listing every problem.
@@ -305,6 +330,9 @@ export function checkReleaseEvidence(input: EvidenceInput): ReleaseEvidence {
   if (input.run !== undefined) {
     checkRun(input.run, evidence, problems);
   }
+  if (input.artifact !== undefined) {
+    checkArtifact(input.root, input.artifact, version, directory, input.tarball, problems);
+  }
   if (problems.length > 0) {
     throw new ReleaseRefused(problems);
   }
@@ -320,9 +348,9 @@ export function checkReleaseEvidence(input: EvidenceInput): ReleaseEvidence {
 
 async function main(argv: readonly string[]): Promise<number> {
   if (argv[0] === '--evidence') {
-    const [, tagRef, tarballPath, runPath, ...rest] = argv;
+    const [, tagRef, tarballPath, runPath, artifact, ...rest] = argv;
     if (tagRef === undefined || tarballPath === undefined || rest.length > 0) {
-      console.error('usage: node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json>]');
+      console.error('usage: node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json> [<artifact-dir>]]');
       return 2;
     }
     const run = runPath === undefined ? undefined : JSON.parse(await readFile(runPath, 'utf8')) as Record<string, unknown>;
@@ -331,6 +359,7 @@ async function main(argv: readonly string[]): Promise<number> {
       tagRef,
       tarball: await readFile(tarballPath),
       ...(run === undefined ? {} : { run }),
+      ...(artifact === undefined ? {} : { artifact }),
     });
     console.log(`evidence=${candidateReceiptDirectory(evidence.version)}/evidence.json`);
     console.log(`predecessor=${evidence.predecessor}`);

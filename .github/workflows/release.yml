@@ -83,7 +83,12 @@ jobs:
           run_id=$(jq -r 'if (.run.id | type) == "number" then .run.id else empty end' "$evidence" 2>/dev/null || true)
           if [ -n "$run_id" ]; then
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$RUNNER_TEMP/candidate-run.json"
-            run_args=("$RUNNER_TEMP/candidate-run.json")
+            # The run's own receipt and tarball; an expired artifact leaves
+            # the directory empty, which the check refuses.
+            mkdir "$RUNNER_TEMP/candidate-artifact"
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "release-candidate-$VERSION" \
+              --dir "$RUNNER_TEMP/candidate-artifact" || true
+            run_args=("$RUNNER_TEMP/candidate-run.json" "$RUNNER_TEMP/candidate-artifact")
           fi
           node scripts/check-release.ts --evidence "$RELEASE_REF" test/consumers/.pack/durable-workflow-sdk.tgz "${run_args[@]}"
       - name: Dry-run the publish of the packed tarball
