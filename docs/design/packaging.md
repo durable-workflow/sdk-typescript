@@ -246,10 +246,11 @@ anything is built.
 
 ### Release-replay evidence
 
-`node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json>]`
+`node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json> [<artifact-dir>]]`
 runs in the checkout of the tagged commit. The build job passes the
-candidate run as the GitHub API returns it; the publish job checks the
-downloaded tarball without it. It lists every problem and exits 1 unless:
+candidate run as the GitHub API returns it and the run's downloaded
+`release-candidate-<version>` artifact; the publish job checks the
+downloaded tarball without them. It lists every problem and exits 1 unless:
 
 - `conformance/receipts/<version>/release-replay/candidate/evidence.json`
   exists (`no release-replay evidence for <version>: ... is missing`);
@@ -270,7 +271,12 @@ downloaded tarball without it. It lists every problem and exits 1 unless:
   changes the bytes, run the candidate again;
 - with `<run.json>`, the run is a successful `workflow_dispatch` of
   `.github/workflows/release-candidate.yml` on `main` at the candidate
-  commit, with the run ID and attempt the evidence names.
+  commit, with the run ID and attempt the evidence names;
+- with `<artifact-dir>`, the four receipt files are the ones the run
+  uploaded, byte for byte (`the candidate receipt differs from the one the
+  candidate run uploaded`), and its tarball is the same tarball. Artifacts
+  are kept for 90 days, so tag within 90 days of the candidate run, or run
+  it again (`the candidate run's artifact is missing or expired`).
 
 After the release is published, record its set from the npm tarball with
 `run.sh OUTPUT <version> <predecessor>`, retain it in `.github`, add its
