@@ -55,9 +55,14 @@ the packed tarball; see [packaging.md](packaging.md).
   new object, so the task in that answer already runs under it. A digest
   the transport cannot resolve keeps the answer as received: its
   capabilities are read from `GET /api/cluster/info` (or left out if that
-  read fails, and always in a refusal body), the held digest is forgotten,
-  and the next request sends `none`. No request is sent again for it. A
-  Server that ignores the header answers in full, which reads unchanged.
+  read fails, and always in a refusal body). That is
+  `worker_protocol.answer_capabilities`, the object a digest names, or on a
+  Server before Native 3.72.0, which does not publish it,
+  `worker_protocol.server_capabilities`, the full set. When
+  `answer_capabilities_digest` equals the unresolved digest, the transport
+  holds that pair; otherwise it forgets the held digest, and the next
+  request sends `none`. No request is sent again for it. A Server that
+  ignores the header answers in full, which reads unchanged.
   Control-plane requests and `exchange` send no digest.
 
 ## The codec at the wire boundary
@@ -436,7 +441,8 @@ their work here:
 - `test/transport/capabilities-digest.test.ts`: the capabilities digest
   header, tagged copies and digest strings, a changed digest, overlapping
   requests across a change, a Server that answers in full, refusal bodies,
-  carried answers, and a digest the transport cannot resolve.
+  carried answers, and a digest the transport cannot resolve, against a
+  cluster/info with `answer_capabilities` (and its digest) and one without.
   `test/worker/worker.test.ts` runs a worker against a fake Server that
   elides the capabilities, including a change that admits a command the
   task in the same answer needs, and

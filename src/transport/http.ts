@@ -22,6 +22,8 @@ const CONTROL_PLANE_HEADER = 'X-Durable-Workflow-Control-Plane-Version';
 const MAX_ERROR_BYTES = 64 * 1024;
 /** How long the `GET /api/cluster/info` read that recovers an unresolvable capabilities digest may take. */
 const CAPABILITIES_READ_TIMEOUT_MS = 10_000;
+/** The shape of `worker_protocol.answer_capabilities_digest`. */
+const ANSWER_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 /** The `fetch` signature the transport calls. */
 export type FetchFunction = (input: string, init: RequestInit) => Promise<Response>;
@@ -286,9 +288,11 @@ export class HttpTransport {
    * copy. A digest string it cannot resolve should not happen; the answer
    * is never sent again to recover it, because a completion may already be
    * committed and its answer can carry the next leased task. The answer is
-   * kept, the capabilities are read from `GET /api/cluster/info` in its
-   * place (or left out when that read fails), and the held digest is
-   * forgotten, so the next request learns a tagged copy again.
+   * kept, and the capabilities are read from `GET /api/cluster/info` in its
+   * place (or left out when that read fails). When that read names the same
+   * digest for its answer capabilities, the transport holds that pair;
+   * otherwise it forgets the held digest, so the next request learns a
+   * tagged copy again.
    */
   async #restoreAnswer(answer: Record<string, unknown>, sent: CapabilitiesPair | null, signal: AbortSignal | undefined): Promise<void> {
     const restored = restoreCapabilities(answer, sent);
@@ -299,9 +303,16 @@ export class HttpTransport {
       return;
     }
     this.#capabilities.forget();
-    fillUnresolved(restored.unresolved, await this.#readServerCapabilities(signal));
-    // Requests sent afterwards start again from `none`, whatever was learned meanwhile.
-    this.#capabilities.forget();
+    const substitute = await this.#readAnswerCapabilities(signal);
+    fillUnresolved(restored.unresolved, substitute?.text ?? null);
+    // Requests sent afterwards start again from `none`, whatever was learned
+    // meanwhile, unless the read names the digest that could not be resolved.
+    const named = substitute?.digest ?? null;
+    if (substitute !== null && named !== null && restored.unknownDigests.every((digest) => digest === named)) {
+      this.#capabilities.learn({ digest: named, text: substitute.text });
+    } else {
+      this.#capabilities.forget();
+    }
   }
 
   /** Restores a refusal body's capabilities; an unresolvable digest is dropped, and the refusal stays the answer. */
@@ -317,11 +328,16 @@ export class HttpTransport {
   }
 
   /**
-   * The compact JSON text of `worker_protocol.server_capabilities` from
-   * `GET /api/cluster/info`, a read-only call, or `null`. It never throws:
-   * the answer being restored is already received.
+   * The capabilities a digest string stands for, read from
+   * `GET /api/cluster/info`, a read-only call, or `null`. That is
+   * `worker_protocol.answer_capabilities` with its
+   * `answer_capabilities_digest` (Native 3.72.0 and later), the object a
+   * digest names. A Server before 3.72.0 publishes only
+   * `worker_protocol.server_capabilities`, the full set, which is used in
+   * its place with no digest. It never throws: the answer being restored is
+   * already received.
    */
-  async #readServerCapabilities(signal: AbortSignal | undefined): Promise<string | null> {
+  async #readAnswerCapabilities(signal: AbortSignal | undefined): Promise<{ text: string; digest: string | null } | null> {
     const timeout = AbortSignal.timeout(CAPABILITIES_READ_TIMEOUT_MS);
     try {
       const info = await this.request<Record<string, unknown>>('read server capabilities', '/cluster/info', {
@@ -329,8 +345,16 @@ export class HttpTransport {
         signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
       });
       const protocol = info['worker_protocol'];
-      const capabilities = protocol !== null && typeof protocol === 'object' ? (protocol as Record<string, unknown>)['server_capabilities'] : undefined;
-      return capabilities !== null && typeof capabilities === 'object' && !Array.isArray(capabilities) ? JSON.stringify(capabilities) : null;
+      if (!isObject(protocol)) {
+        return null;
+      }
+      const answerCapabilities = protocol['answer_capabilities'];
+      if (isObject(answerCapabilities)) {
+        const digest = protocol['answer_capabilities_digest'];
+        return { text: JSON.stringify(answerCapabilities), digest: typeof digest === 'string' && ANSWER_DIGEST.test(digest) ? digest : null };
+      }
+      const capabilities = protocol['server_capabilities'];
+      return isObject(capabilities) ? { text: JSON.stringify(capabilities), digest: null } : null;
     } catch {
       return null;
     }
@@ -491,4 +515,8 @@ export function segment(value: string): string {
     throw new TypeError('a path segment must be a non-empty string');
   }
   return encodeURIComponent(value);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
