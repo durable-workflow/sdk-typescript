@@ -9,7 +9,7 @@ The matrix pins the npm release; a tarball packed from a checkout works the
 same way for local runs:
 
 ```sh
-scripts/conformance/install.sh npm:0.2.0
+scripts/conformance/install.sh npm:0.2.1
 # or
 test/consumers/pack.sh
 scripts/conformance/install.sh test/consumers/.pack/durable-workflow-sdk.tgz
