@@ -27,7 +27,7 @@ const result = await handle.result();
 | `schedule.describe()`, `update()`, `pause()`, `resume()`, `trigger()`, `backfill()`, `delete()` | `GET`, `PUT`, `DELETE /schedules/{id}`, `POST …/pause`, `…/resume`, `…/trigger`, `…/backfill` | `describe` returns a `ScheduleDescription` with the whole answer in `raw`. |
 | `handle.describe()` | `GET /workflows/{id}[/runs/{runId}]` | A `WorkflowDescription` with the whole answer in `raw`. |
 | `handle.result()` | describe, polled | Every 250 ms by default, as Go does; Native has no blocking result read. |
-| `handle.signal(ref, ...args)` | `POST …/signal/{name}` | Avro `input` of the argument list. |
+| `handle.signal(ref, ...args)`, `handle.signalWithOptions(ref, args, { requestId, signal })` | `POST …/signal/{name}` | Avro `input` of the argument list and a `request_id`: random (`sdk-typescript-<uuid>`) unless given. Resending the same key with the same signal, arguments and run target admits the signal once, even after the run continued as new; the receipt has `commandId`, `runId`, `requestId`, `retained` and `intentVerified`. The same key with another signal is a `ServerError` (409, `request_id_conflict`). A key is checked before sending: non-blank, at most 255 characters, and not starting with `workflow-signal:` or `dw-bridge:`, which Native reserves. Signal-with-start and update keys are checked the same way (update keys may start with `workflow-signal:`). |
 | `handle.query(ref, ...args)` | `POST …/query/{name}` | Blocks until a worker answers; decodes `result_envelope`. |
 | `handle.update(ref, args, options)` | `POST …/update/{name}` with `wait_for: completed`, then `GET /workflows/{id}/updates/{updateId}?wait_for=completed` | A random `request_id` unless one is given; resending the same key returns the original outcome. |
 | `handle.cancel(reason)` | `POST …/cancel` | Native closes the run as cancelled and cancels its open activities and timers. |
@@ -79,12 +79,11 @@ offline replay. Failures are `ExternalPayloadError` with a stable `code`.
 
 ## Avro JSON payloads
 
-With `avroJson: true`, the signal-with-start signal input and the update
-input go as Avro JSON (`{"codec":"avro-json","value":…}`) when the Server
-advertises the route, and Avro JSON in answers is read back as binary.
-Native turns these routes off by default, so without its
-`DW_AVRO_JSON_*` switches everything stays binary. Signals sent with
-`handle.signal` carry no request key and stay binary. A route the answering
+With `avroJson: true`, the signal input, the signal-with-start signal input
+and the update input go as Avro JSON (`{"codec":"avro-json","value":…}`)
+when the Server advertises the route, and Avro JSON in answers is read back
+as binary. Native turns these routes off by default, so without its
+`DW_AVRO_JSON_*` switches everything stays binary. A route the answering
 instance refuses with `unsupported_payload_codec` is resent binary.
 [Payloads](payloads.md#avro-json-payloads) has the rules.
 

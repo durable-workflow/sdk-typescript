@@ -4,6 +4,7 @@ import { describe, test } from 'node:test';
 import {
   ActivityStopped,
   ApplicationFailure,
+  decodeArguments,
   defineActivity,
   defineSignal,
   defineUpdate,
@@ -210,6 +211,39 @@ describe('Workflow tasks', () => {
       ['greeting', { name: 'cy', workflowId: 'wf-r9', runId: 'r9', workflowType: 'test.chatty' }],
       ['greeted', { greeting: 'hi cy', workflowId: 'wf-r9', runId: 'r9', workflowType: 'test.chatty' }],
     ]);
+  });
+
+  test('a signal to another workflow is sent with Avro arguments when the Server advertises the command', async () => {
+    const ping = defineSignal<[string, number]>('test.ping');
+    const sender = defineWorkflow('test.sender', async (ctx) => {
+      const sent = await ctx.signalExternalWorkflow({ workflowId: 'order-1', runId: 'run-a' }, ping, 'hi', 2);
+      return sent.outcome;
+    });
+    const server = new FakeServer();
+    server.capabilities = { ...server.capabilities, signal_external_workflow: true, supported_workflow_task_commands: ['schedule_activity', 'signal_external_workflow'] };
+    server.workflowTasks.push(workflowTask({ run: 'r10', type: 'test.sender', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { workflows: [sender], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual({ ...command, arguments: decodeArguments(command?.['arguments']) }, {
+        type: 'signal_external_workflow',
+        workflow_id: 'order-1',
+        run_id: 'run-a',
+        signal_name: 'test.ping',
+        arguments: ['hi', 2],
+      });
+    });
+  });
+
+  test('a signal to another workflow is refused when the Server lists commands without it', async () => {
+    const sender = defineWorkflow('test.sender', async (ctx) => ctx.signalExternalWorkflow('order-1', 'test.ping'));
+    const server = new FakeServer();
+    server.capabilities = { ...server.capabilities, signal_external_workflow: true, supported_workflow_task_commands: ['schedule_activity'] };
+    server.workflowTasks.push(workflowTask({ run: 'r11', type: 'test.sender', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { workflows: [sender], activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
+    });
   });
 
   test('an ApplicationFailure fails the workflow with a structured exception', async () => {

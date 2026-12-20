@@ -269,6 +269,31 @@ export interface SignalReceipt {
   readonly commandId: string | null;
   /** The run that received the signal, when the Server returned it. */
   readonly runId: string | null;
+  /** The signal's request key, which a retry resends to admit the signal once. */
+  readonly requestId: string | null;
+  /** Whether the Server returned an earlier admission of the same request key instead of admitting the signal again. */
+  readonly retained: boolean;
+  /**
+   * Whether the Server checked that the earlier admission was the same
+   * signal: the same name, arguments and run target. It is `false` only for
+   * a retained receipt recorded before the Server kept that digest.
+   */
+  readonly intentVerified: boolean;
+}
+
+/** Options for {@link WorkflowHandle.signalWithOptions}. */
+export interface SignalOptions {
+  /**
+   * The signal's durable command key; a random one by default. Resending
+   * the same key with the same signal, arguments and run target admits the
+   * signal once and returns the original receipt (`retained: true`). The
+   * same key with a different signal is refused with a `ServerError`
+   * (status 409, reason `request_id_conflict`). Keys are per workflow id,
+   * so a retry after the run continued as new still finds its receipt.
+   */
+  requestId?: string;
+  /** Aborts the signal request. */
+  signal?: AbortSignal;
 }
 
 /** Options for {@link WorkflowHandle.update}. */
@@ -348,6 +373,29 @@ function randomRequestId(): string {
   return `sdk-typescript-${randomUUID()}`;
 }
 
+/** The key prefix the Server keeps for signals that workflow code sends. */
+const WORKFLOW_SIGNAL_KEY_PREFIX = 'workflow-signal:';
+/** The key prefix the Server keeps for its bridge commands. */
+const BRIDGE_KEY_PREFIX = 'dw-bridge:';
+
+/**
+ * Checks a caller's command key as the Server does, before anything is
+ * sent: a non-blank, well-formed string of at most 255 code points that
+ * does not start with a reserved prefix.
+ */
+function checkRequestId(kind: string, requestId: unknown): string {
+  if (typeof requestId !== 'string' || requestId.trim() === '' || !requestId.isWellFormed() || [...requestId].length > 255) {
+    throw new TypeError(`a ${kind} requestId is a non-blank, well-formed string of at most 255 characters`);
+  }
+  if (requestId.trimStart().slice(0, BRIDGE_KEY_PREFIX.length).toLowerCase() === BRIDGE_KEY_PREFIX) {
+    throw new TypeError(`a ${kind} requestId must not start with the Server's reserved ${BRIDGE_KEY_PREFIX} prefix`);
+  }
+  if (kind !== 'update' && requestId.startsWith(WORKFLOW_SIGNAL_KEY_PREFIX)) {
+    throw new TypeError(`a ${kind} requestId must not start with ${WORKFLOW_SIGNAL_KEY_PREFIX}, which the Server keeps for signals sent by workflow code`);
+  }
+  return requestId;
+}
+
 /** A client for one Server and namespace. */
 export class Client {
   /** The HTTP transport every request goes through. */
@@ -414,7 +462,7 @@ export class Client {
     const body: Record<string, unknown> = {
       ...startFields(workflow, options),
       signal_input: encodeArguments(options.signalArgs ?? []),
-      request_id: options.requestId ?? randomRequestId(),
+      request_id: options.requestId === undefined ? randomRequestId() : checkRequestId('signal', options.requestId),
     };
     if (options.closedRunPolicy !== undefined) {
       body['closed_run_policy'] = options.closedRunPolicy;
@@ -670,13 +718,37 @@ export class WorkflowHandle<Result = unknown> {
     );
   }
 
-  /** Sends a signal with its arguments. */
+  /**
+   * Sends a signal with its arguments, under a random request key the
+   * receipt reports. To retry safely after an uncertain outcome, send the
+   * signal with {@link WorkflowHandle.signalWithOptions} and your own key.
+   */
   async signal<Args extends readonly unknown[]>(signal: Name<SignalReference<Args>>, ...args: Args): Promise<SignalReceipt> {
+    return this.signalWithOptions(signal, args);
+  }
+
+  /**
+   * Sends a signal under a request key: a random one, or `options.requestId`.
+   * Resending the same key with the same signal, arguments and run target
+   * admits the signal once, even after the run continued as new, and the
+   * receipt reports `retained: true`. The key is checked before anything is
+   * sent: a non-blank string of at most 255 characters that does not start
+   * with `workflow-signal:` or `dw-bridge:`, which the Server keeps for
+   * itself.
+   */
+  async signalWithOptions<Args extends readonly unknown[]>(signal: Name<SignalReference<Args>>, args: Args, options: SignalOptions = {}): Promise<SignalReceipt> {
     const name = nameOf('signal', signal);
-    const body: Record<string, unknown> = { input: encodeArguments(args) };
+    const requestId = options.requestId === undefined ? randomRequestId() : checkRequestId('signal', options.requestId);
+    const body: Record<string, unknown> = { request_id: requestId, input: encodeArguments(args) };
     await this.client.offload(body, [{ holder: body, key: 'input' }]);
-    const answer = await this.#request('signal workflow', this.#path(`/signal/${segment(name)}`), body);
-    return Object.freeze({ commandId: text(answer['command_id']), runId: text(answer['run_id']) });
+    const answer = await this.#request('signal workflow', this.#path(`/signal/${segment(name)}`), body, options.signal);
+    return Object.freeze({
+      commandId: text(answer['command_id']),
+      runId: text(answer['run_id']),
+      requestId: text(answer['request_id']) ?? requestId,
+      retained: answer['retained'] === true,
+      intentVerified: answer['retained'] !== true || answer['intent_verified'] === true,
+    });
   }
 
   /** Runs a query on a worker and returns its decoded result. */
@@ -707,7 +779,7 @@ export class WorkflowHandle<Result = unknown> {
     options: UpdateOptions = {},
   ): Promise<R> {
     const name = nameOf('update', update);
-    const requestId = options.requestId ?? randomRequestId();
+    const requestId = options.requestId === undefined ? randomRequestId() : checkRequestId('update', options.requestId);
     const body: Record<string, unknown> = { request_id: requestId, input: encodeArguments(args), wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS };
     await this.client.offload(body, [{ holder: body, key: 'input' }]);
     let answer: Record<string, unknown>;

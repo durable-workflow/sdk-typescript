@@ -1,0 +1,361 @@
+{
+  "description": "it.external.sender recorded on Native 3.70.1: a delivered signal, a missing target and a signal to itself.",
+  "workflow_type": "it.external.sender",
+  "workflow_id": "external-sender-5530-mxvwe98r-3",
+  "runs": [
+    {
+      "run_id": "01MA9V5CJMRQDVSTKT5VCG8MR5",
+      "input": [
+        "external-target-5530-mxvwe988-2"
+      ],
+      "outcome": "completed",
+      "history": [
+        {
+          "sequence": 1,
+          "event_type": "StartAccepted",
+          "timestamp": "2026-12-20T13:44:51.541000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "external-sender-5530-mxvwe98r-3",
+            "workflow_run_id": "01MA9V5CJMRQDVSTKT5VCG8MR5",
+            "workflow_type": "it.external.sender",
+            "workflow_class": "it.external.sender",
+            "workflow_command_id": "01MA9V5CJMRQDVSTKT5VCG8MR6",
+            "memo": null,
+            "business_key": null,
+            "visibility_labels": null,
+            "search_attributes": null,
+            "outcome": "started_new",
+            "command": {
+              "id": "01MA9V5CJMRQDVSTKT5VCG8MR6",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MA9V5CJMRQDVSTKT5VCG8MR5",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCj5leHRlcm5hbC10YXJnZXQtNTUzMC1teHZ3ZTk4OC0yAA=="
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:0e14417ea08ad637f3d5dd3ba7b6987e924a3e9cb4002f3486f3d361cfa819af",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-20T13:44:51.540000Z",
+              "applied_at": "2026-12-20T13:44:51.540000Z"
+            }
+          }
+        },
+        {
+          "sequence": 2,
+          "event_type": "WorkflowStarted",
+          "timestamp": "2026-12-20T13:44:51.541000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "external-sender-5530-mxvwe98r-3",
+            "workflow_run_id": "01MA9V5CJMRQDVSTKT5VCG8MR5",
+            "workflow_type": "it.external.sender",
+            "workflow_class": "it.external.sender",
+            "workflow_command_id": "01MA9V5CJMRQDVSTKT5VCG8MR6",
+            "declared_signals": [],
+            "declared_signal_contracts": [],
+            "declared_queries": [],
+            "declared_query_contracts": [],
+            "declared_updates": [],
+            "declared_update_contracts": [],
+            "declared_update_validators": [],
+            "declared_entry_method": "handle",
+            "declared_entry_mode": "canonical",
+            "declared_entry_declaring_class": "external:it.external.sender",
+            "command": {
+              "id": "01MA9V5CJMRQDVSTKT5VCG8MR6",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MA9V5CJMRQDVSTKT5VCG8MR5",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCj5leHRlcm5hbC10YXJnZXQtNTUzMC1teHZ3ZTk4OC0yAA=="
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:0e14417ea08ad637f3d5dd3ba7b6987e924a3e9cb4002f3486f3d361cfa819af",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-20T13:44:51.540000Z",
+              "applied_at": "2026-12-20T13:44:51.540000Z"
+            }
+          }
+        },
+        {
+          "sequence": 3,
+          "event_type": "ExternalSignalRequested",
+          "timestamp": "2026-12-20T13:44:51.562000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 1,
+            "target_workflow_instance_id": "external-target-5530-mxvwe988-2",
+            "target_workflow_run_id": null,
+            "signal_name": "it.external.ping",
+            "arguments": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwwCChZmcm9tLXNlbmRlcgA="
+            },
+            "payload_codec": "avro",
+            "request_id": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:1",
+            "task": {
+              "id": "01MA9V5CJNHCF7JR0SNRVFV6JF",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-external-5530-mxvwe91c-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-20T13:44:51.541000Z",
+              "leased_at": "2026-12-20T13:44:51.549000Z",
+              "lease_expires_at": "2026-12-20T13:45:51.549000Z",
+              "last_dispatch_attempt_at": "2026-12-20T13:44:51.541000Z",
+              "last_dispatched_at": "2026-12-20T13:44:51.541000Z",
+              "lease_owner": "ts-021ddcd9-c96d-4a0f-a38f-70c16adae7fe"
+            }
+          }
+        },
+        {
+          "sequence": 4,
+          "event_type": "ExternalSignalDelivered",
+          "timestamp": "2026-12-20T13:44:51.564000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 1,
+            "target_workflow_instance_id": "external-target-5530-mxvwe988-2",
+            "target_workflow_run_id": "01MA9V5CHT68KFJMCZSP390XYG",
+            "signal_name": "it.external.ping",
+            "request_id": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:1",
+            "outcome": "delivered",
+            "target_command_id": "01MA9V5CKA0FF2E5ZV6JXJ9RTB",
+            "target_signal_id": "01MA9V5CKA0FF2E5ZV6JXJ9RTC",
+            "retained": false
+          }
+        },
+        {
+          "sequence": 5,
+          "event_type": "ExternalSignalRequested",
+          "timestamp": "2026-12-20T13:44:51.593000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "target_workflow_instance_id": "external-target-5530-mxvwe988-2-missing",
+            "target_workflow_run_id": null,
+            "signal_name": "it.external.ping",
+            "arguments": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwwCCgxub2JvZHkA"
+            },
+            "payload_codec": "avro",
+            "request_id": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:2",
+            "task": {
+              "id": "01MA9V5CKC6K3EDKPP89NYHWBC",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-external-5530-mxvwe91c-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-20T13:44:51.564000Z",
+              "leased_at": "2026-12-20T13:44:51.581000Z",
+              "lease_expires_at": "2026-12-20T13:45:51.581000Z",
+              "last_dispatch_attempt_at": "2026-12-20T13:44:51.564000Z",
+              "last_dispatched_at": "2026-12-20T13:44:51.564000Z",
+              "lease_owner": "ts-021ddcd9-c96d-4a0f-a38f-70c16adae7fe"
+            }
+          }
+        },
+        {
+          "sequence": 6,
+          "event_type": "ExternalSignalFailed",
+          "timestamp": "2026-12-20T13:44:51.593000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "target_workflow_instance_id": "external-target-5530-mxvwe988-2-missing",
+            "target_workflow_run_id": null,
+            "signal_name": "it.external.ping",
+            "request_id": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:2",
+            "outcome": "target_not_found",
+            "reason": "instance_not_found",
+            "message": "No workflow instance [external-target-5530-mxvwe988-2-missing] exists in this namespace.",
+            "target_command_id": null
+          }
+        },
+        {
+          "sequence": 7,
+          "event_type": "ExternalSignalRequested",
+          "timestamp": "2026-12-20T13:44:51.608000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 3,
+            "target_workflow_instance_id": "external-sender-5530-mxvwe98r-3",
+            "target_workflow_run_id": null,
+            "signal_name": "it.external.ping",
+            "arguments": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwwCCgRtZQA="
+            },
+            "payload_codec": "avro",
+            "request_id": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:3",
+            "task": {
+              "id": "01MA9V5CMA7FJSJ5DFZG6HMMJE",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-external-5530-mxvwe91c-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-20T13:44:51.594000Z",
+              "leased_at": "2026-12-20T13:44:51.598000Z",
+              "lease_expires_at": "2026-12-20T13:45:51.598000Z",
+              "last_dispatch_attempt_at": "2026-12-20T13:44:51.594000Z",
+              "last_dispatched_at": "2026-12-20T13:44:51.594000Z",
+              "lease_owner": "ts-021ddcd9-c96d-4a0f-a38f-70c16adae7fe"
+            }
+          }
+        },
+        {
+          "sequence": 8,
+          "event_type": "ExternalSignalFailed",
+          "timestamp": "2026-12-20T13:44:51.608000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 3,
+            "target_workflow_instance_id": "external-sender-5530-mxvwe98r-3",
+            "target_workflow_run_id": null,
+            "signal_name": "it.external.ping",
+            "request_id": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:3",
+            "outcome": "rejected",
+            "reason": "self_target",
+            "message": "A workflow cannot signal its own instance with signal_external_workflow.",
+            "target_command_id": null
+          }
+        },
+        {
+          "sequence": 9,
+          "event_type": "WorkflowCompleted",
+          "timestamp": "2026-12-20T13:44:51.622000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "output": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4GEmRlbGl2ZXJlZA4WEmRlbGl2ZXJlZAIBDm1lc3NhZ2UADm91dGNvbWUKEmRlbGl2ZXJlZAxyZWFzb24AEnJlcXVlc3RJZApYd29ya2Zsb3ctc2lnbmFsOjAxTUE5VjVDSk1SUURWU1RLVDVWQ0c4TVI1OjEQcmV0YWluZWQCABRzaWduYWxOYW1lCiBpdC5leHRlcm5hbC5waW5nHnRhcmdldENvbW1hbmRJZAo0MDFNQTlWNUNLQTBGRjJFNVpWNkpYSjlSVEIWdGFyZ2V0UnVuSWQKNDAxTUE5VjVDSFQ2OEtGSk1DWlNQMzkwWFlHHHRhcmdldFNpZ25hbElkCjQwMU1BOVY1Q0tBMEZGMkU1WlY2SlhKOVJUQyB0YXJnZXRXb3JrZmxvd0lkCj5leHRlcm5hbC10YXJnZXQtNTUzMC1teHZ3ZTk4OC0yAA5taXNzaW5nDhYSZGVsaXZlcmVkAgAObWVzc2FnZQqwAU5vIHdvcmtmbG93IGluc3RhbmNlIFtleHRlcm5hbC10YXJnZXQtNTUzMC1teHZ3ZTk4OC0yLW1pc3NpbmddIGV4aXN0cyBpbiB0aGlzIG5hbWVzcGFjZS4Ob3V0Y29tZQogdGFyZ2V0X25vdF9mb3VuZAxyZWFzb24KJGluc3RhbmNlX25vdF9mb3VuZBJyZXF1ZXN0SWQKWHdvcmtmbG93LXNpZ25hbDowMU1BOVY1Q0pNUlFEVlNUS1Q1VkNHOE1SNToyEHJldGFpbmVkAgAUc2lnbmFsTmFtZQogaXQuZXh0ZXJuYWwucGluZx50YXJnZXRDb21tYW5kSWQAFnRhcmdldFJ1bklkABx0YXJnZXRTaWduYWxJZAAgdGFyZ2V0V29ya2Zsb3dJZApOZXh0ZXJuYWwtdGFyZ2V0LTU1MzAtbXh2d2U5ODgtMi1taXNzaW5nAAhzZWxmDhYSZGVsaXZlcmVkAgAObWVzc2FnZQqQAUEgd29ya2Zsb3cgY2Fubm90IHNpZ25hbCBpdHMgb3duIGluc3RhbmNlIHdpdGggc2lnbmFsX2V4dGVybmFsX3dvcmtmbG93Lg5vdXRjb21lChByZWplY3RlZAxyZWFzb24KFnNlbGZfdGFyZ2V0EnJlcXVlc3RJZApYd29ya2Zsb3ctc2lnbmFsOjAxTUE5VjVDSk1SUURWU1RLVDVWQ0c4TVI1OjMQcmV0YWluZWQCABRzaWduYWxOYW1lCiBpdC5leHRlcm5hbC5waW5nHnRhcmdldENvbW1hbmRJZAAWdGFyZ2V0UnVuSWQAHHRhcmdldFNpZ25hbElkACB0YXJnZXRXb3JrZmxvd0lkCj5leHRlcm5hbC1zZW5kZXItNTUzMC1teHZ3ZTk4ci0zAAA="
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MA9V5CMS00FXNCXDY98EN654",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-external-5530-mxvwe91c-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-20T13:44:51.609000Z",
+              "leased_at": "2026-12-20T13:44:51.613000Z",
+              "lease_expires_at": "2026-12-20T13:45:51.613000Z",
+              "last_dispatch_attempt_at": "2026-12-20T13:44:51.609000Z",
+              "last_dispatched_at": "2026-12-20T13:44:51.609000Z",
+              "lease_owner": "ts-021ddcd9-c96d-4a0f-a38f-70c16adae7fe"
+            },
+            "command": {
+              "type": "complete_workflow",
+              "source": "worker_protocol",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "result": {
+    "delivered": {
+      "delivered": true,
+      "message": null,
+      "outcome": "delivered",
+      "reason": null,
+      "requestId": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:1",
+      "retained": false,
+      "signalName": "it.external.ping",
+      "targetCommandId": "01MA9V5CKA0FF2E5ZV6JXJ9RTB",
+      "targetRunId": "01MA9V5CHT68KFJMCZSP390XYG",
+      "targetSignalId": "01MA9V5CKA0FF2E5ZV6JXJ9RTC",
+      "targetWorkflowId": "external-target-5530-mxvwe988-2"
+    },
+    "missing": {
+      "delivered": false,
+      "message": "No workflow instance [external-target-5530-mxvwe988-2-missing] exists in this namespace.",
+      "outcome": "target_not_found",
+      "reason": "instance_not_found",
+      "requestId": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:2",
+      "retained": false,
+      "signalName": "it.external.ping",
+      "targetCommandId": null,
+      "targetRunId": null,
+      "targetSignalId": null,
+      "targetWorkflowId": "external-target-5530-mxvwe988-2-missing"
+    },
+    "self": {
+      "delivered": false,
+      "message": "A workflow cannot signal its own instance with signal_external_workflow.",
+      "outcome": "rejected",
+      "reason": "self_target",
+      "requestId": "workflow-signal:01MA9V5CJMRQDVSTKT5VCG8MR5:3",
+      "retained": false,
+      "signalName": "it.external.ping",
+      "targetCommandId": null,
+      "targetRunId": null,
+      "targetSignalId": null,
+      "targetWorkflowId": "external-sender-5530-mxvwe98r-3"
+    }
+  }
+}

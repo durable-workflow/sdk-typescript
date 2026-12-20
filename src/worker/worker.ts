@@ -287,6 +287,7 @@ export function toWireCommand(command: Command): Record<string, unknown> {
     case 'start_child_workflow':
     case 'continue_as_new':
     case 'record_local_activity':
+    case 'signal_external_workflow':
       // A local activity's `result` and `failure_details` are already the
       // envelopes the worker encoded when it ran the activity.
       wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
@@ -345,6 +346,13 @@ function engineCapabilities(server: Record<string, unknown>): ServerCapabilities
   const local = objectBlock(server['local_activities']);
   if (local !== null && local['supported'] === true && local['version'] === 1 && local['command_type'] === 'record_local_activity') {
     capabilities.local_activities = { supported: true };
+  }
+  // Signals from workflow code: Native advertises `true`, and lists the
+  // command when it sends its command list.
+  const external = server['signal_external_workflow'];
+  const commands = server['supported_workflow_task_commands'];
+  if ((external === true || objectBlock(external)?.['supported'] === true) && (!Array.isArray(commands) || commands.includes('signal_external_workflow'))) {
+    capabilities.signal_external_workflow = true;
   }
   return capabilities;
 }

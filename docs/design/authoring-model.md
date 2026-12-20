@@ -92,6 +92,7 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | `ctx.sideEffect(fn)` | `record_side_effect` with `fn()`'s value. Replay returns the recorded value and does not call `fn`. |
 | `ctx.localActivity(ref, ...args)` | `record_local_activity`, sent after the worker ran the activity's attempts in its own process during the task. Settles with the result, or rejects with an `ActivityFailure`, before workflow code continues. Replay settles it from the recorded `ActivityScheduled` (`execution_mode: local`) and terminal event, and does not run it. See [Local activities](#local-activities). |
 | `ctx.getVersion(changeId, min, max)`, `ctx.patched(changeId)` | `record_version_marker` with `max` at the frontier. Replay uses a recorded marker, and returns `DEFAULT_VERSION` (-1) without a marker when history recorded another step there. `patched(id)` is `getVersion(id, -1, 1) === 1`. |
+| `ctx.signalExternalWorkflow(target, signal, ...args)` | `signal_external_workflow` with `workflow_id`, `run_id` (from `{ workflowId, runId }`, or `null`), `signal_name` and the Avro `arguments`; it takes the next authored sequence. Native delivers the signal in the completion, keyed on the target as `workflow-signal:<run id>:<sequence>`, and records `ExternalSignalRequested` and then `ExternalSignalDelivered` or `ExternalSignalFailed` at that sequence. The promise settles on the next task with an `ExternalSignalResult`: `delivered`, `outcome` (`delivered`, `target_not_found`, `target_closed`, `rejected`), `reason`, `message`, the target ids, `requestId` and `retained`. A failed outcome is a result, not a rejection. Replay settles it from the recorded outcome and sends nothing; a different target, run or signal name at the recorded sequence is nondeterminism. A new signal needs the `signal_external_workflow` capability (`unsupported_capability`). A signal in a cancellation scope, or after the run's cancellation was delivered, is `unsupported_operation`, and as a combinator member `unsupported_group_member`. |
 | `ctx.continueAsNew(args, { workflowType, taskQueue })` | `continue_as_new`, a terminal command. The returned promise never settles. |
 
 Workflow code also reads its run's identity and logs without repeating
@@ -564,6 +565,12 @@ through the prepared routes. History like that is refused with
 - **Side-effect values** are recorded as Avro payload values, and replay
   returns the decoded value. A side effect should return a value the codec
   round-trips unchanged; `undefined` is recorded as `null`.
+- **Signals to other workflows are sent one at a time, in the root scope.**
+  Native has no scope membership, group leaf or cleanup-time form for
+  `signal_external_workflow`, so those shapes are refused; await each signal,
+  as with other durable calls, rather than awaiting two at once with
+  `Promise.all`. The arguments are not compared on replay, as activity
+  arguments are not.
 - **Local activities run in the root scope, outside combinators.** A scoped
   or grouped local activity is refused; see
   [Local activities](#local-activities).

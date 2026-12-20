@@ -24,6 +24,7 @@ export {
   type ClosedRunPolicy,
   type SignalWithStartOptions,
   type SignalWithStartReceipt,
+  type SignalOptions,
   type SignalReceipt,
   type StartWorkflowOptions,
   type UpdateOptions,
