@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-20
 
 - **Signals from workflow code:**
   `ctx.signalExternalWorkflow(target, signal, ...args)` sends
