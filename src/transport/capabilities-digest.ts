@@ -69,6 +69,8 @@ export interface CapabilitiesRestore {
   readonly unresolved: Record<string, unknown>[];
   /** The first unresolved digest string, or `null`. */
   readonly unknownDigest: string | null;
+  /** Each unresolved digest string, in the order of `unresolved`. */
+  readonly unknownDigests: readonly string[];
 }
 
 /**
@@ -99,6 +101,7 @@ export function restoreCapabilities(answer: Record<string, unknown>, sent: Capab
     newest = { digest, text };
   }
   const unresolved: Record<string, unknown>[] = [];
+  const unknownDigests: string[] = [];
   let unknownDigest: string | null = null;
   for (const level of levels) {
     const value = level[FIELD];
@@ -111,9 +114,10 @@ export function restoreCapabilities(answer: Record<string, unknown>, sent: Capab
       continue;
     }
     unresolved.push(level);
+    unknownDigests.push(value);
     unknownDigest ??= value;
   }
-  return { learned: newest, unresolved, unknownDigest };
+  return { learned: newest, unresolved, unknownDigest, unknownDigests };
 }
 
 /**

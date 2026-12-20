@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Digest fallback reads the answer capabilities:** when a worker answer
+  names a capabilities digest the transport cannot resolve, it now puts
+  `worker_protocol.answer_capabilities` from `GET /api/cluster/info` in its
+  place, the object a digest names (Native 3.72.0 and later). It falls back
+  to `worker_protocol.server_capabilities`, the full set, only on a Server
+  that does not publish `answer_capabilities`. When
+  `answer_capabilities_digest` equals the digest that could not be resolved,
+  the transport holds that pair, so the next request sends that digest
+  instead of `none`.
+
 ## 0.2.1 - 2026-12-20
 
 - **Smaller worker answers:** worker-plane requests now send

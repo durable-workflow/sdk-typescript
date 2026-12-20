@@ -128,7 +128,7 @@ describe('Capabilities digest', () => {
     assert.deepEqual(next['server_capabilities'], second);
   });
 
-  test('a digest it cannot resolve keeps the answer, reads cluster/info, and starts again from none', async () => {
+  test('before Native 3.72.0, a digest it cannot resolve keeps the answer, takes cluster/info server_capabilities, and starts again from none', async () => {
     const fake = server((call) => {
       if (call.path === '/cluster/info') {
         return json({ worker_protocol: { server_capabilities: second } });
@@ -149,6 +149,71 @@ describe('Capabilities digest', () => {
       '/cluster/info undefined',
       '/worker/heartbeat none',
     ]);
+  });
+
+  test('against Native 3.72.0 and later, an unresolved digest takes cluster/info answer_capabilities, not the full set', async () => {
+    const full = { ...second, workflow_task_turns: { supported: true, minimum_protocol_version: '1.24' } };
+    const answerCapabilities = { ...second, avro_json_workflow_task_responses_v2: { version: 2 } };
+    const fake = server((call) => {
+      if (call.path === '/cluster/info') {
+        // A digest other than the one the answer named: substitute, then forget.
+        return json({ worker_protocol: { server_capabilities: full, answer_capabilities: answerCapabilities, answer_capabilities_digest: D1 } });
+      }
+      if (call.path.endsWith('/complete')) {
+        return json({ outcome: 'completed', server_capabilities: D2 });
+      }
+      return json({ outcome: 'ok', server_capabilities: elided(first, call.digest) });
+    });
+    const subject = transport(fake.fetch);
+    await subject.request('register worker', '/worker/register', poll);
+    const completion = await subject.request('complete', '/worker/workflow-tasks/t1/complete', poll);
+    await subject.request('heartbeat', '/worker/heartbeat', poll);
+    assert.deepEqual(completion, { outcome: 'completed', server_capabilities: answerCapabilities });
+    assert.deepEqual(fake.calls.map((call) => `${call.path} ${call.digest}`), [
+      `/worker/register none`,
+      `/worker/workflow-tasks/t1/complete ${D1}`,
+      '/cluster/info undefined',
+      '/worker/heartbeat none',
+    ]);
+  });
+
+  test('when cluster/info names the unresolved digest for its answer capabilities, that pair is held', async () => {
+    const full = { ...second, workflow_task_turns: { supported: true, minimum_protocol_version: '1.24' } };
+    const fake = server((call) => {
+      if (call.path === '/cluster/info') {
+        return json({ worker_protocol: { server_capabilities: full, answer_capabilities: second, answer_capabilities_digest: D2 } });
+      }
+      if (call.path.endsWith('/complete')) {
+        return json({ outcome: 'completed', server_capabilities: D2, workflow_poll: { answer: { task: null, server_capabilities: D2 } } });
+      }
+      return json({ outcome: 'ok', server_capabilities: elided(call.path === '/worker/register' ? first : second, call.digest) });
+    });
+    const subject = transport(fake.fetch);
+    await subject.request('register worker', '/worker/register', poll);
+    const completion = await subject.request('complete', '/worker/workflow-tasks/t1/complete', poll);
+    const heartbeat = await subject.request('heartbeat', '/worker/heartbeat', poll);
+    assert.deepEqual(completion, { outcome: 'completed', server_capabilities: second, workflow_poll: { answer: { task: null, server_capabilities: second } } });
+    assert.deepEqual(heartbeat['server_capabilities'], second);
+    assert.deepEqual(fake.calls.map((call) => `${call.path} ${call.digest}`), [
+      `/worker/register none`,
+      `/worker/workflow-tasks/t1/complete ${D1}`,
+      '/cluster/info undefined',
+      `/worker/heartbeat ${D2}`,
+    ]);
+  });
+
+  test('a malformed answer_capabilities_digest is not held, and the object still stands in', async () => {
+    const fake = server((call) => {
+      if (call.path === '/cluster/info') {
+        return json({ worker_protocol: { server_capabilities: { full: true }, answer_capabilities: second, answer_capabilities_digest: D2.toUpperCase() } });
+      }
+      return json({ outcome: 'completed', server_capabilities: call.path.endsWith('/complete') ? D2 : elided(second, call.digest) });
+    });
+    const subject = transport(fake.fetch);
+    const completion = await subject.request('complete', '/worker/workflow-tasks/t1/complete', poll);
+    await subject.request('heartbeat', '/worker/heartbeat', poll);
+    assert.deepEqual(completion, { outcome: 'completed', server_capabilities: second });
+    assert.deepEqual(fake.calls.map((call) => call.digest), ['none', undefined, 'none']);
   });
 
   test('when cluster/info cannot be read either, the answer is kept without the member', async () => {
