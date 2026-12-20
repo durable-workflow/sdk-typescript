@@ -420,6 +420,59 @@ describe('Workflow tasks', () => {
   });
 });
 
+describe('Capabilities digest', () => {
+  test('learns the capabilities at registration, then polls with their digest and reads them in full', async () => {
+    const server = new FakeServer();
+    server.digests = true;
+    const subject = worker(server);
+    await running(subject, async () => {
+      await server.until('/worker/workflow-tasks/poll', 3);
+      const [registration] = server.calls('/worker/register');
+      assert.equal(registration?.digest, 'none');
+      const polls = server.calls('/poll');
+      assert.ok(polls.length >= 3);
+      assert.ok(polls.every((call) => call.digest === server.digest), 'every poll after registration sends the held digest');
+      assert.deepEqual(subject.registration?.serverCapabilities, server.capabilities);
+    });
+  });
+
+  test('a changed digest refreshes the capabilities from the same answer, before the task it carries runs', async () => {
+    const sender = defineWorkflow('test.sender', async (ctx) => ctx.signalExternalWorkflow('order-1', 'test.ping'));
+    const server = new FakeServer();
+    server.digests = true;
+    server.capabilities = { ...server.capabilities, signal_external_workflow: true, supported_workflow_task_commands: ['schedule_activity'] };
+    const subject = worker(server, { workflows: [sender], activities: [] });
+    await running(subject, async () => {
+      await server.until('/worker/workflow-tasks/poll', 2);
+      const before = server.digest;
+      // The Server now admits the command. The next poll answer names the
+      // change with a tagged copy and carries a task that needs it.
+      server.capabilities = { ...server.capabilities, supported_workflow_task_commands: ['schedule_activity', 'signal_external_workflow'] };
+      server.workflowTasks.push(workflowTask({ run: 'r-digest', type: 'test.sender', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
+      server.wake();
+      const [completion] = await server.until('/complete');
+      assert.equal((completion?.body['commands'] as Array<Record<string, unknown>>)[0]?.['type'], 'signal_external_workflow');
+      assert.equal(server.calls('/fail').length, 0);
+      assert.deepEqual(subject.registration?.serverCapabilities, server.capabilities);
+      const count = server.calls('/worker/workflow-tasks/poll').length;
+      await server.until('/worker/workflow-tasks/poll', count + 1);
+      const polls = server.calls('/worker/workflow-tasks/poll');
+      assert.equal(polls.at(-1)?.digest, server.digest);
+      assert.notEqual(server.digest, before);
+    });
+  });
+
+  test('a Server that ignores the header answers in full, and the worker reads it unchanged', async () => {
+    const server = new FakeServer();
+    const subject = worker(server);
+    await running(subject, async () => {
+      await server.until('/worker/workflow-tasks/poll', 3);
+      assert.ok(server.received.filter((call) => call.path.startsWith('/worker/')).every((call) => call.digest === 'none'));
+      assert.deepEqual(subject.registration?.serverCapabilities, server.capabilities);
+    });
+  });
+});
+
 describe('Activity tasks', () => {
   test('decodes arguments, runs the implementation and completes with an Avro result', async () => {
     const server = new FakeServer();

@@ -38,6 +38,27 @@ the packed tarball; see [packaging.md](packaging.md).
   as Avro JSON and turns Avro JSON in every answer back into binary
   envelopes on the raw text, before parsing. A route refused with
   `unsupported_payload_codec` is resent binary. Off by default.
+- Worker-plane JSON requests send
+  `X-Durable-Workflow-Server-Capabilities-Digest`: the digest of the
+  `server_capabilities` the transport holds, or `none` before it holds any
+  (Server `docs/contracts/server-capabilities-digest.md`). The Server then
+  answers each copy of its current capabilities with the 71-byte digest
+  string instead of the 19 KB object, or, when the digest differs, with the
+  object tagged by a `digest` member. Each request captures the digest and
+  object it was sent with. Before anything reads the answer (or a refusal
+  body), the transport strips and keeps each tagged copy, and puts the
+  object back in place of each digest string: from a tagged copy in the
+  same answer, or from the pair that request captured, never from a pair
+  learned while it was in flight. The top-level `server_capabilities` and
+  the copies two objects deep, as in a carried poll's `answer`, are
+  restored. A changed digest is learned from the answer that carries the
+  new object, so the task in that answer already runs under it. A digest
+  the transport cannot resolve keeps the answer as received: its
+  capabilities are read from `GET /api/cluster/info` (or left out if that
+  read fails, and always in a refusal body), the held digest is forgotten,
+  and the next request sends `none`. No request is sent again for it. A
+  Server that ignores the header answers in full, which reads unchanged.
+  Control-plane requests and `exchange` send no digest.
 
 ## The codec at the wire boundary
 
@@ -412,6 +433,15 @@ their work here:
 
 - `test/transport/http.test.ts`: headers, endpoint checks, refusals, the
   response cap, aborts and envelopes.
+- `test/transport/capabilities-digest.test.ts`: the capabilities digest
+  header, tagged copies and digest strings, a changed digest, overlapping
+  requests across a change, a Server that answers in full, refusal bodies,
+  carried answers, and a digest the transport cannot resolve.
+  `test/worker/worker.test.ts` runs a worker against a fake Server that
+  elides the capabilities, including a change that admits a command the
+  task in the same answer needs, and
+  `test/integration/capabilities-digest.integration.ts` measures each
+  worker answer against a real Native Server with and without the header.
 - `test/transport/external-payload.test.ts`,
   `test/worker/external-payloads.test.ts` and
   `test/integration/external-payloads.integration.ts`: external payloads
