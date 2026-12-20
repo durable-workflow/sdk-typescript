@@ -2,9 +2,13 @@
 // `fetch`. Tests queue workflow and activity tasks; polls take them in order
 // and otherwise wait briefly (or until aborted) and answer with no task.
 
+import { createHash } from 'node:crypto';
+
 export interface Received {
   path: string;
   body: Record<string, unknown>;
+  /** The X-Durable-Workflow-Server-Capabilities-Digest header the request sent, if any. */
+  digest: string | undefined;
 }
 
 type Handler = (body: Record<string, unknown>, path: string) => { status: number; body: unknown } | undefined;
@@ -22,30 +26,51 @@ export class FakeServer {
       ['signal', 'signal'],
     ],
   };
+  /**
+   * Answer as a Server that supports the capabilities digest: every answer
+   * carries the capabilities, replaced by their digest when the request sent
+   * it, or tagged with a `digest` member when it sent another value.
+   */
+  digests = false;
   #waiters: Array<() => void> = [];
 
   readonly fetch = async (url: string, init: RequestInit): Promise<Response> => {
     const path = new URL(url).pathname.replace(/^\/api/, '');
     const body = typeof init.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-    this.received.push({ path, body });
+    const digest = (init.headers as Record<string, string> | undefined)?.['X-Durable-Workflow-Server-Capabilities-Digest'];
+    this.received.push({ path, body, digest });
     const custom = [...this.handlers.entries()].find(([pattern]) => path.endsWith(pattern));
     const answer = custom?.[1](body, path);
     if (answer !== undefined) {
-      return new Response(JSON.stringify(answer.body), { status: answer.status });
+      return new Response(JSON.stringify(this.#elide(answer.body, digest)), { status: answer.status });
     }
     if (/^\/worker\/workflow-tasks\/[^/]+\/heartbeat$/.test(path)) {
       return this.#json({ renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString(), task_status: 'leased' });
     }
     if (path === '/worker/register') {
-      return this.#json({ worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: this.capabilities });
+      return this.#json({ worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: this.capabilities }, digest);
     }
     if (path === '/worker/workflow-tasks/poll' || path === '/worker/activity-tasks/poll' || path === '/worker/update-validation-tasks/poll') {
       const queue = path.includes('workflow') ? this.workflowTasks : path.includes('activity') ? this.activityTasks : this.validationTasks;
       const task = queue.shift() ?? (await this.#wait(init.signal, queue));
-      return this.#json({ task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased', server_capabilities: this.capabilities });
+      return this.#json({ task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased', server_capabilities: this.capabilities }, digest);
     }
-    return this.#json({ outcome: 'ok', recorded: true });
+    return this.#json(this.digests ? { outcome: 'ok', recorded: true, server_capabilities: this.capabilities } : { outcome: 'ok', recorded: true }, digest);
   };
+
+  /** The digest of the current capabilities: `sha256:` and the hex SHA-256 of their compact JSON. */
+  get digest(): string {
+    return `sha256:${createHash('sha256').update(JSON.stringify(this.capabilities)).digest('hex')}`;
+  }
+
+  /** The answer as an opted-in request receives it, when {@link digests} is on. */
+  #elide(body: unknown, sent: string | undefined): unknown {
+    if (!this.digests || sent === undefined || body === null || typeof body !== 'object' || !('server_capabilities' in body)) {
+      return body;
+    }
+    const current = this.digest;
+    return { ...body, server_capabilities: sent === current ? current : { ...this.capabilities, digest: current } };
+  }
 
   /** Requests whose path ends with `suffix`. */
   calls(suffix: string): Received[] {
@@ -75,14 +100,27 @@ export class FakeServer {
 
   #wait(signal: AbortSignal | null | undefined, queue: Record<string, unknown>[]): Promise<Record<string, unknown> | undefined> {
     return new Promise((resolve) => {
-      const done = (): void => {
+      // Each poll settles once; a waiter that already answered takes no task.
+      let settled = false;
+      const settle = (): boolean => {
+        if (settled) {
+          return false;
+        }
+        settled = true;
         clearTimeout(timer);
         signal?.removeEventListener('abort', aborted);
-        resolve(queue.shift());
+        this.#waiters = this.#waiters.filter((waiter) => waiter !== done);
+        return true;
+      };
+      const done = (): void => {
+        if (settle()) {
+          resolve(queue.shift());
+        }
       };
       const aborted = (): void => {
-        clearTimeout(timer);
-        resolve(undefined);
+        if (settle()) {
+          resolve(undefined);
+        }
       };
       const timer = setTimeout(done, 25);
       this.#waiters.push(done);
@@ -90,8 +128,8 @@ export class FakeServer {
     });
   }
 
-  #json(body: unknown): Response {
-    return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  #json(body: unknown, digest?: string): Response {
+    return new Response(JSON.stringify(this.#elide(body, digest)), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
 }
 

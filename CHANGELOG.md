@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Smaller worker answers:** worker-plane requests now send
+  `X-Durable-Workflow-Server-Capabilities-Digest`, as the Go, PHP, Python
+  and Rust SDKs do. The Server then answers with a 71-byte digest in place
+  of the 19 KB `server_capabilities` object it repeats in every worker
+  answer, and the transport puts the object back before the worker reads
+  it. On Native 3.70.1 an empty workflow poll drops from 19,320 to 157
+  bytes, and one workflow with one activity from 121,951 to 6,973 bytes of
+  worker answers. Each answer is resolved against the digest its request
+  sent, so overlapping requests across a capabilities change each read the
+  right object, and a changed digest takes effect from the answer that
+  carries it. A Server that ignores the header answers in full, which reads
+  as before. A digest the worker cannot resolve keeps the answer, reads the
+  capabilities from `GET /api/cluster/info` and asks for a full copy next;
+  no request is sent twice for it.
+
 ## 0.2.0 - 2026-12-20
 
 - **Signals from workflow code:**
