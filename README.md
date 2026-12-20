@@ -133,7 +133,13 @@ Workflow code can also:
 - record a non-deterministic value once with `ctx.sideEffect(fn)`;
 - branch on code changes with `ctx.patched(changeId)` or
   `ctx.getVersion(changeId, min, max)`;
-- start a fresh run with `ctx.continueAsNew(args)`.
+- start a fresh run with `ctx.continueAsNew(args)`;
+- read its own `ctx.workflowId` and `ctx.runId`, which are the same on every
+  replay (a run that continued as new keeps the workflow id and has its own
+  run id);
+- log through `ctx.logger`, which writes to the worker's `logger` with the
+  run's identity and drops records while the run replays history, so each
+  line appears once rather than on every workflow task.
 
 [docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
 call's protocol form and the shapes the SDK refuses.

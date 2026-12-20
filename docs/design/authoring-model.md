@@ -94,6 +94,14 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | `ctx.getVersion(changeId, min, max)`, `ctx.patched(changeId)` | `record_version_marker` with `max` at the frontier. Replay uses a recorded marker, and returns `DEFAULT_VERSION` (-1) without a marker when history recorded another step there. `patched(id)` is `getVersion(id, -1, 1) === 1`. |
 | `ctx.continueAsNew(args, { workflowType, taskQueue })` | `continue_as_new`, a terminal command. The returned promise never settles. |
 
+Workflow code also reads its run's identity and logs without repeating
+itself on replay:
+
+| API | What it reads |
+| --- | --- |
+| `ctx.workflowId`, `ctx.runId` | The task's `workflow_id` and `run_id`, which the worker passes to the run. Offline, the `workflow_instance_id` and `workflow_run_id` of the run's `WorkflowStarted` event, or the `workflowId` and `runId` options. A run started by continue-as-new keeps the workflow id and has its own run id. Reading them sends nothing. |
+| `ctx.logger.debug/info/warn/error(message, fields)` | Writes to the worker's `logger` (the run's `logger` option offline) with `workflowId`, `runId` and `workflowType` added, while the run executes code for the first time. It drops the record while the run replays: until the history cursor passes the last event an earlier task wrote (a recorded step, or a `SignalApplied`, `UpdateApplied`, `UpdateCompleted` or `ConditionWaitSatisfied` its completion recorded), unless the task has reached its own signal, update or condition claim. Query tasks and update validation replay without a logger, and a call outside a task writes nothing. A sink that throws is ignored. A task that fails and is retried runs its new code again, so it can write those records again, as in the Go, PHP, Python and Rust SDKs. |
+
 Workflow definitions declare the messages they accept:
 `defineWorkflow(name, run, { signals, queries, updates })`. The worker
 declares them to Native when it registers, and Native refuses a signal,

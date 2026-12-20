@@ -33,6 +33,8 @@ export {
   type UpdateHandlerOptions,
   type UpdateValidation,
   WorkflowContext,
+  type WorkflowLogger,
+  type WorkflowLogSink,
   WorkflowRun,
   type WorkflowRunOptions,
 } from './engine.ts';
