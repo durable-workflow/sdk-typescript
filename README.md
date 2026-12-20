@@ -173,7 +173,11 @@ decodePayload(blob, { longs: 'bigint' }); // { id: 42n, ratio: 7, tags: ['a'] }
 Sources are `.ts` files with erasable syntax only, so Node.js 22.18+ runs
 them directly for the tests. The published package is the `tsc` build of
 those sources. Releases are published only by the `release.yml` workflow from a
-`v*` tag, through npm trusted publishing; there is no npm token.
+`v*` tag, through npm trusted publishing; there is no npm token. A tag is
+published only if the tagged commit carries a passing release comparison for
+the exact tarball, recorded by the `Release candidate` workflow before
+tagging; [docs/design/packaging.md](docs/design/packaging.md#releasing) lists
+the steps.
 
 ```bash
 npm ci --ignore-scripts

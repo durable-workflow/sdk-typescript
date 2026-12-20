@@ -89,6 +89,31 @@ retained `workflow_history_shape_mismatch` at the same history sequence. It
 writes `OUTPUT/compare/report.json`, and only then does `build` name the
 predecessor in the set.
 
+## Candidate before tagging
+
+```sh
+test/consumers/pack.sh
+bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.1.3 0.1.3 0.1.2
+```
+
+`--candidate` runs the same release comparison on a tarball packed from this
+checkout before the release is tagged. The checkout must be clean, because
+the candidate's identity names its HEAD as the source, and VERSION must be the
+tarball's version. The candidate is installed with `install.sh TARBALL`
+instead of from npm. The predecessor is still the published release, with
+its retained set fetched and verified as above. The candidate records its own
+cases, both releases replay each other's exports offline, and the upgrade and
+rollback cases run live with the candidate as reader and as writer.
+`corpus_set.py compare` writes `OUTPUT/compare/report.json`, whose candidate
+has `"registry": null`, and `OUTPUT/run.json` records the Native image and
+the corpus pin. No set is built: a set is recorded only from the published
+tarball, after the release.
+
+The `Release candidate` workflow (`.github/workflows/release-candidate.yml`)
+runs this on `main` and turns a passing run into the candidate receipt that
+`release.yml` requires before it publishes; the steps are under
+[Releasing](../../../docs/design/packaging.md#releasing).
+
 ## Receipts
 
 [`conformance/receipts/0.1.1/release-replay`](../../../conformance/receipts/0.1.1/release-replay)

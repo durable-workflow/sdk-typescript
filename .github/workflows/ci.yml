@@ -158,6 +158,16 @@ jobs:
             echo "check-release accepted a tag that differs from the tarball version" >&2
             exit 1
           fi
+      - name: The release check refuses a tarball without release-replay evidence
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./test/consumers/.pack/package/package.json').version")
+          if node scripts/check-release.ts --evidence "refs/tags/v$version" test/consumers/.pack/durable-workflow-sdk.tgz 2> "$RUNNER_TEMP/refusal.txt"; then
+            echo "check-release accepted a release without release-replay evidence" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/refusal.txt"
+          grep -q "no release-replay evidence for $version" "$RUNNER_TEMP/refusal.txt"
       - name: npm publish --dry-run on the packed tarball
         run: npm publish --dry-run --access public --tag dry-run test/consumers/.pack/durable-workflow-sdk.tgz
 
