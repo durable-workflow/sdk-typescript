@@ -15,7 +15,7 @@ later, from a checkout that has both releases' `vVERSION` tags. Use a new
 output directory:
 
 ```sh
-bash scripts/conformance/release_replay/run.sh ./replay-0.1.2 0.1.2 0.1.1
+bash scripts/conformance/release_replay/run.sh ./replay-0.2.0 0.2.0 0.1.2
 ```
 
 The third argument is the predecessor, the closest lower release with a
@@ -69,7 +69,7 @@ from durable-workflow/.github at `corpus_revision`, the commit pinned in
 the tarball SHA-256 the registry serves, the `vVERSION` tag commit and the
 same Native image, and every export and the control match the manifest's
 digests. Move `corpus_revision` to the commit that retained the predecessor's
-set before each release. It now names the commit that retained 0.1.2. Then, on the same Native image:
+set before each release. It now names the commit that retained 0.2.0. Then, on the same Native image:
 
 - **offline**: the release replays the predecessor's six retained exports to
   their results with no new commands, and reports the retained control's
@@ -93,7 +93,7 @@ predecessor in the set.
 
 ```sh
 test/consumers/pack.sh
-bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.1.3 0.1.3 0.1.2
+bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.2.1 0.2.1 0.2.0
 ```
 
 `--candidate` runs the same release comparison on a tarball packed from this
@@ -123,3 +123,7 @@ reports. 0.1.1 is the first set, so its predecessor is null.
 holds the same for 0.1.2, with predecessor 0.1.1, plus the predecessor's
 identity and `comparison.json`, the release comparison report: all six
 families and the control agree offline and live in both directions.
+[`conformance/receipts/0.2.0/release-replay`](../../../conformance/receipts/0.2.0/release-replay)
+holds the same for 0.2.0, with predecessor 0.1.2, and its `candidate/`
+directory holds the receipt the release candidate run produced before the
+tag.

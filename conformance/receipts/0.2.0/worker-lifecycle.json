@@ -1,0 +1,256 @@
+{
+  "schema": "durable-workflow.worker-lifecycle-receipts/v1",
+  "sdk": {
+    "name": "@durable-workflow/sdk",
+    "version": "0.2.0",
+    "sha256": "a793a79f3a648052f6a46daa020002b4ab935b11d422adfa3f9308dc7450b073"
+  },
+  "sdk_build": {
+    "version": "0.2.0",
+    "source_revision": "3047f9bf21d11b7db484d2b46c4dbcf540307254",
+    "tarball_sha256": "a793a79f3a648052f6a46daa020002b4ab935b11d422adfa3f9308dc7450b073",
+    "installed_sha256": "e581e78cf83ee89fb8fa0ff68f89eabe12ab223dab06aff9c275c68081226bbe",
+    "registry": "npm",
+    "integrity": "sha512-nAzu2Uc/VPVr4gsm6oUmfGBo3MbNcdBoNKPkeffBLzDKzkDRnLwT0YcEtttGQBK8fo7BdQFNUMyJ0vul4xgpig=="
+  },
+  "runtime": {
+    "name": "durable-workflow/server",
+    "version": "3.68.0",
+    "sha256": "84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6"
+  },
+  "cases": {
+    "sigterm_drain": {
+      "run_id": "01MA9WCS3W91P77MHQRYYDWMXJ",
+      "activity_id": "01MA9WCS50B5AZP7MFC59R1AXF",
+      "original_attempt": {
+        "id": "01MA9WCSC2NZYXRQF612MVNFR1",
+        "owner": "ts-lifecycle-drain-900836d94a78-activity",
+        "number": 1,
+        "callbacks": 1
+      },
+      "terminal_outcomes": [
+        {
+          "run_id": "01MA9WCS3W91P77MHQRYYDWMXJ",
+          "activity_id": "01MA9WCS50B5AZP7MFC59R1AXF",
+          "attempt_id": "01MA9WCSC2NZYXRQF612MVNFR1",
+          "kind": "completed"
+        }
+      ],
+      "exit_status": 0,
+      "new_polls_after_drain_starts": 0,
+      "timeline_ms": {
+        "callback_started": 170,
+        "sigterm": 170,
+        "drain_started": 170,
+        "outcome_recorded": 186,
+        "exit": 236
+      }
+    },
+    "terminal_report": {
+      "run_id": "01MA9WCSKR7TZRNTQETPHWS38Y",
+      "activity_id": "01MA9WCSMW76PC7G51KPTTWC1P",
+      "original_attempt": {
+        "id": "01MA9WCSW6HBFHM0V8CG47A0PG",
+        "owner": "ts-lifecycle-terminal-4aafbc52ae09-activity",
+        "number": 1,
+        "callbacks": 1
+      },
+      "terminal_outcomes": [
+        {
+          "run_id": "01MA9WCSKR7TZRNTQETPHWS38Y",
+          "activity_id": "01MA9WCSMW76PC7G51KPTTWC1P",
+          "attempt_id": "01MA9WCSW6HBFHM0V8CG47A0PG",
+          "kind": "failed",
+          "exception_type": "ledger.period_closed",
+          "non_retryable": true
+        }
+      ],
+      "retry_policy": {
+        "max_attempts": 2,
+        "non_retryable_error_types": []
+      },
+      "scheduled_retries": 0,
+      "timeline_ms": {
+        "outcome_selected": 172,
+        "sigterm": 172,
+        "report_released": 178,
+        "outcome_recorded": 194
+      }
+    },
+    "shutdown_deregistration": {
+      "run_id": "01MA9WCT402WZ6K5J70X57SFFZ",
+      "activity_id": "01MA9WCT511Y65ASX19GW7FEC9",
+      "original_attempt": {
+        "id": "01MA9WCTC7H1X3H6PMEX1MKWBH",
+        "owner": "ts-lifecycle-recovery-fdf68a799495-original",
+        "number": 1,
+        "callbacks": 0
+      },
+      "replacement_attempt": {
+        "id": "01MA9WCTE86VV84H32CGDGCSB3",
+        "owner": "ts-lifecycle-recovery-fdf68a799495-replacement",
+        "number": 2,
+        "callbacks": 1
+      },
+      "retry": {
+        "attempt_id": "01MA9WCTC7H1X3H6PMEX1MKWBH",
+        "activity_id": "01MA9WCT511Y65ASX19GW7FEC9",
+        "reason": "worker_deregistered"
+      },
+      "terminal_outcomes": [
+        {
+          "run_id": "01MA9WCT402WZ6K5J70X57SFFZ",
+          "activity_id": "01MA9WCT511Y65ASX19GW7FEC9",
+          "attempt_id": "01MA9WCTE86VV84H32CGDGCSB3",
+          "kind": "completed"
+        }
+      ],
+      "timeline_ms": {
+        "claim": 295,
+        "sigterm": 295,
+        "reply_released": 296,
+        "deregistered": 305,
+        "retry": 344
+      }
+    },
+    "shutdown_expiry": {
+      "run_id": "01MA9WCTVH9TP6CFV6JCNM4B3X",
+      "activity_id": "01MA9WCTWF8HW63568V5JV56Y4",
+      "original_attempt": {
+        "id": "01MA9WCV3WREM0XMWBS7CP1Q4W",
+        "owner": "ts-lifecycle-recovery-880e8fb00ad7-original",
+        "number": 1,
+        "callbacks": 0
+      },
+      "replacement_attempt": {
+        "id": "01MA9WCZ6JDGNZYWF32KR5EE0H",
+        "owner": "ts-lifecycle-recovery-880e8fb00ad7-replacement",
+        "number": 2,
+        "callbacks": 1
+      },
+      "retry": {
+        "attempt_id": "01MA9WCV3WREM0XMWBS7CP1Q4W",
+        "activity_id": "01MA9WCTWF8HW63568V5JV56Y4",
+        "reason": "lease_expired"
+      },
+      "terminal_outcomes": [
+        {
+          "run_id": "01MA9WCTVH9TP6CFV6JCNM4B3X",
+          "activity_id": "01MA9WCTWF8HW63568V5JV56Y4",
+          "attempt_id": "01MA9WCZ6JDGNZYWF32KR5EE0H",
+          "kind": "completed"
+        }
+      ],
+      "timeline_ms": {
+        "claim": 290,
+        "process_stopped": 294,
+        "lease_expired": 4284,
+        "retry": 4456
+      }
+    },
+    "fenced_worker_release": {
+      "run_id": "01MA9WCZKW42ZQNV0QJ3CK8NPD",
+      "activity_id": "01MA9WCZMW3HZDKXR3C3486783",
+      "original_attempt": {
+        "id": "01MA9WCZW4XR5S2FTQPEJC4DPG",
+        "owner": "ts-lifecycle-recovery-c7bcdfd0db6e-original",
+        "number": 1,
+        "callbacks": 1
+      },
+      "replacement_attempt": {
+        "id": "01MA9WD014MPJRVZ15X0W32DWX",
+        "owner": "ts-lifecycle-recovery-c7bcdfd0db6e-replacement",
+        "number": 2,
+        "callbacks": 1
+      },
+      "retry": {
+        "attempt_id": "01MA9WCZW4XR5S2FTQPEJC4DPG",
+        "activity_id": "01MA9WCZMW3HZDKXR3C3486783",
+        "reason": "worker_lost",
+        "recorded": true
+      },
+      "terminal_outcomes": [
+        {
+          "run_id": "01MA9WCZKW42ZQNV0QJ3CK8NPD",
+          "activity_id": "01MA9WCZMW3HZDKXR3C3486783",
+          "attempt_id": "01MA9WD014MPJRVZ15X0W32DWX",
+          "kind": "completed"
+        }
+      ],
+      "timeline_ms": {
+        "claim": 287,
+        "callback_started": 288,
+        "sigterm": 288,
+        "retry_reported": 403,
+        "deregistered": 408,
+        "retry": 419
+      }
+    },
+    "stale_report": {
+      "run_id": "01MA9WD0E8K8B6B3V3MQERXTEA",
+      "activity_id": "01MA9WD0FKQ8D74T3ABKKJCT8R",
+      "original_attempt": {
+        "id": "01MA9WD0QB87M2DSY1YH2A0YN8",
+        "owner": "ts-lifecycle-recovery-d544608d9fe4-original",
+        "number": 1,
+        "callbacks": 1
+      },
+      "replacement_attempt": {
+        "id": "01MA9WD4XKJYJBA78ZCWNAYMW3",
+        "owner": "ts-lifecycle-recovery-d544608d9fe4-replacement",
+        "number": 2,
+        "callbacks": 1
+      },
+      "retry": {
+        "attempt_id": "01MA9WD0QB87M2DSY1YH2A0YN8",
+        "activity_id": "01MA9WD0FKQ8D74T3ABKKJCT8R",
+        "reason": "lease_expired"
+      },
+      "terminal_outcomes": [
+        {
+          "run_id": "01MA9WD0E8K8B6B3V3MQERXTEA",
+          "activity_id": "01MA9WD0FKQ8D74T3ABKKJCT8R",
+          "attempt_id": "01MA9WD4XKJYJBA78ZCWNAYMW3",
+          "kind": "completed"
+        }
+      ],
+      "stale_report": {
+        "attempt_id": "01MA9WD0QB87M2DSY1YH2A0YN8",
+        "recorded": false
+      }
+    },
+    "cancellation_latency": {
+      "run_id": "01MA9WD5AVDWPYVQWRBZSGDFQ0",
+      "activity_id": "01MA9WD5BW2R77Q7CR7Z64TNJT",
+      "original_attempt": {
+        "id": "01MA9WD5C2FMPXWSA1PSQ0PPHB",
+        "owner": "ts-lifecycle-cancellation-74f2a15bf7f1-activity",
+        "number": 1,
+        "callbacks": 1
+      },
+      "terminal_outcomes": [
+        {
+          "run_id": "01MA9WD5AVDWPYVQWRBZSGDFQ0",
+          "activity_id": "01MA9WD5BW2R77Q7CR7Z64TNJT",
+          "attempt_id": "01MA9WD5C2FMPXWSA1PSQ0PPHB",
+          "kind": "cancelled"
+        }
+      ],
+      "timeline_ms": {
+        "callback_started": 67,
+        "request_accepted": 80,
+        "canonical_delivery": 96,
+        "callback_stopped": 332
+      },
+      "observation": {
+        "cancel_requested": true,
+        "can_continue": false
+      },
+      "budget_ms": {
+        "observation_interval_ms": 250,
+        "observation_request_timeout_ms": 1000,
+        "callback_cleanup_timeout_ms": 500
+      }
+    }
+  }
+}
