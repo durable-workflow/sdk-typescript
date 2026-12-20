@@ -4,6 +4,7 @@
 # predecessor release:
 #
 #   bash scripts/conformance/release_replay/run.sh OUTPUT VERSION [PREDECESSOR]
+#   bash scripts/conformance/release_replay/run.sh --candidate TARBALL OUTPUT VERSION PREDECESSOR
 #
 # OUTPUT must not exist. VERSION and PREDECESSOR are npm releases, such as
 # 0.1.2 and 0.1.1; this checkout must have their vVERSION tags. Native runs
@@ -18,6 +19,13 @@
 # resumes the other's live runs after the checkpoint; OUTPUT/compare/report.json
 # is the comparison, and the set names PREDECESSOR. Without it, the set is
 # the first of its chain and its predecessor is null.
+#
+# --candidate compares a packed tarball that is not on npm yet, such as
+# test/consumers/.pack/durable-workflow-sdk.tgz built from this checkout's
+# HEAD, with PREDECESSOR before the release is tagged. VERSION must be the
+# tarball's version and this checkout must be clean. It runs the same
+# comparison, writes OUTPUT/compare/report.json and OUTPUT/run.json, and
+# records no set: a set is recorded only from the published tarball.
 # Set RR_CONTAINER_PREFIX to name the Native container.
 set -euo pipefail
 umask 077
@@ -32,14 +40,30 @@ corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revis
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results
 
-if [[ $# -ne 2 && $# -ne 3 ]]; then
-    printf 'Usage: bash run.sh OUTPUT VERSION [PREDECESSOR]\n' >&2
+usage() {
+    printf 'Usage: bash run.sh OUTPUT VERSION [PREDECESSOR]\n       bash run.sh --candidate TARBALL OUTPUT VERSION PREDECESSOR\n' >&2
     exit 2
+}
+candidate=
+if [[ "${1:-}" == --candidate ]]; then
+    [[ $# -eq 5 && -f "$2" ]] || usage
+    candidate=$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")
+    shift 2
+elif [[ $# -ne 2 && $# -ne 3 ]]; then
+    usage
 fi
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 out=$1
 version=$2
 predecessor=${3:-}
+if [[ -n "$candidate" ]]; then
+    # The candidate's identity names this checkout's HEAD as its source, so
+    # the tarball must be built from exactly that tree.
+    if [[ -n "$(git -C "$here" status --porcelain --untracked-files=no)" ]]; then
+        printf 'The candidate must be packed from a clean checkout\n' >&2
+        exit 2
+    fi
+fi
 if [[ -n "$predecessor" && "$predecessor" == "$version" ]]; then
     printf 'The predecessor must be another release\n' >&2
     exit 2
@@ -67,7 +91,19 @@ install_release() {
 if [[ -n "$predecessor" ]]; then
     install_release "$predecessor" "$out/predecessor-identity.json"
 fi
-install_release "$version" "$out/identity.json"
+if [[ -n "$candidate" ]]; then
+    sh "$here/../install.sh" "$candidate" > "$out/identity.json"
+    candidate_version=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$out/identity.json")
+    if [[ "$candidate_version" != "$version" ]]; then
+        printf 'The candidate tarball holds %s, not %s\n' "$candidate_version" "$version" >&2
+        exit 2
+    fi
+    mkdir -p "$out/sdk/$version"
+    cp "$here/driver.ts" "$here/cases.ts" "$here/../package.json" "$out/sdk/$version/"
+    cp -R "$here/../node_modules" "$out/sdk/$version/node_modules"
+else
+    install_release "$version" "$out/identity.json"
+fi
 if [[ -n "$predecessor" ]]; then
     python3 -I "$here/corpus_set.py" fetch "$corpus" "$out/.corpus" "$out/predecessor-identity.json" \
         "$native_version" "$image_index"
@@ -160,6 +196,11 @@ if [[ -n "$predecessor" ]]; then
     run_cases "$predecessor" "$version" "$out/compare/upgrade" upgrade
     run_cases "$version" "$predecessor" "$out/compare/rollback" rollback
     python3 -I "$here/corpus_set.py" compare "$out"
+    if [[ -n "$candidate" ]]; then
+        python3 -I "$here/corpus_set.py" run-record "$out/run.json" "$native_version" "$image_index" "$corpus_revision"
+        printf 'Comparison: %s\n' "$out/compare/report.json"
+        exit 0
+    fi
     python3 -I "$here/corpus_set.py" build "$out" "$native_version" "$image_index" "$out/predecessor-identity.json"
 else
     python3 -I "$here/corpus_set.py" build "$out" "$native_version" "$image_index"

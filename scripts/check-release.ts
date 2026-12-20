@@ -1,18 +1,34 @@
-// Checks that a package manifest may be published for a release tag.
+// Checks that a package manifest may be published for a release tag, and
+// that the tagged commit carries passing release-replay evidence for the
+// exact tarball.
 //
 //   node scripts/check-release.ts <tag-ref> <package.json>
+//   node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json>]
 //
 // <tag-ref> is the pushed ref, such as refs/tags/v1.2.3 (or just v1.2.3).
 // <package.json> is the repository manifest, or the one unpacked from the
 // tarball that is about to be published. On success it prints the version
 // and the npm dist-tag to publish under; otherwise it lists every problem
-// and exits 1.
+// and exits 1. A manifest marked "private": true is refused too.
 //
-// The release workflow runs this before building and again on the tarball
-// it publishes. A manifest marked "private": true is refused too.
+// --evidence runs in the repository whose HEAD is the tagged commit. It
+// reads conformance/receipts/<version>/release-replay/candidate/evidence.json,
+// which the Release candidate workflow produced for a commit on main, and
+// refuses the release unless that run passed, the tagged commit adds only
+// the candidate receipt to the candidate's commit, and <tarball> is the
+// candidate's tarball byte for byte. <run.json> is the candidate run as the
+// GitHub API returns it (gh api repos/OWNER/REPO/actions/runs/ID); with it,
+// the run must be a successful dispatch of the Release candidate workflow
+// on main at the candidate's commit.
+//
+// The release workflow runs the first form before building and again on the
+// tarball it publishes, and the second form on the tarball before publishing.
 
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** The checked release identity. */
@@ -69,17 +85,275 @@ export function checkRelease(tagRef: string, manifest: Record<string, unknown>):
   return { version: tagVersion, distTag: tagVersion.includes('-') ? 'next' : 'latest' };
 }
 
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [tagRef, manifestPath] = process.argv.slice(2);
-  if (tagRef === undefined || manifestPath === undefined) {
+// ------------------------------------------------------------ release-replay evidence
+
+/** The repository the candidate run and the release belong to. */
+export const RELEASE_REPOSITORY = 'durable-workflow/sdk-typescript';
+/** The workflow that compares a packed candidate with its predecessor. */
+export const CANDIDATE_WORKFLOW = '.github/workflows/release-candidate.yml';
+/** The schema of `evidence.json`. */
+export const EVIDENCE_SCHEMA = 'durable-workflow.typescript-release-candidate.v1';
+/** The files of a candidate receipt, which the tagged commit adds and nothing else. */
+export const CANDIDATE_RECEIPT_FILES = ['comparison.json', 'evidence.json', 'identity.json', 'predecessor-identity.json'] as const;
+const EVIDENCE_KEYS = [
+  'comparison_sha256', 'corpus', 'predecessor', 'rehearsal', 'result', 'run', 'runtime', 'schema',
+  'source_commit', 'source_tree', 'tarball', 'version',
+];
+const MAX_RECEIPT_BYTES = 1024 * 1024;
+const commitPattern = /^[0-9a-f]{40}$/;
+const sha256Pattern = /^[0-9a-f]{64}$/;
+
+/** Where the candidate receipt for a version lives in the repository. */
+export function candidateReceiptDirectory(version: string): string {
+  return `conformance/receipts/${version}/release-replay/candidate`;
+}
+
+/** The passing evidence a release was published on. */
+export interface ReleaseEvidence {
+  version: string;
+  predecessor: string;
+  sourceCommit: string;
+  tarballSha256: string;
+  runId: number;
+}
+
+/** What {@link checkReleaseEvidence} checks. */
+export interface EvidenceInput {
+  /** The repository checkout; its HEAD is the tagged commit unless `commit` is given. */
+  root: string;
+  tagRef: string;
+  /** The tarball about to be published. */
+  tarball: Uint8Array;
+  /** The candidate run from the GitHub API, when the caller can read it. */
+  run?: Record<string, unknown>;
+  commit?: string;
+}
+
+function git(root: string, args: readonly string[]): string {
+  return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function gitSucceeds(root: string, args: readonly string[]): boolean {
+  try {
+    git(root, args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sha256(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** The npm `integrity` value of a tarball. */
+export function npmIntegrity(bytes: Uint8Array): string {
+  return `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readReceiptFile(path: string): Buffer | undefined {
+  try {
+    const info = lstatSync(path);
+    if (!info.isFile() || info.size > MAX_RECEIPT_BYTES) {
+      return undefined;
+    }
+    return readFileSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseObject(bytes: Buffer): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(bytes.toString('utf8'));
+    return isRecord(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sameKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
+}
+
+function checkEvidenceFields(evidence: Record<string, unknown>, version: string, problems: string[]): void {
+  if (!sameKeys(evidence, EVIDENCE_KEYS) || evidence['schema'] !== EVIDENCE_SCHEMA) {
+    problems.push(`evidence.json is not a ${EVIDENCE_SCHEMA} document`);
+    return;
+  }
+  if (evidence['version'] !== version) {
+    problems.push(`evidence.json is for ${JSON.stringify(evidence['version'])}, not ${version}`);
+  }
+  if (evidence['result'] !== 'pass') {
+    problems.push('the release-replay comparison did not pass');
+  }
+  if (evidence['rehearsal'] !== false) {
+    problems.push('the evidence is a rehearsal: the candidate was compared after its version was published');
+  }
+  if (typeof evidence['source_commit'] !== 'string' || !commitPattern.test(evidence['source_commit'])
+    || typeof evidence['source_tree'] !== 'string' || !commitPattern.test(evidence['source_tree'])) {
+    problems.push('evidence.json does not name the candidate commit and tree');
+  }
+  const tarball = evidence['tarball'];
+  if (!isRecord(tarball) || typeof tarball['sha256'] !== 'string' || !sha256Pattern.test(tarball['sha256'])
+    || typeof tarball['integrity'] !== 'string' || !tarball['integrity'].startsWith('sha512-')) {
+    problems.push('evidence.json does not name the candidate tarball SHA-256 and integrity');
+  }
+  const run = evidence['run'];
+  if (!isRecord(run) || run['repository'] !== RELEASE_REPOSITORY || run['workflow'] !== CANDIDATE_WORKFLOW
+    || !Number.isSafeInteger(run['id']) || (run['id'] as number) <= 0
+    || !Number.isSafeInteger(run['attempt']) || (run['attempt'] as number) <= 0) {
+    problems.push(`evidence.json does not name a ${CANDIDATE_WORKFLOW} run in ${RELEASE_REPOSITORY}`);
+  }
+}
+
+/** The tagged commit must be a descendant of the candidate commit that adds only the candidate receipt. */
+function checkSource(root: string, commit: string, evidence: Record<string, unknown>, directory: string, problems: string[]): void {
+  const source = evidence['source_commit'];
+  if (typeof source !== 'string' || !commitPattern.test(source)) {
+    return;
+  }
+  if (source === commit) {
+    problems.push('the tagged commit is the candidate commit; tag the commit that adds the candidate receipt');
+    return;
+  }
+  if (!gitSucceeds(root, ['merge-base', '--is-ancestor', source, commit])) {
+    problems.push(`the candidate commit ${source} is not an ancestor of the tagged commit ${commit}`);
+    return;
+  }
+  if (git(root, ['rev-parse', '--verify', '--end-of-options', `${source}^{tree}`]) !== evidence['source_tree']) {
+    problems.push('the candidate commit\'s tree differs from evidence.json');
+  }
+  const changed = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-status', source, commit, '--'])
+    .split('\n')
+    .filter((line) => line !== '');
+  const expected = CANDIDATE_RECEIPT_FILES.map((name) => `A\t${directory}/${name}`);
+  if (JSON.stringify([...changed].sort()) !== JSON.stringify([...expected].sort())) {
+    problems.push('the tagged commit differs from the candidate commit by more than the candidate receipt');
+  }
+}
+
+/** The comparison report must be the one the evidence names, for the same tarball and commit. */
+function checkComparison(root: string, directory: string, evidence: Record<string, unknown>, problems: string[]): void {
+  const bytes = readReceiptFile(join(root, directory, 'comparison.json'));
+  const report = bytes === undefined ? undefined : parseObject(bytes);
+  if (bytes === undefined || report === undefined) {
+    problems.push('the candidate receipt has no comparison.json');
+    return;
+  }
+  if (sha256(bytes) !== evidence['comparison_sha256']) {
+    problems.push('comparison.json differs from the digest in evidence.json');
+  }
+  const candidate = isRecord(report['candidate']) ? report['candidate'] : {};
+  const predecessor = isRecord(report['predecessor']) ? report['predecessor'] : {};
+  const tarball = isRecord(evidence['tarball']) ? evidence['tarball'] : {};
+  if (report['result'] !== 'pass' || candidate['version'] !== evidence['version']
+    || candidate['artifact_sha256'] !== tarball['sha256'] || candidate['source_revision'] !== evidence['source_commit']
+    || predecessor['version'] !== evidence['predecessor']) {
+    problems.push('comparison.json is not a passing comparison of this candidate with its predecessor');
+  }
+}
+
+/** The candidate run must be a successful dispatch of the candidate workflow on main at the candidate commit. */
+function checkRun(run: Record<string, unknown>, evidence: Record<string, unknown>, problems: string[]): void {
+  const named = isRecord(evidence['run']) ? evidence['run'] : {};
+  const repository = isRecord(run['repository']) ? run['repository'] : {};
+  const headRepository = isRecord(run['head_repository']) ? run['head_repository'] : {};
+  if (run['id'] !== named['id'] || run['run_attempt'] !== named['attempt'] || run['path'] !== CANDIDATE_WORKFLOW
+    || run['event'] !== 'workflow_dispatch' || run['head_branch'] !== 'main'
+    || run['head_sha'] !== evidence['source_commit'] || run['status'] !== 'completed' || run['conclusion'] !== 'success'
+    || repository['full_name'] !== RELEASE_REPOSITORY || headRepository['full_name'] !== RELEASE_REPOSITORY) {
+    problems.push('the candidate run is not a successful Release candidate dispatch on main at the candidate commit');
+  }
+}
+
+/**
+ * Returns the evidence the release may be published on, or throws
+ * {@link ReleaseRefused} listing every problem.
+ */
+export function checkReleaseEvidence(input: EvidenceInput): ReleaseEvidence {
+  const tag = input.tagRef.startsWith('refs/tags/') ? input.tagRef.slice('refs/tags/'.length) : input.tagRef;
+  const version = tag.replace(/^v/, '');
+  if (!/^v/.test(tag) || !semver.test(version)) {
+    throw new ReleaseRefused([`tag ${JSON.stringify(tag)} is not v followed by an exact SemVer version`]);
+  }
+  const directory = candidateReceiptDirectory(version);
+  const bytes = readReceiptFile(join(input.root, directory, 'evidence.json'));
+  if (bytes === undefined) {
+    throw new ReleaseRefused([`no release-replay evidence for ${version}: ${directory}/evidence.json is missing`]);
+  }
+  const evidence = parseObject(bytes);
+  if (evidence === undefined) {
+    throw new ReleaseRefused([`${directory}/evidence.json is not a JSON object`]);
+  }
+  const problems: string[] = [];
+  checkEvidenceFields(evidence, version, problems);
+  if (problems.some((problem) => problem.startsWith('evidence.json is not'))) {
+    throw new ReleaseRefused(problems);
+  }
+  const commit = input.commit ?? git(input.root, ['rev-parse', 'HEAD']);
+  checkSource(input.root, commit, evidence, directory, problems);
+  checkComparison(input.root, directory, evidence, problems);
+  const tarball = isRecord(evidence['tarball']) ? evidence['tarball'] : {};
+  if (sha256(input.tarball) !== tarball['sha256'] || npmIntegrity(input.tarball) !== tarball['integrity']) {
+    problems.push('the tarball differs from the candidate tarball the evidence was recorded for');
+  }
+  if (input.run !== undefined) {
+    checkRun(input.run, evidence, problems);
+  }
+  if (problems.length > 0) {
+    throw new ReleaseRefused(problems);
+  }
+  const run = evidence['run'] as Record<string, unknown>;
+  return {
+    version,
+    predecessor: String(evidence['predecessor']),
+    sourceCommit: evidence['source_commit'] as string,
+    tarballSha256: tarball['sha256'] as string,
+    runId: run['id'] as number,
+  };
+}
+
+async function main(argv: readonly string[]): Promise<number> {
+  if (argv[0] === '--evidence') {
+    const [, tagRef, tarballPath, runPath, ...rest] = argv;
+    if (tagRef === undefined || tarballPath === undefined || rest.length > 0) {
+      console.error('usage: node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json>]');
+      return 2;
+    }
+    const run = runPath === undefined ? undefined : JSON.parse(await readFile(runPath, 'utf8')) as Record<string, unknown>;
+    const evidence = checkReleaseEvidence({
+      root: process.cwd(),
+      tagRef,
+      tarball: await readFile(tarballPath),
+      ...(run === undefined ? {} : { run }),
+    });
+    console.log(`evidence=${candidateReceiptDirectory(evidence.version)}/evidence.json`);
+    console.log(`predecessor=${evidence.predecessor}`);
+    console.log(`candidate_commit=${evidence.sourceCommit}`);
+    console.log(`candidate_run=${evidence.runId}`);
+    console.log(`tarball_sha256=${evidence.tarballSha256}`);
+    return 0;
+  }
+  const [tagRef, manifestPath, ...rest] = argv;
+  if (tagRef === undefined || manifestPath === undefined || rest.length > 0) {
     console.error('usage: node scripts/check-release.ts <tag-ref> <package.json>');
-    process.exit(2);
+    return 2;
   }
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Record<string, unknown>;
+  const identity = checkRelease(tagRef, manifest);
+  console.log(`version=${identity.version}`);
+  console.log(`dist_tag=${identity.distTag}`);
+  return 0;
+}
+
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const identity = checkRelease(tagRef, manifest);
-    console.log(`version=${identity.version}`);
-    console.log(`dist_tag=${identity.distTag}`);
+    process.exitCode = await main(process.argv.slice(2));
   } catch (error) {
     if (error instanceof ReleaseRefused) {
       console.error(error.message);

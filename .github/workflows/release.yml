@@ -4,6 +4,10 @@ name: Release
 # uses npm trusted publishing (OIDC) from the `npm` environment, which only
 # deploys v* tags, so there is no npm token anywhere. A release change sets the
 # version, and scripts/check-release.ts refuses a tag that doesn't match it.
+# It also refuses a tag without passing release-replay evidence: the tagged
+# commit must add only the receipt of a successful Release candidate run
+# (release-candidate.yml) to the commit that run packed, and the tarball built
+# here must be that run's tarball byte for byte.
 
 on:
   push:
@@ -24,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
+      actions: read
       contents: read
     outputs:
       artifact-digest: ${{ steps.handoff.outputs.artifact-digest }}
@@ -36,6 +41,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          # The evidence check compares the tagged commit with the candidate's.
+          fetch-depth: 0
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
@@ -64,6 +71,21 @@ jobs:
         env:
           RELEASE_REF: ${{ github.ref }}
         run: node scripts/check-release.ts "$RELEASE_REF" test/consumers/.pack/package/package.json
+      - name: Require passing release-replay evidence for this commit and tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REF: ${{ github.ref }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          evidence="conformance/receipts/$VERSION/release-replay/candidate/evidence.json"
+          run_args=()
+          run_id=$(jq -r 'if (.run.id | type) == "number" then .run.id else empty end' "$evidence" 2>/dev/null || true)
+          if [ -n "$run_id" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$RUNNER_TEMP/candidate-run.json"
+            run_args=("$RUNNER_TEMP/candidate-run.json")
+          fi
+          node scripts/check-release.ts --evidence "$RELEASE_REF" test/consumers/.pack/durable-workflow-sdk.tgz "${run_args[@]}"
       - name: Dry-run the publish of the packed tarball
         env:
           DIST_TAG: ${{ steps.release.outputs.dist_tag }}
@@ -168,6 +190,10 @@ jobs:
           mkdir -p .release-check
           tar -xzf "$tarball" -C .release-check package/package.json
           node scripts/check-release.ts "$RELEASE_REF" .release-check/package/package.json
+      - name: Check the tarball against the release-replay evidence
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: node scripts/check-release.ts --evidence "$RELEASE_REF" isolated-npm-tarball/durable-workflow-sdk.tgz
       # The ./ matters: npm reads a bare dir/file.tgz as a GitHub owner/repo
       # shorthand and tries to clone it.
       - name: Publish with provenance through trusted publishing

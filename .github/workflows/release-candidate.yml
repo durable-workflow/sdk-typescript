@@ -1,0 +1,154 @@
+name: Release candidate
+
+# Compares the package packed from a commit on main with its predecessor
+# release before the release is tagged, because tags are immutable. The run
+# packs the candidate, runs the release comparison
+# (scripts/conformance/release_replay/run.sh --candidate) against the
+# predecessor's retained cross-release replay set on the pinned Native image,
+# and uploads the candidate receipt and the tarball. The approval change adds
+# that receipt under conformance/receipts/<version>/release-replay/candidate,
+# and release.yml refuses to publish a tag without it. See "Releasing" in
+# docs/design/packaging.md.
+
+run-name: Release candidate ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      predecessor:
+        description: The release to compare with, such as 0.1.2. Defaults to the newest npm release below the candidate's version.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    name: Compare the packed candidate with its predecessor
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Require a dispatch on main
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          if [ "$DISPATCH_REF" != refs/heads/main ]; then
+            printf 'dispatch the Release candidate workflow on main, not %s: the release is tagged on main\n' "$DISPATCH_REF" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          # install.sh reads the predecessor's vVERSION tag commit.
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Install the pinned development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify the vendored contract fixtures
+        run: npm run fixtures:verify
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build with tsc and pack
+        run: test/consumers/pack.sh
+      - name: Check that no Edge entry reaches a Node.js built-in (tarball)
+        run: node scripts/check-edge-imports.ts test/consumers/.pack/package
+      - name: Resolve the candidate and its predecessor
+        id: candidate
+        env:
+          REQUESTED_PREDECESSOR: ${{ inputs.predecessor }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./test/consumers/.pack/package/package.json').version")
+          node scripts/check-release.ts "refs/tags/v$version" test/consumers/.pack/package/package.json
+          npm view @durable-workflow/sdk versions --json --registry https://registry.npmjs.org/ > "$RUNNER_TEMP/published.json"
+          node -e '
+            const [file, version, requested] = process.argv.slice(1);
+            const published = [].concat(JSON.parse(require("node:fs").readFileSync(file, "utf8")));
+            const key = (v) => v.split(".").map(Number);
+            const lower = (a, b) => { const [x, y] = [key(a), key(b)]; for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false; };
+            const releases = published.filter((v) => /^\d+\.\d+\.\d+$/.test(v) && v !== "0.0.0" && lower(v, version));
+            const predecessor = requested || releases.sort((a, b) => (lower(a, b) ? -1 : 1)).at(-1);
+            if (!predecessor || !published.includes(predecessor) || !lower(predecessor, version)) {
+              throw new Error(`no published release below ${version} to compare with: ${predecessor}`);
+            }
+            console.log(`version=${version}`);
+            console.log(`predecessor=${predecessor}`);
+            console.log(`published=${published.includes(version)}`);
+          ' "$RUNNER_TEMP/published.json" "$version" "$REQUESTED_PREDECESSOR" > "$RUNNER_TEMP/candidate.txt"
+          rehearsal=false
+          # A version already on npm, or one whose tag exists, cannot be
+          # released again: the comparison still runs, and its receipt says
+          # it is a rehearsal, which the release check refuses.
+          if grep -qx 'published=true' "$RUNNER_TEMP/candidate.txt" || git rev-parse --verify --quiet "refs/tags/v$version" >/dev/null; then
+            rehearsal=true
+          fi
+          grep -v '^published=' "$RUNNER_TEMP/candidate.txt" >> "$GITHUB_OUTPUT"
+          printf 'rehearsal=%s\n' "$rehearsal" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/candidate.txt"
+          printf 'rehearsal=%s\n' "$rehearsal"
+      - name: Compare the candidate with its predecessor offline and live, in both directions
+        env:
+          VERSION: ${{ steps.candidate.outputs.version }}
+          PREDECESSOR: ${{ steps.candidate.outputs.predecessor }}
+          RR_CONTAINER_PREFIX: sdk-typescript-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        run: >-
+          bash scripts/conformance/release_replay/run.sh --candidate
+          test/consumers/.pack/durable-workflow-sdk.tgz "$RUNNER_TEMP/replay" "$VERSION" "$PREDECESSOR"
+      - name: Write the candidate receipt
+        env:
+          VERSION: ${{ steps.candidate.outputs.version }}
+          REHEARSAL: ${{ steps.candidate.outputs.rehearsal }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/release-candidate"
+          node scripts/release-candidate.ts "$RUNNER_TEMP/replay" test/consumers/.pack/durable-workflow-sdk.tgz \
+            "$bundle/conformance/receipts/$VERSION/release-replay/candidate" "$RUN_ID" "$RUN_ATTEMPT" "$REHEARSAL"
+          cp test/consumers/.pack/durable-workflow-sdk.tgz "$bundle/durable-workflow-sdk-$VERSION.tgz"
+          sha256sum "$bundle/durable-workflow-sdk-$VERSION.tgz"
+      - name: Retain the candidate receipt and tarball
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-candidate-${{ steps.candidate.outputs.version }}
+          path: ${{ runner.temp }}/release-candidate
+          if-no-files-found: error
+      - name: Summarize the evidence and the next step
+        env:
+          VERSION: ${{ steps.candidate.outputs.version }}
+          REHEARSAL: ${{ steps.candidate.outputs.rehearsal }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            printf '## Release candidate %s\n\n```json\n' "$VERSION"
+            cat "$RUNNER_TEMP/release-candidate/conformance/receipts/$VERSION/release-replay/candidate/evidence.json"
+            printf '```\n\n'
+            if [ "$REHEARSAL" = true ]; then
+              printf '%s is already published or tagged, so this receipt is a rehearsal and cannot approve a release.\n' "$VERSION"
+            else
+              printf 'Add the receipt in a change that adds nothing else, then tag the merged commit v%s:\n\n' "$VERSION"
+              printf '```sh\ngh run download %s --repo %s --name release-candidate-%s --dir .\n```\n' \
+                "$RUN_ID" "$GITHUB_REPOSITORY" "$VERSION"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the comparison output for diagnosis
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-candidate-diagnosis
+          path: |
+            ${{ runner.temp }}/replay
+            !${{ runner.temp }}/replay/sdk
+            !${{ runner.temp }}/replay/.native
+          if-no-files-found: ignore

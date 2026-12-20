@@ -13,7 +13,9 @@ that directory. The decision record follows the Go builder
   corpus_set.py confirm CASE_DIR               the live reader saw the reordered checkpoint prefix
   corpus_set.py fetch CORPUS DEST IDENTITY RUNTIME_VERSION IMAGE_INDEX
                                                copy and verify the predecessor's retained set
-  corpus_set.py compare OUTPUT                 compare the release with its predecessor
+  corpus_set.py compare OUTPUT                 compare the release (or a packed candidate) with its predecessor
+  corpus_set.py run-record PATH RUNTIME_VERSION IMAGE_INDEX CORPUS_REVISION
+                                               record the Native image and corpus pin a candidate was compared on
   corpus_set.py build OUTPUT RUNTIME_VERSION IMAGE_INDEX [PREDECESSOR_IDENTITY]
 
 CORPUS is the cross-release-replay directory of a durable-workflow/.github
@@ -221,6 +223,25 @@ def artifact(identity):
             "artifact_sha256": identity["tarball_sha256"]}
 
 
+def compared_artifact(identity):
+    """The compared release: a published npm release, or a candidate packed from a checkout before tagging."""
+    if "registry" in identity:
+        return artifact(identity)
+    require(RELEASE.fullmatch(identity.get("version", "")), "the candidate is not packed with a release version")
+    require(re.fullmatch(r"[0-9a-f]{64}", identity.get("tarball_sha256", "")), "the identity has no tarball SHA-256")
+    return {"registry": None, "package": PACKAGE, "version": identity["version"],
+            "artifact_sha256": identity["tarball_sha256"]}
+
+
+def run_record(path, runtime_version, image_index, corpus_revision):
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image_index), "the Native image index must be a sha256 digest")
+    require(re.fullmatch(r"[0-9a-f]{40}", corpus_revision), "the corpus revision must be a full commit")
+    write_json(path, {
+        "runtime": {"kind": "native", "backend": BACKEND, "version": runtime_version, "image_index": image_index},
+        "corpus": {"repository": "durable-workflow/.github", "revision": corpus_revision},
+    })
+
+
 def release_key(version):
     match = RELEASE.fullmatch(version)
     require(match is not None, f"{version} is not an npm release")
@@ -352,7 +373,7 @@ def compare(output):
 
     write_json(output / "compare" / "report.json", {
         "schema": "durable-workflow.typescript-release-comparison.v1",
-        "candidate": artifact(identity) | {"source_revision": identity["source_revision"]},
+        "candidate": compared_artifact(identity) | {"source_revision": identity["source_revision"]},
         "predecessor": artifact(previous) | {"source_revision": previous["source_revision"]},
         "retained_predecessor_set": {"path": set_path(previous["version"]),
                                      "manifest_sha256": digest(output / ".corpus" / "manifest.json")},
@@ -427,6 +448,8 @@ def main(arguments):
             fetch(corpus, destination, identity, runtime_version, image_index)
         case ["compare", output]:
             compare(output)
+        case ["run-record", path, runtime_version, image_index, corpus_revision]:
+            run_record(path, runtime_version, image_index, corpus_revision)
         case ["build", output, runtime_version, image_index]:
             build(output, runtime_version, image_index)
         case ["build", output, runtime_version, image_index, predecessor_identity]:

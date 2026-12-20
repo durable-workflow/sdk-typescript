@@ -167,23 +167,73 @@ not gate the branch. Each fixture's npm downloads are cached by
 
 ## Releasing
 
+A release goes out in four steps, and the tag comes last because tags are
+immutable:
+
+1. **Release change.** One pull request sets `version` (in `package.json`
+   and in `src/version.ts`, which the tests keep equal) and adds the
+   `CHANGELOG.md` entry. Merge it. Nothing else may merge until the release
+   is tagged; if something does, start again from step 2.
+2. **Release candidate.** Dispatch the `Release candidate` workflow
+   (`.github/workflows/release-candidate.yml`) on `main`:
+
+   ```sh
+   gh workflow run release-candidate.yml --repo durable-workflow/sdk-typescript --ref main
+   ```
+
+   It refuses any other ref. It runs the fixture check, the type check and
+   the tests, packs the package with `test/consumers/pack.sh` and runs the
+   release comparison on that tarball with
+   `scripts/conformance/release_replay/run.sh --candidate`. The predecessor
+   is the newest npm release below the candidate's version (the
+   `predecessor` input overrides it), and its retained set is read from
+   `.github` at the `corpus_revision` pinned in `run.sh`. Offline and live,
+   in both directions, the candidate must replay and resume the
+   predecessor's runs to the same decisions and results, and the reverse;
+   see [the release comparison](../../scripts/conformance/release_replay/README.md#release-comparison).
+   A passing run uploads the `release-candidate-<version>` artifact: the
+   tarball and the candidate receipt,
+   `conformance/receipts/<version>/release-replay/candidate/` with
+   `evidence.json`, `comparison.json`, `identity.json` and
+   `predecessor-identity.json`. `evidence.json` names the candidate commit
+   and tree, the tarball's SHA-256 and npm integrity, the run, the Native
+   image and the corpus pin. If the version is already on npm or tagged,
+   the run still compares, but the receipt says `"rehearsal": true` and
+   can't approve a release.
+3. **Approval change.** Download the receipt into a checkout of `main` and
+   open a pull request that adds those four files and nothing else:
+
+   ```sh
+   gh run download <run-id> --repo durable-workflow/sdk-typescript --name release-candidate-<version> --dir .
+   git switch -c release-candidate-<version>
+   git add conformance/receipts/<version>/release-replay/candidate
+   git commit -m "Approve release candidate <version>"
+   ```
+
+   The tarball lands beside them and is ignored. Review and merge it.
+4. **Tag.** Tag the merged approval commit `v<version>` and push the tag.
+
 `.github/workflows/release.yml` publishes the package when a `v*` tag is
 pushed. It has no manual trigger and holds no npm token:
 
-1. **Build, test and pack** (`contents: read`). `scripts/check-release.ts`
-   checks the tag against `package.json`: the tag must be `v` plus the exact
-   SemVer `version`, the name must be `@durable-workflow/sdk`, the version
-   must not be the `0.0.0` placeholder, and `private` must be `false` or
-   absent. The job then verifies the vendored fixtures, type-checks, runs
-   the tests, packs with `test/consumers/pack.sh`, runs the Edge import
-   check on the unpacked tarball, checks the packed manifest the same way and
-   runs `npm publish --dry-run`. It uploads the tarball as one unzipped file.
+1. **Build, test and pack** (`contents: read`, `actions: read`).
+   `scripts/check-release.ts` checks the tag against `package.json`: the tag
+   must be `v` plus the exact SemVer `version`, the name must be
+   `@durable-workflow/sdk`, the version must not be the `0.0.0` placeholder,
+   and `private` must be `false` or absent. The job then verifies the
+   vendored fixtures, type-checks, runs the tests, packs with
+   `test/consumers/pack.sh`, runs the Edge import check on the unpacked
+   tarball and checks the packed manifest the same way. It then requires
+   the release-replay evidence (`check-release.ts --evidence`, below) for
+   the tagged commit and the tarball it built, runs `npm publish --dry-run`
+   and uploads the tarball as one unzipped file.
 2. **Publish to npm** (`environment: npm`, `id-token: write`). The `npm`
    environment deploys only `v*` tags. The job downloads the tarball by
    artifact ID, checks its SHA-256 against the build job's digest with the
    organization's reviewed handoff validator, requires Node.js 22.14 or later
    and npm 11.5.1 or later, checks the tarball's own `package.json` against
-   the tag again, and runs `npm publish --provenance`. npm trusted
+   the tag again, checks the tarball against the evidence again, and runs
+   `npm publish --provenance`. npm trusted
    publishing authenticates the job through GitHub's OIDC token, so the
    release carries a provenance statement for this repository, workflow and
    commit. A version with a prerelease part (`1.0.0-rc.1`) is published
@@ -191,14 +241,48 @@ pushed. It has no manual trigger and holds no npm token:
 3. **GitHub release** (`contents: write`). The same validated tarball is
    attached to a release for the tag, with generated notes.
 
-A release is one change that sets `version` (in `package.json` and in
-`src/version.ts`, which the tests keep equal) and adds its `CHANGELOG.md`
-entry; the tag is pushed after it merges. A tag that doesn't match the
-version stops at the first step, before anything is built.
+A tag that doesn't match the version stops at the first step, before
+anything is built.
+
+### Release-replay evidence
+
+`node scripts/check-release.ts --evidence <tag-ref> <tarball> [<run.json>]`
+runs in the checkout of the tagged commit. The build job passes the
+candidate run as the GitHub API returns it; the publish job checks the
+downloaded tarball without it. It lists every problem and exits 1 unless:
+
+- `conformance/receipts/<version>/release-replay/candidate/evidence.json`
+  exists (`no release-replay evidence for <version>: ... is missing`);
+- it is a `durable-workflow.typescript-release-candidate.v1` document for
+  this version, its result is `pass` and it is not a rehearsal;
+- the candidate commit is an ancestor of the tagged commit with the tree
+  the evidence names, and the tagged commit adds exactly the four receipt
+  files to it (`the tagged commit differs from the candidate commit by more
+  than the candidate receipt`). The tagged commit can't be the candidate
+  commit itself, because a receipt can't be part of the commit it describes;
+- `comparison.json` has the digest in `evidence.json` and is a passing
+  comparison of this tarball, commit and predecessor;
+- the tarball's SHA-256 and SHA-512 integrity equal the candidate's
+  (`the tarball differs from the candidate tarball the evidence was
+  recorded for`). The receipt files are not in the tarball, and `npm pack`
+  of the same sources with the same tools gives the same bytes, so the
+  release rebuilds the candidate exactly; if a Node.js or npm update
+  changes the bytes, run the candidate again;
+- with `<run.json>`, the run is a successful `workflow_dispatch` of
+  `.github/workflows/release-candidate.yml` on `main` at the candidate
+  commit, with the run ID and attempt the evidence names.
+
+After the release is published, record its set from the npm tarball with
+`run.sh OUTPUT <version> <predecessor>`, retain it in `.github`, add its
+receipts under `conformance/receipts/<version>/release-replay/` and move
+`corpus_revision` to the commit that retained it, as the
+[release comparison](../../scripts/conformance/release_replay/README.md)
+describes.
 
 On every change, the CI `Publish dry run` job packs the package with an
 unpublishable prerelease version (npm refuses a dry run over the published
 `0.0.0` placeholder), checks that `scripts/check-release.ts` accepts the
-tarball for its own tag and refuses it for another, and runs
+tarball for its own tag and refuses it for another, checks that
+`--evidence` refuses it because no receipt exists for that version, and runs
 `npm publish --dry-run` on it.
 `Target branch qualification` requires that job.
