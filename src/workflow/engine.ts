@@ -252,6 +252,7 @@ type Slot =
   | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean }
   | { type: 'side-effect'; promise: DurablePromise<unknown>; fn: () => unknown }
   | { type: 'upsert'; command: Command; event: 'MemoUpserted' | 'SearchAttributesUpserted'; label: string }
+  | { type: 'external-signal'; promise: DurablePromise<unknown>; command: Command; label: string }
   | { type: 'local'; promise: DurablePromise<unknown>; activityType: string; args: unknown[]; fields: Record<string, unknown>; label: string }
   | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number }
   | {
@@ -364,6 +365,49 @@ export interface WorkflowLogger {
 }
 
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/** The workflow {@link WorkflowContext.signalExternalWorkflow} signals: an id, or an id and one of its runs. */
+export interface ExternalWorkflowTarget {
+  /** The target workflow id, in this workflow's namespace (1 to 191 characters). */
+  workflowId: string;
+  /** Signal only this run of the target. Without it the signal goes to the target's current run. */
+  runId?: string;
+}
+
+/**
+ * How a signal sent by {@link WorkflowContext.signalExternalWorkflow}
+ * ended, as the sender's history records it. A target that does not exist,
+ * has closed or refuses the signal is a result, not an error.
+ */
+export interface ExternalSignalResult {
+  /** Whether the target's run admitted the signal. */
+  readonly delivered: boolean;
+  /** `delivered`, `target_not_found`, `target_closed` or `rejected`; a newer Server may report another. */
+  readonly outcome: 'delivered' | 'target_not_found' | 'target_closed' | 'rejected' | (string & {});
+  /**
+   * Why the signal was not delivered, or `null`: for example
+   * `instance_not_found`, `run_not_found`, `run_not_active`,
+   * `historical_run`, `unknown_signal`, `invalid_signal_arguments`,
+   * `self_target` or `request_id_conflict`.
+   */
+  readonly reason: string | null;
+  /** The Server's message for an undelivered signal, or `null`. */
+  readonly message: string | null;
+  /** The target workflow id. */
+  readonly targetWorkflowId: string;
+  /** The run that received the signal; for a failure, the run the target resolved to, or `null`. */
+  readonly targetRunId: string | null;
+  /** The signal name. */
+  readonly signalName: string;
+  /** The command the target recorded, for a delivered or rejected signal. */
+  readonly targetCommandId: string | null;
+  /** The target's record of a delivered signal. */
+  readonly targetSignalId: string | null;
+  /** The delivery's command key on the target, which the Server derives from this run and sequence. */
+  readonly requestId: string | null;
+  /** Whether the key had already been delivered with the same signal, so the target admitted it once. */
+  readonly retained: boolean;
+}
 
 /** Why replay diverged from history, as an `outcome: 'nondeterminism'` activation reports it. */
 export interface NondeterminismReport {
@@ -714,6 +758,25 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The result an `ExternalSignalDelivered` or `ExternalSignalFailed` event records. */
+function externalSignalResult(event: HistoryEvent): ExternalSignalResult {
+  const payload = event.payload;
+  const delivered = event.event_type === 'ExternalSignalDelivered';
+  return Object.freeze({
+    delivered,
+    outcome: text(payload['outcome']) ?? (delivered ? 'delivered' : 'rejected'),
+    reason: text(payload['reason']),
+    message: text(payload['message']),
+    targetWorkflowId: text(payload['target_workflow_instance_id']) ?? '',
+    targetRunId: text(payload['target_workflow_run_id']),
+    signalName: text(payload['signal_name']) ?? '',
+    targetCommandId: text(payload['target_command_id']),
+    targetSignalId: text(payload['target_signal_id']),
+    requestId: text(payload['request_id']),
+    retained: payload['retained'] === true,
+  });
+}
+
 /** Outcomes a workflow-task completion records, besides the steps it sends. */
 const TASK_OUTCOME_EVENTS: ReadonlySet<string> = new Set(['SignalApplied', 'UpdateApplied', 'UpdateCompleted', 'ConditionWaitSatisfied']);
 
@@ -956,6 +1019,9 @@ class RunCore {
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
   #localPromises = new WeakSet<DurablePromise<unknown>>();
+  /** Signals sent to other workflows, by sequence, until their recorded outcome settles them. */
+  #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
+  #externalPromises = new WeakSet<DurablePromise<unknown>>();
   #resettle = false;
   #closed = false;
   #disposed = false;
@@ -1157,6 +1223,18 @@ class RunCore {
     if (this.#poisoned() || this.#disposed || this.#halt !== null || this.#cursor < this.#history.length) {
       return;
     }
+    for (const [sequence, external] of this.#externalSignals) {
+      if (external.acknowledged) {
+        this.#refuse(
+          new WorkflowShapeError(
+            'unsupported_history_event',
+            `history records ${external.label} at sequence ${sequence} without its outcome; Native records ExternalSignalDelivered or ExternalSignalFailed in the completion that sends the signal`,
+            'signal_external_workflow',
+          ),
+        );
+        return;
+      }
+    }
     for (const [sequence, local] of this.#locals) {
       if (local.acknowledged && !inspect(local.promise).settled) {
         this.#refuse(
@@ -1202,6 +1280,7 @@ class RunCore {
     this.#messageWaits.clear();
     this.#versions.clear();
     this.#locals.clear();
+    this.#externalSignals.clear();
     this.#claim = null;
   }
 
@@ -1621,6 +1700,14 @@ class RunCore {
       state.held = true;
       this.#memberSettled(combinator, state, true, true);
       return;
+    }
+    if (this.#externalPromises.has(member)) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_group_member',
+          `${combinator.label} member ${index} is a signal to another workflow; Native has no group or selection leaf for signal_external_workflow. Await it before or after the combinator`,
+        ),
+      );
     }
     if (this.#localPromises.has(member)) {
       throw this.#poison(
@@ -2216,6 +2303,36 @@ class RunCore {
       event: kind === 'memo' ? 'MemoUpserted' : 'SearchAttributesUpserted',
       label: kind === 'memo' ? 'a memo upsert' : 'a search-attribute upsert',
     });
+  }
+
+  /** Sends `signal_external_workflow` when the workflow next goes quiet; the promise settles at the recorded outcome. */
+  createExternalSignal(scope: ScopeState, workflowId: string, runId: string | null, signalName: string, args: readonly unknown[]): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const label = `signal ${signalName} to workflow ${workflowId}${runId === null ? '' : ` run ${runId}`}`;
+    if (!scope.root) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_operation',
+          `${label} was sent in a cancellation scope; Native does not admit signal_external_workflow as a scope member. Send it outside the scope`,
+          'signal_external_workflow',
+        ),
+      );
+    }
+    if (this.#runRequest?.delivered === true) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_operation',
+          `${label} was sent while the run cleans up after its cancellation; Native does not accept signal_external_workflow then`,
+          'signal_external_workflow',
+        ),
+      );
+    }
+    const promise = this.#track(new DurablePromise<unknown>());
+    this.#externalPromises.add(promise);
+    const command: Command = { type: 'signal_external_workflow', workflow_id: workflowId, run_id: runId, signal_name: signalName, arguments: [...args] };
+    this.#slots.push({ type: 'external-signal', promise, command, label });
+    this.#waitables.add({ promise, label });
+    return promise;
   }
 
   createLocalActivity(scope: ScopeState, activityType: string, args: readonly unknown[], options: Readonly<ActivityOptions> | undefined): DurablePromise<unknown> {
@@ -2826,6 +2943,10 @@ class RunCore {
       case 'ConditionWaitSatisfied':
         this.#applyConditionSatisfied(event, sequence);
         return true;
+      case 'ExternalSignalDelivered':
+      case 'ExternalSignalFailed':
+        this.#applyExternalSignalOutcome(event, sequence);
+        return true;
       default:
         return false;
     }
@@ -3121,6 +3242,8 @@ class RunCore {
         return this.#commitSideEffect(slot);
       case 'upsert':
         return this.#commitUpsert(slot);
+      case 'external-signal':
+        return this.#commitExternalSignal(slot);
       case 'version':
         return this.#commitVersion(slot);
       case 'continue':
@@ -3241,6 +3364,62 @@ class RunCore {
         : `the workflow made ${slot.label} at sequence ${sequence}, where history records ${event.event_type}`,
     );
     return true;
+  }
+
+  /**
+   * A signal to another workflow. Native delivers it in the completion that
+   * records it and records the outcome beside it, so replay takes the
+   * recorded `ExternalSignalRequested` and settles at the outcome after it;
+   * nothing is sent again.
+   */
+  #commitExternalSignal(slot: Extract<Slot, { type: 'external-signal' }>): boolean {
+    const recorded = this.#nextRecord();
+    if (recorded !== undefined && recorded.event_type !== 'ExternalSignalRequested') {
+      const at = recorded.payload['sequence'];
+      this.#nondeterministic(`the workflow sent a ${slot.label} where history records ${recordedLabel(recorded)}`, typeof at === 'number' ? at : null, recorded.event_type);
+      return false;
+    }
+    if (recorded === undefined && this.#options.capabilities?.signal_external_workflow !== true) {
+      // A recorded signal replays on any Server; a new one needs the command.
+      this.#refuse(
+        new WorkflowShapeError('unsupported_capability', `${slot.label} needs the Server's signal_external_workflow capability, which it does not advertise`, 'signal_external_workflow'),
+      );
+      return false;
+    }
+    const sequence = this.#allocate();
+    const external = { promise: slot.promise, label: slot.label, acknowledged: false };
+    this.#externalSignals.set(sequence, external);
+    const command = slot.command;
+    this.#push(
+      { kind: 'command', sequence, command },
+      sequence,
+      (event) => {
+        const payload = event.payload;
+        if (event.event_type !== 'ExternalSignalRequested' || payload['sequence'] !== sequence) {
+          return `the workflow sent a ${slot.label} at sequence ${sequence}, where history records ${recordedLabel(event)}`;
+        }
+        if (payload['target_workflow_instance_id'] !== command['workflow_id'] || (payload['target_workflow_run_id'] ?? null) !== command['run_id'] || payload['signal_name'] !== command['signal_name']) {
+          const run = typeof payload['target_workflow_run_id'] === 'string' ? ` run ${payload['target_workflow_run_id']}` : '';
+          return `the workflow sent a ${slot.label} at sequence ${sequence}, where history records signal ${String(payload['signal_name'])} to workflow ${String(payload['target_workflow_instance_id'])}${run}`;
+        }
+        return null;
+      },
+      () => {
+        external.acknowledged = true;
+      },
+    );
+    return true;
+  }
+
+  /** Settles the signal to another workflow that a recorded outcome resolves. */
+  #applyExternalSignalOutcome(event: HistoryEvent, sequence: unknown): void {
+    const external = typeof sequence === 'number' ? this.#externalSignals.get(sequence) : undefined;
+    if (external === undefined) {
+      this.#nondeterministic(`${event.event_type} resolves sequence ${String(sequence)}, which this workflow did not send as a signal to another workflow`, typeof sequence === 'number' ? sequence : null, event.event_type);
+      return;
+    }
+    this.#externalSignals.delete(sequence as number);
+    settle(external.promise, true, externalSignalResult(event));
   }
 
   /**
@@ -4152,6 +4331,20 @@ function core(context: object): RunCore {
  * caught the error cannot carry on and send something else, and a refusal can
  * never become an unhandled rejection.
  */
+/** The checked workflow id and run id of a `signalExternalWorkflow` target. */
+function externalTarget(target: unknown): { workflowId: string; runId: string | null } {
+  const record = target !== null && typeof target === 'object' ? (target as Record<string, unknown>) : null;
+  const workflowId = typeof target === 'string' ? target : record?.['workflowId'];
+  const runId = record?.['runId'] ?? null;
+  if (typeof workflowId !== 'string' || workflowId.trim() === '' || !workflowId.isWellFormed() || [...workflowId].length > 191) {
+    throw new TypeError('ctx.signalExternalWorkflow() takes a target workflow id of 1 to 191 characters, or { workflowId, runId }');
+  }
+  if (runId !== null && (typeof runId !== 'string' || runId.trim() === '' || !runId.isWellFormed() || [...runId].length > 191)) {
+    throw new TypeError('a signalExternalWorkflow() target runId is a non-blank string of at most 191 characters');
+  }
+  return { workflowId, runId };
+}
+
 function guarded<T>(run: RunCore, call: () => T, inert: () => T): T {
   if (run.halted) {
     return inert();
@@ -4230,6 +4423,7 @@ const SLOT_COMMAND_TYPES: ReadonlyMap<string, string> = new Map([
   ['request-cancel', 'request_scope_cancellation'],
   ['update', 'complete_update'],
   ['local', 'record_local_activity'],
+  ['external-signal', 'signal_external_workflow'],
 ]);
 
 /**
@@ -4619,6 +4813,46 @@ export class WorkflowContext {
       () => run.createCondition(scopeOf.get(this) as ScopeState, key, predicate, options),
       () => run.inert(),
     ) as DurablePromise<boolean>;
+  }
+
+  /**
+   * Signals another workflow in this namespace (`signal_external_workflow`)
+   * and resolves with how the signal ended. `target` is a workflow id, or
+   * `{ workflowId, runId }` to signal only that run; without a run id the
+   * signal goes to the target's current run. The arguments are the target
+   * handler's, encoded as for a child workflow.
+   *
+   * Native delivers the signal in the transaction that records it, keyed on
+   * this run and the command's sequence, so the target admits it once
+   * however often the task is retried, and the sender resumes on its next
+   * workflow task. A target that does not exist, has closed or refuses the
+   * signal resolves with `delivered: false` and the recorded `outcome` and
+   * `reason`, so workflow code decides what to do. Replay returns the
+   * recorded result and never sends the signal again; a different target or
+   * signal name at that sequence is nondeterminism.
+   *
+   * The Server must advertise `signal_external_workflow`. A signal cannot
+   * be sent in a cancellation scope, while the run cleans up after its
+   * cancellation, or as a combinator member, and two signals are not
+   * awaited at once with native `Promise.all`; await each one. Those shapes
+   * are refused before anything is sent.
+   */
+  signalExternalWorkflow<Args extends readonly unknown[]>(
+    target: string | ExternalWorkflowTarget,
+    signal: SignalReference<Args> | string,
+    ...args: Args
+  ): DurablePromise<ExternalSignalResult> {
+    const { workflowId, runId } = externalTarget(target);
+    const name = messageName('signal', signal);
+    if ([...name].length > 191) {
+      throw new TypeError('a signal sent to another workflow has a name of at most 191 characters');
+    }
+    const run = core(this);
+    return guarded(
+      run,
+      () => run.createExternalSignal(scopeOf.get(this) as ScopeState, workflowId, runId, name, args),
+      () => run.inert(),
+    ) as DurablePromise<ExternalSignalResult>;
   }
 
   /**

@@ -143,7 +143,9 @@ describe('Client', () => {
       'POST /workflows/w/runs/r/update/bump': (body) => ({ body: { update_id: 'u1', update_status: 'completed', request_id: body['request_id'], result_envelope: toEnvelope(6) } }),
     });
     const handle = client.handle('w', 'r');
-    assert.deepEqual(await handle.signal(approve, 'alice'), { commandId: 'c1', runId: 'r' });
+    const receipt = await handle.signal(approve, 'alice');
+    assert.match(String(calls[0]?.body['request_id']), /^sdk-typescript-[0-9a-f-]{36}$/);
+    assert.deepEqual(receipt, { commandId: 'c1', runId: 'r', requestId: calls[0]?.body['request_id'], retained: false, intentVerified: true });
     assert.equal(await handle.query(status), 'waiting');
     assert.equal(await handle.update(bump, [5], { requestId: 'req-1' }), 6);
     assert.deepEqual(decodeArguments(calls[0]?.body['input']), ['alice']);
@@ -151,6 +153,47 @@ describe('Client', () => {
     assert.equal(calls[2]?.body['request_id'], 'req-1');
     assert.equal(calls[2]?.body['wait_for'], 'completed');
     assert.deepEqual(decodeArguments(calls[2]?.body['input']), [5]);
+  });
+
+  test('a signal sent with its own request key reports a retained admission', async () => {
+    const approve = defineSignal<[string]>('approve');
+    const { calls, client } = server({
+      'POST /workflows/w/signal/approve': [
+        (body) => ({ status: 202, body: { command_id: 'c1', run_id: 'r1', request_id: body['request_id'], retained: false, intent_verified: true } }),
+        (body) => ({ body: { command_id: 'c1', run_id: 'r1', request_id: body['request_id'], retained: true, intent_verified: true } }),
+        (body) => ({ body: { command_id: 'c0', run_id: 'r0', request_id: body['request_id'], retained: true, intent_verified: false } }),
+      ],
+    });
+    const handle = client.handle('w');
+    const abort = new AbortController();
+    const first = await handle.signalWithOptions(approve, ['alice'], { requestId: 'approve-order-42', signal: abort.signal });
+    const retry = await handle.signalWithOptions(approve, ['alice'], { requestId: 'approve-order-42' });
+    assert.deepEqual(first, { commandId: 'c1', runId: 'r1', requestId: 'approve-order-42', retained: false, intentVerified: true });
+    assert.deepEqual(retry, { ...first, retained: true });
+    assert.equal(calls[0]?.body['request_id'], 'approve-order-42');
+    assert.deepEqual(decodeArguments(calls[1]?.body['input']), ['alice']);
+    const legacy = await handle.signalWithOptions(approve, ['alice'], { requestId: 'old-key' });
+    assert.equal(legacy.retained, true);
+    assert.equal(legacy.intentVerified, false);
+  });
+
+  test('a request key the Server would refuse is refused before sending', async () => {
+    const approve = defineSignal<[string]>('approve');
+    const bump = defineUpdate<[number], number>('bump');
+    const { calls, client } = server({});
+    const handle = client.handle('w', 'r');
+    for (const requestId of ['', '   ', 'x'.repeat(256), '\uD800', 'workflow-signal:abc', 'dw-bridge:abc', '  DW-Bridge:abc', 7]) {
+      await assert.rejects(handle.signalWithOptions(approve, ['a'], { requestId: requestId as string }), TypeError, String(requestId));
+      await assert.rejects(client.signalWithStart(order, approve, { workflowId: 'w', taskQueue: 'q', args: ['w', false], signalArgs: ['a'], requestId: requestId as string }), TypeError);
+    }
+    for (const requestId of ['', 'x'.repeat(256), 'dw-bridge:abc']) {
+      await assert.rejects(handle.update(bump, [1], { requestId }), TypeError);
+    }
+    assert.equal(calls.length, 0);
+    // 255 code points, some outside the BMP, are within the limit.
+    const longest = '\u{1F600}'.repeat(255);
+    const accepted = server({ 'POST /workflows/w/runs/r/signal/approve': (body) => ({ body: { command_id: 'c', run_id: 'r', request_id: body['request_id'] } }) });
+    assert.equal((await accepted.client.handle('w', 'r').signalWithOptions(approve, ['a'], { requestId: longest })).requestId, longest);
   });
 
   test('an accepted update is read until it completes; failures and rejections throw', async () => {

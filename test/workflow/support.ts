@@ -71,6 +71,11 @@ export class History {
   #scopeRequests = new Map<string, string>();
   /** The run's cooperative cancellation request id, once requested. */
   runCancellation: string | null = null;
+  /**
+   * How Native resolves a `signal_external_workflow` command: delivered by
+   * default, or the failure outcome and reason this returns.
+   */
+  externalSignal: (command: Record<string, unknown>) => { outcome: string; reason: string; message?: string } | null = () => null;
 
   /** A client requests the run's cooperative cancellation. */
   requestRunCancellation(reason: string | null = null): this {
@@ -421,6 +426,31 @@ export class History {
         case 'record_side_effect':
           this.add('SideEffectRecorded', { sequence, result: command['result'] });
           break;
+        case 'signal_external_workflow': {
+          // Native delivers the signal in the completion and records the
+          // outcome beside the request, at the same sequence.
+          const target = {
+            sequence,
+            target_workflow_instance_id: command['workflow_id'],
+            signal_name: command['signal_name'],
+            request_id: `workflow-signal:run-1:${String(sequence)}`,
+          };
+          this.add('ExternalSignalRequested', { ...target, target_workflow_run_id: command['run_id'] ?? null, arguments: command['arguments'], payload_codec: 'avro' });
+          const failure = this.externalSignal(command);
+          if (failure === null) {
+            this.add('ExternalSignalDelivered', {
+              ...target,
+              target_workflow_run_id: command['run_id'] ?? 'target-run-1',
+              outcome: 'delivered',
+              target_command_id: `target-command-${String(sequence)}`,
+              target_signal_id: `target-signal-${String(sequence)}`,
+              retained: false,
+            });
+          } else {
+            this.add('ExternalSignalFailed', { ...target, target_workflow_run_id: null, outcome: failure.outcome, reason: failure.reason, message: failure.message ?? failure.reason });
+          }
+          break;
+        }
         case 'upsert_memo':
           this.add('MemoUpserted', { sequence, entries: command['entries'] });
           break;

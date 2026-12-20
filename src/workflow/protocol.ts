@@ -177,6 +177,8 @@ export interface ServerCapabilities {
   search_attribute_upserts?: boolean;
   /** Whether the Server records local activities (`record_local_activity`). */
   local_activities?: LocalActivitiesCapability;
+  /** Whether the Server delivers `signal_external_workflow` from workflow code. */
+  signal_external_workflow?: boolean;
 }
 
 /** A local activity's retry policy, as `record_local_activity` carries it. */
@@ -365,6 +367,7 @@ export const RECORD_EVENTS: ReadonlySet<string> = new Set([
   'VersionMarkerRecorded',
   'SearchAttributesUpserted',
   'MemoUpserted',
+  'ExternalSignalRequested',
   'WorkflowCompleted',
   'WorkflowFailed',
   'WorkflowContinuedAsNew',
@@ -416,6 +419,8 @@ export const WAKE_EVENTS: ReadonlySet<string> = new Set([
   'ConditionWaitCancelled',
   'CancellationScopeRequested',
   'CooperativeCancellationRequested',
+  'ExternalSignalDelivered',
+  'ExternalSignalFailed',
 ]);
 
 /** Events that carry no decision for the workflow. */

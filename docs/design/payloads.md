@@ -293,8 +293,6 @@ envelopes left are converted.
   activity delivery (`activity_delivery_release_v1`), which this SDK does
   not. Activity tasks arrive binary; an Avro JSON envelope in any answer
   is still read.
-- Signals sent with `handle.signal` carry no `request_id`, so they stay
-  binary. Signal-with-start and updates carry one and convert.
 - The start input, query inputs and schedule inputs have no Avro JSON
   route on the Server and stay binary.
 - A strict mode that refuses instead of falling back to binary is not

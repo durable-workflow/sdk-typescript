@@ -137,6 +137,14 @@ await handle.query(status); // '1 items'
 await handle.signal(approve, 'carol');
 ```
 
+Every signal carries a request key, random unless you pass one. To retry a
+signal safely after an uncertain outcome, send it with your own key: the
+Server admits it once and returns the original receipt (`retained: true`).
+
+```ts
+await handle.signalWithOptions(approve, ['carol'], { requestId: 'approve-order-43' });
+```
+
 Workflow code can also:
 
 - wait for state with `ctx.condition(key, predicate, { timeout })`, woken
@@ -147,6 +155,10 @@ Workflow code can also:
 - branch on code changes with `ctx.patched(changeId)` or
   `ctx.getVersion(changeId, min, max)`;
 - start a fresh run with `ctx.continueAsNew(args)`;
+- signal another workflow with
+  `ctx.signalExternalWorkflow(workflowId, signal, ...args)`, which resolves
+  with the recorded outcome (`delivered`, `target_not_found`,
+  `target_closed` or `rejected`) and is never sent again on replay;
 - read its own `ctx.workflowId` and `ctx.runId`, which are the same on every
   replay (a run that continued as new keeps the workflow id and has its own
   run id);

@@ -20,6 +20,8 @@ export {
   type ConditionOptions,
   type ContinueAsNewOptions,
   DEFAULT_VERSION,
+  type ExternalSignalResult,
+  type ExternalWorkflowTarget,
   type MacrotaskScheduler,
   type Member,
   MemberContext,

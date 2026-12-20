@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Signals from workflow code:**
+  `ctx.signalExternalWorkflow(target, signal, ...args)` sends
+  `signal_external_workflow` to another workflow in the namespace, by id or
+  `{ workflowId, runId }`. It resolves on the next workflow task with an
+  `ExternalSignalResult`: `delivered`, `outcome`, `reason`, the target's
+  ids, `requestId` and `retained`. A missing, closed or refusing target is
+  a result, not an error. Replay returns the recorded result and never
+  sends the signal again. A new signal needs the Server's
+  `signal_external_workflow` capability. A signal in a cancellation scope,
+  during cancellation cleanup or as a combinator member is refused before
+  anything is sent.
+- **Idempotent client signals:** `handle.signal()` now sends a random
+  `request_id`, and `handle.signalWithOptions(ref, args, { requestId,
+  signal })` sends your own. Resending the same key admits the signal once.
+  `SignalReceipt` adds `requestId`, `retained` and `intentVerified`. With
+  `avroJson: true`, signal inputs now convert to Avro JSON too. Request keys
+  for signals, signal-with-start and updates are checked before sending:
+  non-blank, at most 255 characters, and not one of the Server's reserved
+  prefixes.
 - **Workflow listing:** `client.listWorkflows({ query, workflowType,
   status, pageSize, nextPageToken })` reads one page of runs from
   `GET /api/workflows`, with the Server's visibility query over run fields

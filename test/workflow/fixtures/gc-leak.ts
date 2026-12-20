@@ -83,6 +83,12 @@ const cases: Record<string, Body> = {
       hold();
     });
   },
+  // A signal to another workflow, suspended until the next task records its outcome.
+  'external-signal': async (ctx, hold) => {
+    const sent = await ctx.signalExternalWorkflow('gc-target', 'gc.ping', 1);
+    hold();
+    return sent.delivered;
+  },
   // A non-durable promise that never resolves.
   'native-never': async (_ctx, hold) => {
     await new Promise(() => {});
@@ -130,7 +136,7 @@ async function suspend(caseName: string, body: Body, variant: Variant, cache: Ru
     track(`${label}#context`, ctx);
     return body(ctx, hold);
   });
-  const options: WorkflowRunOptions = { capabilities: capabilities(), routes: stubRoutes() };
+  const options: WorkflowRunOptions = { capabilities: { ...capabilities(), signal_external_workflow: true }, routes: stubRoutes() };
   if (variant.signal) {
     options.signal = workerSignal;
   }
