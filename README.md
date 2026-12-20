@@ -94,6 +94,19 @@ A `WorkflowHandle` also sends signals, queries and updates, describes,
 cancels and terminates the run, and reads its history.
 [docs/design/client.md](docs/design/client.md) lists the routes and errors.
 
+The client lists the namespace's runs with a visibility query over run
+fields and registered search attributes, one page per request or every page
+through an async iterator:
+
+```ts
+const page = await client.listWorkflows({ query: 'WorkflowType = "orders.fulfil" AND OrderStage = "packed"', pageSize: 50 });
+console.log(page.workflows.map((run) => run.workflowId), page.nextPageToken);
+
+for await (const run of client.workflows({ status: 'running', workflowType: 'orders.fulfil' })) {
+  console.log(run.workflowId, run.runId, run.status);
+}
+```
+
 ## Signals, queries and updates
 
 A workflow declares the messages it accepts, and sets a handler or waits for
