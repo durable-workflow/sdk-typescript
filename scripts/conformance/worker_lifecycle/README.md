@@ -42,14 +42,15 @@ integrity:
 ```sh
 DW_ENDPOINT=http://127.0.0.1:8080 DW_AUTH_TOKEN="$TOKEN" \
   bash scripts/conformance/worker_lifecycle/run-lifecycle.sh \
-  typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" npm:0.1.2
+  typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" npm:0.2.0
 ```
 
+[`conformance/receipts/0.2.0/worker-lifecycle.json`](../../../conformance/receipts/0.2.0/worker-lifecycle.json)
+is that receipt for 0.2.0 on Native 3.68.0, from the
+[Worker lifecycle run](https://github.com/durable-workflow/sdk-typescript/actions/runs/50635131135)
+dispatched with release 0.2.0: all seven cells pass. The earlier receipts are
 [`conformance/receipts/0.1.2/worker-lifecycle.json`](../../../conformance/receipts/0.1.2/worker-lifecycle.json)
-is that receipt for 0.1.2 on Native 3.68.0, from the
-[Worker lifecycle run](https://github.com/durable-workflow/sdk-typescript/actions/runs/50547020360)
-dispatched with release 0.1.2: all seven cells pass. The 0.1.1 receipt is
-[`conformance/receipts/0.1.1/worker-lifecycle.json`](../../../conformance/receipts/0.1.1/worker-lifecycle.json).
+and [`conformance/receipts/0.1.1/worker-lifecycle.json`](../../../conformance/receipts/0.1.1/worker-lifecycle.json).
 
 `DW_AUTH_TOKEN_FILE` may name a private token file instead of
 `DW_AUTH_TOKEN`. The script installs the tarball, runs `negotiation` and
