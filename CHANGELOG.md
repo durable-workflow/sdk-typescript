@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Workflow identity:** workflow code reads `ctx.workflowId` and
+  `ctx.runId`. Both are the same on every replay. A run that continued as
+  new keeps the workflow id and has its own run id. Query handlers and
+  update validators read the same values.
+- **Replay-aware logger:** `ctx.logger` (`debug`, `info`, `warn`, `error`)
+  writes to the worker's `logger` only while the run executes code for the
+  first time. Records made while the run replays history, and records from
+  query tasks and update validation, are dropped. Each record carries
+  `workflowId`, `runId` and `workflowType`. Offline, `replay()` and
+  `WorkflowRun` take a `logger` option.
+- The `duplicatePolicy` documentation now names the Server's default for
+  `start` correctly: `fail`, which refuses a second start of an open
+  workflow id with `instance_already_started`. `use-existing` is the default
+  only for `signalWithStart`.
+
 ## 0.1.2 - 2026-12-19
 
 - Request ids, default worker ids and the Avro JSON wire nonce always come

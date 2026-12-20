@@ -60,7 +60,12 @@ export interface StartWorkflowOptions<Args extends readonly unknown[]> {
   executionTimeoutSeconds?: number;
   /** Caps each run, in seconds. */
   runTimeoutSeconds?: number;
-  /** What to do when the workflow id has an open run (the Server's default is `use-existing`). */
+  /**
+   * What to do when the workflow id has an open run. The Server's default
+   * for `start` is `fail`: the start is refused with a `ServerError` whose
+   * reason is `instance_already_started`. For `signalWithStart` the default
+   * is `use-existing`, so the open run takes the signal.
+   */
   duplicatePolicy?: DuplicatePolicy;
   /** A caller-supplied business key recorded on the run (`business_key`). */
   businessKey?: string;

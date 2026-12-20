@@ -82,7 +82,11 @@ export interface WorkerOptions extends TransportOptions {
   activityShutdownGraceMs?: number;
   /** How `LongValue`s decode for workflow and activity code (default `number`). */
   longs?: LongDecoding;
-  /** Where worker events are logged (default none). */
+  /**
+   * Where worker events are logged (default none). Workflow code's
+   * `ctx.logger` writes here too, with the run's `workflowId`, `runId` and
+   * `workflowType`, and only while the run executes code for the first time.
+   */
   logger?: WorkerLogger;
   /**
    * External payload storage. Task arguments, history payloads, signal and
@@ -143,6 +147,8 @@ interface WorkflowTask {
 interface QueryTask {
   query_task_id: string;
   query_task_attempt: number;
+  workflow_id?: string;
+  run_id?: string;
   workflow_type: string;
   query_name: string;
   query_arguments?: unknown;
@@ -156,6 +162,8 @@ interface UpdateValidationTask {
   update_validation_task_id: string;
   update_validation_attempt: number;
   update_id?: string;
+  workflow_id?: string;
+  run_id?: string;
   workflow_type: string;
   update_name?: string;
   update_arguments?: unknown;
@@ -339,6 +347,18 @@ function engineCapabilities(server: Record<string, unknown>): ServerCapabilities
     capabilities.local_activities = { supported: true };
   }
   return capabilities;
+}
+
+/**
+ * The run identity a query or validation task names, for `ctx.workflowId`
+ * and `ctx.runId`. These tasks replay the run without a logger, so
+ * `ctx.logger` writes nothing for them.
+ */
+function replayIdentity(task: { workflow_id?: unknown; run_id?: unknown }): { workflowId?: string; runId?: string } {
+  return {
+    ...(typeof task.workflow_id === 'string' ? { workflowId: task.workflow_id } : {}),
+    ...(typeof task.run_id === 'string' ? { runId: task.run_id } : {}),
+  };
 }
 
 /** A capability block of the cluster info, or null when it is not an object. */
@@ -1207,6 +1227,7 @@ export class Worker {
         input: decodeArguments(task.workflow_arguments, { longs }),
         capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
+        ...replayIdentity(task),
       });
       const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : []);
       if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
@@ -1273,6 +1294,7 @@ export class Worker {
         input: decodeArguments(task.workflow_arguments, { longs }),
         capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
+        ...replayIdentity(task),
       });
       await this.#reportValidation(task, await validationOutcome(task, run, name, longs));
     } catch (error) {
@@ -1388,6 +1410,9 @@ export class Worker {
       input: decodeArguments(task.arguments, { longs }),
       capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
       decodePayload: (payload) => fromEnvelope(payload, { longs }),
+      workflowId: task.workflow_id,
+      runId: task.run_id,
+      logger: this.#logger,
     });
   }
 

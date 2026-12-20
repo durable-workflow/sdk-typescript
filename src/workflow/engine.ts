@@ -312,7 +312,58 @@ export interface WorkflowRunOptions {
   scheduler?: MacrotaskScheduler;
   /** Testing seam; see ChaosOptions. */
   chaos?: ChaosOptions;
+  /**
+   * The workflow id `ctx.workflowId` returns. Without it, the
+   * `workflow_instance_id` the run's `WorkflowStarted` event records, or
+   * an empty string.
+   */
+  workflowId?: string;
+  /**
+   * The run id `ctx.runId` returns. Without it, the `workflow_run_id` the
+   * run's `WorkflowStarted` event records, or an empty string.
+   */
+  runId?: string;
+  /**
+   * Where `ctx.logger` writes while the run executes new code (default
+   * none). Nothing is written while the run replays history, or outside a
+   * workflow task.
+   */
+  logger?: WorkflowLogSink;
 }
+
+/**
+ * A structured log sink. Every method is optional; `console` and the
+ * worker's `logger` option fit.
+ */
+export interface WorkflowLogSink {
+  /** Routine detail. */
+  debug?(message: string, fields?: Record<string, unknown>): void;
+  /** Ordinary progress. */
+  info?(message: string, fields?: Record<string, unknown>): void;
+  /** A recoverable problem. */
+  warn?(message: string, fields?: Record<string, unknown>): void;
+  /** A failure. */
+  error?(message: string, fields?: Record<string, unknown>): void;
+}
+
+/**
+ * The replay-aware logger of {@link WorkflowContext.logger}. A record is
+ * written only while the run executes code for the first time, so a line
+ * appears once even though every workflow task replays the run from its
+ * history. Each record carries `workflowId`, `runId` and `workflowType`.
+ */
+export interface WorkflowLogger {
+  /** Writes a debug record, unless the run is replaying. */
+  debug(message: string, fields?: Record<string, unknown>): void;
+  /** Writes an info record, unless the run is replaying. */
+  info(message: string, fields?: Record<string, unknown>): void;
+  /** Writes a warning record, unless the run is replaying. */
+  warn(message: string, fields?: Record<string, unknown>): void;
+  /** Writes an error record, unless the run is replaying. */
+  error(message: string, fields?: Record<string, unknown>): void;
+}
+
+type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 /** Why replay diverged from history, as an `outcome: 'nondeterminism'` activation reports it. */
 export interface NondeterminismReport {
@@ -663,6 +714,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Outcomes a workflow-task completion records, besides the steps it sends. */
+const TASK_OUTCOME_EVENTS: ReadonlySet<string> = new Set(['SignalApplied', 'UpdateApplied', 'UpdateCompleted', 'ConditionWaitSatisfied']);
+
+/** Whether a workflow task wrote the event: one of its steps, or an outcome its completion recorded. */
+function writtenByTask(event: HistoryEvent): boolean {
+  return isRecordEvent(event) || TASK_OUTCOME_EVENTS.has(event.event_type) || isLocalRecord(event.payload ?? {});
+}
+
 /** Whether a recorded `ActivityScheduled` is a local activity's. */
 function isLocalRecord(payload: Record<string, unknown>): boolean {
   return payload['local_activity'] === true || payload['execution_mode'] === 'local';
@@ -845,6 +904,12 @@ class RunCore {
   #history: HistoryEvent[] = [];
   #cursor = 0;
   #startIndex = 0;
+  /**
+   * One past the last event an earlier workflow task wrote: a recorded step,
+   * or a signal, update or condition outcome a completion recorded. While
+   * the cursor has not passed it, workflow code runs where it ran before.
+   */
+  #horizon = 0;
   /** The highest sequence of a step other than an update reply. The next task's steps count from it. */
   #authored = 0;
   /** The sequence counter of the steps this task sends, or null before its first one. */
@@ -866,6 +931,8 @@ class RunCore {
   #routes: WorkflowTaskRoutes | undefined;
   /** The task's claim was applied; a delivery after it would be recorded out of order, so it waits for the next task. */
   #claimApplied = false;
+  /** The task reached its claim, which no earlier task applied; code from here on runs for the first time. */
+  #atClaim = false;
   /** The task ends without steps: a delivery waits for history, or Native released the task. */
   #halt: 'waiting' | 'released' | null = null;
   /** The run's cooperative cancellation request, from CooperativeCancellationRequested. */
@@ -966,6 +1033,7 @@ class RunCore {
     this.#activation++;
     this.#claim = claim ?? null;
     this.#claimApplied = false;
+    this.#atClaim = false;
     this.#routes = routes ?? this.#options.routes;
     this.#halt = null;
     this.#live = null;
@@ -1057,9 +1125,13 @@ class RunCore {
     if (this.#poisoned() || this.#cursor >= this.#history.length) {
       const pending = this.#claim;
       this.#claim = null;
-      if (pending !== null && !this.#poisoned() && this.#applyClaim(pending)) {
-        this.#claimApplied = true;
-        return 'settle';
+      if (pending !== null && !this.#poisoned()) {
+        // No earlier task applied the claim: from here on code runs for the first time.
+        this.#atClaim = true;
+        if (this.#applyClaim(pending)) {
+          this.#claimApplied = true;
+          return 'settle';
+        }
       }
       return 'stop';
     }
@@ -1152,7 +1224,58 @@ class RunCore {
     }
     this.#startIndex = start;
     for (let index = this.#history.length; index < events.length; index++) {
-      this.#history.push(events[index] as HistoryEvent);
+      const event = events[index] as HistoryEvent;
+      this.#history.push(event);
+      if (writtenByTask(event)) {
+        this.#horizon = index + 1;
+      }
+    }
+  }
+
+  /**
+   * Whether workflow code is running where an earlier task already ran it:
+   * outside a task, or before the cursor passes the last event an earlier
+   * task wrote. A claim the task applies at the end of history is new.
+   */
+  get replaying(): boolean {
+    return !this.#active || (!this.#atClaim && this.#cursor <= this.#horizon);
+  }
+
+  /** The run's workflow id, from the options or its `WorkflowStarted` event. */
+  get workflowId(): string {
+    return this.#options.workflowId ?? this.#startedField('workflow_instance_id');
+  }
+
+  /** The run's id, from the options or its `WorkflowStarted` event. */
+  get runId(): string {
+    return this.#options.runId ?? this.#startedField('workflow_run_id');
+  }
+
+  #startedField(field: string): string {
+    const value = this.#history[this.#startIndex]?.payload[field];
+    return typeof value === 'string' ? value : '';
+  }
+
+  /** Writes a log record through the run's sink, unless the run is replaying. A throwing sink is ignored. */
+  log(level: LogLevel, message: string, fields: Record<string, unknown> | undefined): void {
+    const sink = this.#options.logger;
+    if (sink === undefined || this.#disposed || this.replaying) {
+      return;
+    }
+    const write = sink[level];
+    if (typeof write !== 'function') {
+      return;
+    }
+    const record: Record<string, unknown> = {
+      ...(fields !== null && typeof fields === 'object' ? fields : {}),
+      workflowId: this.workflowId,
+      runId: this.runId,
+      workflowType: this.#definition?.name ?? '',
+    };
+    try {
+      write.call(sink, String(message), record);
+    } catch {
+      // A log sink cannot fail the workflow task or change what it sends.
     }
   }
 
@@ -4669,6 +4792,39 @@ export class WorkflowContext {
     }
     const run = core(this);
     return guarded(run, () => run.continueAsNew(args, checked), () => run.inert()) as DurablePromise<never>;
+  }
+
+  /**
+   * The workflow id of the run this code executes. It is the same on every
+   * replay, and a run that continued as new keeps it.
+   */
+  get workflowId(): string {
+    return core(this).workflowId;
+  }
+
+  /**
+   * The id of the run this code executes. It is the same on every replay; a
+   * run started by continue-as-new has its own.
+   */
+  get runId(): string {
+    return core(this).runId;
+  }
+
+  /**
+   * A logger that writes only while the run executes code for the first
+   * time, and drops records while it replays history. It writes to the
+   * worker's `logger` (the run's `logger` option offline), adding
+   * `workflowId`, `runId` and `workflowType` to every record. A task that
+   * fails and is retried can write its records again.
+   */
+  get logger(): WorkflowLogger {
+    const run = core(this);
+    return Object.freeze({
+      debug: (message: string, fields?: Record<string, unknown>) => run.log('debug', message, fields),
+      info: (message: string, fields?: Record<string, unknown>) => run.log('info', message, fields),
+      warn: (message: string, fields?: Record<string, unknown>) => run.log('warn', message, fields),
+      error: (message: string, fields?: Record<string, unknown>) => run.log('error', message, fields),
+    });
   }
 
   /** Aborts when a cancellation of this context's scope is delivered. */

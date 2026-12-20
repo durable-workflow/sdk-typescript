@@ -169,6 +169,49 @@ describe('Workflow tasks', () => {
     });
   });
 
+  test("workflow code logs through the worker's logger with the task's identity, once per record", async () => {
+    const chatty = defineWorkflow('test.chatty', async (ctx, name: string) => {
+      ctx.logger.info('greeting', { name });
+      const greeting = await ctx.activity(greet, name);
+      ctx.logger.info('greeted', { greeting });
+      return { greeting, workflowId: ctx.workflowId, runId: ctx.runId };
+    });
+    const records: Array<[string, Record<string, unknown> | undefined]> = [];
+    const logger = {
+      info: (message: string, fields?: Record<string, unknown>) => {
+        if (fields?.['workflowType'] === 'test.chatty') {
+          records.push([message, fields]);
+        }
+      },
+    };
+    const server = new FakeServer();
+    const first: Array<[string, Record<string, unknown>]> = [['WorkflowStarted', {}]];
+    server.workflowTasks.push(workflowTask({ run: 'r9', type: 'test.chatty', arguments: encodeArguments(['cy']), events: first }));
+    await running(worker(server, { workflows: [chatty], activities: [], stickyCacheSize: 0, logger }), async () => {
+      await server.until('/complete');
+      server.workflowTasks.push(
+        workflowTask({
+          run: 'r9',
+          type: 'test.chatty',
+          arguments: encodeArguments(['cy']),
+          events: [
+            ...first,
+            ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet', activity_execution_id: 'ax-1' }],
+            ['ActivityCompleted', { sequence: 1, result: toEnvelope('hi cy') }],
+          ],
+        }),
+      );
+      server.wake();
+      const completions = await server.until('/complete', 2);
+      const [terminal] = completions[1]?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual(fromEnvelope(terminal?.['result']), { greeting: 'hi cy', workflowId: 'wf-r9', runId: 'r9' });
+    });
+    assert.deepEqual(records, [
+      ['greeting', { name: 'cy', workflowId: 'wf-r9', runId: 'r9', workflowType: 'test.chatty' }],
+      ['greeted', { greeting: 'hi cy', workflowId: 'wf-r9', runId: 'r9', workflowType: 'test.chatty' }],
+    ]);
+  });
+
   test('an ApplicationFailure fails the workflow with a structured exception', async () => {
     const failing = defineWorkflow('test.failing', async () => {
       throw ApplicationFailure.nonRetryable('card declined', 'PaymentDeclined', { code: 51 });
