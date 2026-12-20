@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-20
 
 - **Smaller worker answers:** worker-plane requests now send
   `X-Durable-Workflow-Server-Capabilities-Digest`, as the Go, PHP, Python
