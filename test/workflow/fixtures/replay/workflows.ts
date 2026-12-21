@@ -2,7 +2,7 @@
 // suite (test/integration) runs them against a real Native Server and can
 // write the fixtures; test/workflow/replay-fixtures.test.ts replays them.
 
-import { ActivityFailure, ApplicationFailure, CancelledError, ChildWorkflowFailure, defineActivity, defineSignal, defineWorkflow, SagaCompensationFailed } from '../../../../src/index.ts';
+import { ActivityFailure, ApplicationFailure, CancelledError, ChildWorkflowFailure, defineActivity, defineSignal, defineWorkflow, SagaCompensationFailed, withActivityOptions } from '../../../../src/index.ts';
 
 export const echo = defineActivity<[number], number>('it.identity.echo');
 
@@ -217,4 +217,27 @@ export const streamConsumer = defineWorkflow('it.streams.consumer', async (ctx, 
     }
   }
   return received;
+});
+
+/** Activity step run inside a worker session for the worker-sessions replay fixture. */
+export const sessionStep = defineActivity<[string], string>('it.session.replay-step');
+
+/**
+ * Runs two sequential activities pinned to one worker session derived from the
+ * workflow id, with capability requirements, and returns both results.
+ */
+export const sessionPipeline = defineWorkflow('it.session.pipeline', async (ctx, tag: string) => {
+  const pinned = withActivityOptions(sessionStep, {
+    scheduleToStartTimeout: 10,
+    workerSession: {
+      id: `replay-sess-${ctx.workflowId}`,
+      requirements: ['gpu:l4'],
+      leaseSeconds: 60,
+      ttlSeconds: 600,
+    },
+  });
+  ctx.logger.info('session pipeline start', { tag });
+  const loaded = await ctx.activity(pinned, `load:${tag}`);
+  const inferred = await ctx.activity(pinned, `infer:${loaded}`);
+  return { loaded, inferred };
 });

@@ -193,6 +193,11 @@ export interface ServerCapabilities {
    * `timeout_cleanup_seconds`.
    */
   timeout_cleanup?: boolean;
+  /**
+   * Whether this worker opted in to `workerSessions` and the Server supports
+   * `worker_sessions`, so `schedule_activity` may carry `worker_session`.
+   */
+  worker_sessions?: boolean;
 }
 
 /**

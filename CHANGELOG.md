@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Worker sessions:** `ActivityOptions.workerSession` (`id`, `taskQueue`,
+  `requirements`, `leaseSeconds`, `ttlSeconds`, `maxConcurrentActivities`,
+  `mustExist`, `noReacquire`) schedules activities pinned to one worker via
+  `schedule_activity.worker_session`. `WorkerOptions.workerSessions` registers
+  `worker_sessions` (protocol 1.8+), session capabilities, and
+  `max_concurrent_worker_sessions`; renews held session leases via
+  `POST /api/worker/sessions/{id}/heartbeat`; reports
+  `available_worker_session_slots` on fleet heartbeats; closes held sessions on
+  shutdown (`DELETE /api/worker/sessions/{id}`); and exposes
+  `ActivityContext.closeWorkerSession(reason?)` and
+  `ActivityInfo.workerSessionId`. Added `client.workerSessions()` and
+  `client.workerSession(id)` for session diagnostics.
 - **Sticky execution and history suffixes:** workers that run workflows with
   `stickyCacheSize > 0` now declare `sticky_execution` (and
   `sticky_history_suffix` when the Server advertises version 1), send

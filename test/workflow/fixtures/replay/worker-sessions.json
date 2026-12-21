@@ -1,0 +1,610 @@
+{
+  "description": "it.session.pipeline: two sequential activities pinned to one worker session with gpu:l4 requirement. Recorded on Native 3.73.0.",
+  "workflow_type": "it.session.pipeline",
+  "workflow_id": "wf-worker-session-replay-1",
+  "runs": [
+    {
+      "run_id": "01MACM01496556P8K7GXFQPC9V",
+      "input": [
+        "model-a"
+      ],
+      "outcome": "completed",
+      "history": [
+        {
+          "sequence": 1,
+          "event_type": "StartAccepted",
+          "timestamp": "2026-12-21T15:37:19.243000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "wf-worker-session-replay-1",
+            "workflow_run_id": "01MACM01496556P8K7GXFQPC9V",
+            "workflow_type": "it.session.pipeline",
+            "workflow_class": "it.session.pipeline",
+            "workflow_command_id": "01MACM01496556P8K7GXFQPC9W",
+            "memo": null,
+            "business_key": null,
+            "visibility_labels": null,
+            "search_attributes": null,
+            "outcome": "started_new",
+            "command": {
+              "id": "01MACM01496556P8K7GXFQPC9W",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MACM01496556P8K7GXFQPC9V",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCg5tb2RlbC1hAA=="
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:afaad875d995463323809cfb664626a7cbbb117f1dbf083581c8fb0c685fb718",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T15:37:19.241000Z",
+              "applied_at": "2026-12-21T15:37:19.241000Z"
+            }
+          }
+        },
+        {
+          "sequence": 2,
+          "event_type": "WorkflowStarted",
+          "timestamp": "2026-12-21T15:37:19.243000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "wf-worker-session-replay-1",
+            "workflow_run_id": "01MACM01496556P8K7GXFQPC9V",
+            "workflow_type": "it.session.pipeline",
+            "workflow_class": "it.session.pipeline",
+            "workflow_command_id": "01MACM01496556P8K7GXFQPC9W",
+            "declared_signals": [],
+            "declared_signal_contracts": [],
+            "declared_queries": [],
+            "declared_query_contracts": [],
+            "declared_updates": [],
+            "declared_update_contracts": [],
+            "declared_update_validators": [],
+            "declared_entry_method": "handle",
+            "declared_entry_mode": "canonical",
+            "declared_entry_declaring_class": "external:it.session.pipeline",
+            "command": {
+              "id": "01MACM01496556P8K7GXFQPC9W",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MACM01496556P8K7GXFQPC9V",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCg5tb2RlbC1hAA=="
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:afaad875d995463323809cfb664626a7cbbb117f1dbf083581c8fb0c685fb718",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T15:37:19.241000Z",
+              "applied_at": "2026-12-21T15:37:19.241000Z"
+            }
+          }
+        },
+        {
+          "sequence": 3,
+          "event_type": "ActivityScheduled",
+          "timestamp": "2026-12-21T15:37:19.298000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MACM0162MWCG9H8PT9QSYV65",
+            "activity_type": "it.session.replay-step",
+            "activity_class": "it.session.replay-step",
+            "sequence": 1,
+            "activity": {
+              "id": "01MACM0162MWCG9H8PT9QSYV65",
+              "idempotency_key": "01MACM0162MWCG9H8PT9QSYV65",
+              "sequence": 1,
+              "type": "it.session.replay-step",
+              "class": "it.session.replay-step",
+              "local_activity": false,
+              "activity_type": "it.session.replay-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhsb2FkOm1vZGVsLWEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": 10,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "pending",
+              "attempt_count": 0,
+              "closed_at": null,
+              "attempt_id": null,
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-replay-sess-fixture",
+              "worker_session": {
+                "session_id": "replay-sess-wf-worker-session-replay-1",
+                "connection": null,
+                "queue": null,
+                "requirements": [
+                  "gpu:l4"
+                ],
+                "lease_seconds": 60,
+                "ttl_seconds": 600,
+                "max_concurrent_activities": 1,
+                "create_if_missing": true,
+                "allow_reacquire_after_failure": true
+              },
+              "namespace_start_to_close_timeout_seconds": 3600
+            },
+            "task": {
+              "id": "01MACM014CSCP7R0SYZ16KA3E5",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-replay-sess-fixture",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T15:37:19.244000Z",
+              "leased_at": "2026-12-21T15:37:19.262000Z",
+              "lease_expires_at": "2026-12-21T15:38:19.262000Z",
+              "last_dispatch_attempt_at": "2026-12-21T15:37:19.244000Z",
+              "last_dispatched_at": "2026-12-21T15:37:19.244000Z",
+              "lease_owner": "replay-sess-worker"
+            }
+          }
+        },
+        {
+          "sequence": 4,
+          "event_type": "ActivityStarted",
+          "timestamp": "2026-12-21T15:37:19.315000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MACM0162MWCG9H8PT9QSYV65",
+            "activity_type": "it.session.replay-step",
+            "activity_class": "it.session.replay-step",
+            "sequence": 1,
+            "activity": {
+              "id": "01MACM0162MWCG9H8PT9QSYV65",
+              "idempotency_key": "01MACM0162MWCG9H8PT9QSYV65",
+              "sequence": 1,
+              "type": "it.session.replay-step",
+              "class": "it.session.replay-step",
+              "local_activity": false,
+              "activity_type": "it.session.replay-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhsb2FkOm1vZGVsLWEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": 10,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "running",
+              "attempt_count": 1,
+              "closed_at": null,
+              "attempt_id": "01MACM016K5Y9S3MFW9G2E0BBD",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-replay-sess-fixture",
+              "worker_session": {
+                "session_id": "replay-sess-wf-worker-session-replay-1",
+                "connection": null,
+                "queue": null,
+                "requirements": [
+                  "gpu:l4"
+                ],
+                "lease_seconds": 60,
+                "ttl_seconds": 600,
+                "max_concurrent_activities": 1,
+                "create_if_missing": true,
+                "allow_reacquire_after_failure": true
+              },
+              "started_at": "2026-12-21T15:37:19.315Z"
+            },
+            "activity_attempt_id": "01MACM016K5Y9S3MFW9G2E0BBD",
+            "attempt_number": 1,
+            "task": {
+              "id": "01MACM0163T5HKP025X6CKHE96",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T15:37:19.299Z",
+              "leased_at": "2026-12-21T15:37:19.314Z",
+              "lease_owner": "replay-sess-worker",
+              "lease_expires_at": "2026-12-21T15:42:19.314Z",
+              "attempt_count": 1,
+              "queue": "ts-replay-sess-fixture",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 5,
+          "event_type": "ActivityCompleted",
+          "timestamp": "2026-12-21T15:37:19.336000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MACM0162MWCG9H8PT9QSYV65",
+            "activity_type": "it.session.replay-step",
+            "activity_class": "it.session.replay-step",
+            "sequence": 1,
+            "activity": {
+              "id": "01MACM0162MWCG9H8PT9QSYV65",
+              "idempotency_key": "01MACM0162MWCG9H8PT9QSYV65",
+              "sequence": 1,
+              "type": "it.session.replay-step",
+              "class": "it.session.replay-step",
+              "local_activity": false,
+              "activity_type": "it.session.replay-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhsb2FkOm1vZGVsLWEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": 10,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "completed",
+              "attempt_count": 1,
+              "closed_at": "2026-12-21T15:37:19.336Z",
+              "attempt_id": "01MACM016K5Y9S3MFW9G2E0BBD",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-replay-sess-fixture",
+              "worker_session": {
+                "session_id": "replay-sess-wf-worker-session-replay-1",
+                "connection": null,
+                "queue": null,
+                "requirements": [
+                  "gpu:l4"
+                ],
+                "lease_seconds": 60,
+                "ttl_seconds": 600,
+                "max_concurrent_activities": 1,
+                "create_if_missing": true,
+                "allow_reacquire_after_failure": true
+              },
+              "started_at": "2026-12-21T15:37:19.315Z"
+            },
+            "activity_attempt_id": "01MACM016K5Y9S3MFW9G2E0BBD",
+            "attempt_number": 1,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwpmbG9hZDptb2RlbC1hQHJlcGxheS1zZXNzLXdmLXdvcmtlci1zZXNzaW9uLXJlcGxheS0x"
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MACM0163T5HKP025X6CKHE96",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T15:37:19.299Z",
+              "leased_at": "2026-12-21T15:37:19.314Z",
+              "lease_owner": "replay-sess-worker",
+              "lease_expires_at": "2026-12-21T15:42:19.314Z",
+              "attempt_count": 1,
+              "queue": "ts-replay-sess-fixture",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 6,
+          "event_type": "ActivityScheduled",
+          "timestamp": "2026-12-21T15:37:19.372000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MACM018CPQ5V3NFFZ4WZVE2T",
+            "activity_type": "it.session.replay-step",
+            "activity_class": "it.session.replay-step",
+            "sequence": 2,
+            "activity": {
+              "id": "01MACM018CPQ5V3NFFZ4WZVE2T",
+              "idempotency_key": "01MACM018CPQ5V3NFFZ4WZVE2T",
+              "sequence": 2,
+              "type": "it.session.replay-step",
+              "class": "it.session.replay-step",
+              "local_activity": false,
+              "activity_type": "it.session.replay-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCnJpbmZlcjpsb2FkOm1vZGVsLWFAcmVwbGF5LXNlc3Mtd2Ytd29ya2VyLXNlc3Npb24tcmVwbGF5LTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": 10,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "pending",
+              "attempt_count": 0,
+              "closed_at": null,
+              "attempt_id": null,
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-replay-sess-fixture",
+              "worker_session": {
+                "session_id": "replay-sess-wf-worker-session-replay-1",
+                "connection": null,
+                "queue": null,
+                "requirements": [
+                  "gpu:l4"
+                ],
+                "lease_seconds": 60,
+                "ttl_seconds": 600,
+                "max_concurrent_activities": 1,
+                "create_if_missing": true,
+                "allow_reacquire_after_failure": true
+              },
+              "namespace_start_to_close_timeout_seconds": 3600
+            },
+            "task": {
+              "id": "01MACM0178G2X19JPPFGHQV76A",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-replay-sess-fixture",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T15:37:19.336000Z",
+              "leased_at": "2026-12-21T15:37:19.351000Z",
+              "lease_expires_at": "2026-12-21T15:38:19.351000Z",
+              "last_dispatch_attempt_at": "2026-12-21T15:37:19.336000Z",
+              "last_dispatched_at": "2026-12-21T15:37:19.336000Z",
+              "lease_owner": "replay-sess-worker"
+            }
+          }
+        },
+        {
+          "sequence": 7,
+          "event_type": "ActivityStarted",
+          "timestamp": "2026-12-21T15:37:19.390000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MACM018CPQ5V3NFFZ4WZVE2T",
+            "activity_type": "it.session.replay-step",
+            "activity_class": "it.session.replay-step",
+            "sequence": 2,
+            "activity": {
+              "id": "01MACM018CPQ5V3NFFZ4WZVE2T",
+              "idempotency_key": "01MACM018CPQ5V3NFFZ4WZVE2T",
+              "sequence": 2,
+              "type": "it.session.replay-step",
+              "class": "it.session.replay-step",
+              "local_activity": false,
+              "activity_type": "it.session.replay-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCnJpbmZlcjpsb2FkOm1vZGVsLWFAcmVwbGF5LXNlc3Mtd2Ytd29ya2VyLXNlc3Npb24tcmVwbGF5LTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": 10,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "running",
+              "attempt_count": 1,
+              "closed_at": null,
+              "attempt_id": "01MACM018YYNYYZPR6R1T64FQ0",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-replay-sess-fixture",
+              "worker_session": {
+                "session_id": "replay-sess-wf-worker-session-replay-1",
+                "connection": null,
+                "queue": null,
+                "requirements": [
+                  "gpu:l4"
+                ],
+                "lease_seconds": 60,
+                "ttl_seconds": 600,
+                "max_concurrent_activities": 1,
+                "create_if_missing": true,
+                "allow_reacquire_after_failure": true
+              },
+              "started_at": "2026-12-21T15:37:19.390Z"
+            },
+            "activity_attempt_id": "01MACM018YYNYYZPR6R1T64FQ0",
+            "attempt_number": 1,
+            "task": {
+              "id": "01MACM018DJVZ5HMBE91ZAV5MZ",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T15:37:19.373Z",
+              "leased_at": "2026-12-21T15:37:19.390Z",
+              "lease_owner": "replay-sess-worker",
+              "lease_expires_at": "2026-12-21T15:42:19.390Z",
+              "attempt_count": 1,
+              "queue": "ts-replay-sess-fixture",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 8,
+          "event_type": "ActivityCompleted",
+          "timestamp": "2026-12-21T15:37:19.410000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MACM018CPQ5V3NFFZ4WZVE2T",
+            "activity_type": "it.session.replay-step",
+            "activity_class": "it.session.replay-step",
+            "sequence": 2,
+            "activity": {
+              "id": "01MACM018CPQ5V3NFFZ4WZVE2T",
+              "idempotency_key": "01MACM018CPQ5V3NFFZ4WZVE2T",
+              "sequence": 2,
+              "type": "it.session.replay-step",
+              "class": "it.session.replay-step",
+              "local_activity": false,
+              "activity_type": "it.session.replay-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCnJpbmZlcjpsb2FkOm1vZGVsLWFAcmVwbGF5LXNlc3Mtd2Ytd29ya2VyLXNlc3Npb24tcmVwbGF5LTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": 10,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "completed",
+              "attempt_count": 1,
+              "closed_at": "2026-12-21T15:37:19.409Z",
+              "attempt_id": "01MACM018YYNYYZPR6R1T64FQ0",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-replay-sess-fixture",
+              "worker_session": {
+                "session_id": "replay-sess-wf-worker-session-replay-1",
+                "connection": null,
+                "queue": null,
+                "requirements": [
+                  "gpu:l4"
+                ],
+                "lease_seconds": 60,
+                "ttl_seconds": 600,
+                "max_concurrent_activities": 1,
+                "create_if_missing": true,
+                "allow_reacquire_after_failure": true
+              },
+              "started_at": "2026-12-21T15:37:19.390Z"
+            },
+            "activity_attempt_id": "01MACM018YYNYYZPR6R1T64FQ0",
+            "attempt_number": 1,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwrAAWluZmVyOmxvYWQ6bW9kZWwtYUByZXBsYXktc2Vzcy13Zi13b3JrZXItc2Vzc2lvbi1yZXBsYXktMUByZXBsYXktc2Vzcy13Zi13b3JrZXItc2Vzc2lvbi1yZXBsYXktMQ=="
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MACM018DJVZ5HMBE91ZAV5MZ",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T15:37:19.373Z",
+              "leased_at": "2026-12-21T15:37:19.390Z",
+              "lease_owner": "replay-sess-worker",
+              "lease_expires_at": "2026-12-21T15:42:19.390Z",
+              "attempt_count": 1,
+              "queue": "ts-replay-sess-fixture",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 9,
+          "event_type": "WorkflowCompleted",
+          "timestamp": "2026-12-21T15:37:19.455000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "output": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4EEGluZmVycmVkCsABaW5mZXI6bG9hZDptb2RlbC1hQHJlcGxheS1zZXNzLXdmLXdvcmtlci1zZXNzaW9uLXJlcGxheS0xQHJlcGxheS1zZXNzLXdmLXdvcmtlci1zZXNzaW9uLXJlcGxheS0xDGxvYWRlZApmbG9hZDptb2RlbC1hQHJlcGxheS1zZXNzLXdmLXdvcmtlci1zZXNzaW9uLXJlcGxheS0xAA=="
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MACM019J33TW9XHWGMM6CGZW",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-replay-sess-fixture",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T15:37:19.410000Z",
+              "leased_at": "2026-12-21T15:37:19.426000Z",
+              "lease_expires_at": "2026-12-21T15:38:19.426000Z",
+              "last_dispatch_attempt_at": "2026-12-21T15:37:19.410000Z",
+              "last_dispatched_at": "2026-12-21T15:37:19.410000Z",
+              "lease_owner": "replay-sess-worker"
+            },
+            "command": {
+              "type": "complete_workflow",
+              "source": "worker_protocol",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "result": {
+    "inferred": "infer:load:model-a@replay-sess-wf-worker-session-replay-1@replay-sess-wf-worker-session-replay-1",
+    "loaded": "load:model-a@replay-sess-wf-worker-session-replay-1"
+  }
+}

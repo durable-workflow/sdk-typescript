@@ -158,8 +158,9 @@ without those capabilities.
   supported with `minimum_protocol_version: 1.18` when the worker runs any
   workflow type (and unsupported otherwise), `sticky_execution` supported with
   `minimum_protocol_version: 1.18` when the worker runs any workflow type and
-  `stickyCacheSize > 0` (and unsupported otherwise), `worker_sessions` declared
-  unsupported,
+  `stickyCacheSize > 0` (and unsupported otherwise), `worker_sessions` supported
+  with `minimum_protocol_version: 1.18` when `workerSessions` is enabled (and
+  unsupported otherwise),
   `parallel_group_policies` version 1 with `propagate`, `cancel_remaining`
   and `settle` (Native refuses a policy-carrying group from a worker that
   does not declare it), and, when the worker runs any workflow type,
@@ -178,7 +179,9 @@ without those capabilities.
   its queue declares it), `sticky_execution` when the worker runs a workflow
   type with `stickyCacheSize > 0`, `sticky_history_suffix` as well when the
   cluster info advertises `worker_protocol.server_capabilities.sticky_history_suffix`
-  as `{ supported: true, version: 1 }`, and `activity_heartbeat_resume` when the worker
+  as `{ supported: true, version: 1 }`, `worker_sessions` plus any configured
+  session capability labels (and `max_concurrent_worker_sessions`, default 10)
+  when `workerSessions` is enabled, and `activity_heartbeat_resume` when the worker
   runs activities and the cluster info advertises it as
   `{ supported: true, version: 1 }` (see [Heartbeat resume](#heartbeat-resume));
 - `workflow_definition_fingerprints`: `revision:v1:<revision>` for each
@@ -449,18 +452,24 @@ attempt starts.
 implementation. The function receives an `ActivityContext`:
 
 - `info`: the task, execution and attempt ids, the attempt number, the
-  workflow, the namespace, the task queue and the idempotency key;
+  workflow, the namespace, the task queue, the idempotency key and
+  `workerSessionId` (when running in a worker session);
 - `signal`: an `AbortSignal` whose `reason` is an `ActivityStopped` with
-  `reason` `cancelled`, `worker_shutdown` or `lease_lost`;
+  `reason` `cancelled`, `worker_shutdown`, `lease_lost` or `session_lost`;
 - `heartbeat(progress)`: posts `message`, `current`, `total`, `unit` and
   `details`. An answer with `cancel_requested: true` aborts the signal with
   `cancelled` (Native answers so once the run, or the activity's
   cancellation scope, is cancelled); `can_continue: false` or a 409 aborts it
-  with `lease_lost`. An activity sees a cancellation only at a heartbeat, so a
+  with `session_lost` (when the refusal reason indicates session loss) or
+  `lease_lost`. An activity sees a cancellation only at a heartbeat, so a
   `wait_cancellation_completed` activity must heartbeat.
 - `lastHeartbeatCheckpoint()`: the last heartbeat details an earlier
   attempt recorded, for a retry to resume from; see
   [Heartbeat resume](#heartbeat-resume).
+- `closeWorkerSession(reason?)`: marks the activity's held worker session to
+  close once the callback finishes (and no other activity runs in the
+  session), before reporting the attempt's outcome; see
+  [Worker sessions](#worker-sessions).
 
 Outcomes:
 
@@ -494,6 +503,31 @@ both. `ctx.lastHeartbeatCheckpoint()` returns them as an
 or `null`. It throws `ActivityHeartbeatResumeUnavailable` when the claim
 carries neither field: the worker did not declare the capability, or the
 attempt is a local activity, which has no claim (as in Go and Rust).
+
+### Worker sessions
+
+An activity reference configured with `workerSession` (`defineActivity` or
+`withActivityOptions`) emits `schedule_activity.worker_session` with
+`session_id`, optional `queue`, sorted unique `requirements`, `lease_seconds`
+(1 to 86,400, default 120), `ttl_seconds` (1 to 2,592,000, default 1,800),
+`max_concurrent_activities` (1 to 1,000, default 1), `create_if_missing`
+(`!mustExist`), and `allow_reacquire_after_failure` (`!noReacquire`). Local
+activities refuse `workerSession`. Scheduling a new session activity requires
+`workerSessions` on the workflow worker and Server support; replaying a
+recorded session activity works on any worker.
+
+A worker configured with `workerSessions` (`true` or
+`{ capabilities, maxConcurrentSessions }`) registers `worker_sessions` (manifest
+floor 1.18), its session capability labels, and `max_concurrent_worker_sessions`
+(default 10). When an activity claim carries an active `worker_session` owned
+by this worker, the worker tracks it, renews its lease at half `lease_seconds`
+via `POST /api/worker/sessions/{id}/heartbeat` with `registration_token`,
+reports `available_worker_session_slots` on fleet heartbeats, and closes held
+sessions via `DELETE /api/worker/sessions/{id}` on `ctx.closeWorkerSession()`
+(before reporting the activity outcome) and on graceful shutdown (before
+deregistering). `client.workerSessions()` and `client.workerSession(id)` read
+session diagnostics from `GET /api/worker-sessions` and
+`GET /api/worker-sessions/{id}`.
 
 The details are plain JSON, never a payload envelope, so no codec or `longs`
 mode applies. Native 3.71.0 records a heartbeat's details as a flat object:

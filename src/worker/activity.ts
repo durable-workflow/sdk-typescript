@@ -32,6 +32,8 @@ export interface ActivityInfo {
   readonly idempotencyKey: string | null;
   /** Whether the attempt is a local activity, run in the workflow worker during a workflow task. */
   readonly local: boolean;
+  /** The worker session id this attempt runs in, or `null` outside a worker session. */
+  readonly workerSessionId: string | null;
 }
 
 /** The progress a heartbeat reports; every field is optional. */
@@ -56,6 +58,8 @@ export type ActivityStopReason =
   | 'worker_shutdown'
   /** The Server no longer recognises this attempt's lease (timed out or reassigned). */
   | 'lease_lost'
+  /** This worker no longer holds the activity's worker session (closed, expired or taken over). */
+  | 'session_lost'
   /** A local attempt passed its start-to-close, schedule-to-close or heartbeat timeout; its outcome is discarded. */
   | 'timed_out';
 
@@ -123,6 +127,18 @@ export class ActivityHeartbeatResumeUnavailable extends Error {
   }
 }
 
+/**
+ * Thrown by {@link ActivityContext.closeWorkerSession} when called outside a
+ * worker session held by this worker (for example in an ordinary activity, a
+ * local activity, or a session already closed or lost).
+ */
+export class NoWorkerSessionError extends Error {
+  constructor(message = 'activity does not run in a held worker session') {
+    super(message);
+    this.name = 'NoWorkerSessionError';
+  }
+}
+
 /** The context an activity implementation receives as its first argument. */
 export interface ActivityContext {
   /** What the worker knows about this attempt. */
@@ -151,6 +167,14 @@ export interface ActivityContext {
    * case for a local activity, as in the Go and Rust SDKs.
    */
   lastHeartbeatCheckpoint(): ActivityHeartbeatCheckpoint | null;
+  /**
+   * Requests closing the worker session this activity runs in once the
+   * callback returns (and no other activity runs in the session), before this
+   * attempt's outcome is reported to the Server. A closed session id cannot be
+   * reused. Throws {@link NoWorkerSessionError} when the activity does not run
+   * in a held worker session.
+   */
+  closeWorkerSession(reason?: string): void;
 }
 
 /** An activity implementation: receives the {@link ActivityContext} followed by the activity's arguments. */
