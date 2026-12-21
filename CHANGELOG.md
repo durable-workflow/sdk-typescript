@@ -15,13 +15,17 @@
   `ActivityInfo.workerSessionId`. Added `client.workerSessions()` and
   `client.workerSession(id)` for session diagnostics.
 - **Staged patches:** `WorkerOptions.supportedPatchIds` declares change ids
-  whose `ctx.patched(id)` branch an operator turns on. Runs take the legacy
+  whose `ctx.patched(id)` branch an operator turns on. Runs take the old
   branch until every live workflow worker on the task queue declares the id
   and an operator activates it, and each run keeps its first decision. Needs
   a Server with `DW_WORKFLOW_TURN_ENROLLMENT=true` (worker protocol 1.24).
   `replay()` takes `stagedPatchIds` and `turns`, and rejects with the new
   `UnsupportedWorkflowPatchError` for a recorded staged patch that is not
   listed.
+- **Namespace administration:** `client.listNamespaces()`,
+  `describeNamespace()`, `createNamespace()`, `updateNamespace()`,
+  `deleteNamespace()` and `setNamespaceExternalStorage()`, with the names and
+  semantics of the PHP and Python clients.
 - **Sticky execution and history suffixes:** workers that run workflows with
   `stickyCacheSize > 0` now declare `sticky_execution` (and
   `sticky_history_suffix` when the Server advertises version 1), send
@@ -47,7 +51,7 @@
 ## 0.3.0 - 2026-12-21
 
 - **Retiring a patch:** `ctx.deprecatePatch(changeId)` replaces
-  `ctx.patched(changeId)` once the legacy branch is deleted. A new run
+  `ctx.patched(changeId)` once the old branch is deleted. A new run
   records the same version marker, and runs that recorded it still replay,
   as in the Go, Python and Rust SDKs.
 - **Schedule origin:** `ctx.scheduleOrigin()` returns the schedule fire that

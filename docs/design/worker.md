@@ -380,9 +380,9 @@ an outcome, the first turn that opened once it was recorded.
 | its marker is the next record, within the turn | the recorded version |
 | the open turn, `active` | records version 1 |
 | the open turn, `inactive` | records version -1 |
-| the open turn, `unready` or not staged | the legacy branch, nothing recorded |
-| a committed turn without the marker, or before a later record | the legacy branch, nothing recorded |
-| a query, an update validation, or a run without turns | the legacy branch, nothing recorded |
+| the open turn, `unready` or not staged | the old branch, nothing recorded |
+| a committed turn without the marker, or before a later record | the old branch, nothing recorded |
+| a query, an update validation, or a run without turns | the old branch, nothing recorded |
 
 A marker has `min_supported` -1 and `max_supported` 1, and its task sends it
 even when it is the only command, because the decision belongs to that turn.

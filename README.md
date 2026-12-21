@@ -107,6 +107,18 @@ for await (const run of client.workflows({ status: 'running', workflowType: 'ord
 }
 ```
 
+The client also administers namespaces, with an administrator's token:
+
+```ts
+await client.createNamespace('billing', { description: 'Invoices', retentionDays: 14, maxWorkflowRunTimeoutSeconds: 86_400 });
+await client.updateNamespace('billing', { retentionDays: 30 }); // the other settings stay
+console.log((await client.listNamespaces()).map((namespace) => namespace.name));
+```
+
+`describeNamespace`, `setNamespaceExternalStorage` and `deleteNamespace`
+complete the set. Deleting a namespace deletes every workflow in it, open
+ones included, without asking for confirmation.
+
 ## Signals, queries and updates
 
 A workflow declares the messages it accepts, and sets a handler or waits for
@@ -200,7 +212,7 @@ Workflow code can also:
 - record a non-deterministic value once with `ctx.sideEffect(fn)`;
 - branch on code changes with `ctx.patched(changeId)` or
   `ctx.getVersion(changeId, min, max)`, and keep a patch's change point
-  with `ctx.deprecatePatch(changeId)` after its legacy branch is deleted
+  with `ctx.deprecatePatch(changeId)` after its old branch is deleted
   (see [Staged patches](#staged-patches) to roll one out by hand);
 - start a fresh run with `ctx.continueAsNew(args)`, on the task queue's
   promoted build with `{ targetBuild: 'promoted' }`;

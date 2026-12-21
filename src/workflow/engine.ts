@@ -366,7 +366,7 @@ export interface WorkflowRunOptions {
    * The change ids of the staged patches this workflow code supports, as
    * `WorkerOptions.supportedPatchIds` declares them. `ctx.patched` with one
    * of them follows the decision history records. Without one it takes the
-   * legacy branch, unless the task's {@link WorkflowTurns} let it decide.
+   * old branch, unless the task's {@link WorkflowTurns} let it decide.
    */
   stagedPatchIds?: readonly string[];
 }
@@ -4117,7 +4117,7 @@ class RunCore {
 
   /**
    * What a staged patch without a marker decides: the open turn's frozen
-   * state, or null to take the legacy branch and record nothing. A committed
+   * state, or null to take the old branch and record nothing. A committed
    * turn ran this code without deciding, an unready patch may still be
    * unknown to a live worker, and a step recorded after this point means the
    * code here already ran.
@@ -4142,7 +4142,7 @@ class RunCore {
     return end === null || recorded.sequence <= end ? recorded : undefined;
   }
 
-  /** Decides a staged patch: its recorded marker, the open turn's frozen state, or the legacy branch. */
+  /** Decides a staged patch: its recorded marker, the open turn's frozen state, or the old branch. */
   #commitStagedPatch(slot: Extract<Slot, { type: 'version' }>): boolean {
     const marker = this.#stagedMarker(slot.changeId);
     let version: number;
@@ -5882,7 +5882,7 @@ export class WorkflowContext {
    * for runs started before the patch.
    *
    * For a change id in the worker's `supportedPatchIds` the rollout on the
-   * Server decides instead. The run takes the legacy branch until every live
+   * Server decides instead. The run takes the old branch until every live
    * workflow worker on the task queue declares the id and an operator
    * activates it, and keeps its first decision from then on.
    */
@@ -5897,9 +5897,9 @@ export class WorkflowContext {
   }
 
   /**
-   * Keeps a patch's change point after the legacy branch is deleted.
+   * Keeps a patch's change point after the old branch is deleted.
    * Replace `patched(changeId)` with `deprecatePatch(changeId)` at the same
-   * place, with the same id, once no open run took the legacy branch (check
+   * place, with the same id, once no open run took the old branch (check
    * version usage with a minimum version of 1). Runs that recorded the
    * marker still find a call that matches it, and a new run records version
    * 1, as `patched()` would. It returns no decision.
@@ -6274,7 +6274,7 @@ export interface ReplayOptions extends WorkflowRunOptions {
  * Replays a complete history offline and disposes the run.
  *
  * With `options.stagedPatchIds`, a staged patch follows its recorded
- * decision, or the legacy branch where history records none, and a recorded
+ * decision, or the old branch where history records none, and a recorded
  * staged patch the list lacks rejects with an
  * {@link UnsupportedWorkflowPatchError}.
  */

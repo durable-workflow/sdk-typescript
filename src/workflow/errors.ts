@@ -100,7 +100,7 @@ export class NondeterminismError extends Error {
 export class UnsupportedWorkflowPatchError extends Error {
   /** The staged patch's change id. */
   readonly changeId: string;
-  /** The recorded decision: 1 for the patched branch, -1 for the legacy one. */
+  /** The recorded decision: 1 for the patched branch, -1 for the old one. */
   readonly recordedVersion: 1 | -1;
 
   constructor(changeId: string, recordedVersion: 1 | -1) {

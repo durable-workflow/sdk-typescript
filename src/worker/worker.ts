@@ -135,13 +135,13 @@ export interface WorkerOptions extends TransportOptions {
   /**
    * The change ids of the staged patches this worker's workflow code
    * supports. `ctx.patched(id)` with one of them follows the rollout an
-   * operator runs on the Server: legacy until every live workflow worker on
+   * operator runs on the Server: the old branch until every live workflow worker on
    * the task queue declares the id and an operator activates it. An empty
    * list opts the worker in before any patch is staged.
    *
    * A Server that does not serve staged patches leaves these patches off: a
    * run keeps the decision its history records, and otherwise takes the
-   * legacy branch. An id that is not listed keeps the ordinary behavior.
+   * old branch. An id that is not listed keeps the ordinary behavior.
    */
   supportedPatchIds?: readonly string[];
   /**
