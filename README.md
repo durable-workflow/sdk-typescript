@@ -212,7 +212,8 @@ Workflow code can also:
 - record a non-deterministic value once with `ctx.sideEffect(fn)`;
 - branch on code changes with `ctx.patched(changeId)` or
   `ctx.getVersion(changeId, min, max)`, and keep a patch's change point
-  with `ctx.deprecatePatch(changeId)` after its legacy branch is deleted;
+  with `ctx.deprecatePatch(changeId)` after its old branch is deleted
+  (see [Staged patches](#staged-patches) to roll one out by hand);
 - start a fresh run with `ctx.continueAsNew(args)`, on the task queue's
   promoted build with `{ targetBuild: 'promoted' }`;
 - read the Server's history budget with `ctx.historyBudget()`, recorded
@@ -239,6 +240,50 @@ Workflow code can also:
 
 [docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
 call's protocol form and the shapes the SDK refuses.
+
+## Staged patches
+
+`ctx.patched(changeId)` normally takes the new branch in every run that
+starts on new code. A staged patch waits for an operator instead. List its
+change id in the worker's `supportedPatchIds`:
+
+```ts
+const checkout = defineWorkflow('orders.checkout', async (ctx, orderId: string) => {
+  const cents = (await ctx.patched('tax-v2')) ? await ctx.activity(taxV2, orderId) : await ctx.activity(taxV1, orderId);
+  return ctx.activity(charge, orderId, cents);
+});
+
+const worker = new Worker({
+  endpoint: 'http://localhost:8080',
+  taskQueue: 'orders',
+  workflows: [checkout],
+  supportedPatchIds: ['tax-v2'],
+});
+```
+
+1. Stage the id on the task queue: `POST
+   /api/task-queues/orders/staged-workflow-patches` with
+   `{ "change_id": "tax-v2" }`.
+2. Deploy the workers. Runs take the old branch until every live workflow
+   worker on the queue declares the id.
+3. Activate it: `POST
+   /api/task-queues/orders/staged-workflow-patches/activate` with the same
+   body. Runs that reach the call from then on take the new branch.
+
+A run keeps its first decision. The Server offers a run with a recorded
+staged patch only to workers that declare its id. `supportedPatchIds: []`
+opts a worker in before it has a patch to stage. The Server needs
+`DW_WORKFLOW_TURN_ENROLLMENT=true`; without it these patches stay on the old
+branch. A change id is either staged or versioned with `ctx.getVersion`, not
+both.
+
+To replay an exported history, pass the ids, and the turns that
+`GET /api/workflows/{id}/runs/{runId}/history/export?schema_version=3` lists
+as `workflow_task_turns`:
+
+```ts
+await replay(checkout, history, { stagedPatchIds: ['tax-v2'], turns });
+```
 
 ## Redrive and repair
 
@@ -346,7 +391,7 @@ Server. Start one with SQLite and point the suite at it:
 ```bash
 docker run -d --rm --name dw-server -p 127.0.0.1:8080:8080 \
   -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token \
-  ghcr.io/durable-workflow/server:3.71.0
+  ghcr.io/durable-workflow/server:3.73.0
 DW_SERVER_URL=http://127.0.0.1:8080 DW_SERVER_TOKEN=dev-token npm run test:integration
 ```
 

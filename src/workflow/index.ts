@@ -47,6 +47,7 @@ export {
   type WorkflowLogger,
   type WorkflowLogSink,
   WorkflowRun,
+  type ReplayOptions,
   type WorkflowRunOptions,
 } from './engine.ts';
 export {
@@ -58,6 +59,7 @@ export {
   type Refusal,
   type RefusalKind,
   SagaCompensationFailed,
+  UnsupportedWorkflowPatchError,
   WorkflowShapeError,
 } from './errors.ts';
 export { Saga } from './saga.ts';
@@ -109,3 +111,4 @@ export {
   withActivityOptions,
 } from './references.ts';
 export { RunCache } from './cache.ts';
+export type { StagedPatchState, WorkflowTaskTurn, WorkflowTurns } from './turns.ts';

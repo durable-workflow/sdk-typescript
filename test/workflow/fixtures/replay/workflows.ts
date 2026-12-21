@@ -241,3 +241,25 @@ export const sessionPipeline = defineWorkflow('it.session.pipeline', async (ctx,
   const inferred = await ctx.activity(pinned, `infer:${loaded}`);
   return { loaded, inferred };
 });
+
+export const checkoutStep = defineActivity<[string], string>('it.staged.checkout-step');
+export const confirmCheckout = defineSignal<[string]>('it.staged.confirm');
+
+/** The change id of {@link stagedCheckout}'s staged patch. */
+export const CHECKOUT_PATCH = 'checkout-v2';
+
+/**
+ * Takes the staged patch's branch, runs an activity on it, waits for a
+ * signal and asks for the decision again, which must not change.
+ */
+export const stagedCheckout = defineWorkflow(
+  'it.staged.checkout',
+  async (ctx) => {
+    const patched = await ctx.patched(CHECKOUT_PATCH);
+    const step = await ctx.activity(checkoutStep, patched ? 'new' : 'old');
+    const [by] = await ctx.waitForSignal(confirmCheckout);
+    const again = await ctx.patched(CHECKOUT_PATCH);
+    return { step, by, patched, again };
+  },
+  { signals: [confirmCheckout] },
+);

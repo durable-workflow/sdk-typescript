@@ -1,11 +1,18 @@
 // Integration-test support: a real Native Server, reached at DW_SERVER_URL
 // with DW_SERVER_TOKEN. Without DW_SERVER_URL every integration test skips.
 
-import { Client, HttpTransport, segment, Worker, type WorkerOptions } from '../../src/index.ts';
+import { Client, HttpTransport, segment, ServerError, Worker, type WorkerOptions } from '../../src/index.ts';
 
 export const serverUrl = process.env['DW_SERVER_URL'];
 export const serverToken = process.env['DW_SERVER_TOKEN'] ?? 'dev-token';
 export const skip = serverUrl === undefined || serverUrl === '' ? 'DW_SERVER_URL is not set' : false;
+
+/**
+ * With DW_STAGED_PATCHES=1, every worker opts in to staged patches, so the
+ * whole suite runs at worker protocol 1.24. The Server needs
+ * DW_WORKFLOW_TURN_ENROLLMENT=true.
+ */
+export const stagedPatches = process.env['DW_STAGED_PATCHES'] === '1';
 
 let counter = 0;
 
@@ -21,7 +28,14 @@ export function control(): HttpTransport {
 
 /** Runs a worker for the duration of `body`, then shuts it down and waits for it. */
 export async function withWorker<T>(options: Omit<WorkerOptions, 'endpoint' | 'token'>, body: (worker: Worker) => Promise<T>): Promise<T> {
-  const worker = new Worker({ endpoint: serverUrl as string, token: serverToken, pollTimeoutSeconds: 5, activityShutdownGraceMs: 1000, ...options });
+  const worker = new Worker({
+    endpoint: serverUrl as string,
+    token: serverToken,
+    pollTimeoutSeconds: 5,
+    activityShutdownGraceMs: 1000,
+    ...(stagedPatches ? { supportedPatchIds: [] } : {}),
+    ...options,
+  });
   const controller = new AbortController();
   const running = worker.run({ signal: controller.signal });
   let failure: unknown;
@@ -100,4 +114,24 @@ export async function closed(workflowId: string, timeoutMs = 30_000): Promise<Re
     const description = await client().handle(workflowId).describe();
     return description.isTerminal ? description.raw : undefined;
   }, timeoutMs);
+}
+
+/**
+ * Whether the Server enrolls runs in workflow turns. Discovery advertises
+ * staged patches either way; only staging one tells. A test environment that
+ * sets DW_WORKFLOW_TURN_ENROLLMENT=true must have a Server that does.
+ */
+export async function enrollsTurns(): Promise<boolean> {
+  try {
+    await control().request('stage patch', `/task-queues/${segment(unique('ts-it-enrollment'))}/staged-workflow-patches`, {
+      plane: 'control',
+      body: { change_id: 'enrollment-probe' },
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof ServerError && error.reason === 'workflow_turn_enrollment_disabled' && process.env['DW_WORKFLOW_TURN_ENROLLMENT'] !== 'true') {
+      return false;
+    }
+    throw error;
+  }
 }

@@ -68,6 +68,7 @@ import {
   type WorkflowDefinition,
   wireName,
 } from './references.ts';
+import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
 
 const MAX_GROUP_SIZE = 1000;
@@ -283,7 +284,7 @@ type Slot =
   | { type: 'upsert'; command: Command; event: 'MemoUpserted' | 'SearchAttributesUpserted'; label: string }
   | { type: 'external-signal'; promise: DurablePromise<unknown>; command: Command; label: string }
   | { type: 'local'; promise: DurablePromise<unknown>; activityType: string; args: unknown[]; fields: Record<string, unknown>; label: string }
-  | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number }
+  | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number; staged: boolean }
   | {
       type: 'update';
       updateId: string;
@@ -305,6 +306,8 @@ interface OutboxEntry {
   readonly auto?: boolean;
   /** Sent ahead of the completion by a scope-prefix checkpoint; matched, but not sent again. */
   checkpointed?: boolean;
+  /** A staged patch marker, which the turn that decided it must record. */
+  staged?: boolean;
   readonly sequence: number | null;
   readonly match: (event: HistoryEvent) => string | null;
   readonly onAck?: (event: HistoryEvent) => void;
@@ -359,6 +362,13 @@ export interface WorkflowRunOptions {
    * workflow task.
    */
   logger?: WorkflowLogSink;
+  /**
+   * The change ids of the staged patches this workflow code supports, as
+   * `WorkerOptions.supportedPatchIds` declares them. `ctx.patched` with one
+   * of them follows the decision history records. Without one it takes the
+   * old branch, unless the task's {@link WorkflowTurns} let it decide.
+   */
+  stagedPatchIds?: readonly string[];
 }
 
 /**
@@ -917,6 +927,11 @@ function externalSignalResult(event: HistoryEvent): ExternalSignalResult {
 /** Outcomes a workflow-task completion records, besides the steps it sends. */
 const TASK_OUTCOME_EVENTS: ReadonlySet<string> = new Set(['SignalApplied', 'UpdateApplied', 'UpdateCompleted', 'ConditionWaitSatisfied']);
 
+/** Whether the event records what a task's completion applied: a signal, an update or a satisfied condition. */
+function isApplication(event: HistoryEvent): boolean {
+  return TASK_OUTCOME_EVENTS.has(event.event_type) || event.event_type === 'MessageCursorAdvanced';
+}
+
 /** The failed run a redriven run continues, from its `WorkflowStarted`, or null for any other run. */
 function redriveSource(started: HistoryEvent): string | null {
   return started.payload?.['recovery_kind'] === 'redrive' ? text(started.payload['continued_from_run_id']) : null;
@@ -1182,7 +1197,14 @@ class RunCore {
   /** Each all-group by its handle, so a race can take a child group as a member. */
   #groupsByHandle = new WeakMap<DurablePromise<unknown>, CombinatorState>();
   #conditionOrdinal = 0;
-  #versions = new Map<string, DurablePromise<unknown>>();
+  #versions = new Map<string, { promise: DurablePromise<unknown>; staged: boolean }>();
+  /** The staged patches this code supports. */
+  readonly #stagedPatches: ReadonlySet<string>;
+  /** The run's logical turns for the task being processed, when Native tracks them. */
+  #turns: WorkflowTurns | undefined;
+  readonly #turnCursor = new TurnCursor();
+  /** The recorded applications applied before the history cursor reached them. */
+  readonly #appliedAhead = new Set<number>();
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
   #localPromises = new WeakSet<DurablePromise<unknown>>();
@@ -1206,6 +1228,7 @@ class RunCore {
     this.#definition = definition;
     this.#options = options;
     this.#pairs = admittedSelectionPairs(options.capabilities ?? {});
+    this.#stagedPatches = checkStagedPatchIds('stagedPatchIds', options.stagedPatchIds ?? []);
     this.#scheduler = options.scheduler ?? defaultScheduler();
     this.rootScope = this.#newScope(null, false);
     this.rootScope.id = 'root';
@@ -1265,7 +1288,12 @@ class RunCore {
 
   // ---------------------------------------------------------------- activation
 
-  async activate(events: readonly HistoryEvent[], claim?: TaskClaim, routes?: WorkflowTaskRoutes): Promise<ActivationResult> {
+  async activate(
+    events: readonly HistoryEvent[],
+    claim?: TaskClaim,
+    routes?: WorkflowTaskRoutes,
+    turns?: WorkflowTurns,
+  ): Promise<ActivationResult> {
     if (this.#disposed) {
       throw new Error('the workflow run was disposed');
     }
@@ -1278,7 +1306,19 @@ class RunCore {
     if (this.#poisoned()) {
       return this.#result();
     }
-    this.#checkClaimOrder(events);
+    if (turns !== undefined) {
+      const problem = turnListProblem(turns.turns, events.length);
+      if (problem !== null) {
+        throw new Error(problem);
+      }
+      refuseUndeclaredPatches(events, this.#stagedPatches);
+    }
+    this.#turns = turns;
+    this.#turnCursor.load(turns?.turns ?? []);
+    if (turns === undefined) {
+      // With its turns, a run applies a claim where its turn did instead.
+      this.#checkClaimOrder(events);
+    }
     this.#ingest(events);
     this.#activation++;
     this.#claim = claim ?? null;
@@ -1323,8 +1363,16 @@ class RunCore {
     }
     for (;;) {
       let step: 'stop' | 'settle' | 'next' | 'apply' = this.#acknowledgeStep();
+      if (step === 'settle') {
+        // The turn that opened the wait ended there; the next one saw it settle.
+        this.#turnCursor.enterAfter(this.#cursor);
+      }
       if (step === 'next' && this.#outbox.length === 0) {
+        const recorded = this.#history[this.#cursor];
         step = this.#deliveryStep(await this.#deliverCancellation());
+        if (step === 'settle') {
+          this.#enterTurnOf(recorded);
+        }
       }
       if (step === 'next') {
         step = this.#historyStep();
@@ -1333,13 +1381,104 @@ class RunCore {
         break;
       }
       if (step === 'apply') {
-        const event = this.#history[this.#cursor] as HistoryEvent;
-        this.#cursor++;
+        let event = this.#history[this.#cursor] as HistoryEvent;
+        const ahead = this.#applicationAhead(event);
+        if (ahead === 'claim') {
+          this.#applyPendingClaim();
+          await this.#settleTurn();
+          continue;
+        }
+        if (ahead !== null) {
+          this.#appliedAhead.add(ahead.sequence);
+          event = ahead;
+        } else {
+          this.#cursor++;
+          if (this.#appliedAhead.has(event.sequence) || this.#unseenByReader(event)) {
+            continue;
+          }
+        }
         await this.#chaosHops();
+        this.#enterTurnOf(event);
         this.#apply(event);
       }
       await this.#settleTurn();
     }
+  }
+
+  /**
+   * Moves to the logical turn that runs workflow code after `event`: the turn
+   * that recorded it when a workflow task wrote it, otherwise the first turn
+   * that opened after it. Without an event, the turn this task holds.
+   */
+  #enterTurnOf(event: HistoryEvent | undefined): void {
+    if (this.#turns === undefined) {
+      return;
+    }
+    if (event === undefined) {
+      this.#turnCursor.enterLast();
+      return;
+    }
+    // Native records a selection's winner right after the outcome that won.
+    const cause = event.event_type === 'SelectionResolved' ? (this.#history[event.sequence - 2] ?? event) : event;
+    if (writtenByTask(cause) || isApplication(cause)) {
+      this.#turnCursor.enterWriterOf(event.sequence);
+    } else {
+      this.#turnCursor.enterAfter(event.sequence);
+    }
+  }
+
+  /**
+   * What a turn applied before `event`, an outcome recorded while the turn
+   * held its lease: the claim this task still has to apply, or the recorded
+   * application of the turn's claim, which history lists after the outcome.
+   * Null for any other event, and for a run without turns.
+   */
+  #applicationAhead(event: HistoryEvent): HistoryEvent | 'claim' | null {
+    if (this.#turns === undefined || writtenByTask(event) || !WAKE_EVENTS.has(event.event_type)) {
+      return null;
+    }
+    const end = this.#turnCursor.leaseEnd(event.sequence);
+    if (end === null) {
+      return null;
+    }
+    for (let index = this.#cursor + 1; index < this.#history.length; index++) {
+      const later = this.#history[index] as HistoryEvent;
+      if (later.sequence > end) {
+        break;
+      }
+      if (isApplication(later) && !this.#appliedAhead.has(later.sequence)) {
+        return later;
+      }
+    }
+    return end === Number.POSITIVE_INFINITY && this.#claim !== null ? 'claim' : null;
+  }
+
+  /** Applies the claim this task was leased for, once. Returns whether anything changed. */
+  #applyPendingClaim(): boolean {
+    const pending = this.#claim;
+    this.#claim = null;
+    if (pending === null) {
+      return false;
+    }
+    // No earlier task applied the claim: from here on code runs for the first time.
+    this.#atClaim = true;
+    this.#enterTurnOf(undefined);
+    this.#claimApplied = this.#applyClaim(pending);
+    return this.#claimApplied;
+  }
+
+  /**
+   * Whether a read-only replay leaves `event` out: an outcome recorded after
+   * the last committed turn. Applying it would run code, and decide patches, that the
+   * run's next turn may run differently.
+   */
+  #unseenByReader(event: HistoryEvent): boolean {
+    return (
+      this.#turns?.readOnly === true &&
+      (WAKE_EVENTS.has(event.event_type) || event.event_type.startsWith('Timer')) &&
+      !writtenByTask(event) &&
+      !this.#turnCursor.committed(event.sequence)
+    );
   }
 
   /** Acknowledges matched replies: stop when the run is poisoned or disposed, settle when an opening settled a wait. */
@@ -1373,17 +1512,7 @@ class RunCore {
    */
   #historyStep(): 'stop' | 'settle' | 'apply' {
     if (this.#poisoned() || this.#cursor >= this.#history.length) {
-      const pending = this.#claim;
-      this.#claim = null;
-      if (pending !== null && !this.#poisoned()) {
-        // No earlier task applied the claim: from here on code runs for the first time.
-        this.#atClaim = true;
-        if (this.#applyClaim(pending)) {
-          this.#claimApplied = true;
-          return 'settle';
-        }
-      }
-      return 'stop';
+      return !this.#poisoned() && this.#applyPendingClaim() ? 'settle' : 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
     if (this.#isRecord(event)) {
@@ -1484,7 +1613,7 @@ class RunCore {
     }
     let outcome: HistoryEvent | undefined;
     for (const event of events.slice(this.#history.length)) {
-      if (TASK_OUTCOME_EVENTS.has(event.event_type) || event.event_type === 'MessageCursorAdvanced') {
+      if (isApplication(event)) {
         if (outcome !== undefined) {
           throw new Error(`history records ${outcome.event_type} before the ${event.event_type} this run had already applied`);
         }
@@ -2798,15 +2927,22 @@ class RunCore {
     return promise;
   }
 
-  getVersion(changeId: string, min: number, max: number): DurablePromise<unknown> {
+  /** The version of a change point. `patch` marks a `patched` call, which decides a declared staged patch. */
+  getVersion(changeId: string, min: number, max: number, patch = false): DurablePromise<unknown> {
     this.#assertCanSchedule();
+    const declared = this.#stagedPatches.has(changeId);
+    if (declared && !patch) {
+      throw this.#poison(
+        new WorkflowShapeError('staged_patch_version_conflict', `change ${changeId} is a staged patch, so ctx.getVersion() cannot select it; use ctx.patched()`),
+      );
+    }
     const known = this.#versions.get(changeId);
     if (known !== undefined) {
-      return known;
+      return known.promise;
     }
     const promise = this.#track(new DurablePromise<unknown>());
-    this.#versions.set(changeId, promise);
-    this.#slots.push({ type: 'version', promise, changeId, min, max });
+    this.#versions.set(changeId, { promise, staged: declared });
+    this.#slots.push({ type: 'version', promise, changeId, min, max, staged: declared });
     return promise;
   }
 
@@ -3979,7 +4115,87 @@ class RunCore {
     return true;
   }
 
+  /**
+   * What a staged patch without a marker decides: the open turn's frozen
+   * state, or null to take the old branch and record nothing. A committed
+   * turn ran this code without deciding, an unready patch may still be
+   * unknown to a live worker, and a step recorded after this point means the
+   * code here already ran.
+   */
+  #stagedDecision(changeId: string): 1 | -1 | null {
+    const turns = this.#turns;
+    const turn = this.#turnCursor.current;
+    if (turns === undefined || turns.readOnly === true || turn === undefined || turn.history_end_sequence !== null || this.#nextRecord() !== undefined) {
+      return null;
+    }
+    const state = turns.patchStates !== undefined && Object.hasOwn(turns.patchStates, changeId) ? turns.patchStates[changeId] : 'unready';
+    return state === 'active' ? 1 : state === 'inactive' ? -1 : null;
+  }
+
+  /** The recorded marker of a staged patch, when the turn running this code recorded it. */
+  #stagedMarker(changeId: string): HistoryEvent | undefined {
+    const recorded = this.#nextRecord();
+    if (recorded?.event_type !== 'VersionMarkerRecorded' || recorded.payload['change_id'] !== changeId) {
+      return undefined;
+    }
+    const end = this.#turnCursor.current?.history_end_sequence ?? null;
+    return end === null || recorded.sequence <= end ? recorded : undefined;
+  }
+
+  /** Decides a staged patch: its recorded marker, the open turn's frozen state, or the old branch. */
+  #commitStagedPatch(slot: Extract<Slot, { type: 'version' }>): boolean {
+    const marker = this.#stagedMarker(slot.changeId);
+    let version: number;
+    if (marker !== undefined) {
+      const { version: recorded, min_supported: min, max_supported: max, sequence } = marker.payload;
+      if ((recorded !== 1 && recorded !== -1) || min !== DEFAULT_VERSION || max !== 1) {
+        this.#nondeterministic(
+          `history records version ${String(recorded)} in the range ${String(min)} to ${String(max)} for change ${slot.changeId}, which this workflow declares as a staged patch`,
+          typeof sequence === 'number' ? sequence : null,
+          marker.event_type,
+        );
+        return false;
+      }
+      version = recorded;
+    } else {
+      const decided = this.#stagedDecision(slot.changeId);
+      if (decided === null) {
+        settle(slot.promise, true, DEFAULT_VERSION);
+        this.#resettle = true;
+        return true;
+      }
+      version = decided;
+    }
+    this.#pushVersionMarker(slot, version);
+    settle(slot.promise, true, version);
+    this.#resettle = true;
+    return true;
+  }
+
+  /** Sends, or matches, the marker of a decided version. */
+  #pushVersionMarker(slot: Extract<Slot, { type: 'version' }>, version: number): void {
+    const sequence = this.#allocate();
+    const command: Command = {
+      type: 'record_version_marker',
+      change_id: slot.changeId,
+      version,
+      min_supported: slot.min,
+      max_supported: slot.max,
+    };
+    this.#push({ kind: 'command', sequence, command }, sequence, (event) =>
+      event.event_type === 'VersionMarkerRecorded' && event.payload['sequence'] === sequence && event.payload['change_id'] === slot.changeId
+        ? null
+        : `the workflow recorded version marker ${slot.changeId} at sequence ${sequence}, where history records ${event.event_type}`,
+    );
+    if (slot.staged) {
+      (this.#outbox.at(-1) as OutboxEntry).staged = true;
+    }
+  }
+
   #commitVersion(slot: Extract<Slot, { type: 'version' }>): boolean {
+    if (slot.staged) {
+      return this.#commitStagedPatch(slot);
+    }
     const recorded = this.#nextRecord();
     const recordedAt = recorded?.payload['sequence'];
     const at = typeof recordedAt === 'number' ? recordedAt : null;
@@ -4009,19 +4225,7 @@ class RunCore {
       return false;
     }
     if (recorded === undefined || recorded.event_type === 'VersionMarkerRecorded') {
-      const sequence = this.#allocate();
-      const command: Command = {
-        type: 'record_version_marker',
-        change_id: slot.changeId,
-        version,
-        min_supported: slot.min,
-        max_supported: slot.max,
-      };
-      this.#push({ kind: 'command', sequence, command }, sequence, (event) =>
-        event.event_type === 'VersionMarkerRecorded' && event.payload['sequence'] === sequence && event.payload['change_id'] === slot.changeId
-          ? null
-          : `the workflow recorded version marker ${slot.changeId} at sequence ${sequence}, where history records ${event.event_type}`,
-      );
+      this.#pushVersionMarker(slot, version);
     }
     settle(slot.promise, true, version);
     this.#resettle = true;
@@ -4847,6 +5051,9 @@ class RunCore {
     if (
       this.#completion === null &&
       entries.length > 0 &&
+      // A staged decision belongs to the turn that made it. The workflow
+      // still waits for something it opened before, so the run goes on.
+      !entries.some((entry) => entry.staged === true) &&
       entries.every((entry) => entry.step.kind === 'command' && NON_BLOCKING_COMMANDS.has(entry.step.command.type))
     ) {
       for (const entry of entries) {
@@ -5670,21 +5877,29 @@ export class WorkflowContext {
     return guarded(run, () => run.getVersion(changeId, minSupported, maxSupported), () => run.inert()) as DurablePromise<number>;
   }
 
-  /** Whether this run takes the patched code path: true for new runs, false for runs started before the patch. */
+  /**
+   * Whether this run takes the patched code path: true for new runs, false
+   * for runs started before the patch.
+   *
+   * For a change id in the worker's `supportedPatchIds` the rollout on the
+   * Server decides instead. The run takes the old branch until every live
+   * workflow worker on the task queue declares the id and an operator
+   * activates it, and keeps its first decision from then on.
+   */
   patched(changeId: string): DurablePromise<boolean> {
     wireName('change', changeId);
     const run = core(this);
     return guarded(
       run,
-      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1), (version) => version === 1),
+      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1, true), (version) => version === 1),
       () => run.inert(),
     ) as DurablePromise<boolean>;
   }
 
   /**
-   * Keeps a patch's change point after the legacy branch is deleted.
+   * Keeps a patch's change point after the old branch is deleted.
    * Replace `patched(changeId)` with `deprecatePatch(changeId)` at the same
-   * place, with the same id, once no open run took the legacy branch (check
+   * place, with the same id, once no open run took the old branch (check
    * version usage with a minimum version of 1). Runs that recorded the
    * marker still find a call that matches it, and a new run records version
    * 1, as `patched()` would. It returns no decision.
@@ -5694,7 +5909,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
-      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1), () => undefined),
+      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1, true), () => undefined),
       () => run.inert(),
     ) as DurablePromise<void>;
   }
@@ -5987,9 +6202,13 @@ export class WorkflowRun {
    * Processes one workflow task. `history` is the run's history from its
    * first event; events the run has already seen are skipped. `routes` are
    * the task's synchronous routes; they default to `options.routes`.
+   * `turns` are the run's logical turns, when Native tracks them; staged
+   * patches are decided from them. It rejects with an
+   * {@link UnsupportedWorkflowPatchError}, before any workflow code runs,
+   * when history records a staged patch `options.stagedPatchIds` lacks.
    */
-  activate(history: readonly HistoryEvent[], claim?: TaskClaim, routes?: WorkflowTaskRoutes): Promise<ActivationResult> {
-    return this.#core.activate(history, claim, routes);
+  activate(history: readonly HistoryEvent[], claim?: TaskClaim, routes?: WorkflowTaskRoutes, turns?: WorkflowTurns): Promise<ActivationResult> {
+    return this.#core.activate(history, claim, routes, turns);
   }
 
   /**
@@ -6041,15 +6260,35 @@ export class WorkflowRun {
   }
 }
 
-/** Replays a complete history offline and disposes the run. */
+/** Options for {@link replay}. */
+export interface ReplayOptions extends WorkflowRunOptions {
+  /**
+   * The run's logical turns, `workflow_task_turns` of its history export
+   * (`schema_version=3`), for a run whose workers declare staged patches. They place an outcome that
+   * was recorded while a workflow task ran after what that task applied.
+   */
+  turns?: readonly WorkflowTaskTurn[];
+}
+
+/**
+ * Replays a complete history offline and disposes the run.
+ *
+ * With `options.stagedPatchIds`, a staged patch follows its recorded
+ * decision, or the old branch where history records none, and a recorded
+ * staged patch the list lacks rejects with an
+ * {@link UnsupportedWorkflowPatchError}.
+ */
 export async function replay(
   definition: WorkflowDefinition<readonly never[], unknown>,
   history: readonly HistoryEvent[],
-  options: WorkflowRunOptions = {},
+  options: ReplayOptions = {},
 ): Promise<ActivationResult> {
   const run = new WorkflowRun(definition, options);
   try {
-    return await run.activate(history);
+    if (options.stagedPatchIds !== undefined) {
+      refuseUndeclaredPatches(history, new Set(options.stagedPatchIds));
+    }
+    return await run.activate(history, undefined, undefined, options.turns === undefined ? undefined : { turns: options.turns, readOnly: true });
   } finally {
     run.dispose();
   }
