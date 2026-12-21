@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 
 export interface Received {
+  method: string;
   path: string;
   body: Record<string, unknown>;
   /** The X-Durable-Workflow-Server-Capabilities-Digest header the request sent, if any. */
@@ -41,11 +42,12 @@ export class FakeServer {
   #waiters: Array<() => void> = [];
 
   readonly fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    const method = (init.method ?? 'GET').toUpperCase();
     const path = new URL(url).pathname.replace(/^\/api/, '');
     const body = typeof init.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
     const digest = (init.headers as Record<string, string> | undefined)?.['X-Durable-Workflow-Server-Capabilities-Digest'];
     const protocol = (init.headers as Record<string, string> | undefined)?.['X-Durable-Workflow-Protocol-Version'];
-    this.received.push({ path, body, digest, protocol });
+    this.received.push({ method, path, body, digest, protocol });
     const custom = [...this.handlers.entries()].find(([pattern]) => path.endsWith(pattern));
     const answer = custom?.[1](body, path);
     if (answer !== undefined) {

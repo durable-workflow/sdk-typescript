@@ -68,6 +68,14 @@ export {
   type WorkflowSummary,
 } from './workflows.ts';
 export {
+  type WorkerSessionDescription,
+  type WorkerSessionHolder,
+  type WorkerSessionList,
+  type WorkerSessionMetrics,
+  type WorkerSessionQueryOptions,
+  type WorkerSessionStatus,
+} from './worker-sessions.ts';
+export {
   type ExternalPayloadEnvelope,
   ExternalPayloadError,
   type ExternalPayloadErrorCode,

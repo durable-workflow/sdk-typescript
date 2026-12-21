@@ -45,6 +45,41 @@ export interface ActivityRetryPolicy {
   nonRetryableErrorTypes?: readonly string[];
 }
 
+/** Default worker session lease in seconds, matching Native and Go. */
+export const DEFAULT_WORKER_SESSION_LEASE_SECONDS = 120;
+/** Default worker session absolute TTL in seconds, matching Native and Go. */
+export const DEFAULT_WORKER_SESSION_TTL_SECONDS = 1800;
+/** Maximum worker session lease in seconds (24 hours), matching Native and Go. */
+export const MAX_WORKER_SESSION_LEASE_SECONDS = 86_400;
+/** Maximum worker session absolute TTL in seconds (30 days), matching Native and Go. */
+export const MAX_WORKER_SESSION_TTL_SECONDS = 2_592_000;
+/** Maximum concurrent activities per worker session, matching Native and Go. */
+export const MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES = 1000;
+
+/**
+ * Worker-session affinity options for an activity (`schedule_activity.worker_session`).
+ * Activities scheduled with the same `id` run on the single worker holding that
+ * session until it closes, expires, or is taken over after holder loss.
+ */
+export interface WorkerSessionOptions {
+  /** Session identifier within the namespace (1 to 255 characters). */
+  id: string;
+  /** Task queue whose workers may hold the session; must match the activity's `taskQueue` when both are set. */
+  taskQueue?: string;
+  /** Worker session capability labels required to hold the session (at most 1000, each 1 to 255 characters). */
+  requirements?: readonly string[];
+  /** Lease duration in whole seconds (1 to 86,400, default 120). */
+  leaseSeconds?: number;
+  /** Absolute session TTL in whole seconds from creation (1 to 2,592,000, default 1800). */
+  ttlSeconds?: number;
+  /** Maximum concurrent activities running in this session at once (1 to 1000, default 1). */
+  maxConcurrentActivities?: number;
+  /** When `true`, only run in an existing session (`create_if_missing: false`). */
+  mustExist?: boolean;
+  /** When `true`, refuse takeover after holder loss (`allow_reacquire_after_failure: false`). */
+  noReacquire?: boolean;
+}
+
 /** Options for each call of an activity. Timeouts are whole seconds; omitted ones are left to the Server. */
 export interface ActivityOptions {
   /** The activity's task queue; the workflow's by default. */
@@ -66,6 +101,8 @@ export interface ActivityOptions {
    * deadline while the workflow carries on.
    */
   cancellationPolicy?: ActivityCancellationPolicy;
+  /** Routes the activity to the single worker holding this worker session. */
+  workerSession?: WorkerSessionOptions;
 }
 
 /** A typed activity reference from {@link defineActivity}. */
@@ -209,6 +246,67 @@ function checkSeconds(field: string, value: unknown): void {
   }
 }
 
+function checkWorkerSessionOptions(
+  session: WorkerSessionOptions,
+  activityTaskQueue: string | undefined,
+): Readonly<WorkerSessionOptions> {
+  if (session === null || typeof session !== 'object') {
+    throw new TypeError('activity option workerSession is an object');
+  }
+  const id = wireName('worker session id', session.id);
+  const taskQueue = session.taskQueue === undefined ? undefined : wireName('worker session task queue', session.taskQueue);
+  if (taskQueue !== undefined && activityTaskQueue !== undefined && taskQueue !== activityTaskQueue) {
+    throw new TypeError('workerSession.taskQueue must match the activity taskQueue when both are set');
+  }
+  let requirements: readonly string[] | undefined;
+  if (session.requirements !== undefined) {
+    if (!Array.isArray(session.requirements)) {
+      throw new TypeError('workerSession.requirements must be an array of strings');
+    }
+    if (session.requirements.length > MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES) {
+      throw new TypeError(`workerSession.requirements is limited to ${MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES} entries`);
+    }
+    const unique = [...new Set(session.requirements.map((item) => wireName('worker session requirement', item)))].sort();
+    requirements = Object.freeze(unique);
+  }
+  if (
+    session.leaseSeconds !== undefined &&
+    (!Number.isSafeInteger(session.leaseSeconds) || session.leaseSeconds < 1 || session.leaseSeconds > MAX_WORKER_SESSION_LEASE_SECONDS)
+  ) {
+    throw new TypeError(`workerSession.leaseSeconds must be a whole number from 1 to ${MAX_WORKER_SESSION_LEASE_SECONDS}`);
+  }
+  if (
+    session.ttlSeconds !== undefined &&
+    (!Number.isSafeInteger(session.ttlSeconds) || session.ttlSeconds < 1 || session.ttlSeconds > MAX_WORKER_SESSION_TTL_SECONDS)
+  ) {
+    throw new TypeError(`workerSession.ttlSeconds must be a whole number from 1 to ${MAX_WORKER_SESSION_TTL_SECONDS}`);
+  }
+  if (
+    session.maxConcurrentActivities !== undefined &&
+    (!Number.isSafeInteger(session.maxConcurrentActivities) ||
+      session.maxConcurrentActivities < 1 ||
+      session.maxConcurrentActivities > MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES)
+  ) {
+    throw new TypeError(`workerSession.maxConcurrentActivities must be a whole number from 1 to ${MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES}`);
+  }
+  if (session.mustExist !== undefined && typeof session.mustExist !== 'boolean') {
+    throw new TypeError('workerSession.mustExist must be a boolean');
+  }
+  if (session.noReacquire !== undefined && typeof session.noReacquire !== 'boolean') {
+    throw new TypeError('workerSession.noReacquire must be a boolean');
+  }
+  return Object.freeze({
+    id,
+    ...(taskQueue === undefined ? {} : { taskQueue }),
+    ...(requirements === undefined ? {} : { requirements }),
+    ...(session.leaseSeconds === undefined ? {} : { leaseSeconds: session.leaseSeconds }),
+    ...(session.ttlSeconds === undefined ? {} : { ttlSeconds: session.ttlSeconds }),
+    ...(session.maxConcurrentActivities === undefined ? {} : { maxConcurrentActivities: session.maxConcurrentActivities }),
+    ...(session.mustExist === undefined ? {} : { mustExist: session.mustExist }),
+    ...(session.noReacquire === undefined ? {} : { noReacquire: session.noReacquire }),
+  });
+}
+
 function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOptions> {
   if (options === null || typeof options !== 'object') {
     throw new TypeError('activity options is an object');
@@ -229,9 +327,11 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   if (options.cancellationPolicy === 'abandon' && options.scheduleToCloseTimeout === undefined) {
     throw new TypeError("an activity with cancellationPolicy 'abandon' needs a scheduleToCloseTimeout, so it cannot run forever");
   }
+  const workerSession = options.workerSession === undefined ? undefined : checkWorkerSessionOptions(options.workerSession, options.taskQueue);
   return Object.freeze({
     ...options,
     ...(retry === undefined ? {} : { retryPolicy: frozenRetryPolicy(retry) }),
+    ...(workerSession === undefined ? {} : { workerSession }),
   });
 }
 
@@ -310,6 +410,22 @@ export function activityOptionFields(options: Readonly<ActivityOptions> | undefi
   }
   if (options.cancellationPolicy !== undefined) {
     fields['cancellation_policy'] = options.cancellationPolicy;
+  }
+  if (options.workerSession !== undefined) {
+    const ws = options.workerSession;
+    const wireSession: Record<string, unknown> = {
+      session_id: ws.id,
+      requirements: ws.requirements === undefined ? [] : [...ws.requirements],
+      lease_seconds: ws.leaseSeconds ?? DEFAULT_WORKER_SESSION_LEASE_SECONDS,
+      ttl_seconds: ws.ttlSeconds ?? DEFAULT_WORKER_SESSION_TTL_SECONDS,
+      max_concurrent_activities: ws.maxConcurrentActivities ?? 1,
+      create_if_missing: !(ws.mustExist ?? false),
+      allow_reacquire_after_failure: !(ws.noReacquire ?? false),
+    };
+    if (ws.taskQueue !== undefined) {
+      wireSession['queue'] = ws.taskQueue;
+    }
+    fields['worker_session'] = wireSession;
   }
   return fields;
 }

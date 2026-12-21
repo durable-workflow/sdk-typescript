@@ -57,7 +57,19 @@ import {
   ActivityStopped,
   type ActivityStopReason,
   type HeartbeatOptions,
+  NoWorkerSessionError,
 } from './activity.ts';
+import {
+  type HeldWorkerSession,
+  type NormalizedWorkerSessionsConfig,
+  normalizeWorkerSessionsOptions,
+  parseClaimedWorkerSession,
+  SESSION_LOST_REASONS,
+  WORKER_SESSION_RENEWAL_CHECK_MS,
+  WORKER_SESSIONS_PROTOCOL_VERSION,
+  WorkerSessionManager,
+  type WorkerSessionsOptions,
+} from './sessions.ts';
 
 /** A structured logger for worker events. Every method is optional; `console` fits. */
 export interface WorkerLogger {
@@ -106,6 +118,12 @@ export interface WorkerOptions extends TransportOptions {
    * `workflowType`, and only while the run executes code for the first time.
    */
   logger?: WorkerLogger;
+  /**
+   * Opts this worker into worker sessions (protocol 1.8+). Pass `true` for
+   * defaults (`maxConcurrentSessions: 10`, no extra capability labels) or an
+   * options object with `capabilities` and/or `maxConcurrentSessions`.
+   */
+  workerSessions?: boolean | WorkerSessionsOptions;
   /**
    * External payload storage. Task arguments, history payloads, signal and
    * update arguments stored by reference are always fetched and verified.
@@ -264,6 +282,8 @@ interface ActivityTask {
   last_heartbeat_details?: unknown;
   /** When the Server recorded those details. */
   last_heartbeat_at?: unknown;
+  /** The worker session Native admitted this activity attempt into, when present. */
+  worker_session?: unknown;
 }
 
 /** What an activity claim says about heartbeat resume: nothing, a checkpoint or none, or a claim that does not hold together. */
@@ -863,12 +883,16 @@ export class Worker {
   readonly #sticky = new StickyState();
   readonly #stickyCapacity: number;
   readonly #stickyTtlSeconds: number;
+  readonly #workerSessionsConfig: NormalizedWorkerSessionsConfig | null;
+  readonly #sessions: WorkerSessionManager | null;
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
   /** Whether the registration negotiated `continue_as_new_target_build` (protocol 1.21). */
   #targetBuild = false;
   /** Whether the last registration opted into `sticky_history_suffix`. */
   #stickyHistorySuffix = false;
+  /** Whether the last registration negotiated `worker_sessions`. */
+  #workerSessionsNegotiated = false;
   #registering: Promise<Registration> | null = null;
   /** The top-level `capabilities` of the cluster info read at the last registration. */
   #clusterCapabilities: Record<string, unknown> = {};
@@ -923,6 +947,8 @@ export class Worker {
     this.#cache = new RunCache(this.#stickyCapacity, (evictedRunId) => {
       this.#sticky.noteCapacityEviction(evictedRunId);
     });
+    this.#workerSessionsConfig = normalizeWorkerSessionsOptions(options.workerSessions);
+    this.#sessions = this.#workerSessionsConfig === null ? null : new WorkerSessionManager(this.#workerSessionsConfig.maxConcurrentSessions);
     this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
   }
 
@@ -964,6 +990,9 @@ export class Worker {
         return;
       }
       const loops: Promise<void>[] = [this.#heartbeatLoop(stop.signal)];
+      if (this.#sessions !== null) {
+        loops.push(this.#sessionRenewalLoop(stop.signal));
+      }
       if (this.#workflows.size > 0) {
         loops.push(
           this.#pollLoop(
@@ -1015,6 +1044,7 @@ export class Worker {
       external?.removeEventListener('abort', onAbort);
       this.#cache.clear();
       this.#sticky.clear();
+      await this.#closeAllHeldSessions();
       await this.#deregister();
       this.#running = false;
       this.#stop = null;
@@ -1059,6 +1089,9 @@ export class Worker {
     const cluster = objectBlock(info['capabilities']) ?? {};
     const protocol = objectBlock(info['worker_protocol']);
     const serverCaps = objectBlock(protocol?.['server_capabilities']);
+    if (this.#workerSessionsConfig !== null && serverCaps !== null && objectBlock(serverCaps['worker_sessions'])?.['supported'] !== true) {
+      throw new ServerError('register worker', 409, 'worker_sessions_unavailable', 'the Server does not advertise worker_sessions', null, null);
+    }
     // Retry attempts carry the last heartbeat details of earlier attempts
     // only for a worker that declares activity_heartbeat_resume.
     const heartbeatResume = this.#activities.size > 0 && advertisedVersion(serverCaps?.['activity_heartbeat_resume'], 1);
@@ -1091,15 +1124,21 @@ export class Worker {
       capabilities !== null &&
       typeof capabilities === 'object' &&
       (capabilities as Record<string, unknown>)['continue_as_new_target_build'] === true;
+    const regServerCaps = capabilities !== null && typeof capabilities === 'object' ? (capabilities as Record<string, unknown>) : {};
     this.#registration = Object.freeze({
       workerId: this.workerId,
       registrationToken: token,
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
-      serverCapabilities: capabilities !== null && typeof capabilities === 'object' ? (capabilities as Record<string, unknown>) : {},
+      serverCapabilities: regServerCaps,
     });
     this.#clusterCapabilities = cluster;
     this.#heartbeatResume = heartbeatResume;
     this.#stickyHistorySuffix = stickyHistorySuffix;
+    this.#workerSessionsNegotiated =
+      this.#workerSessionsConfig !== null &&
+      (objectBlock(regServerCaps['worker_sessions'])?.['supported'] === true ||
+        objectBlock(serverCaps?.['worker_sessions'])?.['supported'] === true ||
+        (serverCaps === null && regServerCaps['worker_sessions'] === undefined));
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
   }
@@ -1132,6 +1171,9 @@ export class Worker {
     const capabilities = engineCapabilities(this.#registration?.serverCapabilities ?? {}, this.#clusterCapabilities);
     if (this.#targetBuild) {
       capabilities.continue_as_new_target_build = true;
+    }
+    if (this.#workerSessionsNegotiated) {
+      capabilities.worker_sessions = true;
     }
     return capabilities;
   }
@@ -1168,11 +1210,18 @@ export class Worker {
       capability_manifest: {
         // A worker that runs workflows can run their local activities.
         local_activities: { supported: this.#workflows.size > 0, minimum_protocol_version: LOCAL_ACTIVITIES_PROTOCOL_VERSION },
-        worker_sessions: { supported: false },
+        worker_sessions:
+          this.#workerSessionsConfig !== null
+            ? { supported: true, minimum_protocol_version: WORKER_SESSIONS_PROTOCOL_VERSION }
+            : { supported: false },
         sticky_execution: stickyEnabled ? { supported: true, minimum_protocol_version: STICKY_EXECUTION_PROTOCOL_VERSION } : { supported: false },
         parallel_group_policies: { supported: true, version: 1, policies: ['propagate', 'cancel_remaining', 'settle'] },
       },
     };
+    if (this.#workerSessionsConfig !== null) {
+      (body['capabilities'] as string[]).push('worker_sessions', ...this.#workerSessionsConfig.capabilities);
+      body['max_concurrent_worker_sessions'] = this.#workerSessionsConfig.maxConcurrentSessions;
+    }
     if (stickyEnabled) {
       (body['capabilities'] as string[]).push('sticky_execution');
       if (stickyHistorySuffix) {
@@ -1261,6 +1310,7 @@ export class Worker {
     this.#logger.warn?.('worker registration went stale; registering again', { workerId: this.workerId });
     this.#cache.clear();
     this.#sticky.clear();
+    this.#sessions?.clear();
     await this.#register(signal);
   }
 
@@ -1295,14 +1345,18 @@ export class Worker {
       }
       const token = this.#registration.registrationToken;
       try {
+        const heartbeatBody: Record<string, unknown> = {
+          worker_id: this.workerId,
+          registration_token: token,
+          task_queues: [this.taskQueue],
+          active_slots: this.#activeWorkflowTasks + this.#activeActivityTasks,
+        };
+        if (this.#sessions !== null) {
+          heartbeatBody['available_worker_session_slots'] = this.#sessions.availableSlots();
+        }
         await this.#transport.request('worker heartbeat', '/worker/heartbeat', {
           plane: 'worker',
-          body: {
-            worker_id: this.workerId,
-            registration_token: token,
-            task_queues: [this.taskQueue],
-            active_slots: this.#activeWorkflowTasks + this.#activeActivityTasks,
-          },
+          body: heartbeatBody,
           signal,
         });
       } catch (error) {
@@ -1317,6 +1371,127 @@ export class Worker {
           this.#logger.warn?.('worker heartbeat failed', { error: String(error) });
         }
       }
+    }
+  }
+
+  async #sessionRenewalLoop(signal: AbortSignal): Promise<void> {
+    const sessions = this.#sessions;
+    if (sessions === null) {
+      return;
+    }
+    while (!signal.aborted) {
+      await sleep(WORKER_SESSION_RENEWAL_CHECK_MS, signal);
+      if (signal.aborted || this.#registration === null) {
+        return;
+      }
+      for (const held of sessions.due(Date.now())) {
+        if (signal.aborted || this.#registration === null) {
+          return;
+        }
+        await this.#renewHeldSession(held, signal);
+      }
+    }
+  }
+
+  async #renewHeldSession(held: HeldWorkerSession, signal: AbortSignal): Promise<void> {
+    const registration = this.#registration;
+    if (registration === null || this.#sessions === null) {
+      return;
+    }
+    const startedAt = Date.now();
+    const timeout = new AbortController();
+    const budgetMs = Math.max(1_000, Math.floor((held.leaseSeconds * 1_000) / 4));
+    const onStop = (): void => {
+      timeout.abort();
+    };
+    signal.addEventListener('abort', onStop, { once: true });
+    const timer = setTimeout(() => {
+      timeout.abort();
+    }, budgetMs);
+    try {
+      const answer = await this.#transport.request<Record<string, unknown>>(
+        'renew worker session',
+        `/worker/sessions/${segment(held.id)}/heartbeat`,
+        {
+          plane: 'worker',
+          body: {
+            worker_id: this.workerId,
+            lease_seconds: held.leaseSeconds,
+            registration_token: registration.registrationToken,
+          },
+          signal: timeout.signal,
+        },
+      );
+      const session = objectBlock(answer['session']);
+      const valid =
+        answer['admitted'] === true &&
+        answer['outcome'] === 'heartbeat_recorded' &&
+        session?.['session_id'] === held.id &&
+        session?.['status'] === 'active' &&
+        session?.['lease_owner'] === this.workerId;
+      if (!valid) {
+        this.#sessions.drop(held);
+        this.#logger.warn?.('worker no longer holds worker session', { workerId: this.workerId, sessionId: held.id, reason: 'invalid_worker_session_receipt' });
+        return;
+      }
+      held.renewedAtMs = startedAt;
+    } catch (error) {
+      if (signal.aborted) {
+        return;
+      }
+      if (error instanceof ServerError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+        this.#sessions.drop(held);
+        this.#logger.warn?.('worker no longer holds worker session', { workerId: this.workerId, sessionId: held.id, status: error.status, reason: error.reason });
+        return;
+      }
+      this.#logger.warn?.('worker session renewal failed', { workerId: this.workerId, sessionId: held.id, error: String(error) });
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onStop);
+    }
+  }
+
+  async #closeHeldSession(held: HeldWorkerSession, reason: string): Promise<void> {
+    const registration = this.#registration;
+    if (registration === null || this.#sessions === null) {
+      this.#sessions?.drop(held);
+      return;
+    }
+    const timeout = new AbortController();
+    const timer = setTimeout(() => {
+      timeout.abort();
+    }, 5_000);
+    try {
+      const answer = await this.#transport.request<Record<string, unknown>>('close worker session', `/worker/sessions/${segment(held.id)}`, {
+        plane: 'worker',
+        method: 'DELETE',
+        body: {
+          worker_id: this.workerId,
+          reason,
+          registration_token: registration.registrationToken,
+        },
+        signal: timeout.signal,
+      });
+      const session = objectBlock(answer['session']);
+      const outcome = answer['outcome'];
+      if (answer['admitted'] !== true || (outcome !== 'closed' && outcome !== 'already_closed') || session?.['session_id'] !== held.id) {
+        this.#logger.warn?.('worker session close returned an unexpected receipt', { workerId: this.workerId, sessionId: held.id });
+      }
+    } catch (error) {
+      this.#logger.warn?.('could not close worker session', { workerId: this.workerId, sessionId: held.id, error: String(error) });
+    } finally {
+      clearTimeout(timer);
+      this.#sessions.drop(held);
+    }
+  }
+
+  async #closeAllHeldSessions(): Promise<void> {
+    const sessions = this.#sessions;
+    if (sessions === null) {
+      return;
+    }
+    for (const held of sessions.all()) {
+      await this.#closeHeldSession(held, 'worker_shutdown');
     }
   }
 
@@ -2205,6 +2380,7 @@ export class Worker {
       taskQueue: this.taskQueue,
       idempotencyKey: null,
       local: true,
+      workerSessionId: null,
     });
     const context: ActivityContext = Object.freeze({
       info,
@@ -2215,6 +2391,9 @@ export class Worker {
       // A local attempt has no claim, so no checkpoint information, as in Go and Rust.
       lastHeartbeatCheckpoint: (): never => {
         throw new ActivityHeartbeatResumeUnavailable('a local activity carries no heartbeat checkpoint; its attempts run in one workflow task');
+      },
+      closeWorkerSession: (): never => {
+        throw new NoWorkerSessionError('a local activity does not run in a worker session');
       },
     });
     const close = (): LocalActivityHeartbeatReport[] => {
@@ -2412,6 +2591,18 @@ export class Worker {
     if (args === null) {
       return;
     }
+    const claimedSession = this.#sessions === null ? null : parseClaimedWorkerSession(task.worker_session);
+    const heldSession = this.#sessions === null ? null : this.#sessions.begin(claimedSession, this.workerId);
+    let sessionEnded = false;
+    const finishSession = async (): Promise<void> => {
+      if (sessionEnded || heldSession === null || this.#sessions === null) {
+        return;
+      }
+      sessionEnded = true;
+      if (this.#sessions.end(heldSession)) {
+        await this.#closeHeldSession(heldSession, heldSession.closeReason ?? 'closed_by_activity');
+      }
+    };
     const info: ActivityInfo = Object.freeze({
       activityType: task.activity_type,
       taskId: task.task_id,
@@ -2425,25 +2616,43 @@ export class Worker {
       taskQueue: this.taskQueue,
       idempotencyKey: task.idempotency_key ?? null,
       local: false,
+      workerSessionId: heldSession?.id ?? claimedSession?.sessionId ?? null,
     });
     const context: ActivityContext = Object.freeze({
       info,
       signal: controller.signal,
-      heartbeat: (progress?: HeartbeatOptions) => this.#heartbeatActivity(task, controller, progress),
+      heartbeat: (progress?: HeartbeatOptions) => this.#heartbeatActivity(task, controller, heldSession, progress),
       lastHeartbeatCheckpoint: (): ActivityHeartbeatCheckpoint | null => {
         if (resume.kind !== 'available') {
           throw new ActivityHeartbeatResumeUnavailable();
         }
         return resume.checkpoint;
       },
+      closeWorkerSession: (reason?: string): void => {
+        if (this.#sessions === null || heldSession === null) {
+          throw new NoWorkerSessionError();
+        }
+        let normalizedReason: string | undefined;
+        if (reason !== undefined) {
+          if (typeof reason !== 'string' || reason.trim() === '' || reason.trim().length > 255) {
+            throw new TypeError('closeWorkerSession reason must be a non-empty string of at most 255 characters');
+          }
+          normalizedReason = reason.trim();
+        }
+        if (!this.#sessions.requestClose(heldSession, normalizedReason)) {
+          throw new NoWorkerSessionError('the worker session has already ended');
+        }
+      },
     });
     let value: unknown;
     try {
       value = await implementation.run(context, ...args);
     } catch (error) {
+      await finishSession();
       await this.#reportActivityError(task, controller, error);
       return;
     }
+    await finishSession();
     await this.#completeActivity(task, controller, value);
   }
 
@@ -2473,8 +2682,8 @@ export class Worker {
       await this.#acknowledgeStop(task);
       return;
     }
-    if (stopped?.reason === 'lease_lost') {
-      // The Server already gave the attempt away; nothing to report.
+    if (stopped?.reason === 'lease_lost' || stopped?.reason === 'session_lost') {
+      // The Server already gave the attempt away or ended its session; nothing to report.
       return;
     }
     if (stopped?.reason === 'worker_shutdown' && classifyFailure(error) === null) {
@@ -2538,7 +2747,12 @@ export class Worker {
     return { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: this.#token() };
   }
 
-  async #heartbeatActivity(task: ActivityTask, controller: AbortController, progress: HeartbeatOptions = {}): Promise<void> {
+  async #heartbeatActivity(
+    task: ActivityTask,
+    controller: AbortController,
+    heldSession: HeldWorkerSession | null,
+    progress: HeartbeatOptions = {},
+  ): Promise<void> {
     if (controller.signal.aborted) {
       return;
     }
@@ -2560,6 +2774,13 @@ export class Worker {
       });
     } catch (error) {
       if (error instanceof ServerError && error.status === 409) {
+        if (SESSION_LOST_REASONS.has(error.reason)) {
+          if (heldSession !== null) {
+            this.#sessions?.drop(heldSession);
+          }
+          this.#stopActivity(controller, 'session_lost', `the activity worker session was lost (${error.reason})`);
+          return;
+        }
         this.#stopActivity(controller, 'lease_lost', `the Server refused the heartbeat (${error.reason})`);
         return;
       }
@@ -2568,7 +2789,18 @@ export class Worker {
     if (answer['cancel_requested'] === true) {
       this.#stopActivity(controller, 'cancelled', 'the activity was cancelled');
     } else if (answer['can_continue'] === false) {
-      this.#stopActivity(controller, 'lease_lost', `the attempt can no longer continue (${String(answer['reason'] ?? 'unknown')})`);
+      const reason = String(answer['reason'] ?? 'unknown');
+      if (SESSION_LOST_REASONS.has(reason)) {
+        if (heldSession !== null) {
+          this.#sessions?.drop(heldSession);
+        }
+        this.#stopActivity(controller, 'session_lost', `the activity worker session was lost (${reason})`);
+        return;
+      }
+      this.#stopActivity(controller, 'lease_lost', `the attempt can no longer continue (${reason})`);
+    } else if (heldSession !== null) {
+      // Activity heartbeats also renew the session lease on the Server.
+      heldSession.renewedAtMs = Date.now();
     }
   }
 

@@ -22,6 +22,13 @@ import {
   scheduleListQuery,
 } from './schedules.ts';
 import { type WorkflowListOptions, type WorkflowPage, workflowListQuery, workflowPage, type WorkflowSummary } from './workflows.ts';
+import {
+  type WorkerSessionDescription,
+  workerSessionDescription,
+  type WorkerSessionList,
+  workerSessionList,
+  type WorkerSessionQueryOptions,
+} from './worker-sessions.ts';
 import type { HistoryEvent } from '../workflow/protocol.ts';
 import {
   type QueryReference,
@@ -721,6 +728,33 @@ export class Client {
       }
       page = await this.listWorkflows({ ...options, nextPageToken: page.nextPageToken });
     }
+  }
+
+  /**
+   * Lists worker sessions in this namespace (`GET /api/worker-sessions`),
+   * newest change first, together with aggregate status counts.
+   */
+  async workerSessions(options: WorkerSessionQueryOptions = {}): Promise<WorkerSessionList> {
+    const request: { plane: 'control'; signal?: AbortSignal } = { plane: 'control' };
+    if (options.signal !== undefined) {
+      request.signal = options.signal;
+    }
+    const answer = await this.transport.request<Record<string, unknown>>('list worker sessions', '/worker-sessions', request);
+    return workerSessionList('list worker sessions', answer);
+  }
+
+  /**
+   * Reads the diagnostic snapshot of one worker session
+   * (`GET /api/worker-sessions/{sessionId}`).
+   */
+  async workerSession(sessionId: string, options: WorkerSessionQueryOptions = {}): Promise<WorkerSessionDescription> {
+    const id = wireName('worker session id', sessionId);
+    const request: { plane: 'control'; signal?: AbortSignal } = { plane: 'control' };
+    if (options.signal !== undefined) {
+      request.signal = options.signal;
+    }
+    const answer = await this.transport.request<Record<string, unknown>>('describe worker session', `/worker-sessions/${segment(id)}`, request);
+    return workerSessionDescription('describe worker session', answer['session']);
   }
 
   /** A handle for an existing workflow. Without `runId` it targets the current run. */

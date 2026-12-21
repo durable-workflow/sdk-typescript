@@ -976,6 +976,9 @@ function localRoutingRefusal(given: Readonly<ActivityOptions>): string | null {
   if (given.taskQueue !== undefined) {
     return 'it sets a task queue; a local activity runs in the workflow worker and takes no queue';
   }
+  if (given.workerSession !== undefined) {
+    return 'it sets a worker session; a local activity runs in the workflow worker and cannot join a worker session';
+  }
   if (given.scheduleToStartTimeout !== undefined) {
     return 'it sets a schedule-to-start timeout; a local activity is never queued';
   }
@@ -4031,6 +4034,17 @@ class RunCore {
   }
 
   #commitOp(op: OpState, sequence: number): void {
+    if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#options.capabilities?.worker_sessions !== true && this.#nextRecord() === undefined) {
+      // A recorded session activity replays on any worker; a new one needs
+      // workerSessions on the workflow worker and Server support.
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_capability',
+          `${op.label} runs in a worker session, which needs workerSessions on the workflow worker and a Server that supports worker_sessions`,
+          'worker_sessions',
+        ),
+      );
+    }
     if (op.kind === 'child' && op.fields['retry_policy'] !== undefined && this.#options.capabilities?.child_workflow_retry_policy !== true && this.#nextRecord() === undefined) {
       // A recorded child replays on any Server; a new one needs the field.
       throw this.#poison(
