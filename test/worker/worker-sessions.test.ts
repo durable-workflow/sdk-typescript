@@ -300,6 +300,60 @@ describe('Worker session registration, renewal, close and limits', () => {
     });
   });
 
+  function sessionTask(id: string, type: string): Record<string, unknown> {
+    return {
+      ...activityTask({ id, type, arguments: encodeArguments(['a']) }),
+      lease_owner: 'worker-sess-1',
+      worker_session: { session_id: `sess-${id}`, status: 'active', lease_owner: 'worker-sess-1', lease_seconds: 2, ttl_expires_at: null },
+    };
+  }
+
+  test('renews a session while its activity still runs after shutdown began', async () => {
+    const server = new FakeServer();
+    withSessionsClusterInfo(server, true);
+    server.handlers.set('/worker/sessions/sess-drain/heartbeat', () => ({
+      status: 200,
+      body: { admitted: true, outcome: 'heartbeat_recorded', session: { session_id: 'sess-drain', status: 'active', lease_owner: 'worker-sess-1' } },
+    }));
+    let finish: () => void = () => undefined;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let begun: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      begun = resolve;
+    });
+    const activity = implementActivity(work, async (_ctx, _v: string) => {
+      begun();
+      await finished;
+      return 'done';
+    });
+    server.activityTasks.push(sessionTask('drain', 'sess.work'));
+    await running(createWorker(server, { activities: [activity], workerSessions: true, activityShutdownGraceMs: 10_000 }), async (stop) => {
+      await started;
+      const stopping = stop();
+      const before = server.calls('/worker/sessions/sess-drain/heartbeat').length;
+      await server.until('/worker/sessions/sess-drain/heartbeat', before + 1, 5000);
+      finish();
+      await stopping;
+      const paths = server.received.map((call) => `${call.method} ${call.path}`);
+      const completed = paths.indexOf('POST /worker/activity-tasks/at-drain/complete');
+      const closed = paths.indexOf('DELETE /worker/sessions/sess-drain');
+      assert.ok(completed >= 0 && closed > completed, 'the session closes after its activity reported');
+    });
+  });
+
+  test('holds the session of an attempt that fails before its function runs', async () => {
+    const server = new FakeServer();
+    withSessionsClusterInfo(server, true);
+    server.activityTasks.push(sessionTask('unknown', 'sess.not-registered'));
+    await running(createWorker(server, { workerSessions: true }), async (stop) => {
+      await server.until('/at-unknown/fail');
+      await stop();
+      assert.equal(server.calls('/worker/sessions/sess-unknown').filter((call) => call.method === 'DELETE').length, 1);
+    });
+  });
+
   test('closeWorkerSession closes the session before activity completion and throws outside a session', async () => {
     const server = new FakeServer();
     withSessionsClusterInfo(server, true);

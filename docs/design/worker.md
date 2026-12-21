@@ -326,10 +326,15 @@ workflows with `stickyCacheSize > 0`: the worker registers `sticky_execution`
 warm runs and their applied history in `RunCache` keyed by `run_id`, sends
 `sticky_cache` (`worker_id`, `workflow_id`, `run_id`, `build_id`,
 `ttl_seconds` from `stickyCacheTtlSeconds` in `1..3600` defaulting to `300`,
-`history_last_sequence` when suffixes are negotiated, and per-claim `metrics`
-counters `hit`, `miss`, `eviction`, `forced_cold_replay`) on open completions,
-and omits `sticky_cache` and evicts the run on terminal completions. When
-`stickyCacheSize` is `0` or the worker runs only activities, it declares
+`history_last_sequence` when suffixes are negotiated, and the `metrics`
+counters `hit`, `miss`, `eviction`, `forced_cold_replay`, cumulative since the
+worker started; a forced cold replay counts as a miss too) on open completions,
+and omits `sticky_cache` and evicts the run on terminal completions.
+The kept histories are bounded at an estimated 16 MiB in all; the oldest runs
+are evicted past it, expired ones on the next workflow task, and a run whose
+history alone is larger is neither claimed nor kept. A history that has a gap,
+ends before the claim does or repeats a page cursor fails the task before any
+workflow code runs. When `stickyCacheSize` is `0` or the worker runs only activities, it declares
 `sticky_execution` unsupported and replays cold.
 
 ## Query tasks
@@ -520,12 +525,15 @@ A worker configured with `workerSessions` (`true` or
 `{ capabilities, maxConcurrentSessions }`) registers `worker_sessions` (manifest
 floor 1.18), its session capability labels, and `max_concurrent_worker_sessions`
 (default 10). When an activity claim carries an active `worker_session` owned
-by this worker, the worker tracks it, renews its lease at half `lease_seconds`
+by this worker, the worker tracks it, renews its lease once half of `lease_seconds`,
+less the second Native's whole-second expiry may cut off, has passed
 via `POST /api/worker/sessions/{id}/heartbeat` with `registration_token`,
 reports `available_worker_session_slots` on fleet heartbeats, and closes held
 sessions via `DELETE /api/worker/sessions/{id}` on `ctx.closeWorkerSession()`
 (before reporting the activity outcome) and on graceful shutdown (before
-deregistering). `client.workerSessions()` and `client.workerSession(id)` read
+deregistering). Renewals go on while the worker drains, until its last activity
+has finished. A claim's session is held from the claim on, even when the attempt
+fails before its function runs. `client.workerSessions()` and `client.workerSession(id)` read
 session diagnostics from `GET /api/worker-sessions` and
 `GET /api/worker-sessions/{id}`.
 

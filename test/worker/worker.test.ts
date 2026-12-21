@@ -54,6 +54,44 @@ async function running(subject: Worker, body: (stop: () => Promise<void>) => Pro
 }
 
 describe('Worker registration and lifecycle', () => {
+  test('a poll the Server refuses for good stops every loop after running tasks finish', async () => {
+    const server = new FakeServer();
+    let finish: () => void = () => undefined;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let refuse = false;
+    server.handlers.set('/worker/workflow-tasks/poll', () => (refuse ? { status: 401, body: { reason: 'unauthenticated', message: 'no' } } : undefined));
+    server.activityTasks.push({ ...activityTask({ id: 'last', type: 'test.greet', arguments: encodeArguments(['ada']) }) });
+    const subject = worker(server, {
+      activities: [
+        implementActivity(greet, async (_ctx, _name: string) => {
+          refuse = true;
+          await finished;
+          return 'hello';
+        }),
+      ],
+    });
+    const outcome = subject.run().then(
+      () => 'resolved',
+      (error: unknown) => error,
+    );
+    const deadline = Date.now() + 3000;
+    while (!refuse && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const polls = server.calls('/activity-tasks/poll').length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(server.calls('/activity-tasks/poll').length, polls, 'no loop polls once one was refused for good');
+    assert.equal(server.calls('/deregister').length, 0, 'the worker drains before it deregisters');
+    finish();
+    const error = await outcome;
+    assert.ok(error instanceof Error && 'status' in error && error.status === 401);
+    assert.equal(server.calls('/at-last/complete').length, 1);
+    assert.equal(server.calls('/deregister').length, 1);
+  });
+
   test('registers with the capability manifest, heartbeats with its token and deregisters on abort', async () => {
     const server = new FakeServer();
     await running(worker(server), async (stop) => {

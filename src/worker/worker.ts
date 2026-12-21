@@ -868,6 +868,18 @@ const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
 const STOP_PENDING_BUDGET_MS = 25_000;
 const STOP_PENDING_LEASE_MARGIN_MS = 5_000;
 
+/**
+ * Refuses a history that ends before the claim does: replaying it would run
+ * workflow code against a past the Server never recorded.
+ */
+function reachingEnd(events: HistoryEvent[], expectedLast: number | null): HistoryEvent[] {
+  const last = events.at(-1)?.sequence ?? 0;
+  if (expectedLast !== null && last < expectedLast) {
+    throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history does not reach the end of the claim');
+  }
+  return events;
+}
+
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
 export class Worker {
   /** The worker id (the `workerId` option, or a random `ts-` id). */
@@ -880,7 +892,11 @@ export class Worker {
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
   readonly #logger: WorkerLogger;
   readonly #cache: RunCache;
-  readonly #sticky = new StickyState();
+  readonly #sticky = new StickyState({
+    onEvict: (runId) => {
+      this.#cache.evict(runId);
+    },
+  });
   readonly #stickyCapacity: number;
   readonly #stickyTtlSeconds: number;
   readonly #workerSessionsConfig: NormalizedWorkerSessionsConfig | null;
@@ -990,9 +1006,6 @@ export class Worker {
         return;
       }
       const loops: Promise<void>[] = [this.#heartbeatLoop(stop.signal)];
-      if (this.#sessions !== null) {
-        loops.push(this.#sessionRenewalLoop(stop.signal));
-      }
       if (this.#workflows.size > 0) {
         loops.push(
           this.#pollLoop(
@@ -1039,7 +1052,26 @@ export class Worker {
           ),
         );
       }
-      await Promise.all(loops);
+      // Activities still run while the worker drains, so their sessions'
+      // leases are renewed until the last one has finished.
+      const drained = new AbortController();
+      const renewals = this.#sessions === null ? null : this.#sessionRenewalLoop(drained.signal);
+      const failures: unknown[] = [];
+      await Promise.all(
+        loops.map((loop) =>
+          loop.catch((error: unknown) => {
+            // One loop that cannot go on stops the worker: the others drain
+            // before it closes its sessions and deregisters.
+            failures.push(error);
+            stop.abort();
+          }),
+        ),
+      );
+      drained.abort();
+      await renewals;
+      if (failures.length > 0) {
+        throw failures[0];
+      }
     } finally {
       external?.removeEventListener('abort', onAbort);
       this.#cache.clear();
@@ -1507,6 +1539,7 @@ export class Worker {
   ): Promise<void> {
     const inflight = new Set<Promise<void>>();
     let failures = 0;
+    let refusal: { error: unknown } | null = null;
     while (!stop.aborted) {
       await waitForSlot(inflight, slots, stop);
       if (stop.aborted) {
@@ -1523,8 +1556,11 @@ export class Worker {
         failures++;
         this.#logger.warn?.(`${kind} poll failed`, { error: String(error) });
         // A refusal that will not change (authentication, protocol) stops the loop.
+        // The whole worker stops, and tasks it already took still finish.
         if (permanentPollRefusal(error)) {
-          throw error;
+          refusal = { error };
+          this.#stop?.abort();
+          break;
         }
         await sleep(backoff(failures), stop);
         continue;
@@ -1537,6 +1573,9 @@ export class Worker {
       await drain();
     }
     await Promise.allSettled([...inflight]);
+    if (refusal !== null) {
+      throw refusal.error;
+    }
   }
 
   /** Holds a running task in `inflight` until it settles, logging its failure. */
@@ -1784,6 +1823,7 @@ export class Worker {
 
   async #pageHistory(task: WorkflowTask, initial: HistoryEvent[], firstToken: string | null, fetchFirstPage = false): Promise<HistoryEvent[]> {
     const events = [...initial];
+    const seen = new Set<string>();
     let token = firstToken;
     for (let first = fetchFirstPage; first || (typeof token === 'string' && token !== ''); first = false) {
       const body: Record<string, unknown> = {
@@ -1792,6 +1832,10 @@ export class Worker {
         registration_token: this.#token(),
       };
       if (typeof token === 'string' && token !== '') {
+        if (seen.has(token)) {
+          throw new TransportError('read workflow task history', 'invalid_response', 'a history page repeats an earlier next_history_page_token');
+        }
+        seen.add(token);
         body['next_history_page_token'] = token;
       }
       const page = await this.#transport.request<Record<string, unknown>>(
@@ -1838,12 +1882,27 @@ export class Worker {
     const forced = task.sticky_replay_mode === FORCED_COLD_REPLAY;
 
     if (!this.#stickyEnabled()) {
-      const events = after > 0 ? await this.#refetchFullHistory(task, expectedLast) : await this.#pageHistory(task, rawInitial, initialToken);
+      const events = after > 0 ? await this.#refetchFullHistory(task, expectedLast) : reachingEnd(await this.#pageHistory(task, rawInitial, initialToken), expectedLast);
       return { events, warmRun: undefined };
     }
 
     const cachedRun = this.#cache.take(task.run_id);
-    const { record } = this.#sticky.take(task.run_id);
+    try {
+      return await this.#loadStickyHistory(task, cachedRun, { initial: rawInitial, token: initialToken, after, expectedLast, forced });
+    } catch (error) {
+      cachedRun?.dispose();
+      throw error;
+    }
+  }
+
+  /** {@link #loadTaskHistory} for a worker with sticky execution; `cachedRun` is the warm run taken for the task. */
+  async #loadStickyHistory(
+    task: WorkflowTask,
+    cachedRun: WorkflowRun | undefined,
+    claim: { initial: HistoryEvent[]; token: string | null; after: number; expectedLast: number | null; forced: boolean },
+  ): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
+    const { initial: rawInitial, token: initialToken, after, expectedLast, forced } = claim;
+    const record = this.#sticky.take(task.run_id);
     const buildId = this.#stickyBuildId();
     const recordUsable =
       cachedRun !== undefined &&
@@ -1879,7 +1938,7 @@ export class Worker {
     }
 
     // Full history delivered (after === 0).
-    const fullEvents = await this.#pageHistory(task, rawInitial, initialToken);
+    const fullEvents = reachingEnd(await this.#pageHistory(task, rawInitial, initialToken), expectedLast);
     if (forced) {
       cachedRun?.dispose();
       this.#sticky.recordForcedColdReplay();
@@ -1903,11 +1962,11 @@ export class Worker {
 
   /** Refetches a task's entire history from sequence 1 after a sticky suffix miss. */
   async #refetchFullHistory(task: WorkflowTask, expectedLast: number | null): Promise<HistoryEvent[]> {
-    const events = await this.#pageHistory(task, [], null, true);
-    if (expectedLast !== null && events.length > expectedLast) {
-      return events.slice(0, expectedLast);
+    const events = reachingEnd(await this.#pageHistory(task, [], null, true), expectedLast);
+    if (!isContiguousHistory(events)) {
+      throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
     }
-    return events;
+    return expectedLast !== null && events.length > expectedLast ? events.slice(0, expectedLast) : events;
   }
 
   #rememberWarmRun(task: WorkflowTask, run: WorkflowRun, rawHistory: readonly HistoryEvent[]): void {
@@ -1916,16 +1975,17 @@ export class Worker {
       this.#sticky.delete(task.run_id);
       return;
     }
-    if (isContiguousHistory(rawHistory)) {
-      this.#sticky.set(task.workflow_id, task.run_id, this.#stickyBuildId(), rawHistory, this.#stickyTtlSeconds);
-    } else {
+    if (!isContiguousHistory(rawHistory) || !this.#sticky.set(task.workflow_id, task.run_id, this.#stickyBuildId(), rawHistory, this.#stickyTtlSeconds)) {
+      // Without its history the warm run could never be matched to a claim.
       this.#sticky.delete(task.run_id);
+      run.dispose();
+      return;
     }
     this.#cache.set(task.run_id, run);
   }
 
   #stickyCompletionClaim(task: WorkflowTask, rawHistory: readonly HistoryEvent[]): StickyCacheClaim | null {
-    if (!this.#stickyEnabled() || !isContiguousHistory(rawHistory)) {
+    if (!this.#stickyEnabled() || !isContiguousHistory(rawHistory) || !this.#sticky.fits(rawHistory)) {
       return null;
     }
     const buildId = this.#stickyBuildId();
@@ -1943,7 +2003,7 @@ export class Worker {
       run_id: task.run_id,
       build_id: buildId,
       ttl_seconds: this.#stickyTtlSeconds,
-      metrics: this.#sticky.takeMetrics(),
+      metrics: this.#sticky.metrics(),
     };
     if (this.#stickyHistorySuffix) {
       claim.history_last_sequence = rawHistory.length;
@@ -2570,11 +2630,6 @@ export class Worker {
   }
 
   async #runActivity(task: ActivityTask, controller: AbortController): Promise<void> {
-    const implementation = this.#activities.get(task.activity_type);
-    if (implementation === undefined) {
-      await this.#failActivity(task, { type: 'ActivityNotRegistered', message: `activity type ${task.activity_type} is not registered on this worker`, non_retryable: false });
-      return;
-    }
     const resume: HeartbeatResume = this.#heartbeatResume ? heartbeatResume(task, this.#transport.namespace, this.taskQueue) : { kind: 'unavailable' };
     if (resume.kind === 'invalid') {
       // Refused before the activity runs, as in the Go, PHP, Python and Rust
@@ -2587,10 +2642,8 @@ export class Worker {
       });
       return;
     }
-    const args = await this.#activityArguments(task);
-    if (args === null) {
-      return;
-    }
+    // The claim admitted the session, so it is held from here on, even when
+    // the attempt fails before its function runs.
     const claimedSession = this.#sessions === null ? null : parseClaimedWorkerSession(task.worker_session);
     const heldSession = this.#sessions === null ? null : this.#sessions.begin(claimedSession, this.workerId);
     let sessionEnded = false;
@@ -2603,6 +2656,23 @@ export class Worker {
         await this.#closeHeldSession(heldSession, heldSession.closeReason ?? 'closed_by_activity');
       }
     };
+    const implementation = this.#activities.get(task.activity_type);
+    if (implementation === undefined) {
+      await finishSession();
+      await this.#failActivity(task, { type: 'ActivityNotRegistered', message: `activity type ${task.activity_type} is not registered on this worker`, non_retryable: false });
+      return;
+    }
+    let args: unknown[] | null;
+    try {
+      args = await this.#activityArguments(task);
+    } catch (error) {
+      await finishSession();
+      throw error;
+    }
+    if (args === null) {
+      await finishSession();
+      return;
+    }
     const info: ActivityInfo = Object.freeze({
       activityType: task.activity_type,
       taskId: task.task_id,
@@ -2777,6 +2847,7 @@ export class Worker {
         body[key] = progress[key];
       }
     }
+    const startedAt = Date.now();
     let answer: Record<string, unknown>;
     try {
       answer = await this.#transport.request<Record<string, unknown>>('record activity heartbeat', `/worker/activity-tasks/${segment(task.task_id)}/heartbeat`, {
@@ -2801,7 +2872,7 @@ export class Worker {
     }
     if (heldSession !== null) {
       // Activity heartbeats also renew the session lease on the Server.
-      heldSession.renewedAtMs = Date.now();
+      heldSession.renewedAtMs = startedAt;
     }
   }
 
