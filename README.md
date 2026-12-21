@@ -107,6 +107,18 @@ for await (const run of client.workflows({ status: 'running', workflowType: 'ord
 }
 ```
 
+The client also administers namespaces, with an administrator's token:
+
+```ts
+await client.createNamespace('billing', { description: 'Invoices', retentionDays: 14, maxWorkflowRunTimeoutSeconds: 86_400 });
+await client.updateNamespace('billing', { retentionDays: 30 }); // the other settings stay
+console.log((await client.listNamespaces()).map((namespace) => namespace.name));
+```
+
+`describeNamespace`, `setNamespaceExternalStorage` and `deleteNamespace`
+complete the set. Deleting a namespace deletes every workflow in it, open
+ones included, without asking for confirmation.
+
 ## Signals, queries and updates
 
 A workflow declares the messages it accepts, and sets a handler or waits for
