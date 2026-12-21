@@ -531,7 +531,7 @@ the report only after the activity had run:
 
 - a `taskQueue` and a `scheduleToStartTimeout`, which the contract's
   `routing.rejected_options` names (`queue`, `schedule_to_start_timeout`;
-  its `connection` and `worker_session` have no TypeScript option);
+  its `connection` has no TypeScript option), and a `workerSession`;
 - `cancellationPolicy: 'abandon'`: a local activity cannot outlive the task
   that runs it;
 - a schedule-to-close timeout shorter than the start-to-close timeout, a
