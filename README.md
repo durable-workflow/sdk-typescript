@@ -159,6 +159,32 @@ Server admits it once and returns the original receipt (`retained: true`).
 await handle.signalWithOptions(approve, ['carol'], { requestId: 'approve-order-43' });
 ```
 
+A workflow can read an ordered message stream instead of signals. The Server
+numbers each message, drops a repeated message id, and carries unconsumed
+messages across continue-as-new:
+
+```ts
+const addLine = defineActivity<[string], void>('orders.add-line');
+
+const lines = defineWorkflow('orders.lines', async (ctx) => {
+  const stream = ctx.messageStream('lines');
+  for (;;) {
+    for (const message of await stream.receive(10)) {
+      const sku = message.args[0] as string | null;
+      if (sku === null) {
+        return 'closed';
+      }
+      await ctx.activity(addLine, sku);
+    }
+  }
+});
+
+const lineHandle = await client.start(lines, { workflowId: 'order-44', taskQueue: 'orders' });
+await lineHandle.appendMessage('lines', 'order-44:line-1', 'sku-1'); // position 1
+await lineHandle.appendMessage('lines', 'order-44:line-1', 'sku-1'); // duplicate: position 1 again
+await lineHandle.appendMessage('lines', 'order-44:close', null);
+```
+
 Workflow code can also:
 
 - wait for state with `ctx.condition(key, predicate, { timeout })`, woken
@@ -181,6 +207,9 @@ Workflow code can also:
   once so replay decides the same way, and continue as new when
   `continueAsNewRecommended` is set;
 - read the schedule fire that started the run with `ctx.scheduleOrigin()`;
+- receive the messages clients append with `handle.appendMessage(stream,
+  messageId, ...args)` through `ctx.messageStream(stream).receive(maxItems)`,
+  once each and in the order the Server numbered them;
 - clean up before a timeout: a run started with `timeoutCleanupSeconds`
   (and `executionTimeoutSeconds` or `runTimeoutSeconds`) receives a
   `CancelledError` with `cancellationCause: 'timeout'` at its work deadline,

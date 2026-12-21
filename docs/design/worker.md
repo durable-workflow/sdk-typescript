@@ -168,9 +168,10 @@ without those capabilities.
   `condition_wait_update_settlement`, `cooperative_cancellation`,
   `activity_cancellation_acknowledgement`, `memo_upserts` and
   `typed_search_attributes`, plus `update_validation_tasks`
-  when a workflow type declares an update validator, `local_activities`
-  and `timeout_cleanup` when the worker runs a workflow type (Native refuses
-  a registration whose flat capability and manifest entry disagree, and
+  when a workflow type declares an update validator, `local_activities`,
+  `timeout_cleanup` and `message_streams` when the worker runs a workflow
+  type (Native refuses a registration whose flat capability and manifest
+  entry disagree, and
   admits a start that reserves timeout cleanup only when a live worker on
   its queue declares it), and `activity_heartbeat_resume` when the worker
   runs activities and the cluster info advertises it as
@@ -550,6 +551,11 @@ their work here:
   target builds with and without the capability, timeout cleanup (the
   marker only on the delivered error, a wrapped or copied error, a return
   during cleanup, a cancellation request) and a child's cleanup allowance.
+- `test/workflow/message-streams.test.ts`: messages received once each in
+  position order, warm and cold, batches of messages applied while the
+  workflow was busy, repeated ids and positions, a continued run's cursor
+  checkpoint, the cursors and waits a completion reports, and the names and
+  batch sizes refused.
 - `test/workflow/validators.test.ts`: update validators declared on the
   definition, approving and rejecting against replayed state, and the
   faults (an async validator, a durable call).

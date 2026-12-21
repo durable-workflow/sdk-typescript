@@ -873,3 +873,44 @@ describe('Worker update validation tasks', () => {
     });
   });
 });
+
+describe('Message streams', () => {
+  const consumer = defineWorkflow('test.streams', async (ctx) => (await ctx.messageStream('orders').receive(5)).map((message) => message.messageId));
+
+  test('a worker that runs workflows declares message streams', async () => {
+    const server = new FakeServer();
+    await running(worker(server), async () => {
+      const [registration] = await server.until('/worker/register');
+      assert.ok((registration?.body['capabilities'] as string[]).includes('message_streams'));
+    });
+    const activities = new FakeServer();
+    await running(worker(activities, { workflows: [] }), async () => {
+      const [registration] = await activities.until('/worker/register');
+      assert.ok(!(registration?.body['capabilities'] as string[]).includes('message_streams'));
+    });
+  });
+
+  test('a completion reports the stream wait, and the cursor a checkpoint carried', async () => {
+    const server = new FakeServer();
+    const checkpoint = { schema: 'durable-workflow.v2.message-stream.cursor', stream_name: 'orders', through_position: 2 };
+    server.workflowTasks.push(workflowTask({ run: 'r-fresh', type: 'test.streams', events: [['WorkflowStarted', {}]] }));
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r-continued',
+        type: 'test.streams',
+        events: [
+          ['WorkflowStarted', {}],
+          ['SignalReceived', { signal_id: 's-1', signal_name: '__durable_workflow_message_stream', arguments: toEnvelope([checkpoint]) }],
+        ],
+      }),
+    );
+    await running(worker(server, { workflows: [consumer], activities: [] }), async () => {
+      const [fresh, continued] = await server.until('/complete', 2);
+      assert.equal(fresh?.body['message_stream_cursors'], undefined);
+      assert.deepEqual(fresh?.body['message_stream_waits'], [{ stream_name: 'orders', after_position: 0 }]);
+      assert.deepEqual(continued?.body['message_stream_cursors'], [{ stream_name: 'orders', through_position: 2 }]);
+      assert.deepEqual(continued?.body['message_stream_waits'], [{ stream_name: 'orders', after_position: 2 }]);
+    });
+  });
+});
+
