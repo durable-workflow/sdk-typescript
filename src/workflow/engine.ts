@@ -1278,6 +1278,7 @@ class RunCore {
     if (this.#poisoned()) {
       return this.#result();
     }
+    this.#checkClaimOrder(events);
     this.#ingest(events);
     this.#activation++;
     this.#claim = claim ?? null;
@@ -1467,6 +1468,32 @@ class RunCore {
     this.#reusedResults.clear();
     this.#reusedMatched.clear();
     this.#claim = null;
+  }
+
+  /**
+   * Refuses a task this run cannot take because it saw another order than
+   * history records. A claimed signal, update or condition input is applied
+   * at the end of its task's history, but Native records the application when
+   * the task completes. An outcome recorded in between comes first in
+   * history, so a cold replay applies it first. The caller replays the
+   * history cold instead.
+   */
+  #checkClaimOrder(events: readonly HistoryEvent[]): void {
+    if (!this.#claimApplied || !Array.isArray(events)) {
+      return;
+    }
+    let outcome: HistoryEvent | undefined;
+    for (const event of events.slice(this.#history.length)) {
+      if (TASK_OUTCOME_EVENTS.has(event.event_type) || event.event_type === 'MessageCursorAdvanced') {
+        if (outcome !== undefined) {
+          throw new Error(`history records ${outcome.event_type} before the ${event.event_type} this run had already applied`);
+        }
+        return;
+      }
+      if (WAKE_EVENTS.has(event.event_type) && !writtenByTask(event)) {
+        outcome ??= event;
+      }
+    }
   }
 
   #ingest(events: readonly HistoryEvent[]): void {

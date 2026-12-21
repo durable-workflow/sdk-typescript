@@ -27,6 +27,11 @@
   revoked token) rejected `run()` and deregistered while its other polls went
   on. All of its polls now stop, tasks it already took finish, and then
   `run()` rejects.
+- **Fixed:** an activity, timer or child that finished while the task of a
+  signal, an update or a condition input was running is recorded before that
+  input. The run kept in memory had handled the input first, so its next task
+  could take another branch than a replay of its history takes. Such a task
+  now replays from history.
 - **Fixed:** a workflow history that ends before the task's claim does, or a
   history page that repeats its cursor, now fails the workflow task before any
   workflow code runs.
