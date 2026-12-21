@@ -109,7 +109,9 @@ describe('redrive against a real Native Server', { skip }, () => {
       assert.equal(started['recovery_kind'], 'redrive');
       assert.equal(started['continued_from_run_id'], source.runId);
       const reused = firstEvents.filter((event) => event.payload['reused_from_run_id'] === source.runId).map((event) => event.event_type);
-      assert.deepEqual(reused, ['ActivityCompleted', 'SideEffectRecorded', 'VersionMarkerRecorded', 'TimerFired']);
+      // With logical turns on, Native also copies the events that opened each step.
+      const outcomes = reused.filter((type) => !['ActivityScheduled', 'ActivityStarted', 'TimerScheduled'].includes(type));
+      assert.deepEqual(outcomes, ['ActivityCompleted', 'SideEffectRecorded', 'VersionMarkerRecorded', 'TimerFired']);
       assert.equal(lastEvent(firstEvents, 'WorkflowFailed')['failed_step_sequence'], 5);
 
       // A request id an earlier redrive of the workflow used is refused.

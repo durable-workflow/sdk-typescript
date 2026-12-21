@@ -37,7 +37,9 @@ export type RefusalKind =
   /** An update handler did not settle before the workflow went quiet, or awaited a durable call. */
   | 'update_handler_not_settled'
   /** A side effect function returned a promise; it must return its value synchronously. */
-  | 'side_effect_not_synchronous';
+  | 'side_effect_not_synchronous'
+  /** Workflow code used `getVersion` and a staged `patched` with one change id. */
+  | 'staged_patch_version_conflict';
 
 /** The refusal a workflow task reports with `outcome: 'refused'` and no steps. */
 export interface Refusal {
@@ -87,6 +89,25 @@ export class NondeterminismError extends Error {
     this.name = 'NondeterminismError';
     this.atSequence = atSequence;
     this.recordedEventType = recordedEventType;
+  }
+}
+
+/**
+ * History records a staged patch decision for a change id this worker or
+ * replay does not declare, so it cannot tell which branch the run took. A
+ * worker releases the task to one that lists the id in `supportedPatchIds`.
+ */
+export class UnsupportedWorkflowPatchError extends Error {
+  /** The staged patch's change id. */
+  readonly changeId: string;
+  /** The recorded decision: 1 for the patched branch, -1 for the legacy one. */
+  readonly recordedVersion: 1 | -1;
+
+  constructor(changeId: string, recordedVersion: 1 | -1) {
+    super(`history records staged patch ${JSON.stringify(changeId)}, which is not declared as supported`);
+    this.name = 'UnsupportedWorkflowPatchError';
+    this.changeId = changeId;
+    this.recordedVersion = recordedVersion;
   }
 }
 

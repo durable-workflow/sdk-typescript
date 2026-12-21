@@ -7,6 +7,13 @@ export const serverUrl = process.env['DW_SERVER_URL'];
 export const serverToken = process.env['DW_SERVER_TOKEN'] ?? 'dev-token';
 export const skip = serverUrl === undefined || serverUrl === '' ? 'DW_SERVER_URL is not set' : false;
 
+/**
+ * With DW_STAGED_PATCHES=1, every worker opts in to staged patches, so the
+ * whole suite runs at worker protocol 1.24. The Server needs
+ * DW_WORKFLOW_TURN_ENROLLMENT=true.
+ */
+export const stagedPatches = process.env['DW_STAGED_PATCHES'] === '1';
+
 let counter = 0;
 
 /** A name unique to this process, for task queues and workflow ids. */
@@ -21,7 +28,14 @@ export function control(): HttpTransport {
 
 /** Runs a worker for the duration of `body`, then shuts it down and waits for it. */
 export async function withWorker<T>(options: Omit<WorkerOptions, 'endpoint' | 'token'>, body: (worker: Worker) => Promise<T>): Promise<T> {
-  const worker = new Worker({ endpoint: serverUrl as string, token: serverToken, pollTimeoutSeconds: 5, activityShutdownGraceMs: 1000, ...options });
+  const worker = new Worker({
+    endpoint: serverUrl as string,
+    token: serverToken,
+    pollTimeoutSeconds: 5,
+    activityShutdownGraceMs: 1000,
+    ...(stagedPatches ? { supportedPatchIds: [] } : {}),
+    ...options,
+  });
   const controller = new AbortController();
   const running = worker.run({ signal: controller.signal });
   let failure: unknown;
