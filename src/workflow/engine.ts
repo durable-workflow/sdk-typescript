@@ -6263,8 +6263,8 @@ export class WorkflowRun {
 /** Options for {@link replay}. */
 export interface ReplayOptions extends WorkflowRunOptions {
   /**
-   * The run's logical turns, `workflow_task_turns` of its history export, for
-   * a run whose workers declare staged patches. They place an outcome that
+   * The run's logical turns, `workflow_task_turns` of its history export
+   * (`schema_version=3`), for a run whose workers declare staged patches. They place an outcome that
    * was recorded while a workflow task ran after what that task applied.
    */
   turns?: readonly WorkflowTaskTurn[];

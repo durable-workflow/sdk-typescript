@@ -265,7 +265,9 @@ opts a worker in before it has a patch to stage. The Server needs
 branch. A change id is either staged or versioned with `ctx.getVersion`, not
 both.
 
-To replay an exported history, pass the ids, and the turns of the export:
+To replay an exported history, pass the ids, and the turns that
+`GET /api/workflows/{id}/runs/{runId}/history/export?schema_version=3` lists
+as `workflow_task_turns`:
 
 ```ts
 await replay(checkout, history, { stagedPatchIds: ['tax-v2'], turns });
