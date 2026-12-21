@@ -1,7 +1,7 @@
 // Integration-test support: a real Native Server, reached at DW_SERVER_URL
 // with DW_SERVER_TOKEN. Without DW_SERVER_URL every integration test skips.
 
-import { Client, HttpTransport, segment, Worker, type WorkerOptions } from '../../src/index.ts';
+import { Client, HttpTransport, segment, ServerError, Worker, type WorkerOptions } from '../../src/index.ts';
 
 export const serverUrl = process.env['DW_SERVER_URL'];
 export const serverToken = process.env['DW_SERVER_TOKEN'] ?? 'dev-token';
@@ -114,4 +114,24 @@ export async function closed(workflowId: string, timeoutMs = 30_000): Promise<Re
     const description = await client().handle(workflowId).describe();
     return description.isTerminal ? description.raw : undefined;
   }, timeoutMs);
+}
+
+/**
+ * Whether the Server enrolls runs in workflow turns. Discovery advertises
+ * staged patches either way; only staging one tells. A test environment that
+ * sets DW_WORKFLOW_TURN_ENROLLMENT=true must have a Server that does.
+ */
+export async function enrollsTurns(): Promise<boolean> {
+  try {
+    await control().request('stage patch', `/task-queues/${segment(unique('ts-it-enrollment'))}/staged-workflow-patches`, {
+      plane: 'control',
+      body: { change_id: 'enrollment-probe' },
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof ServerError && error.reason === 'workflow_turn_enrollment_disabled' && process.env['DW_WORKFLOW_TURN_ENROLLMENT'] !== 'true') {
+      return false;
+    }
+    throw error;
+  }
 }

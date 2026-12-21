@@ -27,7 +27,7 @@ import {
   type WorkflowHandle,
 } from '../../src/index.ts';
 import { CHECKOUT_PATCH, checkoutStep, confirmCheckout, stagedCheckout } from '../workflow/fixtures/replay/workflows.ts';
-import { client, control, eventually, skip, unique, withWorker } from './support.ts';
+import { client, control, enrollsTurns, eventually, skip, unique, withWorker } from './support.ts';
 
 type AnyDefinition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -39,14 +39,13 @@ before(async () => {
     return;
   }
   const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-  const capabilities = (info['worker_protocol'] as Record<string, unknown>)['server_capabilities'] as Record<string, { supported?: boolean } | undefined>;
-  served = capabilities['staged_workflow_patches']?.supported === true;
+  served = await enrollsTurns();
   version = String(info['version']);
 });
 
 function unserved(t: TestContext): boolean {
   if (!served) {
-    t.skip('the Server does not serve staged patches; set DW_WORKFLOW_TURN_ENROLLMENT=true');
+    t.skip('the Server does not enroll runs in workflow turns; start it with DW_WORKFLOW_TURN_ENROLLMENT=true');
   }
   return !served;
 }

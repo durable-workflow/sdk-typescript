@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, segment, type WorkflowDefinition, type WorkflowTaskTurn } from '../../src/index.ts';
-import { client, closed, control, eventTypes, eventually, history, registered, skip, stagedPatches, start, unique, withWorker } from './support.ts';
+import { client, closed, control, enrollsTurns, eventTypes, eventually, history, registered, skip, stagedPatches, start, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[string], string>('it.sticky.work');
 const proceed = defineSignal<[string]>('it.sticky.proceed');
@@ -250,17 +250,18 @@ describe('sticky execution against a real Native Server', { skip }, () => {
       const types = events.map((event) => event.event_type);
       assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('SignalApplied'), types.join(' '));
       // A run whose turns Native tracks replays with the turns of its export.
+      const tracked = stagedPatches && (await enrollsTurns());
       const path = `/workflows/${segment(handle.workflowId)}/runs/${segment(handle.runId as string)}/history/export`;
-      const exported = await control().request<Record<string, unknown>>('export history', path, { plane: 'control', query: stagedPatches ? { schema_version: '3' } : {} });
+      const exported = await control().request<Record<string, unknown>>('export history', path, { plane: 'control', query: tracked ? { schema_version: '3' } : {} });
       const turns = exported['workflow_task_turns'] as WorkflowTaskTurn[] | undefined;
-      assert.equal(turns !== undefined, stagedPatches);
+      assert.equal(turns !== undefined, tracked);
       const replayed = await replay(flagged as unknown as WorkflowDefinition<readonly unknown[], unknown>, events, {
         decodePayload: (payload) => fromEnvelope(payload),
         ...(turns === undefined ? {} : { turns }),
       });
       assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
       assert.deepEqual(replayed.outcome === 'completed' && replayed.result, result);
-      assert.deepEqual(result, { branch: stagedPatches ? 'set' : 'unset', done: `done:${result.branch}` });
+      assert.deepEqual(result, { branch: tracked ? 'set' : 'unset', done: `done:${result.branch}` });
     });
   });
 });
