@@ -62,6 +62,7 @@ import {
   type SignalReference,
   type UpdateReference,
   activityOptionFields,
+  REVISION_PATTERN,
   type WorkflowDefinition,
   wireName,
 } from './references.ts';
@@ -793,6 +794,17 @@ function externalSignalResult(event: HistoryEvent): ExternalSignalResult {
 /** Outcomes a workflow-task completion records, besides the steps it sends. */
 const TASK_OUTCOME_EVENTS: ReadonlySet<string> = new Set(['SignalApplied', 'UpdateApplied', 'UpdateCompleted', 'ConditionWaitSatisfied']);
 
+/** The failed run a redriven run continues, from its `WorkflowStarted`, or null for any other run. */
+function redriveSource(started: HistoryEvent): string | null {
+  return started.payload?.['recovery_kind'] === 'redrive' ? text(started.payload['continued_from_run_id']) : null;
+}
+
+/** The run a redrive copied `event` from, or null for an event this run recorded. */
+function reusedFrom(event: HistoryEvent): string | null {
+  const source = event.payload?.['reused_from_run_id'];
+  return source === undefined || source === null ? null : String(source);
+}
+
 /** Whether a workflow task wrote the event: one of its steps, or an outcome its completion recorded. */
 function writtenByTask(event: HistoryEvent): boolean {
   return isRecordEvent(event) || TASK_OUTCOME_EVENTS.has(event.event_type) || isLocalRecord(event.payload ?? {});
@@ -980,6 +992,14 @@ class RunCore {
   #history: HistoryEvent[] = [];
   #cursor = 0;
   #startIndex = 0;
+  /**
+   * The history sequences of the activity results a redrive copied from the
+   * failed run without their `ActivityScheduled`. Each records its step and
+   * settles it: replay matches the step against it, then applies it.
+   */
+  readonly #reusedResults = new Set<number>();
+  /** The reused results whose step replay has matched; they are applied next. */
+  readonly #reusedMatched = new Set<number>();
   /**
    * One past the last event an earlier workflow task wrote: a recorded step,
    * or a signal, update or condition outcome a completion recorded. While
@@ -1231,7 +1251,7 @@ class RunCore {
       return 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
-    if (isRecordEvent(event)) {
+    if (this.#isRecord(event)) {
       this.#nondeterministic(
         `history records ${event.event_type} at sequence ${String(event.payload['sequence'] ?? 'none')}, which this workflow did not produce`,
         typeof event.payload['sequence'] === 'number' ? event.payload['sequence'] : null,
@@ -1310,6 +1330,8 @@ class RunCore {
     this.#versions.clear();
     this.#locals.clear();
     this.#externalSignals.clear();
+    this.#reusedResults.clear();
+    this.#reusedMatched.clear();
     this.#claim = null;
   }
 
@@ -1331,13 +1353,46 @@ class RunCore {
       throw new Error('history must start with WorkflowStarted, after at most its StartAccepted record');
     }
     this.#startIndex = start;
+    const redrivenFrom = redriveSource(events[start] as HistoryEvent);
     for (let index = this.#history.length; index < events.length; index++) {
       const event = events[index] as HistoryEvent;
+      if (index > start && reusedFrom(event) !== null) {
+        this.#checkReused(event, index, redrivenFrom, events);
+      }
       this.#history.push(event);
-      if (writtenByTask(event)) {
+      if (writtenByTask(event) || this.#reusedResults.has(event.sequence)) {
         this.#horizon = index + 1;
       }
     }
+  }
+
+  /**
+   * Checks an event a redrive copied from the failed run: it names that run,
+   * and the run started as its redrive. A copied `ActivityCompleted` without
+   * its `ActivityScheduled` records its step as well as the result.
+   */
+  #checkReused(event: HistoryEvent, index: number, redrivenFrom: string | null, events: readonly HistoryEvent[]): void {
+    if (redrivenFrom === null || reusedFrom(event) !== redrivenFrom) {
+      throw new Error(`history event ${index + 1} was reused from run ${String(reusedFrom(event))}, which this run was not redriven from`);
+    }
+    if (event.event_type !== 'ActivityCompleted') {
+      return;
+    }
+    const sequence = event.payload['sequence'];
+    const scheduled = events
+      .slice(this.#startIndex + 1, index)
+      .some((candidate) => candidate.event_type === 'ActivityScheduled' && candidate.payload['sequence'] === sequence);
+    if (!scheduled) {
+      this.#reusedResults.add(event.sequence);
+    }
+  }
+
+  /**
+   * Whether `event` records a step this worker sends: a record event, or a
+   * reused activity result whose step replay has not matched yet.
+   */
+  #isRecord(event: HistoryEvent): boolean {
+    return isRecordEvent(event) || (this.#reusedResults.has(event.sequence) && !this.#reusedMatched.has(event.sequence));
   }
 
   /**
@@ -2601,7 +2656,7 @@ class RunCore {
     }
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
-      if (isRecordEvent(event) && pending-- === 0) {
+      if (this.#isRecord(event) && pending-- === 0) {
         return event;
       }
     }
@@ -3088,9 +3143,15 @@ class RunCore {
         break;
       }
       case 'ActivityFailed':
-      case 'ActivityTimedOut':
-        settle(op.promise, false, recordedActivityFailure(type, payload, String(op.fields['activity_type']), (value) => this.#recordedValue(value, event)));
+      case 'ActivityTimedOut': {
+        const failure = recordedActivityFailure(type, payload, String(op.fields['activity_type']), (value) => this.#recordedValue(value, event));
+        const executionId = text(payload['activity_execution_id']);
+        if (type === 'ActivityFailed' && typeof payload['sequence'] === 'number' && Number.isSafeInteger(payload['sequence']) && payload['sequence'] > 0 && executionId !== null) {
+          failedActivities.set(failure, { sequence: payload['sequence'], executionId });
+        }
+        settle(op.promise, false, failure);
         break;
+      }
       case 'TimerFired':
         settle(op.promise, true, undefined);
         break;
@@ -3613,7 +3674,8 @@ class RunCore {
     const command: Command = { type: COMMAND_TYPE[op.kind], ...op.fields, ...this.#scopeField(op.scope), ...(op.frame ?? {}) };
     const eventType = RECORDED_EVENT[op.kind];
     this.#push({ kind: 'command', sequence, command }, sequence, (event) => {
-      if (event.event_type !== eventType || event.payload['sequence'] !== sequence) {
+      const reused = op.kind === 'activity' && this.#reusedResults.has(event.sequence);
+      if ((event.event_type !== eventType && !reused) || event.payload['sequence'] !== sequence) {
         return `the workflow scheduled ${op.label} at sequence ${sequence}, where history records ${event.event_type}`;
       }
       return opKindMismatch(op, sequence, event.payload) ?? this.#opPlacementMismatch(op, sequence, scopeId, event.payload);
@@ -3883,7 +3945,7 @@ class RunCore {
   #acknowledge(): void {
     while (this.#outbox.length > 0 && this.#cursor < this.#history.length) {
       const event = this.#history[this.#cursor] as HistoryEvent;
-      if (!isRecordEvent(event)) {
+      if (!this.#isRecord(event)) {
         return;
       }
       const entry = this.#outbox[0] as OutboxEntry;
@@ -3894,7 +3956,12 @@ class RunCore {
         return;
       }
       this.#outbox.shift();
-      this.#cursor++;
+      if (this.#reusedResults.has(event.sequence)) {
+        // A reused result records the step and settles it: it is applied next.
+        this.#reusedMatched.add(event.sequence);
+      } else {
+        this.#cursor++;
+      }
       entry.onAck?.(event);
     }
   }
@@ -4007,7 +4074,7 @@ class RunCore {
     }
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const next = this.#history[index] as HistoryEvent;
-      if (!isRecordEvent(next) && RUN_DELIVERY_FENCES.has(next.event_type)) {
+      if (!this.#isRecord(next) && RUN_DELIVERY_FENCES.has(next.event_type)) {
         continue;
       }
       if (next.event_type !== 'CooperativeCancellationDelivered') {
@@ -4316,7 +4383,7 @@ class RunCore {
   #refusalResult(refusal: WorkflowShapeError): ActivationResult {
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
-      if (isRecordEvent(event)) {
+      if (this.#isRecord(event)) {
         const sequence = event.payload['sequence'];
         return {
           outcome: 'nondeterminism',
@@ -4430,7 +4497,6 @@ function timerCall(
 const scopeOf = new WeakMap<object, ScopeState>();
 
 const MAX_CONDITION_KEY_LENGTH = 191;
-const REVISION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancel', 'request_cancellation', 'terminate']);
 const CHILD_CANCELLATION_POLICIES: ReadonlySet<string> = new Set(['try_cancel', 'wait_cancellation_completed', 'abandon']);
 
@@ -4584,6 +4650,36 @@ function waitTimeoutMismatch(op: OpState, payload: Record<string, unknown>): str
   return null;
 }
 
+/**
+ * The step and execution of each remote activity's recorded `ActivityFailed`,
+ * by the `ActivityFailure` that settled its call. A failure that escapes the
+ * workflow names its step on `fail_workflow`.
+ */
+const failedActivities = new WeakMap<ActivityFailure, { sequence: number; executionId: string }>();
+
+/** How many `cause` links {@link failedActivityBoundary} follows. */
+const MAX_CAUSE_DEPTH = 32;
+
+/**
+ * The recorded activity failure `error` is or wraps through its `cause`
+ * chain, as a `fail_workflow` boundary. Native records the step on
+ * `WorkflowFailed` only when that `ActivityFailed` is the run's last event,
+ * which makes the run redrivable from that step.
+ */
+function failedActivityBoundary(error: unknown): { sequence: number; executionId: string } | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current instanceof Error; depth++) {
+    if (current instanceof ActivityFailure) {
+      const boundary = failedActivities.get(current);
+      if (boundary !== undefined) {
+        return boundary;
+      }
+    }
+    current = current.cause;
+  }
+  return null;
+}
+
 /** The `fail_workflow` command for workflow code that threw `error`. */
 function failWorkflowCommand(error: unknown): Command {
   const classified = classifyFailure(error);
@@ -4596,6 +4692,11 @@ function failWorkflowCommand(error: unknown): Command {
     if (classified.failure.details !== undefined) {
       command['details'] = classified.failure.details;
     }
+  }
+  const boundary = failedActivityBoundary(error);
+  if (boundary !== null) {
+    command['failed_step_sequence'] = boundary.sequence;
+    command['failed_activity_execution_id'] = boundary.executionId;
   }
   return command;
 }

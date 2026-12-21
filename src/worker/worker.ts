@@ -33,7 +33,7 @@ import type {
   TaskClaim,
   WorkflowTaskRoutes,
 } from '../workflow/protocol.ts';
-import type { WorkflowDefinition } from '../workflow/references.ts';
+import { definitionFingerprint, type WorkflowDefinition } from '../workflow/references.ts';
 import {
   type ActivityContext,
   ActivityHeartbeatCheckpoint,
@@ -1099,10 +1099,32 @@ export class Worker {
     if (this.#workflows.size > 0) {
       (body['capabilities'] as string[]).push('local_activities');
     }
+    const fingerprints = this.#definitionFingerprints();
+    if (Object.keys(fingerprints).length > 0) {
+      body['workflow_definition_fingerprints'] = fingerprints;
+      // A run Native pinned to another revision reaches this worker only when
+      // no worker with that revision is live. The worker refuses entry input
+      // it cannot decode by failing the workflow task, never the run, and
+      // replay refuses commands that differ from the history, so it declares
+      // what the Go, PHP, Python and Rust workers declare.
+      (body['capabilities'] as string[]).push('workflow_entry_arguments_validation');
+    }
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
     }
     return body;
+  }
+
+  /** The `revision:v1:` fingerprint of each workflow type defined with a revision. */
+  #definitionFingerprints(): Record<string, string> {
+    const fingerprints: Record<string, string> = {};
+    for (const [name, definition] of this.#workflows) {
+      const fingerprint = definitionFingerprint(definition);
+      if (fingerprint !== null) {
+        fingerprints[name] = fingerprint;
+      }
+    }
+    return fingerprints;
   }
 
   /** Whether any workflow type declares an update validator. */

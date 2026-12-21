@@ -172,6 +172,21 @@ without those capabilities.
   `activity_heartbeat_resume` when the worker runs activities and the
   cluster info advertises it as `{ supported: true, version: 1 }` (see
   [Heartbeat resume](#heartbeat-resume));
+- `workflow_definition_fingerprints`: `revision:v1:<revision>` for each
+  workflow type defined with a `revision`, the fingerprint a Go worker
+  registers for the same revision. Native records the fingerprint the live
+  workers on the queue agree on at each start, routes the run's tasks to
+  workers that register it, and compares it again before a redrive. A type
+  without a revision registers none, so its runs are not pinned and cannot
+  be redriven. A worker that registers any fingerprint also declares
+  `workflow_entry_arguments_validation`, as the Go, PHP, Python and Rust
+  workers do: Native then lets it take a pinned run of another revision
+  when no worker with the recorded one is live, and the worker refuses what
+  it cannot replay by failing the workflow task, never the run (input it
+  cannot decode, and replay that differs from the history). Native refuses
+  a worker id that registers again with a changed fingerprint
+  (`workflow_definition_changed`); a worker registers once per process with
+  a random id unless `workerId` is set;
 - `workflow_command_contracts`: for each workflow type, the signal, query
   and update names its definition declares
   (`defineWorkflow(name, run, { signals, queries, updates, updateValidators })`),
@@ -208,14 +223,19 @@ stop the worker, because retrying cannot fix them.
    recorded: a leading `StartAccepted`, and the informational
    `ActivityStarted`, `ActivityHeartbeatRecorded`, `ActivityRetryScheduled`,
    `SignalReceived`, `UpdateAccepted` and `MessageCursorAdvanced` events.
-   `ActivityTimedOut` rejects the activity like `ActivityFailed`.
+   `ActivityTimedOut` rejects the activity like `ActivityFailed`. A redriven
+   run's `WorkflowStarted` has `recovery_kind: redrive` and
+   `continued_from_run_id`; every event Native copied from that run carries
+   `reused_from_run_id` naming it, and another value fails the task. A
+   copied `ActivityCompleted` without its `ActivityScheduled` records the
+   activity's step and its result at once.
 4. Send the result:
 
 | Engine outcome | Worker action |
 | --- | --- |
 | `open` with commands | `complete` with the encoded commands; the run stays warm |
 | `open` with no commands | `fail` with `WorkflowTaskWaitingForHistory`, as Go does; Native refuses an empty completion |
-| `completed` / `failed` / `continued` | `complete` with the terminal command; the run is disposed |
+| `completed` / `failed` / `continued` | `complete` with the terminal command; the run is disposed. A `fail_workflow` for an activity failure the workflow let escape (as is or through `Error.cause`) carries `failed_step_sequence` and `failed_activity_execution_id`, which make the run redrivable |
 | `refused` | `fail` with type `WorkflowRefusal:<kind>`; the Server retries the task with backoff, so a fixed deployment resumes the run |
 | `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native holds the run for repair |
 

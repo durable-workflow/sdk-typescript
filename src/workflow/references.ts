@@ -138,6 +138,13 @@ export interface WorkflowDefinition<Args extends readonly unknown[] = readonly u
   readonly updates: readonly string[];
   /** The updates whose validator runs before Native accepts them. */
   readonly updateValidators: readonly string[];
+  /**
+   * The definition's authored revision, or `null` when it has none. The
+   * worker registers it as the workflow definition fingerprint
+   * `revision:v1:<revision>`, which Native records on each run it starts and
+   * compares before it redrives one.
+   */
+  readonly revision: string | null;
 }
 
 /** The signals, queries and updates a workflow type accepts, passed to {@link defineWorkflow}. */
@@ -155,6 +162,28 @@ export interface WorkflowMessages {
    */
   updateValidators?: ReadonlyArray<UpdateReference<readonly unknown[], unknown>>;
 }
+
+/** The options of {@link defineWorkflow}: the messages a workflow type accepts and its revision. */
+export interface WorkflowDefinitionOptions extends WorkflowMessages {
+  /**
+   * The definition's revision: 1 to 128 ASCII letters, digits, dots,
+   * underscores or hyphens, starting with a letter or digit. The worker
+   * registers it as the workflow definition fingerprint
+   * `revision:v1:<revision>`, the same fingerprint a Go worker registers for
+   * the same revision. Native records the fingerprint on each run it starts,
+   * routes the run's tasks to workers with that fingerprint, and redrives a
+   * failed run only while the workers on its task queue still register it.
+   * Keep the revision when the code changes compatibly (a refactor, a
+   * rebuild, a move), and change it when the workflow's code changes in a
+   * way that would replay its existing histories differently. Without a
+   * revision the worker registers no fingerprint, and Native refuses to
+   * redrive the type's runs.
+   */
+  revision?: string;
+}
+
+/** A workflow revision, as Native and the Go SDK accept it. */
+export const REVISION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function messageNames(kind: 'signal' | 'query' | 'update', references: ReadonlyArray<{ kind: string; name: string }> | undefined): readonly string[] {
   if (references === undefined) {
@@ -320,16 +349,25 @@ export function defineUpdate<Args extends readonly unknown[] = readonly unknown[
 
 /**
  * A workflow type. The first argument is its wire name, never taken from
- * `run`. `messages` declares the signals, queries and updates it accepts.
+ * `run`. `options` declares the signals, queries and updates it accepts,
+ * and its revision.
  */
 export function defineWorkflow<Args extends readonly unknown[], Result>(
   name: string,
   run: WorkflowFunction<Args, Result>,
-  messages: WorkflowMessages = {},
+  options: WorkflowDefinitionOptions = {},
 ): WorkflowDefinition<Args, Result> {
   const checked = wireName('workflow', name);
   if (typeof run !== 'function') {
     throw new TypeError('defineWorkflow(name, run) needs the workflow function as its second argument');
+  }
+  if (options === null || typeof options !== 'object') {
+    throw new TypeError('defineWorkflow() options is an object');
+  }
+  const messages = options;
+  const revision = options.revision;
+  if (revision !== undefined && (typeof revision !== 'string' || !REVISION_PATTERN.test(revision))) {
+    throw new TypeError('a workflow revision is 1 to 128 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit');
   }
   const updates = messageNames('update', messages.updates);
   const updateValidators = messageNames('update', messages.updateValidators);
@@ -346,5 +384,12 @@ export function defineWorkflow<Args extends readonly unknown[], Result>(
     queries: messageNames('query', messages.queries),
     updates,
     updateValidators,
+    revision: revision ?? null,
   });
+}
+
+/** The workflow definition fingerprint a worker registers for `definition`, or null without a revision. */
+export function definitionFingerprint(definition: { readonly revision?: string | null }): string | null {
+  const revision = definition.revision;
+  return typeof revision === 'string' && revision !== '' ? `revision:v1:${revision}` : null;
 }

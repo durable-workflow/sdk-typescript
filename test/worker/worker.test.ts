@@ -77,6 +77,25 @@ describe('Worker registration and lifecycle', () => {
     });
   });
 
+  test('registers the revision of each workflow defined with one as its definition fingerprint', async () => {
+    const revised = defineWorkflow('test.revised', async () => 'ok', { revision: 'orders-2026.12' });
+    const server = new FakeServer();
+    await running(worker(server, { workflows: [greeter, revised] }), async () => {
+      const [registration] = await server.until('/worker/register');
+      assert.deepEqual(registration?.body['workflow_definition_fingerprints'], { 'test.revised': 'revision:v1:orders-2026.12' });
+      assert.ok((registration?.body['capabilities'] as string[]).includes('workflow_entry_arguments_validation'));
+    });
+  });
+
+  test('registers no fingerprints, and no entry validation, when no workflow has a revision', async () => {
+    const server = new FakeServer();
+    await running(worker(server), async () => {
+      const [registration] = await server.until('/worker/register');
+      assert.equal('workflow_definition_fingerprints' in (registration?.body ?? {}), false);
+      assert.ok(!(registration?.body['capabilities'] as string[]).includes('workflow_entry_arguments_validation'));
+    });
+  });
+
   test('re-registers when a poll reports a stale registration', async () => {
     const server = new FakeServer();
     let stale = true;
@@ -263,6 +282,37 @@ describe('Workflow tasks', () => {
       assert.equal(exception['type'], 'PaymentDeclined');
       assert.equal(exception['non_retryable'], true);
       assert.deepEqual(fromEnvelope(exception['details']), { code: 51 });
+    });
+  });
+
+  test('an activity failure the workflow lets escape names its step and execution on fail_workflow', async () => {
+    const charging = defineWorkflow('test.charging', async (ctx) => {
+      try {
+        return await ctx.activity(greet, 'card');
+      } catch (error) {
+        throw new Error('checkout failed', { cause: error });
+      }
+    });
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r12',
+        type: 'test.charging',
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet', activity_execution_id: 'ax-7' }],
+          ['ActivityStarted', { sequence: 1, activity_type: 'test.greet', activity_execution_id: 'ax-7' }],
+          ['ActivityFailed', { sequence: 1, activity_type: 'test.greet', activity_execution_id: 'ax-7', message: 'declined', exception_type: 'Declined', non_retryable: true }],
+        ],
+      }),
+    );
+    await running(worker(server, { workflows: [charging], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(command?.['type'], 'fail_workflow');
+      assert.equal(command?.['message'], 'checkout failed');
+      assert.equal(command?.['failed_step_sequence'], 1);
+      assert.equal(command?.['failed_activity_execution_id'], 'ax-7');
     });
   });
 

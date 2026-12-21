@@ -12,6 +12,8 @@ import {
   WorkflowClosedError,
   WorkflowContinuedAsNewError,
   WorkflowFailedError,
+  ServerError,
+  TransportError,
   WorkflowQueryFailedError,
   WorkflowUpdateFailedError,
 } from '../../src/index.ts';
@@ -364,5 +366,151 @@ describe('Client signal-with-start, start options and schedules', () => {
     await assert.rejects(client.createSchedule({ spec: { intervals: [{ everySeconds: 0.5 }] }, action: { workflow: order } }), TypeError);
     assert.throws(() => client.scheduleHandle(' padded '), TypeError);
     assert.equal(calls.length, 0);
+  });
+});
+
+describe('Client redrive and repair', () => {
+  const redriven = (body: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    status: 202,
+    body: {
+      workflow_run_id: 'run-2',
+      continued_from_run_id: 'run-1',
+      resume_step_sequence: 3,
+      task_id: 'task-1',
+      reason: null,
+      run_id: 'run-2',
+      command_status: 'accepted',
+      outcome: 'redriven',
+      workflow_id: 'order-42',
+      request: body,
+      ...extra,
+    },
+  });
+
+  test('redrive posts to the failed run and returns a handle on the new run', async () => {
+    const { calls, client } = server({ 'POST /workflows/order-42/runs/run-1/redrive': (body) => redriven(body) });
+    const receipt = await client.handle<string>('order-42', 'run-1').redrive();
+    assert.deepEqual(calls[0]?.body, {});
+    assert.equal(receipt.workflowId, 'order-42');
+    assert.equal(receipt.sourceRunId, 'run-1');
+    assert.equal(receipt.runId, 'run-2');
+    assert.equal(receipt.resumeStepSequence, 3);
+    assert.equal(receipt.taskId, 'task-1');
+    assert.equal(receipt.handle.workflowId, 'order-42');
+    assert.equal(receipt.handle.runId, 'run-2');
+    assert.ok(Object.isFrozen(receipt));
+  });
+
+  test('redrive sends a request id, and an already redriven run answers with its new run', async () => {
+    const { calls, client } = server({
+      'POST /workflows/order-42/runs/run-1/redrive': (body) => ({ ...redriven(body, { task_id: null }), status: 200 }),
+    });
+    const receipt = await client.handle('order-42', 'run-1').redrive({ requestId: 'retry-after-fix' });
+    assert.deepEqual(calls[0]?.body, { request_id: 'retry-after-fix' });
+    assert.equal(receipt.taskId, null);
+    assert.equal(receipt.runId, 'run-2');
+  });
+
+  test('redrive checks the handle and the request id before anything is sent', async () => {
+    const { calls, client } = server({});
+    await assert.rejects(client.handle('order-42').redrive(), TypeError);
+    for (const requestId of ['', '   ', 'x'.repeat(192), '\ud800', 7 as unknown as string]) {
+      await assert.rejects(client.handle('order-42', 'run-1').redrive({ requestId }), TypeError, JSON.stringify(requestId));
+    }
+    assert.equal(calls.length, 0);
+    const { client: accepting } = server({ 'POST /workflows/order-42/runs/run-1/redrive': (body) => redriven(body) });
+    await accepting.handle('order-42', 'run-1').redrive({ requestId: '\u00e9'.repeat(191) });
+  });
+
+  test('a redrive refusal is a ServerError with the reason, and a malformed answer is refused', async () => {
+    const refusal = {
+      workflow_run_id: null,
+      continued_from_run_id: 'run-1',
+      resume_step_sequence: null,
+      task_id: null,
+      reason: 'workflow_definition_unavailable_or_changed',
+      run_id: 'run-1',
+      command_status: 'rejected',
+      outcome: 'rejected',
+      accepted: false,
+      workflow_id: 'order-42',
+    };
+    const { client } = server({ 'POST /workflows/order-42/runs/run-1/redrive': () => ({ status: 409, body: refusal }) });
+    await assert.rejects(client.handle('order-42', 'run-1').redrive(), (error: unknown) => {
+      assert.ok(error instanceof ServerError);
+      assert.equal(error.status, 409);
+      assert.equal(error.reason, 'workflow_definition_unavailable_or_changed');
+      assert.equal(error.body?.['continued_from_run_id'], 'run-1');
+      return true;
+    });
+    for (const extra of [{ run_id: 'run-1' }, { run_id: null }, { resume_step_sequence: 0 }, { continued_from_run_id: 'run-9' }, { outcome: 'rejected' }, { workflow_id: 'other' }]) {
+      const { client: odd } = server({ 'POST /workflows/order-42/runs/run-1/redrive': (body) => redriven(body, extra) });
+      await assert.rejects(odd.handle('order-42', 'run-1').redrive(), (error: unknown) => {
+        assert.ok(error instanceof TransportError, JSON.stringify(extra));
+        assert.equal(error.code, 'invalid_response');
+        return true;
+      });
+    }
+  });
+
+  const repaired = (extra: Record<string, unknown> = {}) => ({
+    body: {
+      workflow_id: 'order-42',
+      run_id: 'run-1',
+      workflow_type: 'orders.process',
+      command_id: 'command-7',
+      command_sequence: 2,
+      command_status: 'accepted',
+      command_source: 'control_plane',
+      outcome: 'repair_dispatched',
+      requested_run_id: null,
+      resolved_run_id: 'run-1',
+      target_scope: 'instance',
+      reason: null,
+      rejection_reason: null,
+      validation_errors: [],
+      definition_routing: { worker_pinned: true, recorded_fingerprint: 'revision:v1:r1', blocked: false },
+      ...extra,
+    },
+  });
+
+  test('repair targets the current run, or the handle\'s run, and returns the receipt', async () => {
+    const { calls, client } = server({
+      'POST /workflows/order-42/repair': () => repaired(),
+      'POST /workflows/order-42/runs/run-1/repair': () => repaired({ outcome: 'repair_not_needed', definition_routing: undefined }),
+    });
+    const current = await client.handle('order-42').repair();
+    assert.deepEqual(current, {
+      workflowId: 'order-42',
+      runId: 'run-1',
+      commandId: 'command-7',
+      commandSequence: 2,
+      outcome: 'repair_dispatched',
+      definitionRouting: { worker_pinned: true, recorded_fingerprint: 'revision:v1:r1', blocked: false },
+    });
+    assert.ok(Object.isFrozen(current) && Object.isFrozen(current.definitionRouting));
+    const selected = await client.handle('order-42', 'run-1').repair();
+    assert.equal(selected.outcome, 'repair_not_needed');
+    assert.equal(selected.definitionRouting, null);
+    assert.deepEqual(calls.map((call) => [call.path, call.body]), [
+      ['/workflows/order-42/repair', {}],
+      ['/workflows/order-42/runs/run-1/repair', {}],
+    ]);
+  });
+
+  test('a repair refusal is a ServerError with the reason, and a malformed answer is refused', async () => {
+    const { client } = server({
+      'POST /workflows/order-42/repair': () => ({ status: 409, body: { ...repaired().body, accepted: false, command_status: 'rejected', outcome: 'rejected_not_active', reason: 'run_not_active' } }),
+    });
+    await assert.rejects(client.handle('order-42').repair(), (error: unknown) => {
+      assert.ok(error instanceof ServerError);
+      assert.equal(error.reason, 'run_not_active');
+      assert.equal(error.body?.['command_id'], 'command-7');
+      return true;
+    });
+    for (const extra of [{ outcome: 'repaired' }, { command_id: '' }, { command_status: 'rejected' }, { workflow_id: 'other' }, { run_id: 'run-9' }]) {
+      const { client: odd } = server({ 'POST /workflows/order-42/runs/run-1/repair': () => repaired(extra) });
+      await assert.rejects(odd.handle('order-42', 'run-1').repair(), TransportError, JSON.stringify(extra));
+    }
   });
 });

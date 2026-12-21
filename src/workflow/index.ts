@@ -88,6 +88,7 @@ export {
   type UpdateReference,
   type WorkflowDefinition,
   type WorkflowFunction,
+  type WorkflowDefinitionOptions,
   type WorkflowMessages,
   withActivityOptions,
 } from './references.ts';
