@@ -21,6 +21,20 @@ import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEn
 import { RunCache } from '../workflow/cache.ts';
 import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError } from '../workflow/errors.ts';
+import {
+  DEFAULT_STICKY_TTL_SECONDS,
+  FORCED_COLD_REPLAY,
+  isContiguousHistory,
+  isContiguousSuffix,
+  MAX_STICKY_TTL_SECONDS,
+  reconcileFullHistory,
+  STICKY_EXECUTION_PROTOCOL_VERSION,
+  STICKY_HIT_EXPECTED,
+  type StickyCacheClaim,
+  StickyState,
+  TERMINAL_RUN_STATUSES,
+  validStickyIdentity,
+} from '../workflow/sticky.ts';
 import type {
   Command,
   HistoryEvent,
@@ -75,6 +89,8 @@ export interface WorkerOptions extends TransportOptions {
   maxConcurrentActivityTasks?: number;
   /** Warm workflow runs kept between tasks (default 100; 0 always replays cold). */
   stickyCacheSize?: number;
+  /** Sticky affinity TTL reported on completions, in seconds (1 to 3600; default 300). */
+  stickyCacheTtlSeconds?: number;
   /** The long-poll timeout the worker asks for, in seconds. The Server's default when omitted. */
   pollTimeoutSeconds?: number;
   /**
@@ -158,6 +174,9 @@ interface WorkflowTask {
   continue_as_new_recommended?: unknown;
   history_budget_pressure?: unknown;
   history_budget_pressure_dimensions?: unknown;
+  sticky_replay_mode?: string | null;
+  history_after_sequence?: number | null;
+  history_last_sequence?: number | null;
 }
 
 interface QueryTask {
@@ -841,10 +860,15 @@ export class Worker {
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
   readonly #logger: WorkerLogger;
   readonly #cache: RunCache;
+  readonly #sticky = new StickyState();
+  readonly #stickyCapacity: number;
+  readonly #stickyTtlSeconds: number;
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
   /** Whether the registration negotiated `continue_as_new_target_build` (protocol 1.21). */
   #targetBuild = false;
+  /** Whether the last registration opted into `sticky_history_suffix`. */
+  #stickyHistorySuffix = false;
   #registering: Promise<Registration> | null = null;
   /** The top-level `capabilities` of the cluster info read at the last registration. */
   #clusterCapabilities: Record<string, unknown> = {};
@@ -891,7 +915,14 @@ export class Worker {
     }
     positiveInteger('maxConcurrentWorkflowTasks', options.maxConcurrentWorkflowTasks, 4);
     positiveInteger('maxConcurrentActivityTasks', options.maxConcurrentActivityTasks, 8);
-    this.#cache = new RunCache(positiveInteger('stickyCacheSize', options.stickyCacheSize, 100, 0));
+    this.#stickyCapacity = positiveInteger('stickyCacheSize', options.stickyCacheSize, 100, 0);
+    this.#stickyTtlSeconds = positiveInteger('stickyCacheTtlSeconds', options.stickyCacheTtlSeconds, DEFAULT_STICKY_TTL_SECONDS, 1);
+    if (this.#stickyTtlSeconds > MAX_STICKY_TTL_SECONDS) {
+      throw new TypeError(`stickyCacheTtlSeconds must be at most ${MAX_STICKY_TTL_SECONDS}`);
+    }
+    this.#cache = new RunCache(this.#stickyCapacity, (evictedRunId) => {
+      this.#sticky.noteCapacityEviction(evictedRunId);
+    });
     this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
   }
 
@@ -983,6 +1014,7 @@ export class Worker {
     } finally {
       external?.removeEventListener('abort', onAbort);
       this.#cache.clear();
+      this.#sticky.clear();
       await this.#deregister();
       this.#running = false;
       this.#stop = null;
@@ -1026,10 +1058,13 @@ export class Worker {
     const info = await this.#clusterInfo(signal);
     const cluster = objectBlock(info['capabilities']) ?? {};
     const protocol = objectBlock(info['worker_protocol']);
+    const serverCaps = objectBlock(protocol?.['server_capabilities']);
     // Retry attempts carry the last heartbeat details of earlier attempts
     // only for a worker that declares activity_heartbeat_resume.
-    const heartbeatResume = this.#activities.size > 0 && advertisedVersion(objectBlock(protocol?.['server_capabilities'])?.['activity_heartbeat_resume'], 1);
-    const body = this.#registrationBody();
+    const heartbeatResume = this.#activities.size > 0 && advertisedVersion(serverCaps?.['activity_heartbeat_resume'], 1);
+    const stickyEnabled = this.#stickyEnabled();
+    const stickyHistorySuffix = stickyEnabled && advertisedVersion(serverCaps?.['sticky_history_suffix'], 1);
+    const body = this.#registrationBody(stickyHistorySuffix);
     if (heartbeatResume) {
       (body['capabilities'] as string[]).push('activity_heartbeat_resume');
     }
@@ -1064,6 +1099,7 @@ export class Worker {
     });
     this.#clusterCapabilities = cluster;
     this.#heartbeatResume = heartbeatResume;
+    this.#stickyHistorySuffix = stickyHistorySuffix;
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
   }
@@ -1100,7 +1136,16 @@ export class Worker {
     return capabilities;
   }
 
-  #registrationBody(): Record<string, unknown> {
+  #stickyEnabled(): boolean {
+    return this.#workflows.size > 0 && this.#stickyCapacity > 0;
+  }
+
+  #stickyBuildId(): string {
+    return this.#options.buildId ?? SDK_IDENTITY;
+  }
+
+  #registrationBody(stickyHistorySuffix = false): Record<string, unknown> {
+    const stickyEnabled = this.#stickyEnabled();
     const body: Record<string, unknown> = {
       worker_id: this.workerId,
       task_queue: this.taskQueue,
@@ -1124,10 +1169,16 @@ export class Worker {
         // A worker that runs workflows can run their local activities.
         local_activities: { supported: this.#workflows.size > 0, minimum_protocol_version: LOCAL_ACTIVITIES_PROTOCOL_VERSION },
         worker_sessions: { supported: false },
-        sticky_execution: { supported: false },
+        sticky_execution: stickyEnabled ? { supported: true, minimum_protocol_version: STICKY_EXECUTION_PROTOCOL_VERSION } : { supported: false },
         parallel_group_policies: { supported: true, version: 1, policies: ['propagate', 'cancel_remaining', 'settle'] },
       },
     };
+    if (stickyEnabled) {
+      (body['capabilities'] as string[]).push('sticky_execution');
+      if (stickyHistorySuffix) {
+        (body['capabilities'] as string[]).push('sticky_history_suffix');
+      }
+    }
     if (this.#validates()) {
       (body['capabilities'] as string[]).push('update_validation_tasks');
     }
@@ -1209,6 +1260,7 @@ export class Worker {
     }
     this.#logger.warn?.('worker registration went stale; registering again', { workerId: this.workerId });
     this.#cache.clear();
+    this.#sticky.clear();
     await this.#register(signal);
   }
 
@@ -1555,22 +1607,22 @@ export class Worker {
 
   // ----------------------------------------------------------- workflow tasks
 
-  async #fullHistory(task: WorkflowTask): Promise<HistoryEvent[]> {
-    const events = Array.isArray(task.history_events) ? [...task.history_events] : [];
-    let token = task.next_history_page_token ?? null;
-    while (typeof token === 'string' && token !== '') {
+  async #pageHistory(task: WorkflowTask, initial: HistoryEvent[], firstToken: string | null, fetchFirstPage = false): Promise<HistoryEvent[]> {
+    const events = [...initial];
+    let token = firstToken;
+    for (let first = fetchFirstPage; first || (typeof token === 'string' && token !== ''); first = false) {
+      const body: Record<string, unknown> = {
+        lease_owner: task.lease_owner,
+        workflow_task_attempt: task.workflow_task_attempt,
+        registration_token: this.#token(),
+      };
+      if (typeof token === 'string' && token !== '') {
+        body['next_history_page_token'] = token;
+      }
       const page = await this.#transport.request<Record<string, unknown>>(
         'read workflow task history',
         `/worker/workflow-tasks/${segment(task.task_id)}/history`,
-        {
-          plane: 'worker',
-          body: {
-            lease_owner: task.lease_owner,
-            workflow_task_attempt: task.workflow_task_attempt,
-            registration_token: this.#token(),
-            next_history_page_token: token,
-          },
-        },
+        { plane: 'worker', body },
       );
       const more = page['history_events'];
       if (!Array.isArray(more)) {
@@ -1578,9 +1630,150 @@ export class Worker {
       }
       events.push(...(more as HistoryEvent[]));
       const next = page['next_history_page_token'];
-      token = typeof next === 'string' ? next : null;
+      token = typeof next === 'string' && next !== '' ? next : null;
     }
     return events;
+  }
+
+  /**
+   * Loads the claim's complete history from sequence 1 and returns any matching
+   * warm `WorkflowRun` that can be reused for this task.
+   *
+   * On a suffix claim (`history_after_sequence > 0`), the cached history is
+   * joined to the suffix only when the cached entry matches workflow, run,
+   * build id and exact boundary, and the suffix is contiguous. Otherwise the
+   * cached entry is evicted and the whole history is refetched from sequence 1.
+   * On a full claim (`history_after_sequence === 0`), overlapping cached events
+   * are compared under the OpenAPI 107 late `SignalReceived.workflow_sequence`
+   * rule; any other difference drops the cached run and replays cold.
+   */
+  async #loadTaskHistory(task: WorkflowTask): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
+    const rawInitial = Array.isArray(task.history_events) ? task.history_events : [];
+    const initialToken = typeof task.next_history_page_token === 'string' && task.next_history_page_token !== '' ? task.next_history_page_token : null;
+    const after =
+      typeof task.history_after_sequence === 'number' && Number.isSafeInteger(task.history_after_sequence)
+        ? task.history_after_sequence
+        : 0;
+    const expectedLast =
+      typeof task.history_last_sequence === 'number' && Number.isSafeInteger(task.history_last_sequence)
+        ? task.history_last_sequence
+        : typeof task.last_history_sequence === 'number' && Number.isSafeInteger(task.last_history_sequence)
+          ? task.last_history_sequence
+          : null;
+    const forced = task.sticky_replay_mode === FORCED_COLD_REPLAY;
+
+    if (!this.#stickyEnabled()) {
+      const events = after > 0 ? await this.#refetchFullHistory(task, expectedLast) : await this.#pageHistory(task, rawInitial, initialToken);
+      return { events, warmRun: undefined };
+    }
+
+    const cachedRun = this.#cache.take(task.run_id);
+    const { record } = this.#sticky.take(task.run_id);
+    const buildId = this.#stickyBuildId();
+    const recordUsable =
+      cachedRun !== undefined &&
+      record !== undefined &&
+      record.workflowId === task.workflow_id &&
+      record.buildId === buildId;
+
+    if (after > 0) {
+      const suffixValid =
+        recordUsable &&
+        !forced &&
+        (task.sticky_replay_mode === undefined || task.sticky_replay_mode === null || task.sticky_replay_mode === STICKY_HIT_EXPECTED) &&
+        record.events.length === after &&
+        (expectedLast === null || after <= expectedLast);
+      if (suffixValid) {
+        const suffix = await this.#pageHistory(task, rawInitial, initialToken);
+        if (isContiguousSuffix(suffix, after) && (expectedLast === null || after + suffix.length === expectedLast)) {
+          this.#sticky.recordHit();
+          return { events: [...record.events, ...suffix], warmRun: cachedRun };
+        }
+        // Suffix was discontinuous: drop the cached run and refetch from sequence 1.
+        cachedRun.dispose();
+        this.#sticky.recordForcedColdReplay();
+        return { events: await this.#refetchFullHistory(task, expectedLast), warmRun: undefined };
+      }
+      cachedRun?.dispose();
+      if (forced) {
+        this.#sticky.recordForcedColdReplay();
+      } else {
+        this.#sticky.recordMiss();
+      }
+      return { events: await this.#refetchFullHistory(task, expectedLast), warmRun: undefined };
+    }
+
+    // Full history delivered (after === 0).
+    const fullEvents = await this.#pageHistory(task, rawInitial, initialToken);
+    if (forced) {
+      cachedRun?.dispose();
+      this.#sticky.recordForcedColdReplay();
+      return { events: fullEvents, warmRun: undefined };
+    }
+    if (recordUsable) {
+      const merged = reconcileFullHistory(record.events, fullEvents);
+      if (merged !== null) {
+        this.#sticky.recordHit();
+        return { events: merged, warmRun: cachedRun };
+      }
+      // Cached history diverged from fresh history: drop warm run and replay cold.
+      cachedRun.dispose();
+      this.#sticky.recordMiss();
+      return { events: fullEvents, warmRun: undefined };
+    }
+    cachedRun?.dispose();
+    this.#sticky.recordMiss();
+    return { events: fullEvents, warmRun: undefined };
+  }
+
+  /** Refetches a task's entire history from sequence 1 after a sticky suffix miss. */
+  async #refetchFullHistory(task: WorkflowTask, expectedLast: number | null): Promise<HistoryEvent[]> {
+    const events = await this.#pageHistory(task, [], null, true);
+    if (expectedLast !== null && events.length > expectedLast) {
+      return events.slice(0, expectedLast);
+    }
+    return events;
+  }
+
+  #rememberWarmRun(task: WorkflowTask, run: WorkflowRun, rawHistory: readonly HistoryEvent[]): void {
+    if (!this.#stickyEnabled() || run.disposed || run.closed) {
+      run.dispose();
+      this.#sticky.delete(task.run_id);
+      return;
+    }
+    if (isContiguousHistory(rawHistory)) {
+      this.#sticky.set(task.workflow_id, task.run_id, this.#stickyBuildId(), rawHistory, this.#stickyTtlSeconds);
+    } else {
+      this.#sticky.delete(task.run_id);
+    }
+    this.#cache.set(task.run_id, run);
+  }
+
+  #stickyCompletionClaim(task: WorkflowTask, rawHistory: readonly HistoryEvent[]): StickyCacheClaim | null {
+    if (!this.#stickyEnabled() || !isContiguousHistory(rawHistory)) {
+      return null;
+    }
+    const buildId = this.#stickyBuildId();
+    if (
+      !validStickyIdentity(task.lease_owner) ||
+      !validStickyIdentity(task.workflow_id) ||
+      !validStickyIdentity(task.run_id) ||
+      !validStickyIdentity(buildId)
+    ) {
+      return null;
+    }
+    const claim: StickyCacheClaim = {
+      worker_id: task.lease_owner,
+      workflow_id: task.workflow_id,
+      run_id: task.run_id,
+      build_id: buildId,
+      ttl_seconds: this.#stickyTtlSeconds,
+      metrics: this.#sticky.takeMetrics(),
+    };
+    if (this.#stickyHistorySuffix) {
+      claim.history_last_sequence = rawHistory.length;
+    }
+    return claim;
   }
 
   #newRun(definition: WorkflowDefinition<readonly unknown[], unknown>, task: WorkflowTask): WorkflowRun {
@@ -1612,12 +1805,17 @@ export class Worker {
     }
     let activated: { run: WorkflowRun; result: ActivationResult };
     let events: HistoryEvent[] = [];
+    let warmRun: WorkflowRun | undefined;
     try {
-      events = await this.#fullHistory(task);
+      const loaded = await this.#loadTaskHistory(task);
+      events = loaded.events;
+      warmRun = loaded.warmRun;
       const history = await this.#payloads.resolve(structuredClone(events));
       await this.#resolvePayloads(task, ['arguments']);
-      activated = await this.#activateRun(definition, task, history);
+      activated = await this.#activateRun(definition, task, history, warmRun);
+      warmRun = undefined;
     } catch (error) {
+      warmRun?.dispose();
       if (claimLost(error)) {
         // Another attempt holds the task now (a cancellation route found
         // this claim superseded); it reports the task, so this one does not.
@@ -1629,10 +1827,10 @@ export class Worker {
     }
     const { run, result } = activated;
     if (result.outcome === 'released' || result.outcome === 'refused' || result.outcome === 'nondeterminism') {
-      await this.#settleWithoutCommands(task, run, result);
+      await this.#settleWithoutCommands(task, run, result, events);
       return;
     }
-    await this.#completeWorkflowTask(task, run, result);
+    await this.#completeWorkflowTask(task, run, result, events);
   }
 
   /**
@@ -1645,12 +1843,12 @@ export class Worker {
     definition: WorkflowDefinition<readonly unknown[], unknown>,
     task: WorkflowTask,
     history: HistoryEvent[],
+    warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
     const claim = taskClaim(task);
     const routes = this.#taskRoutes(task);
-    let run: WorkflowRun | undefined;
+    let run: WorkflowRun | undefined = warmRun;
     try {
-      run = this.#cache.take(task.run_id);
       if (run !== undefined) {
         try {
           return { run, result: await run.activate(history, claim, routes) };
@@ -1671,14 +1869,20 @@ export class Worker {
   }
 
   /** Settles an activation that sends no commands: released, refused or nondeterministic. */
-  async #settleWithoutCommands(task: WorkflowTask, run: WorkflowRun, result: Extract<ActivationResult, { outcome: 'released' | 'refused' | 'nondeterminism' }>): Promise<void> {
+  async #settleWithoutCommands(
+    task: WorkflowTask,
+    run: WorkflowRun,
+    result: Extract<ActivationResult, { outcome: 'released' | 'refused' | 'nondeterminism' }>,
+    rawHistory: readonly HistoryEvent[],
+  ): Promise<void> {
     if (result.outcome === 'released') {
       // Native released the claim while the run's cancellation waits for a
       // child or an activity; there is nothing to report.
-      this.#cache.set(task.run_id, run);
+      this.#rememberWarmRun(task, run, rawHistory);
       return;
     }
     run.dispose();
+    this.#sticky.delete(task.run_id);
     if (result.outcome === 'refused') {
       await this.#failWorkflowTask(task, { type: `WorkflowRefusal:${result.refusal.kind}`, message: result.refusal.message });
       return;
@@ -1688,12 +1892,18 @@ export class Worker {
   }
 
   /** Sends the activation's commands as the workflow task's completion, keeping the run warm while it stays open. */
-  async #completeWorkflowTask(task: WorkflowTask, run: WorkflowRun, result: Exclude<ActivationResult, { outcome: 'released' | 'refused' | 'nondeterminism' }>): Promise<void> {
+  async #completeWorkflowTask(
+    task: WorkflowTask,
+    run: WorkflowRun,
+    result: Exclude<ActivationResult, { outcome: 'released' | 'refused' | 'nondeterminism' }>,
+    rawHistory: readonly HistoryEvent[],
+  ): Promise<void> {
     let commands: Record<string, unknown>[];
     try {
       commands = result.steps.filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => toWireCommand(step.command));
     } catch (error) {
       run.dispose();
+      this.#sticky.delete(task.run_id);
       if (error instanceof CodecError) {
         await this.#failWorkflowTask(task, { type: 'PayloadEncodeFailure', message: error.message });
         return;
@@ -1703,7 +1913,7 @@ export class Worker {
     if (commands.length === 0 && result.outcome === 'open') {
       // The workflow waits on something history has not recorded yet. Tell
       // the Server, so it releases the claim without an empty completion.
-      this.#cache.set(task.run_id, run);
+      this.#rememberWarmRun(task, run, rawHistory);
       await this.#failWorkflowTask(task, { type: 'WorkflowTaskWaitingForHistory', message: 'Workflow task waiting for scheduled history.' });
       return;
     }
@@ -1720,10 +1930,17 @@ export class Worker {
     if (streams.waits.length > 0) {
       completion['message_stream_waits'] = streams.waits;
     }
+    if (result.outcome === 'open') {
+      const stickyClaim = this.#stickyCompletionClaim(task, rawHistory);
+      if (stickyClaim !== null) {
+        completion['sticky_cache'] = stickyClaim;
+      }
+    }
     try {
       await this.#offloadCommands(completion, commands);
     } catch (error) {
       run.dispose();
+      this.#sticky.delete(task.run_id);
       if (error instanceof ExternalPayloadError) {
         await this.#failWorkflowTask(task, { type: 'ExternalPayloadFailure', message: error.message });
         return;
@@ -1731,8 +1948,9 @@ export class Worker {
       throw error;
     }
     const targeted = commands.find((command) => command['type'] === 'continue_as_new' && command['target_build'] !== undefined);
+    let answer: Record<string, unknown> | undefined;
     try {
-      await this.#transport.request('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
+      answer = await this.#transport.request<Record<string, unknown>>('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
         plane: 'worker',
         body: completion,
         // Native reads a target build only at protocol 1.21 or later.
@@ -1740,6 +1958,7 @@ export class Worker {
       });
     } catch (error) {
       run.dispose();
+      this.#sticky.delete(task.run_id);
       if (targeted?.['target_build'] === 'promoted' && error instanceof ServerError && error.status === 409 && error.reason === PROMOTED_BUILD_UNAVAILABLE) {
         // The task queue has no promoted build. Native recorded the refusal;
         // failing the task with its reason makes the task available again
@@ -1754,10 +1973,12 @@ export class Worker {
       }
       throw error;
     }
-    if (result.outcome === 'open') {
-      this.#cache.set(task.run_id, run);
+    const runStatus = typeof answer?.['run_status'] === 'string' ? answer['run_status'] : null;
+    if (result.outcome === 'open' && (runStatus === null || !TERMINAL_RUN_STATUSES.has(runStatus))) {
+      this.#rememberWarmRun(task, run, rawHistory);
     } else {
       run.dispose();
+      this.#sticky.delete(task.run_id);
     }
   }
 

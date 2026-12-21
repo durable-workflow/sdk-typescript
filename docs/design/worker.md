@@ -156,8 +156,10 @@ without those capabilities.
   wire names, and the optional `build_id`;
 - the `capability_manifest` that protocol 1.18+ requires: `local_activities`
   supported with `minimum_protocol_version: 1.18` when the worker runs any
-  workflow type (and unsupported otherwise), `worker_sessions` and
-  `sticky_execution` declared unsupported,
+  workflow type (and unsupported otherwise), `sticky_execution` supported with
+  `minimum_protocol_version: 1.18` when the worker runs any workflow type and
+  `stickyCacheSize > 0` (and unsupported otherwise), `worker_sessions` declared
+  unsupported,
   `parallel_group_policies` version 1 with `propagate`, `cancel_remaining`
   and `settle` (Native refuses a policy-carrying group from a worker that
   does not declare it), and, when the worker runs any workflow type,
@@ -173,7 +175,10 @@ without those capabilities.
   type (Native refuses a registration whose flat capability and manifest
   entry disagree, and
   admits a start that reserves timeout cleanup only when a live worker on
-  its queue declares it), and `activity_heartbeat_resume` when the worker
+  its queue declares it), `sticky_execution` when the worker runs a workflow
+  type with `stickyCacheSize > 0`, `sticky_history_suffix` as well when the
+  cluster info advertises `worker_protocol.server_capabilities.sticky_history_suffix`
+  as `{ supported: true, version: 1 }`, and `activity_heartbeat_resume` when the worker
   runs activities and the cluster info advertises it as
   `{ supported: true, version: 1 }` (see [Heartbeat resume](#heartbeat-resume));
 - `workflow_definition_fingerprints`: `revision:v1:<revision>` for each
@@ -231,11 +236,21 @@ stop the worker, because retrying cannot fix them.
 
 ## Workflow tasks
 
-1. Read the whole history: the task's `history_events`, then every page from
+1. Read the history: the task's `history_events`, then every page from
    `/worker/workflow-tasks/{id}/history` while `next_history_page_token` is
-   set.
+   set. When the claim carries a suffix (`history_after_sequence > 0`), the
+   worker merges the suffix onto the cached run's events only when the warm
+   run matches `run_id`, `build_id`, and `history_after_sequence` and the
+   claim is not `forced_cold_replay`; otherwise it discards the suffix and
+   refetches the full history from sequence 1 before activating.
 2. Take the warm run for `run_id` from the `RunCache`, or create one from the
-   task's decoded `arguments`. A warm run that refuses the history (for
+   task's decoded `arguments`. For full-history deliveries, cached prefix
+   events are compared with incoming events under the late
+   `SignalReceived.payload.workflow_sequence` rule (`x-durable-workflow-signal-received-late-sequence`):
+   an event without `workflow_sequence` matches the same `SignalReceived`
+   with it (keeping the copy that carries `workflow_sequence`), while
+   conflicting values or any other mismatch drop the warm run and replay
+   cold without failing the task. A warm run that refuses the history (for
    example after a task retry) is disposed and the task replays cold once.
 3. `run.activate(history, claim)`. The engine accepts Native's history as
    recorded: a leading `StartAccepted`, and the informational
@@ -302,10 +317,17 @@ fails the task with `WorkflowTaskWaitingForHistory`.
 `exception` object (`type`, `message`, `non_retryable`, `details`), the shape
 the Go SDK sends.
 
-Sticky execution is process-local: the worker keeps warm runs keyed by
-`run_id` and gives every task the full history, so a warm run only applies
-the new suffix. It declares `sticky_execution` unsupported, so the Server
-never expects a history suffix and any worker can take the next task.
+Sticky execution uses the Server's sticky cache protocol when the worker runs
+workflows with `stickyCacheSize > 0`: the worker registers `sticky_execution`
+(and `sticky_history_suffix` when cluster info advertises version 1), keeps
+warm runs and their applied history in `RunCache` keyed by `run_id`, sends
+`sticky_cache` (`worker_id`, `workflow_id`, `run_id`, `build_id`,
+`ttl_seconds` from `stickyCacheTtlSeconds` in `1..3600` defaulting to `300`,
+`history_last_sequence` when suffixes are negotiated, and per-claim `metrics`
+counters `hit`, `miss`, `eviction`, `forced_cold_replay`) on open completions,
+and omits `sticky_cache` and evicts the run on terminal completions. When
+`stickyCacheSize` is `0` or the worker runs only activities, it declares
+`sticky_execution` unsupported and replays cold.
 
 ## Query tasks
 
