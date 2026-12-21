@@ -9,8 +9,8 @@ generator fallback is not needed. All three replay criteria pass on Node
 | Criterion | Evidence | Result |
 | --- | --- | --- |
 | Deterministic command ordering across 1,000 randomized replays | `test/workflow/randomized-replay.test.ts` | 1,000 replays of each of the 12 corpus scenarios. Per seed that is about 21,100 tasks (about 4,500 of them warm), 12,000 full cold replays and 4,000 upgrade replays. Every task sends exactly the corpus steps. Checked with seeds 1891 (the CI default), 7 and 424242. |
-| Suspended workflows keep nothing alive | `test/workflow/gc.test.ts` with `fixtures/gc-leak.ts` under `--expose-gc` | 3,000 runs are suspended across 6 shapes and 5 lifecycles, with 12,000 objects tracked by `FinalizationRegistry`. All are collected except one run kept deliberately as a negative control. 64 KiB of ArrayBuffer is retained, which is the control's payload. The long-lived worker signal has 0 `abort` listeners afterwards. |
-| No fatal `unhandledRejection` from losing or cancelled promises | `test/workflow/unhandled-rejection.test.ts` | In process: 7 targeted cases and 645 corpus replays produce 0 `unhandledRejection`, 0 `rejectionHandled` and 0 rejection warnings. In child processes: 1,245 replays each under the default mode, `--unhandled-rejections=throw` and `--unhandled-rejections=strict`, all exiting 0 with empty stderr. |
+| Suspended workflows keep nothing alive | `test/workflow/gc.test.ts` with `fixtures/gc-leak.ts` under `--expose-gc` | 4,000 runs are suspended across 8 shapes (one of them a saga awaiting a compensation) and 5 lifecycles, with 16,000 objects tracked by `FinalizationRegistry`. All are collected except one run kept deliberately as a negative control. 64 KiB of ArrayBuffer is retained, which is the control's payload. The long-lived worker signal has 0 `abort` listeners afterwards. |
+| No fatal `unhandledRejection` from losing or cancelled promises | `test/workflow/unhandled-rejection.test.ts` | In process: 8 targeted cases (one of them a saga whose compensation fails) and 645 corpus replays produce 0 `unhandledRejection`, 0 `rejectionHandled` and 0 rejection warnings. In child processes: 1,245 replays each under the default mode, `--unhandled-rejections=throw` and `--unhandled-rejections=strict`, all exiting 0 with empty stderr. |
 
 `node --test` runs the 111 authoring tests in about 4.5 seconds, or 395 with
 the codec suite. The randomized seed and iteration count can be overridden
@@ -86,7 +86,7 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Re-checked when Native wakes it, which it does for every signal it applies, bound to a wait or not; a false wake reopens the same logical wait with the remaining timeout. Resolves `true`, or `false` on timeout. |
 | `ctx.setUpdateHandler(ref, handler, { validator })` | `complete_update` with the handler's result, or `fail_update` with its failure. When an update makes an open condition's predicate hold, `resolve_condition_wait` in the condition-input task. A `validator` for an update listed in `defineWorkflow(..., { updateValidators })` runs in an update validation task before Native accepts the update; see [worker.md](worker.md#update-validation-tasks). |
 | `ctx.setQueryHandler(ref, handler)` | No command. A query task replays the history and calls the handler. |
-| `ctx.child(workflow, { args, workflowId, taskQueue, parentClosePolicy, ... })` | `start_child_workflow`. Settles on `ChildRunCompleted`, or rejects with a `ChildWorkflowFailure` on `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated`. A member context's `m.child()` makes a child an all-group member (`parallel_group_kind: child`). |
+| `ctx.child(workflow, { args, workflowId, taskQueue, parentClosePolicy, ... })` | `start_child_workflow`. Settles on `ChildRunCompleted`, or rejects with a `ChildWorkflowFailure` on `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated`. A member context's `m.child()` makes a child an all-group member (`parallel_group_kind: child`). See [Child retries](#child-retries) for `retryPolicy`. |
 | `ctx.upsertMemo(entries)` | `upsert_memo` with `entries`, an Avro payload envelope of the map (`null` deletes a key). Native records `MemoUpserted` at the command's sequence. Keys match `^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$`. Needs `server_capabilities.workflow_memo_updates`; refused with `unsupported_capability` otherwise. |
 | `ctx.upsertSearchAttributes(attributes, types)` | `upsert_search_attributes` with plain JSON `attributes` (`null` clears one) and optional `attribute_types` (`string`, `keyword`, `keyword_list`, `int`, `float`, `bool`, `datetime`). Native records `SearchAttributesUpserted`. Each name must be registered in the namespace. Needs `server_capabilities.typed_search_attributes`. |
 | `ctx.sideEffect(fn)` | `record_side_effect` with `fn()`'s value. Replay returns the recorded value and does not call `fn`. |
@@ -537,6 +537,83 @@ through the prepared routes. History like that is refused with
   and Rust need a worker option to turn them on.
 - Replay compares the recorded activity type. Go also compares the
   arguments and the retry policy.
+
+## Child retries
+
+`ctx.child(workflow, { retryPolicy })` sends `retry_policy` on
+`start_child_workflow`, with the activity retry policy's shape and checks:
+`max_attempts` (`maxAttempts`, default 1), `backoff_seconds` and
+`non_retryable_error_types`. A bad policy throws a `TypeError` before
+anything is sent. It needs the top-level `capabilities.child_workflow_retry_policy`
+of `GET /api/cluster/info`, which the worker reads before it registers (see
+[worker.md](worker.md#registration-and-liveness)); without it a new child
+with a policy is refused with `unsupported_capability` before anything is
+sent. A child without a policy needs nothing.
+
+Native retries the child itself: after a failed child run it starts the
+next run after the backoff, without a parent workflow task. History records
+`ChildWorkflowScheduled` with the policy, a `ChildRunStarted` for each run
+(a retry carries `retry_attempt`, `child_run_number` and the run it
+retries), and one `ChildRunCompleted` or `ChildRunFailed` for the last run.
+The child's promise settles on that event, so it settles once, with the
+last run's result or failure; a run that fails with a type in
+`non_retryable_error_types`, or a non-retryable failure, ends the retries.
+Replay reads the extra `ChildRunStarted` events as information and needs no
+capability, so a history recorded with retries replays on any worker. The
+policy is not compared on replay, as an activity's options are not.
+
+`timeout_cleanup_seconds` and `await: started` are not sent from
+`ctx.child()`.
+
+## Sagas
+
+`ctx.saga()` returns a `Saga` with the contract of the Go, PHP, Python and
+Rust saga helpers. It adds nothing to the protocol: each compensation is an
+ordinary durable call.
+
+```ts
+const result = await ctx.saga().run(async (saga) => {
+  const flight = await ctx.activity(bookFlight, trip);
+  saga.addCompensation(cancelFlight, flight);
+  const hotel = await ctx.activity(bookHotel, trip);
+  saga.addCompensation(cancelHotel, hotel);
+  saga.addCompensation('notify', (root) => root.child(notifyTraveller, { args: [trip] }));
+  return ctx.activity(charge, trip);
+});
+```
+
+- `addCompensation(activity, ...args)` registers an activity call, with the
+  reference's options; `addCompensation(name, fn)` registers a function that
+  receives the root workflow context and makes its own durable calls.
+  Registration order starts at 1. Registering after compensation started
+  throws a `TypeError`.
+- `compensate(initiatingFailure)` runs the compensations in reverse
+  registration order, one at a time, and resolves when all succeed. The
+  first that throws stops the rest: the promise rejects with
+  `SagaCompensationFailed`, which keeps `initiatingFailure`,
+  `compensationFailure` (also its `cause`), `compensationName`,
+  `compensationActivityType` (`null` for a function) and
+  `compensationRegistrationOrder`. Compensations run once: a later call
+  resolves again after a success, or rejects with the same error after a
+  failure. Calling `compensate()` from a compensation is a compensation
+  failure.
+- `run(forward)` returns `forward`'s result. When it throws, including the
+  run's `CancelledError`, the saga compensates and rethrows that failure,
+  or the `SagaCompensationFailed`. A refused shape (`WorkflowShapeError`)
+  passes through without compensating.
+
+**The cancellation shield.** Compensations are made in the root scope,
+outside any cancellation scope the saga was created in, so cancelling that
+scope does not reach them. While a saga compensates, the run's own
+cooperative cancellation is not delivered at its awaits: a run cancelled at
+a forward step still compensates, its calls being cleanup that Native
+accepts until the cleanup deadline, and a cancellation requested while the
+saga compensates is delivered at the next await after the compensations,
+if the workflow makes one. The shield is local to the engine, as in the
+PHP, Python and Rust SDKs: no Server scope is opened, so it needs no
+`cancellation_scopes` capability and replays the same way. Compensations
+run in sequence; the Go SDK's option to continue past a failed compensation
+and parallel compensation are not offered.
 
 ## Known limits
 

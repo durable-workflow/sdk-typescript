@@ -55,13 +55,17 @@ import {
 import {
   type ActivityOptions,
   type ActivityReference,
+  type ActivityRetryPolicy,
+  checkRetryPolicy,
   type QueryReference,
+  retryPolicyField,
   type SignalReference,
   type UpdateReference,
   activityOptionFields,
   type WorkflowDefinition,
   wireName,
 } from './references.ts';
+import { newSaga, type Saga } from './saga.ts';
 
 const MAX_GROUP_SIZE = 1000;
 const MAX_SCOPE_REASON_LENGTH = 1000;
@@ -587,6 +591,15 @@ export interface ChildWorkflowOptions {
   executionTimeoutSeconds?: number;
   /** Caps each child run, in whole seconds. */
   runTimeoutSeconds?: number;
+  /**
+   * Starts a new run of the child after a failed run, up to `maxAttempts`
+   * runs in all, waiting `backoffSeconds` between runs. A failure marked
+   * non-retryable, or whose type `nonRetryableErrorTypes` lists, is not
+   * retried. Without a policy the child runs once. Each retry is a new run
+   * of the same child workflow id, and the parent sees only the last run's
+   * outcome. Needs the Server's `child_workflow_retry_policy` capability.
+   */
+  retryPolicy?: ActivityRetryPolicy;
 }
 
 /** Options for `ctx.continueAsNew()`. */
@@ -1023,6 +1036,8 @@ class RunCore {
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
   #resettle = false;
+  /** How many saga compensation passes are running; while any is, the run's cancellation is not delivered. */
+  #shields = 0;
   #closed = false;
   #disposed = false;
   #refusal: WorkflowShapeError | null = null;
@@ -1062,6 +1077,20 @@ class RunCore {
 
   get closed(): boolean {
     return this.#closed;
+  }
+
+  /**
+   * Runs `body` with the run's cooperative cancellation held back: while it
+   * runs, a pending run cancellation is not delivered at the root awaits it
+   * makes, as the Go, PHP, Python and Rust SDKs shield saga compensation.
+   */
+  async shielded(body: () => Promise<void>): Promise<void> {
+    this.#shields++;
+    try {
+      await body();
+    } finally {
+      this.#shields--;
+    }
   }
 
   /** Disposed, refused or nondeterministic: workflow code's durable calls become inert. */
@@ -2271,6 +2300,9 @@ class RunCore {
     }
     if (options.cancellationPolicy !== undefined) {
       fields['cancellation_policy'] = options.cancellationPolicy;
+    }
+    if (options.retryPolicy !== undefined) {
+      fields['retry_policy'] = retryPolicyField(options.retryPolicy);
     }
     return this.createOp(scope, member, 'child', fields, `child workflow ${workflowType}`);
   }
@@ -3565,6 +3597,16 @@ class RunCore {
   }
 
   #commitOp(op: OpState, sequence: number): void {
+    if (op.kind === 'child' && op.fields['retry_policy'] !== undefined && this.#options.capabilities?.child_workflow_retry_policy !== true && this.#nextRecord() === undefined) {
+      // A recorded child replays on any Server; a new one needs the field.
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_capability',
+          `${op.label} sets a retry policy, which needs the Server's child_workflow_retry_policy capability; it does not advertise it`,
+          'child_workflow_retry_policy',
+        ),
+      );
+    }
     op.seq = sequence;
     this.#ops.set(sequence, op);
     const scopeId = op.scope.root ? null : op.scope.id;
@@ -4019,7 +4061,7 @@ class RunCore {
 
   /** Replays a recorded run delivery, which must find the run's pending cancellation waiting. */
   #deliverRecordedRun(event: HistoryEvent): 'none' | Promise<'none' | 'delivered' | 'released'> {
-    const boundary = this.#runRequest === null || this.#runRequest.delivered ? null : this.#boundary(this.rootScope, false);
+    const boundary = this.#runRequest === null || this.#runRequest.delivered || this.#shields > 0 ? null : this.#boundary(this.rootScope, false);
     if (boundary === null) {
       this.#nondeterministic(
         `history delivers the run's cancellation at sequence ${String(event.payload['sequence'])}, where this workflow has no pending run cancellation waiting there`,
@@ -4042,7 +4084,7 @@ class RunCore {
         return this.#deliverScope(scope, boundary, null);
       }
     }
-    if (this.#runRequest !== null && !this.#runRequest.delivered) {
+    if (this.#runRequest !== null && !this.#runRequest.delivered && this.#shields === 0) {
       const boundary = this.#boundary(this.rootScope, false);
       if (boundary !== null) {
         return this.#deliverRun(boundary, null);
@@ -4622,6 +4664,9 @@ function checkChildOptions(options: ChildWorkflowOptions): void {
       throw new TypeError(`ctx.child() ${field} is a whole, positive number of seconds`);
     }
   }
+  if (options.retryPolicy !== undefined) {
+    checkRetryPolicy(options.retryPolicy, 'ctx.child() retryPolicy');
+  }
 }
 
 /** The API workflow code uses. Every durable call belongs to the context it is made on. */
@@ -5059,6 +5104,18 @@ export class WorkflowContext {
       warn: (message: string, fields?: Record<string, unknown>) => run.log('warn', message, fields),
       error: (message: string, fields?: Record<string, unknown>) => run.log('error', message, fields),
     });
+  }
+
+  /**
+   * A new {@link Saga}: register a compensation after each forward step
+   * succeeds, and `compensate()` runs them in reverse order when a later
+   * step fails. Compensations are ordinary durable calls made in the root
+   * scope under a cancellation shield, so they run even when the run, or
+   * the scope this context belongs to, was cancelled.
+   */
+  saga(): Saga {
+    const run = core(this);
+    return newSaga(new WorkflowContext(run, run.rootScope), (body) => run.shielded(body));
   }
 
   /** Aborts when a cancellation of this context's scope is delivered. */

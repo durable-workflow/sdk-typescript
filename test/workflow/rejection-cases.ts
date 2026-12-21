@@ -145,6 +145,33 @@ const targeted: Array<[string, () => Promise<void>]> = [
       run.dispose();
     },
   ],
+  [
+    'a saga whose compensation fails, and one disposed while it compensates',
+    async () => {
+      const failing = workflow('rejection.saga', async (ctx) => {
+        try {
+          await ctx.saga().run(async (saga) => {
+            saga.addCompensation(b);
+            saga.addCompensation('throws', () => Promise.reject(new Error('compensation failed')));
+            await ctx.activity(a);
+          });
+        } catch {
+          // A SagaCompensationFailed the workflow handles.
+        }
+        return ctx.activity(next);
+      });
+      const { results } = await drive(failing, [(history) => history.fail(1, 'forward failed'), (history) => history.complete(2, 'N')]);
+      assert.equal(results.at(-1)?.outcome, 'completed');
+      const pending = workflow('rejection.saga-disposed', async (ctx) => {
+        const saga = ctx.saga();
+        saga.addCompensation(b);
+        await saga.compensate(new Error('forward failed'));
+        return 'compensated';
+      });
+      const disposed = await drive(pending, []);
+      assert.equal(disposed.results.at(-1)?.outcome, 'open');
+    },
+  ],
 ];
 
 /** Runs every workload once. `randomIterations` adds randomized corpus replays. */

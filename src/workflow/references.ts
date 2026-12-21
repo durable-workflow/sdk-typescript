@@ -192,7 +192,7 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   }
   const retry = options.retryPolicy;
   if (retry !== undefined) {
-    checkRetryPolicy(retry);
+    checkRetryPolicy(retry, 'activity option retryPolicy');
   }
   if (options.cancellationPolicy !== undefined && !POLICIES.has(options.cancellationPolicy)) {
     throw new TypeError("activity option cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
@@ -206,10 +206,10 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   });
 }
 
-/** Checks an activity's retry policy. */
-function checkRetryPolicy(retry: NonNullable<ActivityOptions['retryPolicy']>): void {
+/** Checks an activity's or a child workflow's retry policy; `label` names the option in messages. */
+export function checkRetryPolicy(retry: ActivityRetryPolicy, label: string): void {
   if (retry === null || typeof retry !== 'object') {
-    throw new TypeError('activity option retryPolicy is an object');
+    throw new TypeError(`${label} is an object`);
   }
   if (retry.maxAttempts !== undefined && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
     throw new TypeError('retryPolicy.maxAttempts is a whole, positive number');
@@ -223,7 +223,7 @@ function checkRetryPolicy(retry: NonNullable<ActivityOptions['retryPolicy']>): v
 }
 
 /** A frozen copy of a checked retry policy, with frozen copies of its lists. */
-function frozenRetryPolicy(retry: NonNullable<ActivityOptions['retryPolicy']>): NonNullable<ActivityOptions['retryPolicy']> {
+export function frozenRetryPolicy(retry: NonNullable<ActivityOptions['retryPolicy']>): NonNullable<ActivityOptions['retryPolicy']> {
   return Object.freeze({
     ...retry,
     ...(retry.backoffSeconds === undefined ? {} : { backoffSeconds: Object.freeze([...retry.backoffSeconds]) }),
@@ -276,21 +276,25 @@ export function activityOptionFields(options: Readonly<ActivityOptions> | undefi
       fields[field] = options[option];
     }
   }
-  const retry = options.retryPolicy;
-  if (retry !== undefined) {
-    const policy: Record<string, unknown> = { max_attempts: retry.maxAttempts ?? 1 };
-    if (retry.backoffSeconds !== undefined) {
-      policy['backoff_seconds'] = [...retry.backoffSeconds];
-    }
-    if (retry.nonRetryableErrorTypes !== undefined) {
-      policy['non_retryable_error_types'] = [...retry.nonRetryableErrorTypes];
-    }
-    fields['retry_policy'] = policy;
+  if (options.retryPolicy !== undefined) {
+    fields['retry_policy'] = retryPolicyField(options.retryPolicy);
   }
   if (options.cancellationPolicy !== undefined) {
     fields['cancellation_policy'] = options.cancellationPolicy;
   }
   return fields;
+}
+
+/** The `retry_policy` field of `schedule_activity` and `start_child_workflow` for a checked policy. */
+export function retryPolicyField(retry: Readonly<ActivityRetryPolicy>): Record<string, unknown> {
+  const policy: Record<string, unknown> = { max_attempts: retry.maxAttempts ?? 1 };
+  if (retry.backoffSeconds !== undefined) {
+    policy['backoff_seconds'] = [...retry.backoffSeconds];
+  }
+  if (retry.nonRetryableErrorTypes !== undefined) {
+    policy['non_retryable_error_types'] = [...retry.nonRetryableErrorTypes];
+  }
+  return policy;
 }
 
 /** A signal type, sent with `handle.signal(reference, ...args)` and received with `ctx.waitForSignal` or `ctx.setSignalHandler`. */

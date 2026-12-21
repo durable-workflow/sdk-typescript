@@ -89,6 +89,17 @@ const cases: Record<string, Body> = {
     hold();
     return sent.delivered;
   },
+  // A saga suspended on a compensation, with the run's cancellation shielded.
+  saga: async (ctx, hold) => {
+    const saga = ctx.saga();
+    saga.addCompensation(work);
+    saga.addCompensation('release', async (root) => {
+      await root.activity(other);
+      hold();
+    });
+    await saga.compensate(new Error('the forward step failed'));
+    hold();
+  },
   // A non-durable promise that never resolves.
   'native-never': async (_ctx, hold) => {
     await new Promise(() => {});

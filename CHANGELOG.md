@@ -11,6 +11,33 @@
   `answer_capabilities_digest` equals the digest that could not be resolved,
   the transport holds that pair, so the next request sends that digest
   instead of `none`.
+- **Child retries:** `ctx.child(workflow, { retryPolicy })` sends
+  `retry_policy` on `start_child_workflow` (`maxAttempts`,
+  `backoffSeconds`, `nonRetryableErrorTypes`, checked as an activity's
+  retry policy is), and the Server starts a new child run after each
+  retryable failure. The child's promise settles once, with the last run's
+  result or failure. A new child with a policy needs the Server's top-level
+  `child_workflow_retry_policy` capability, which the worker now reads from
+  `GET /api/cluster/info` before it registers, and is refused before
+  anything is sent without it. Histories with child retries replay on any
+  worker.
+- **Sagas:** `ctx.saga()` returns a `Saga`, with the contract of the Go,
+  PHP, Python and Rust saga helpers. `addCompensation(activity, ...args)` or
+  `addCompensation(name, fn)` registers a compensation; `run(forward)` or
+  `compensate(failure)` runs them in reverse registration order, one at a
+  time, and stops at the first that fails with a `SagaCompensationFailed`
+  holding the initiating failure, the compensation's failure, its name,
+  activity type and registration order. Compensations run in the root
+  scope with the run's cancellation held back, so a cancelled run or scope
+  still compensates.
+- **Heartbeat resume:** a worker that runs activities declares
+  `activity_heartbeat_resume` when the Server advertises it, and
+  `ctx.lastHeartbeatCheckpoint()` returns the last heartbeat details an
+  earlier attempt recorded (`details()`, `acknowledgedAt`,
+  `contractVersion`), or `null` on a first attempt. It throws
+  `ActivityHeartbeatResumeUnavailable` when the claim has no checkpoint
+  fields, and in a local activity. A claim whose checkpoint fields do not
+  hold together is refused before the activity runs.
 
 ## 0.2.1 - 2026-12-20
 

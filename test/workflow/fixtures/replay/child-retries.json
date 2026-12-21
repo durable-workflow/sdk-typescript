@@ -1,0 +1,751 @@
+{
+  "description": "it.child-retry.parent recorded on Native 3.71.0: a child retried to success, one that exhausts its attempts, and two non-retryable failures.",
+  "workflow_type": "it.child-retry.parent",
+  "workflow_id": "child-retry-2936212-mxwip9uh-2",
+  "runs": [
+    {
+      "run_id": "01MAAYWR0YQX3S67NTA891RKXY",
+      "input": [],
+      "outcome": "completed",
+      "history": [
+        {
+          "sequence": 1,
+          "event_type": "StartAccepted",
+          "timestamp": "2026-12-21T00:09:17.087000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "child-retry-2936212-mxwip9uh-2",
+            "workflow_run_id": "01MAAYWR0YQX3S67NTA891RKXY",
+            "workflow_type": "it.child-retry.parent",
+            "workflow_class": "it.child-retry.parent",
+            "workflow_command_id": "01MAAYWR0YQX3S67NTA891RKXZ",
+            "memo": null,
+            "business_key": null,
+            "visibility_labels": null,
+            "search_attributes": null,
+            "outcome": "started_new",
+            "command": {
+              "id": "01MAAYWR0YQX3S67NTA891RKXZ",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MAAYWR0YQX3S67NTA891RKXY",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwA"
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:cecce8963a0b670cee82374ef692f85fbad24bfe7c256e277a7b24565add94d7",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T00:09:17.086000Z",
+              "applied_at": "2026-12-21T00:09:17.086000Z"
+            }
+          }
+        },
+        {
+          "sequence": 2,
+          "event_type": "WorkflowStarted",
+          "timestamp": "2026-12-21T00:09:17.088000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "child-retry-2936212-mxwip9uh-2",
+            "workflow_run_id": "01MAAYWR0YQX3S67NTA891RKXY",
+            "workflow_type": "it.child-retry.parent",
+            "workflow_class": "it.child-retry.parent",
+            "workflow_command_id": "01MAAYWR0YQX3S67NTA891RKXZ",
+            "declared_signals": [],
+            "declared_signal_contracts": [],
+            "declared_queries": [],
+            "declared_query_contracts": [],
+            "declared_updates": [],
+            "declared_update_contracts": [],
+            "declared_update_validators": [],
+            "declared_entry_method": "handle",
+            "declared_entry_mode": "canonical",
+            "declared_entry_declaring_class": "external:it.child-retry.parent",
+            "command": {
+              "id": "01MAAYWR0YQX3S67NTA891RKXZ",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MAAYWR0YQX3S67NTA891RKXY",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwA"
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:cecce8963a0b670cee82374ef692f85fbad24bfe7c256e277a7b24565add94d7",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T00:09:17.086000Z",
+              "applied_at": "2026-12-21T00:09:17.086000Z"
+            }
+          }
+        },
+        {
+          "sequence": 3,
+          "event_type": "ChildWorkflowScheduled",
+          "timestamp": "2026-12-21T00:09:17.142000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 1,
+            "workflow_link_id": "01MAAYWR2NQM8F9X4JGK1ZBQKK",
+            "child_call_id": "01MAAYWR2NQM8F9X4JGK1ZBQKK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-once",
+            "child_workflow_run_id": "01MAAYWR2NQM8F9X4JGK1ZBQKJ",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 3,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": [
+                "FatalError"
+              ]
+            },
+            "timeout_policy": null,
+            "requested_child_id": "child-retry-2936212-mxwip9uh-2-once",
+            "task": {
+              "id": "01MAAYWR10YSJRRTC4ZZZPFQKC",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:17.088000Z",
+              "leased_at": "2026-12-21T00:09:17.111000Z",
+              "lease_expires_at": "2026-12-21T00:10:17.111000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:17.088000Z",
+              "last_dispatched_at": "2026-12-21T00:09:17.088000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 4,
+          "event_type": "ChildRunStarted",
+          "timestamp": "2026-12-21T00:09:17.142000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 1,
+            "workflow_link_id": "01MAAYWR2NQM8F9X4JGK1ZBQKK",
+            "child_call_id": "01MAAYWR2NQM8F9X4JGK1ZBQKK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-once",
+            "child_workflow_run_id": "01MAAYWR2NQM8F9X4JGK1ZBQKJ",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 3,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": [
+                "FatalError"
+              ]
+            },
+            "timeout_policy": null,
+            "child_run_number": 1,
+            "execution_timeout_seconds": null,
+            "run_timeout_seconds": null,
+            "execution_deadline_at": null,
+            "run_deadline_at": null,
+            "task": {
+              "id": "01MAAYWR10YSJRRTC4ZZZPFQKC",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:17.088000Z",
+              "leased_at": "2026-12-21T00:09:17.111000Z",
+              "lease_expires_at": "2026-12-21T00:10:17.111000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:17.088000Z",
+              "last_dispatched_at": "2026-12-21T00:09:17.088000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 5,
+          "event_type": "ChildRunStarted",
+          "timestamp": "2026-12-21T00:09:17.213000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 1,
+            "workflow_link_id": "01MAAYWR4XVZB390NYAQZ1YHK5",
+            "child_call_id": "01MAAYWR2NQM8F9X4JGK1ZBQKK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-once",
+            "child_workflow_run_id": "01MAAYWR4XVZB390NYAQZ1YHK4",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "child_run_number": 2,
+            "parent_close_policy": "abandon",
+            "retry_backoff_seconds": 1,
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 3,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": [
+                "FatalError"
+              ]
+            },
+            "retry_attempt": 2,
+            "retry_of_child_workflow_run_id": "01MAAYWR2NQM8F9X4JGK1ZBQKJ"
+          }
+        },
+        {
+          "sequence": 6,
+          "event_type": "ChildRunCompleted",
+          "timestamp": "2026-12-21T00:09:18.402000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 1,
+            "workflow_link_id": "01MAAYWR4XVZB390NYAQZ1YHK5",
+            "child_call_id": "01MAAYWR2NQM8F9X4JGK1ZBQKK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-once",
+            "child_workflow_run_id": "01MAAYWR4XVZB390NYAQZ1YHK4",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "child_run_number": 2,
+            "child_status": "completed",
+            "closed_reason": "completed",
+            "closed_at": "2026-12-21T00:09:18.401Z",
+            "output": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4EDmF0dGVtcHQEBApydW5JZAo0MDFNQUFZV1I0WFZaQjM5ME5ZQVFaMVlISzQA"
+            },
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4EDmF0dGVtcHQEBApydW5JZAo0MDFNQUFZV1I0WFZaQjM5ME5ZQVFaMVlISzQA"
+            },
+            "payload_codec": "avro"
+          }
+        },
+        {
+          "sequence": 7,
+          "event_type": "ChildWorkflowScheduled",
+          "timestamp": "2026-12-21T00:09:18.422000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "workflow_link_id": "01MAAYWSANHMGN927ZX0QCF1WK",
+            "child_call_id": "01MAAYWSANHMGN927ZX0QCF1WK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-always",
+            "child_workflow_run_id": "01MAAYWSANHMGN927ZX0QCF1WJ",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 2,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": []
+            },
+            "timeout_policy": null,
+            "requested_child_id": "child-retry-2936212-mxwip9uh-2-always",
+            "task": {
+              "id": "01MAAYWSA2DB3HBT6DAQDJWTV5",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:18.402000Z",
+              "leased_at": "2026-12-21T00:09:18.411000Z",
+              "lease_expires_at": "2026-12-21T00:10:18.411000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:18.402000Z",
+              "last_dispatched_at": "2026-12-21T00:09:18.402000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 8,
+          "event_type": "ChildRunStarted",
+          "timestamp": "2026-12-21T00:09:18.422000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "workflow_link_id": "01MAAYWSANHMGN927ZX0QCF1WK",
+            "child_call_id": "01MAAYWSANHMGN927ZX0QCF1WK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-always",
+            "child_workflow_run_id": "01MAAYWSANHMGN927ZX0QCF1WJ",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 2,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": []
+            },
+            "timeout_policy": null,
+            "child_run_number": 1,
+            "execution_timeout_seconds": null,
+            "run_timeout_seconds": null,
+            "execution_deadline_at": null,
+            "run_deadline_at": null,
+            "task": {
+              "id": "01MAAYWSA2DB3HBT6DAQDJWTV5",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:18.402000Z",
+              "leased_at": "2026-12-21T00:09:18.411000Z",
+              "lease_expires_at": "2026-12-21T00:10:18.411000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:18.402000Z",
+              "last_dispatched_at": "2026-12-21T00:09:18.402000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 9,
+          "event_type": "ChildRunStarted",
+          "timestamp": "2026-12-21T00:09:18.476000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "workflow_link_id": "01MAAYWSCCXH04TDZ427PKBPTN",
+            "child_call_id": "01MAAYWSANHMGN927ZX0QCF1WK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-always",
+            "child_workflow_run_id": "01MAAYWSCCXH04TDZ427PKBPTM",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "child_run_number": 2,
+            "parent_close_policy": "abandon",
+            "retry_backoff_seconds": 1,
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 2,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": []
+            },
+            "retry_attempt": 2,
+            "retry_of_child_workflow_run_id": "01MAAYWSANHMGN927ZX0QCF1WJ"
+          }
+        },
+        {
+          "sequence": 10,
+          "event_type": "ChildRunFailed",
+          "timestamp": "2026-12-21T00:09:19.684000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "workflow_link_id": "01MAAYWSCCXH04TDZ427PKBPTN",
+            "child_call_id": "01MAAYWSANHMGN927ZX0QCF1WK",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-always",
+            "child_workflow_run_id": "01MAAYWSCCXH04TDZ427PKBPTM",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "child_run_number": 2,
+            "child_status": "failed",
+            "closed_reason": "failed",
+            "closed_at": "2026-12-21T00:09:19.681Z",
+            "failure_id": "01MAAYWTJ12ASYRW0MMHMDTFQA",
+            "failure_category": "application",
+            "exception_class": "RuntimeException",
+            "message": "run 2 failed",
+            "exception_type": "Flaky",
+            "exception": {
+              "class": "RuntimeException",
+              "type": "Flaky",
+              "message": "run 2 failed",
+              "code": 0,
+              "file": "",
+              "line": 0,
+              "trace": [],
+              "properties": [],
+              "non_retryable": false
+            }
+          }
+        },
+        {
+          "sequence": 11,
+          "event_type": "ChildWorkflowScheduled",
+          "timestamp": "2026-12-21T00:09:19.720000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 3,
+            "workflow_link_id": "01MAAYWTK7Y0Z5PDPRVREP2RD9",
+            "child_call_id": "01MAAYWTK7Y0Z5PDPRVREP2RD9",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-fatal",
+            "child_workflow_run_id": "01MAAYWTK7Y0Z5PDPRVREP2RD8",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 3,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": [
+                "FatalError"
+              ]
+            },
+            "timeout_policy": null,
+            "requested_child_id": "child-retry-2936212-mxwip9uh-2-fatal",
+            "task": {
+              "id": "01MAAYWTJ40S53D573XAVD2BRC",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:19.684000Z",
+              "leased_at": "2026-12-21T00:09:19.696000Z",
+              "lease_expires_at": "2026-12-21T00:10:19.696000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:19.684000Z",
+              "last_dispatched_at": "2026-12-21T00:09:19.684000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 12,
+          "event_type": "ChildRunStarted",
+          "timestamp": "2026-12-21T00:09:19.721000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 3,
+            "workflow_link_id": "01MAAYWTK7Y0Z5PDPRVREP2RD9",
+            "child_call_id": "01MAAYWTK7Y0Z5PDPRVREP2RD9",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-fatal",
+            "child_workflow_run_id": "01MAAYWTK7Y0Z5PDPRVREP2RD8",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 3,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": [
+                "FatalError"
+              ]
+            },
+            "timeout_policy": null,
+            "child_run_number": 1,
+            "execution_timeout_seconds": null,
+            "run_timeout_seconds": null,
+            "execution_deadline_at": null,
+            "run_deadline_at": null,
+            "task": {
+              "id": "01MAAYWTJ40S53D573XAVD2BRC",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:19.684000Z",
+              "leased_at": "2026-12-21T00:09:19.696000Z",
+              "lease_expires_at": "2026-12-21T00:10:19.696000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:19.684000Z",
+              "last_dispatched_at": "2026-12-21T00:09:19.684000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 13,
+          "event_type": "ChildRunFailed",
+          "timestamp": "2026-12-21T00:09:19.834000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 3,
+            "workflow_link_id": "01MAAYWTK7Y0Z5PDPRVREP2RD9",
+            "child_call_id": "01MAAYWTK7Y0Z5PDPRVREP2RD9",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-fatal",
+            "child_workflow_run_id": "01MAAYWTK7Y0Z5PDPRVREP2RD8",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "child_run_number": 1,
+            "child_status": "failed",
+            "closed_reason": "failed",
+            "closed_at": "2026-12-21T00:09:19.829Z",
+            "failure_id": "01MAAYWTPN87ZF991TEJE5GRN5",
+            "failure_category": "application",
+            "exception_class": "RuntimeException",
+            "message": "fatal on run 1",
+            "exception_type": "FatalError",
+            "exception": {
+              "class": "RuntimeException",
+              "type": "FatalError",
+              "message": "fatal on run 1",
+              "code": 0,
+              "file": "",
+              "line": 0,
+              "trace": [],
+              "properties": [],
+              "non_retryable": false
+            }
+          }
+        },
+        {
+          "sequence": 14,
+          "event_type": "ChildWorkflowScheduled",
+          "timestamp": "2026-12-21T00:09:19.872000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 4,
+            "workflow_link_id": "01MAAYWTQYNF69QDR48T6QS587",
+            "child_call_id": "01MAAYWTQYNF69QDR48T6QS587",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-flagged",
+            "child_workflow_run_id": "01MAAYWTQYNF69QDR48T6QS586",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 3,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": [
+                "FatalError"
+              ]
+            },
+            "timeout_policy": null,
+            "requested_child_id": "child-retry-2936212-mxwip9uh-2-flagged",
+            "task": {
+              "id": "01MAAYWTPVJ9QDDEA1M41E6W6N",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:19.835000Z",
+              "leased_at": "2026-12-21T00:09:19.847000Z",
+              "lease_expires_at": "2026-12-21T00:10:19.847000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:19.835000Z",
+              "last_dispatched_at": "2026-12-21T00:09:19.835000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 15,
+          "event_type": "ChildRunStarted",
+          "timestamp": "2026-12-21T00:09:19.873000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 4,
+            "workflow_link_id": "01MAAYWTQYNF69QDR48T6QS587",
+            "child_call_id": "01MAAYWTQYNF69QDR48T6QS587",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-flagged",
+            "child_workflow_run_id": "01MAAYWTQYNF69QDR48T6QS586",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "parent_close_policy": "abandon",
+            "cancellation_policy": "abandon",
+            "retry_policy": {
+              "snapshot_version": 1,
+              "max_attempts": 3,
+              "backoff_seconds": [
+                1
+              ],
+              "non_retryable_error_types": [
+                "FatalError"
+              ]
+            },
+            "timeout_policy": null,
+            "child_run_number": 1,
+            "execution_timeout_seconds": null,
+            "run_timeout_seconds": null,
+            "execution_deadline_at": null,
+            "run_deadline_at": null,
+            "task": {
+              "id": "01MAAYWTPVJ9QDDEA1M41E6W6N",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:19.835000Z",
+              "leased_at": "2026-12-21T00:09:19.847000Z",
+              "lease_expires_at": "2026-12-21T00:10:19.847000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:19.835000Z",
+              "last_dispatched_at": "2026-12-21T00:09:19.835000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            }
+          }
+        },
+        {
+          "sequence": 16,
+          "event_type": "ChildRunFailed",
+          "timestamp": "2026-12-21T00:09:19.962000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 4,
+            "workflow_link_id": "01MAAYWTQYNF69QDR48T6QS587",
+            "child_call_id": "01MAAYWTQYNF69QDR48T6QS587",
+            "child_workflow_instance_id": "child-retry-2936212-mxwip9uh-2-flagged",
+            "child_workflow_run_id": "01MAAYWTQYNF69QDR48T6QS586",
+            "child_workflow_class": "it.child-retry.flaky",
+            "child_workflow_type": "it.child-retry.flaky",
+            "child_run_number": 1,
+            "child_status": "failed",
+            "closed_reason": "failed",
+            "closed_at": "2026-12-21T00:09:19.959Z",
+            "failure_id": "01MAAYWTTQAJJT38B5HG8902X8",
+            "failure_category": "application",
+            "exception_class": "RuntimeException",
+            "message": "stopped on run 1",
+            "non_retryable": true,
+            "exception_type": "Stopped",
+            "exception": {
+              "class": "RuntimeException",
+              "type": "Stopped",
+              "message": "stopped on run 1",
+              "code": 0,
+              "file": "",
+              "line": 0,
+              "trace": [],
+              "properties": [],
+              "non_retryable": true
+            }
+          }
+        },
+        {
+          "sequence": 17,
+          "event_type": "WorkflowCompleted",
+          "timestamp": "2026-12-21T00:09:19.999000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "output": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4IEmV4aGF1c3RlZA4KFGNoaWxkUnVuSWQKNDAxTUFBWVdTQ0NYSDA0VERaNDI3UEtCUFRNHmNoaWxkV29ya2Zsb3dJZApKY2hpbGQtcmV0cnktMjkzNjIxMi1teHdpcDl1aC0yLWFsd2F5cxZmYWlsdXJlVHlwZQoKRmxha3kObWVzc2FnZQoYcnVuIDIgZmFpbGVkGG5vblJldHJ5YWJsZQIAAApmYXRhbA4KFGNoaWxkUnVuSWQKNDAxTUFBWVdUSzdZMFo1UERQUlZSRVAyUkQ4HmNoaWxkV29ya2Zsb3dJZApIY2hpbGQtcmV0cnktMjkzNjIxMi1teHdpcDl1aC0yLWZhdGFsFmZhaWx1cmVUeXBlChRGYXRhbEVycm9yDm1lc3NhZ2UKHGZhdGFsIG9uIHJ1biAxGG5vblJldHJ5YWJsZQIAAA5mbGFnZ2VkDgoUY2hpbGRSdW5JZAo0MDFNQUFZV1RRWU5GNjlRRFI0OFQ2UVM1ODYeY2hpbGRXb3JrZmxvd0lkCkxjaGlsZC1yZXRyeS0yOTM2MjEyLW14d2lwOXVoLTItZmxhZ2dlZBZmYWlsdXJlVHlwZQoOU3RvcHBlZA5tZXNzYWdlCiBzdG9wcGVkIG9uIHJ1biAxGG5vblJldHJ5YWJsZQIBABJyZWNvdmVyZWQOBA5hdHRlbXB0BAQKcnVuSWQKNDAxTUFBWVdSNFhWWkIzOTBOWUFRWjFZSEs0AAA="
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MAAYWTTTPP92K6K2X0T5Y8Z1",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-child-retry-2936212-mxwip9o5-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:09:19.962000Z",
+              "leased_at": "2026-12-21T00:09:19.974000Z",
+              "lease_expires_at": "2026-12-21T00:10:19.974000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:09:19.962000Z",
+              "last_dispatched_at": "2026-12-21T00:09:19.962000Z",
+              "lease_owner": "ts-8ab0cfed-ade3-44c0-9727-bb3ac70b2bd6"
+            },
+            "command": {
+              "type": "complete_workflow",
+              "source": "worker_protocol",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "result": {
+    "exhausted": {
+      "childRunId": "01MAAYWSCCXH04TDZ427PKBPTM",
+      "childWorkflowId": "child-retry-2936212-mxwip9uh-2-always",
+      "failureType": "Flaky",
+      "message": "run 2 failed",
+      "nonRetryable": false
+    },
+    "fatal": {
+      "childRunId": "01MAAYWTK7Y0Z5PDPRVREP2RD8",
+      "childWorkflowId": "child-retry-2936212-mxwip9uh-2-fatal",
+      "failureType": "FatalError",
+      "message": "fatal on run 1",
+      "nonRetryable": false
+    },
+    "flagged": {
+      "childRunId": "01MAAYWTQYNF69QDR48T6QS586",
+      "childWorkflowId": "child-retry-2936212-mxwip9uh-2-flagged",
+      "failureType": "Stopped",
+      "message": "stopped on run 1",
+      "nonRetryable": true
+    },
+    "recovered": {
+      "attempt": 2,
+      "runId": "01MAAYWR4XVZB390NYAQZ1YHK4"
+    }
+  }
+}
