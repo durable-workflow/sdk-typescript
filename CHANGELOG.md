@@ -14,6 +14,10 @@
   `ActivityContext.closeWorkerSession(reason?)` and
   `ActivityInfo.workerSessionId`. Added `client.workerSessions()` and
   `client.workerSession(id)` for session diagnostics.
+- **Namespace administration:** `client.listNamespaces()`,
+  `describeNamespace()`, `createNamespace()`, `updateNamespace()`,
+  `deleteNamespace()` and `setNamespaceExternalStorage()`, with the names and
+  semantics of the PHP and Python clients.
 - **Sticky execution and history suffixes:** workers that run workflows with
   `stickyCacheSize > 0` now declare `sticky_execution` (and
   `sticky_history_suffix` when the Server advertises version 1), send

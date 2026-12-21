@@ -2,7 +2,7 @@
  * The control-plane client: start workflows (or signal-with-start them),
  * then signal, query, update, describe, cancel, terminate and await them
  * through a {@link WorkflowHandle}; list workflows with a visibility query;
- * and manage schedules.
+ * and manage schedules and namespaces.
  *
  * This entry loads the transport, the codec and the workflow reference
  * helpers, but not the worker or the replay engine, so it bundles for
@@ -75,6 +75,14 @@ export {
   type WorkerSessionQueryOptions,
   type WorkerSessionStatus,
 } from './worker-sessions.ts';
+export {
+  type CreateNamespaceOptions,
+  type NamespaceDescription,
+  type NamespaceExternalStorageOptions,
+  type NamespaceRequestOptions,
+  type NamespaceTimeouts,
+  type UpdateNamespaceOptions,
+} from './namespaces.ts';
 export {
   type ExternalPayloadEnvelope,
   ExternalPayloadError,

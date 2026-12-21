@@ -29,6 +29,18 @@ import {
   workerSessionList,
   type WorkerSessionQueryOptions,
 } from './worker-sessions.ts';
+import {
+  type CreateNamespaceOptions,
+  createNamespaceBody,
+  externalStorageBody,
+  type NamespaceDescription,
+  namespaceDescription,
+  type NamespaceExternalStorageOptions,
+  namespaceList,
+  type NamespaceRequestOptions,
+  type UpdateNamespaceOptions,
+  updateNamespaceBody,
+} from './namespaces.ts';
 import type { HistoryEvent } from '../workflow/protocol.ts';
 import {
   type QueryReference,
@@ -570,6 +582,11 @@ function checkRedriveRequestId(requestId: unknown): string {
   return requestId;
 }
 
+/** The path of one namespace under `/namespaces`. */
+function namespacePath(name: string): string {
+  return `/${segment(wireName('namespace', name))}`;
+}
+
 /** A client for one Server and namespace. */
 export class Client {
   /** The HTTP transport every request goes through. */
@@ -755,6 +772,62 @@ export class Client {
     }
     const answer = await this.transport.request<Record<string, unknown>>('describe worker session', `/worker-sessions/${segment(id)}`, request);
     return workerSessionDescription('describe worker session', answer['session']);
+  }
+
+  /** Lists the namespaces this client's credential can see (`GET /api/namespaces`). */
+  async listNamespaces(options: NamespaceRequestOptions = {}): Promise<NamespaceDescription[]> {
+    return namespaceList('list namespaces', await this.#namespaces('list namespaces', 'GET', '', options));
+  }
+
+  /** Reads one namespace's settings (`GET /api/namespaces/{name}`). An unknown name is a `ServerError` (404, `namespace_not_found`). */
+  async describeNamespace(name: string, options: NamespaceRequestOptions = {}): Promise<NamespaceDescription> {
+    return namespaceDescription('describe namespace', await this.#namespaces('describe namespace', 'GET', namespacePath(name), options));
+  }
+
+  /**
+   * Creates a namespace (`POST /api/namespaces`). The Server stores the name
+   * in lower case. A name in use is a `ServerError` (409,
+   * `namespace_already_exists`). Creating, changing and deleting a namespace
+   * need an administrator's credential.
+   */
+  async createNamespace(name: string, options: CreateNamespaceOptions = {}): Promise<NamespaceDescription> {
+    return namespaceDescription('create namespace', await this.#namespaces('create namespace', 'POST', '', options, createNamespaceBody(name, options)));
+  }
+
+  /** Changes a namespace's settings (`PUT /api/namespaces/{name}`). Only the options given are sent. */
+  async updateNamespace(name: string, options: UpdateNamespaceOptions): Promise<NamespaceDescription> {
+    return namespaceDescription('update namespace', await this.#namespaces('update namespace', 'PUT', namespacePath(name), options, updateNamespaceBody(options)));
+  }
+
+  /**
+   * Deletes a namespace with every workflow, schedule and setting in it
+   * (`DELETE /api/namespaces/{name}`), and returns what was deleted. The
+   * Server asks for no confirmation, deletes open runs too, and does not
+   * exempt the `default` namespace. This cannot be undone.
+   */
+  async deleteNamespace(name: string, options: NamespaceRequestOptions = {}): Promise<NamespaceDescription> {
+    return namespaceDescription('delete namespace', await this.#namespaces('delete namespace', 'DELETE', namespacePath(name), options));
+  }
+
+  /** Sets where the Server stores a namespace's large payloads (`PUT /api/namespaces/{name}/external-storage`). */
+  async setNamespaceExternalStorage(name: string, options: NamespaceExternalStorageOptions): Promise<NamespaceDescription> {
+    const operation = 'set namespace external storage';
+    return namespaceDescription(operation, await this.#namespaces(operation, 'PUT', `${namespacePath(name)}/external-storage`, options, externalStorageBody(options)));
+  }
+
+  async #namespaces(
+    operation: string,
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    path: string,
+    options: NamespaceRequestOptions,
+    body?: Record<string, unknown>,
+  ): Promise<unknown> {
+    return this.transport.request(operation, `/namespaces${path}`, {
+      method,
+      plane: 'control',
+      ...(body === undefined ? {} : { body }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
   }
 
   /** A handle for an existing workflow. Without `runId` it targets the current run. */
