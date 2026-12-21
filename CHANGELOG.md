@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-21
 
 - **Retiring a patch:** `ctx.deprecatePatch(changeId)` replaces
   `ctx.patched(changeId)` once the legacy branch is deleted. A new run
@@ -37,7 +37,6 @@
   continue-as-new. Workers that run workflows declare `message_streams`
   and report `message_stream_cursors` and `message_stream_waits` with each
   completion.
-
 - **Digest fallback reads the answer capabilities:** when a worker answer
   names a capabilities digest the transport cannot resolve, it now puts
   `worker_protocol.answer_capabilities` from `GET /api/cluster/info` in its
