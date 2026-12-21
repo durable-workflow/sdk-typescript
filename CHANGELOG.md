@@ -38,6 +38,39 @@
   `ActivityHeartbeatResumeUnavailable` when the claim has no checkpoint
   fields, and in a local activity. A claim whose checkpoint fields do not
   hold together is refused before the activity runs.
+- **Workflow revisions:** `defineWorkflow(name, run, { revision })` gives a
+  definition a revision (1 to 128 ASCII letters, digits, dots, underscores
+  or hyphens). The worker registers it in
+  `workflow_definition_fingerprints` as `revision:v1:<revision>`, the
+  fingerprint a Go worker registers for the same revision, and then also
+  declares `workflow_entry_arguments_validation`, as the Go, PHP, Python and
+  Rust workers do. Native records the fingerprint on each run it starts and
+  compares it before a redrive. A definition without a revision registers no
+  fingerprint, as before.
+- **Redrive:** `handle.redrive({ requestId })` continues the handle's failed
+  run in a new run through `POST /api/workflows/{id}/runs/{runId}/redrive`.
+  The `RedriveReceipt` has `sourceRunId`, `runId`, `resumeStepSequence`,
+  `taskId` and a `handle` on the new run; a run already redriven answers
+  with its new run. The request id is checked before sending (non-blank, at
+  most 191 characters), and refusals are `ServerError` with Native's reason,
+  such as `workflow_definition_unavailable_or_changed`, `run_not_failed` or
+  `unrecorded_failure_boundary`.
+- **Redrivable failures:** an activity failure the workflow lets escape, as
+  is or wrapped through `Error.cause`, now names its step on
+  `fail_workflow` with `failed_step_sequence` and
+  `failed_activity_execution_id`. Native records them on `WorkflowFailed`,
+  which is what lets it redrive the run from that step.
+- **Replaying redriven runs:** the engine replays a run Native redrove. The
+  steps Native copied from the failed run carry `reused_from_run_id`; a
+  copied `ActivityCompleted` without its `ActivityScheduled` records the
+  activity's step and result at once, so workflow code takes the reused
+  result and only the failed activity is sent again. An event copied from a
+  run other than the one the run continues fails the task.
+- **Repair:** `handle.repair()` posts to `/repair` for the current run, or
+  `/runs/{runId}/repair` when the handle has a run id. The `RepairReceipt`
+  has `runId`, `commandId`, `commandSequence`, `outcome`
+  (`repair_dispatched` or `repair_not_needed`) and Native's
+  `definitionRouting`.
 
 ## 0.2.1 - 2026-12-20
 

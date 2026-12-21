@@ -137,3 +137,28 @@ export const sagaTrip = defineWorkflow('it.saga.trip', async (ctx, failHotelUndo
     throw error;
   }
 });
+
+export const prepareOrder = defineActivity<[string], string>('it.redrive.prepare');
+export const chargeOrder = defineActivity<[string], string>('it.redrive.charge', { retryPolicy: { maxAttempts: 1 } });
+
+/**
+ * Prepares an order, records a side effect and a version marker, sleeps a
+ * second and charges the order. Defined with a revision, so Native records
+ * its fingerprint at start and can redrive a run whose charge failed: the
+ * redriven run reuses the prepared result, the side effect, the marker and
+ * the fired timer, and charges again.
+ */
+export const redriveOrder = defineWorkflow(
+  'it.redrive.order',
+  async (ctx, id: string) => {
+    ctx.logger.info('preparing', { id });
+    const prepared = await ctx.activity(prepareOrder, id);
+    const token = await ctx.sideEffect(() => `token-${id}`);
+    const pricing = await ctx.getVersion('it.redrive.pricing', 1, 2);
+    await ctx.sleep(1);
+    ctx.logger.info('charging', { prepared });
+    const charged = await ctx.activity(chargeOrder, prepared);
+    return { prepared, token, pricing, charged };
+  },
+  { revision: 'r1' },
+);

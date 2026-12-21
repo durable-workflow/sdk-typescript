@@ -1,0 +1,1517 @@
+{
+  "description": "it.redrive.order recorded on Native 3.71.0: a failed run, its redrive that failed again, and the redrive of that run that completed.",
+  "workflow_type": "it.redrive.order",
+  "workflow_id": "redrive-order-2938486-mxwirich-2",
+  "runs": [
+    {
+      "run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+      "outcome": "failed",
+      "input": [
+        "o-1"
+      ],
+      "history": [
+        {
+          "sequence": 1,
+          "event_type": "StartAccepted",
+          "timestamp": "2026-12-21T00:11:01.414000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "redrive-order-2938486-mxwirich-2",
+            "workflow_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "workflow_type": "it.redrive.order",
+            "workflow_class": "it.redrive.order",
+            "workflow_command_id": "01MAAYZXX5G8N2PND08AFE5EN9",
+            "memo": null,
+            "business_key": null,
+            "visibility_labels": null,
+            "search_attributes": null,
+            "outcome": "started_new",
+            "command": {
+              "id": "01MAAYZXX5G8N2PND08AFE5EN9",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCgZvLTEA"
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:9fae193488adb0373a37e11f83516b64ac1804885724da1813ba9b293f5de774",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T00:11:01.413000Z",
+              "applied_at": "2026-12-21T00:11:01.413000Z"
+            }
+          }
+        },
+        {
+          "sequence": 2,
+          "event_type": "WorkflowStarted",
+          "timestamp": "2026-12-21T00:11:01.415000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "redrive-order-2938486-mxwirich-2",
+            "workflow_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "workflow_type": "it.redrive.order",
+            "workflow_class": "it.redrive.order",
+            "workflow_command_id": "01MAAYZXX5G8N2PND08AFE5EN9",
+            "workflow_definition_fingerprint": "revision:v1:r1",
+            "workflow_definition_fingerprint_source": "worker",
+            "declared_signals": [],
+            "declared_signal_contracts": [],
+            "declared_queries": [],
+            "declared_query_contracts": [],
+            "declared_updates": [],
+            "declared_update_contracts": [],
+            "declared_update_validators": [],
+            "declared_entry_method": "handle",
+            "declared_entry_mode": "canonical",
+            "declared_entry_declaring_class": "external:it.redrive.order",
+            "command": {
+              "id": "01MAAYZXX5G8N2PND08AFE5EN9",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCgZvLTEA"
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:9fae193488adb0373a37e11f83516b64ac1804885724da1813ba9b293f5de774",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T00:11:01.413000Z",
+              "applied_at": "2026-12-21T00:11:01.413000Z"
+            }
+          }
+        },
+        {
+          "sequence": 3,
+          "event_type": "ActivityScheduled",
+          "timestamp": "2026-12-21T00:11:01.444000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+            "activity_type": "it.redrive.prepare",
+            "activity_class": "it.redrive.prepare",
+            "sequence": 1,
+            "activity": {
+              "id": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+              "idempotency_key": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+              "sequence": 1,
+              "type": "it.redrive.prepare",
+              "class": "it.redrive.prepare",
+              "local_activity": false,
+              "activity_type": "it.redrive.prepare",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCgZvLTEA"
+              },
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "status": "pending",
+              "attempt_count": 0,
+              "closed_at": null,
+              "attempt_id": null,
+              "exception": null,
+              "payload_codec": "avro",
+              "namespace_start_to_close_timeout_seconds": 3600
+            },
+            "task": {
+              "id": "01MAAYZXX78H4MW233KBN5R3CG",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:01.415000Z",
+              "leased_at": "2026-12-21T00:11:01.423000Z",
+              "lease_expires_at": "2026-12-21T00:12:01.423000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:01.415000Z",
+              "last_dispatched_at": "2026-12-21T00:11:01.415000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            }
+          }
+        },
+        {
+          "sequence": 4,
+          "event_type": "ActivityStarted",
+          "timestamp": "2026-12-21T00:11:01.458000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+            "activity_type": "it.redrive.prepare",
+            "activity_class": "it.redrive.prepare",
+            "sequence": 1,
+            "activity": {
+              "id": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+              "idempotency_key": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+              "sequence": 1,
+              "type": "it.redrive.prepare",
+              "class": "it.redrive.prepare",
+              "local_activity": false,
+              "activity_type": "it.redrive.prepare",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCgZvLTEA"
+              },
+              "started_at": "2026-12-21T00:11:01.458Z",
+              "status": "running",
+              "attempt_count": 1,
+              "closed_at": null,
+              "attempt_id": "01MAAYZXYJBJERSX33KHC253M2",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1"
+            },
+            "activity_attempt_id": "01MAAYZXYJBJERSX33KHC253M2",
+            "attempt_number": 1,
+            "task": {
+              "id": "01MAAYZXY4DHN1EHMK32V9BQ0V",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:01.444Z",
+              "leased_at": "2026-12-21T00:11:01.457Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:01.457Z",
+              "attempt_count": 1,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 5,
+          "event_type": "ActivityCompleted",
+          "timestamp": "2026-12-21T00:11:01.470000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+            "activity_type": "it.redrive.prepare",
+            "activity_class": "it.redrive.prepare",
+            "sequence": 1,
+            "activity": {
+              "id": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+              "idempotency_key": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+              "sequence": 1,
+              "type": "it.redrive.prepare",
+              "class": "it.redrive.prepare",
+              "local_activity": false,
+              "activity_type": "it.redrive.prepare",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCCgZvLTEA"
+              },
+              "started_at": "2026-12-21T00:11:01.458Z",
+              "status": "completed",
+              "attempt_count": 1,
+              "closed_at": "2026-12-21T00:11:01.469Z",
+              "attempt_id": "01MAAYZXYJBJERSX33KHC253M2",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1"
+            },
+            "activity_attempt_id": "01MAAYZXYJBJERSX33KHC253M2",
+            "attempt_number": 1,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwoYcHJlcGFyZWQgby0x"
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MAAYZXY4DHN1EHMK32V9BQ0V",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:01.444Z",
+              "leased_at": "2026-12-21T00:11:01.457Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:01.457Z",
+              "attempt_count": 1,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 6,
+          "event_type": "SideEffectRecorded",
+          "timestamp": "2026-12-21T00:11:01.500000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwoSdG9rZW4tby0x"
+            },
+            "task": {
+              "id": "01MAAYZXYYMAKEMC756YHZSAME",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:01.470000Z",
+              "leased_at": "2026-12-21T00:11:01.481000Z",
+              "lease_expires_at": "2026-12-21T00:12:01.481000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:01.470000Z",
+              "last_dispatched_at": "2026-12-21T00:11:01.470000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            }
+          }
+        },
+        {
+          "sequence": 7,
+          "event_type": "VersionMarkerRecorded",
+          "timestamp": "2026-12-21T00:11:01.500000Z",
+          "principal": null,
+          "payload": {
+            "change_id": "it.redrive.pricing",
+            "version": 2,
+            "min_supported": 1,
+            "max_supported": 2,
+            "sequence": 3,
+            "task": {
+              "id": "01MAAYZXYYMAKEMC756YHZSAME",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:01.470000Z",
+              "leased_at": "2026-12-21T00:11:01.481000Z",
+              "lease_expires_at": "2026-12-21T00:12:01.481000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:01.470000Z",
+              "last_dispatched_at": "2026-12-21T00:11:01.470000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            }
+          }
+        },
+        {
+          "sequence": 8,
+          "event_type": "TimerScheduled",
+          "timestamp": "2026-12-21T00:11:01.500000Z",
+          "principal": null,
+          "payload": {
+            "timer_id": "01MAAYZXZWHN5YQE163FN0926P",
+            "sequence": 4,
+            "delay_seconds": 1,
+            "fire_at": "2026-12-21T00:11:02.500000Z",
+            "task": {
+              "id": "01MAAYZXYYMAKEMC756YHZSAME",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:01.470000Z",
+              "leased_at": "2026-12-21T00:11:01.481000Z",
+              "lease_expires_at": "2026-12-21T00:12:01.481000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:01.470000Z",
+              "last_dispatched_at": "2026-12-21T00:11:01.470000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            }
+          }
+        },
+        {
+          "sequence": 9,
+          "event_type": "TimerFired",
+          "timestamp": "2026-12-21T00:11:02.654000Z",
+          "principal": null,
+          "payload": {
+            "timer_id": "01MAAYZXZWHN5YQE163FN0926P",
+            "sequence": 4,
+            "delay_seconds": 1,
+            "fire_at": "2026-12-21T00:11:02.500000Z",
+            "fired_at": "2026-12-21T00:11:02.654Z",
+            "task": {
+              "id": "01MAAYZXZWHN5YQE163FN0926R",
+              "type": "timer",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:02.500000Z",
+              "leased_at": "2026-12-21T00:11:02.654000Z",
+              "lease_expires_at": "2026-12-21T00:12:02.654000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:01.500000Z",
+              "last_dispatched_at": "2026-12-21T00:11:01.500000Z",
+              "lease_owner": "01MAAYZXZWHN5YQE163FN0926R"
+            }
+          }
+        },
+        {
+          "sequence": 10,
+          "event_type": "ActivityScheduled",
+          "timestamp": "2026-12-21T00:11:02.690000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZ52Q2Z1G21T5EBK931D",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZ52Q2Z1G21T5EBK931D",
+              "idempotency_key": "01MAAYZZ52Q2Z1G21T5EBK931D",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "pending",
+              "attempt_count": 0,
+              "closed_at": null,
+              "attempt_id": null,
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "namespace_start_to_close_timeout_seconds": 3600
+            },
+            "task": {
+              "id": "01MAAYZZ3ZB85DBE4791EWVNC7",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:02.655000Z",
+              "leased_at": "2026-12-21T00:11:02.667000Z",
+              "lease_expires_at": "2026-12-21T00:12:02.667000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:02.655000Z",
+              "last_dispatched_at": "2026-12-21T00:11:02.655000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            }
+          }
+        },
+        {
+          "sequence": 11,
+          "event_type": "ActivityStarted",
+          "timestamp": "2026-12-21T00:11:02.701000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZ52Q2Z1G21T5EBK931D",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZ52Q2Z1G21T5EBK931D",
+              "idempotency_key": "01MAAYZZ52Q2Z1G21T5EBK931D",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "running",
+              "attempt_count": 1,
+              "closed_at": null,
+              "attempt_id": "01MAAYZZ5DHZEFNMMSJMR3SF13",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "started_at": "2026-12-21T00:11:02.701Z"
+            },
+            "activity_attempt_id": "01MAAYZZ5DHZEFNMMSJMR3SF13",
+            "attempt_number": 1,
+            "task": {
+              "id": "01MAAYZZ53TG6REF23Z7PQK0BH",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:02.691Z",
+              "leased_at": "2026-12-21T00:11:02.701Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:02.701Z",
+              "attempt_count": 1,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 12,
+          "event_type": "ActivityFailed",
+          "timestamp": "2026-12-21T00:11:02.713000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZ52Q2Z1G21T5EBK931D",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZ52Q2Z1G21T5EBK931D",
+              "idempotency_key": "01MAAYZZ52Q2Z1G21T5EBK931D",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "failed",
+              "attempt_count": 1,
+              "closed_at": "2026-12-21T00:11:02.713Z",
+              "attempt_id": "01MAAYZZ5DHZEFNMMSJMR3SF13",
+              "exception": {
+                "non_retryable": true,
+                "type": "PaymentDeclined",
+                "message": "card declined",
+                "code": 0
+              },
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "started_at": "2026-12-21T00:11:02.701Z"
+            },
+            "activity_attempt_id": "01MAAYZZ5DHZEFNMMSJMR3SF13",
+            "attempt_number": 1,
+            "failure_id": "01MAAYZZ5SBZAJ8TNH28J4J2GM",
+            "failure_category": "activity",
+            "non_retryable": true,
+            "exception_type": "PaymentDeclined",
+            "exception_class": "RuntimeException",
+            "message": "card declined",
+            "code": 0,
+            "exception": {
+              "type": "PaymentDeclined",
+              "message": "card declined",
+              "code": 0,
+              "non_retryable": true
+            },
+            "task": {
+              "id": "01MAAYZZ53TG6REF23Z7PQK0BH",
+              "type": "activity",
+              "status": "leased",
+              "available_at": "2026-12-21T00:11:02.691Z",
+              "leased_at": "2026-12-21T00:11:02.701Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:02.701Z",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          },
+          "failure_type": "PaymentDeclined"
+        },
+        {
+          "sequence": 13,
+          "event_type": "WorkflowFailed",
+          "timestamp": "2026-12-21T00:11:02.730000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "failure_id": "01MAAYZZ6ABGSZMFCAZE7K926C",
+            "source_kind": "workflow_run",
+            "source_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "failure_category": "application",
+            "non_retryable": false,
+            "exception_type": "ActivityFailure",
+            "exception_class": "RuntimeException",
+            "message": "card declined",
+            "exception": {
+              "class": "RuntimeException",
+              "type": "ActivityFailure",
+              "message": "card declined",
+              "code": 0,
+              "file": "",
+              "line": 0,
+              "trace": [],
+              "properties": [],
+              "non_retryable": false
+            },
+            "task": {
+              "id": "01MAAYZZ5SBZAJ8TNH28J4J2GP",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:02.713000Z",
+              "leased_at": "2026-12-21T00:11:02.719000Z",
+              "lease_expires_at": "2026-12-21T00:12:02.719000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:02.713000Z",
+              "last_dispatched_at": "2026-12-21T00:11:02.713000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            },
+            "failed_step_sequence": 5,
+            "failed_step_kind": "activity",
+            "command": {
+              "type": "fail_workflow",
+              "source": "worker_protocol",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+      "outcome": "failed",
+      "input": [
+        "o-1"
+      ],
+      "history": [
+        {
+          "sequence": 1,
+          "event_type": "StartAccepted",
+          "timestamp": "2026-12-21T00:11:02.998000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_command_id": "01MAAYZZEN2EPXKT71FX5T007Z",
+            "workflow_instance_id": "redrive-order-2938486-mxwirich-2",
+            "workflow_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "workflow_class": "it.redrive.order",
+            "workflow_type": "it.redrive.order",
+            "outcome": "redriven",
+            "command": {
+              "id": "01MAAYZZEN2EPXKT71FX5T007Z",
+              "sequence": 1,
+              "type": "redrive",
+              "target_scope": "run",
+              "requested_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+              "resolved_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+              "payload_codec": "avro",
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows/redrive-order-2938486-mxwirich-2/runs/01MAAYZXX5G8N2PND08AFE5EN8/redrive",
+              "request_fingerprint": "sha256:e30ea3306b39037832d524870b1cc7598b0dda94061807881e37ce01dd65231b",
+              "request_id": "redrive-after-review",
+              "status": "accepted",
+              "outcome": "redriven",
+              "accepted_at": "2026-12-21T00:11:02.996000Z",
+              "applied_at": "2026-12-21T00:11:02.996000Z"
+            }
+          }
+        },
+        {
+          "sequence": 2,
+          "event_type": "WorkflowStarted",
+          "timestamp": "2026-12-21T00:11:02.998000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "redrive-order-2938486-mxwirich-2",
+            "workflow_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "workflow_type": "it.redrive.order",
+            "workflow_class": "it.redrive.order",
+            "workflow_command_id": "01MAAYZZEN2EPXKT71FX5T007Z",
+            "workflow_definition_fingerprint": "revision:v1:r1",
+            "workflow_definition_fingerprint_source": "worker",
+            "declared_signals": [],
+            "declared_signal_contracts": [],
+            "declared_queries": [],
+            "declared_query_contracts": [],
+            "declared_updates": [],
+            "declared_update_contracts": [],
+            "declared_update_validators": [],
+            "declared_entry_method": "handle",
+            "declared_entry_mode": "canonical",
+            "declared_entry_declaring_class": "external:it.redrive.order",
+            "continued_from_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "resume_step_sequence": 5,
+            "recovery_kind": "redrive",
+            "execution_deadline_at": null,
+            "run_deadline_at": null,
+            "replayed_started_at": "2026-12-21T00:11:01.413+00:00",
+            "workflow_link_id": "01MAAYZZEN2EPXKT71FX5T0080",
+            "command": {
+              "id": "01MAAYZZEN2EPXKT71FX5T007Z",
+              "sequence": 1,
+              "type": "redrive",
+              "target_scope": "run",
+              "requested_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+              "resolved_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+              "payload_codec": "avro",
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows/redrive-order-2938486-mxwirich-2/runs/01MAAYZXX5G8N2PND08AFE5EN8/redrive",
+              "request_fingerprint": "sha256:e30ea3306b39037832d524870b1cc7598b0dda94061807881e37ce01dd65231b",
+              "request_id": "redrive-after-review",
+              "status": "accepted",
+              "outcome": "redriven",
+              "accepted_at": "2026-12-21T00:11:02.996000Z",
+              "applied_at": "2026-12-21T00:11:02.996000Z"
+            }
+          }
+        },
+        {
+          "sequence": 3,
+          "event_type": "ActivityCompleted",
+          "timestamp": "2026-12-21T00:11:02.999000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZEQGZ9CDJ2K6SAES1YX",
+            "activity_class": "it.redrive.prepare",
+            "activity_type": "it.redrive.prepare",
+            "sequence": 1,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwoYcHJlcGFyZWQgby0x"
+            },
+            "payload_codec": "avro",
+            "reused_from_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "reused_activity_execution_id": "01MAAYZXY4DHN1EHMK32V9BQ0S",
+            "reused_recorded_at": "2026-12-21T00:11:01.470+00:00"
+          }
+        },
+        {
+          "sequence": 4,
+          "event_type": "SideEffectRecorded",
+          "timestamp": "2026-12-21T00:11:02.999000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwoSdG9rZW4tby0x"
+            },
+            "reused_from_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "reused_recorded_at": "2026-12-21T00:11:01.500+00:00"
+          }
+        },
+        {
+          "sequence": 5,
+          "event_type": "VersionMarkerRecorded",
+          "timestamp": "2026-12-21T00:11:02.999000Z",
+          "principal": null,
+          "payload": {
+            "change_id": "it.redrive.pricing",
+            "version": 2,
+            "min_supported": 1,
+            "max_supported": 2,
+            "sequence": 3,
+            "reused_from_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "reused_recorded_at": "2026-12-21T00:11:01.500+00:00"
+          }
+        },
+        {
+          "sequence": 6,
+          "event_type": "TimerScheduled",
+          "timestamp": "2026-12-21T00:11:02.999000Z",
+          "principal": null,
+          "payload": {
+            "fire_at": "2026-12-21T00:11:02.500000Z",
+            "sequence": 4,
+            "delay_seconds": 1,
+            "timer_id": "01MAAYZZEQGZ9CDJ2K6SAES1Z1"
+          }
+        },
+        {
+          "sequence": 7,
+          "event_type": "TimerFired",
+          "timestamp": "2026-12-21T00:11:03.000000Z",
+          "principal": null,
+          "payload": {
+            "fired_at": "2026-12-21T00:11:02.654Z",
+            "sequence": 4,
+            "delay_seconds": 1,
+            "fire_at": "2026-12-21T00:11:02.500000Z",
+            "timer_id": "01MAAYZZEQGZ9CDJ2K6SAES1Z1",
+            "reused_from_run_id": "01MAAYZXX5G8N2PND08AFE5EN8",
+            "reused_recorded_at": "2026-12-21T00:11:02.654+00:00"
+          }
+        },
+        {
+          "sequence": 8,
+          "event_type": "ActivityScheduled",
+          "timestamp": "2026-12-21T00:11:03.027000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZFKM2RKED8V1JC2NWEK",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZFKM2RKED8V1JC2NWEK",
+              "idempotency_key": "01MAAYZZFKM2RKED8V1JC2NWEK",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "pending",
+              "attempt_count": 0,
+              "closed_at": null,
+              "attempt_id": null,
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "namespace_start_to_close_timeout_seconds": 3600
+            },
+            "task": {
+              "id": "01MAAYZZER3WM7CZMVX5PGTC7C",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:03.000000Z",
+              "leased_at": "2026-12-21T00:11:03.010000Z",
+              "lease_expires_at": "2026-12-21T00:12:03.010000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:03.000000Z",
+              "last_dispatched_at": "2026-12-21T00:11:03.000000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            }
+          }
+        },
+        {
+          "sequence": 9,
+          "event_type": "ActivityStarted",
+          "timestamp": "2026-12-21T00:11:03.038000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZFKM2RKED8V1JC2NWEK",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZFKM2RKED8V1JC2NWEK",
+              "idempotency_key": "01MAAYZZFKM2RKED8V1JC2NWEK",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "running",
+              "attempt_count": 1,
+              "closed_at": null,
+              "attempt_id": "01MAAYZZFY6AH7JF0E3K0P30FN",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "started_at": "2026-12-21T00:11:03.038Z"
+            },
+            "activity_attempt_id": "01MAAYZZFY6AH7JF0E3K0P30FN",
+            "attempt_number": 1,
+            "task": {
+              "id": "01MAAYZZFKM2RKED8V1JC2NWEN",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:03.027Z",
+              "leased_at": "2026-12-21T00:11:03.038Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:03.038Z",
+              "attempt_count": 1,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 10,
+          "event_type": "ActivityFailed",
+          "timestamp": "2026-12-21T00:11:03.054000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZFKM2RKED8V1JC2NWEK",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZFKM2RKED8V1JC2NWEK",
+              "idempotency_key": "01MAAYZZFKM2RKED8V1JC2NWEK",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "failed",
+              "attempt_count": 1,
+              "closed_at": "2026-12-21T00:11:03.053Z",
+              "attempt_id": "01MAAYZZFY6AH7JF0E3K0P30FN",
+              "exception": {
+                "non_retryable": true,
+                "type": "PaymentDeclined",
+                "message": "card declined",
+                "code": 0
+              },
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "started_at": "2026-12-21T00:11:03.038Z"
+            },
+            "activity_attempt_id": "01MAAYZZFY6AH7JF0E3K0P30FN",
+            "attempt_number": 1,
+            "failure_id": "01MAAYZZGEZ0HEXZCT8YG6NKEY",
+            "failure_category": "activity",
+            "non_retryable": true,
+            "exception_type": "PaymentDeclined",
+            "exception_class": "RuntimeException",
+            "message": "card declined",
+            "code": 0,
+            "exception": {
+              "type": "PaymentDeclined",
+              "message": "card declined",
+              "code": 0,
+              "non_retryable": true
+            },
+            "task": {
+              "id": "01MAAYZZFKM2RKED8V1JC2NWEN",
+              "type": "activity",
+              "status": "leased",
+              "available_at": "2026-12-21T00:11:03.027Z",
+              "leased_at": "2026-12-21T00:11:03.038Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:03.038Z",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          },
+          "failure_type": "PaymentDeclined"
+        },
+        {
+          "sequence": 11,
+          "event_type": "WorkflowFailed",
+          "timestamp": "2026-12-21T00:11:03.089000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "failure_id": "01MAAYZZHG40C43Y3SFQKJ5H8M",
+            "source_kind": "workflow_run",
+            "source_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "failure_category": "application",
+            "non_retryable": false,
+            "exception_type": "ActivityFailure",
+            "exception_class": "RuntimeException",
+            "message": "card declined",
+            "exception": {
+              "class": "RuntimeException",
+              "type": "ActivityFailure",
+              "message": "card declined",
+              "code": 0,
+              "file": "",
+              "line": 0,
+              "trace": [],
+              "properties": [],
+              "non_retryable": false
+            },
+            "task": {
+              "id": "01MAAYZZGFARA46SX7FEV2X3T5",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:03.055000Z",
+              "leased_at": "2026-12-21T00:11:03.066000Z",
+              "lease_expires_at": "2026-12-21T00:12:03.066000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:03.055000Z",
+              "last_dispatched_at": "2026-12-21T00:11:03.055000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            },
+            "failed_step_sequence": 5,
+            "failed_step_kind": "activity",
+            "command": {
+              "type": "fail_workflow",
+              "source": "worker_protocol",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "run_id": "01MAAYZZREMW9WF4TYJJ9EAVAG",
+      "outcome": "completed",
+      "input": [
+        "o-1"
+      ],
+      "history": [
+        {
+          "sequence": 1,
+          "event_type": "StartAccepted",
+          "timestamp": "2026-12-21T00:11:03.311000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_command_id": "01MAAYZZRFCN39XWK7VVB5R44E",
+            "workflow_instance_id": "redrive-order-2938486-mxwirich-2",
+            "workflow_run_id": "01MAAYZZREMW9WF4TYJJ9EAVAG",
+            "workflow_class": "it.redrive.order",
+            "workflow_type": "it.redrive.order",
+            "outcome": "redriven",
+            "command": {
+              "id": "01MAAYZZRFCN39XWK7VVB5R44E",
+              "sequence": 1,
+              "type": "redrive",
+              "target_scope": "run",
+              "requested_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+              "resolved_run_id": "01MAAYZZREMW9WF4TYJJ9EAVAG",
+              "payload_codec": "avro",
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows/redrive-order-2938486-mxwirich-2/runs/01MAAYZZEMZARCTJ21A489RT8J/redrive",
+              "request_fingerprint": "sha256:9bdac5bc0f5991cc78e4d00623c2612f525b11d0a65f28400ba8a0cb3d21c700",
+              "request_id": "redrive-after-fix",
+              "status": "accepted",
+              "outcome": "redriven",
+              "accepted_at": "2026-12-21T00:11:03.309000Z",
+              "applied_at": "2026-12-21T00:11:03.309000Z"
+            }
+          }
+        },
+        {
+          "sequence": 2,
+          "event_type": "WorkflowStarted",
+          "timestamp": "2026-12-21T00:11:03.312000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "redrive-order-2938486-mxwirich-2",
+            "workflow_run_id": "01MAAYZZREMW9WF4TYJJ9EAVAG",
+            "workflow_type": "it.redrive.order",
+            "workflow_class": "it.redrive.order",
+            "workflow_command_id": "01MAAYZZRFCN39XWK7VVB5R44E",
+            "workflow_definition_fingerprint": "revision:v1:r1",
+            "workflow_definition_fingerprint_source": "worker",
+            "declared_signals": [],
+            "declared_signal_contracts": [],
+            "declared_queries": [],
+            "declared_query_contracts": [],
+            "declared_updates": [],
+            "declared_update_contracts": [],
+            "declared_update_validators": [],
+            "declared_entry_method": "handle",
+            "declared_entry_mode": "canonical",
+            "declared_entry_declaring_class": "external:it.redrive.order",
+            "continued_from_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "resume_step_sequence": 5,
+            "recovery_kind": "redrive",
+            "execution_deadline_at": null,
+            "run_deadline_at": null,
+            "replayed_started_at": "2026-12-21T00:11:01.413+00:00",
+            "workflow_link_id": "01MAAYZZRFCN39XWK7VVB5R44F",
+            "command": {
+              "id": "01MAAYZZRFCN39XWK7VVB5R44E",
+              "sequence": 1,
+              "type": "redrive",
+              "target_scope": "run",
+              "requested_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+              "resolved_run_id": "01MAAYZZREMW9WF4TYJJ9EAVAG",
+              "payload_codec": "avro",
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows/redrive-order-2938486-mxwirich-2/runs/01MAAYZZEMZARCTJ21A489RT8J/redrive",
+              "request_fingerprint": "sha256:9bdac5bc0f5991cc78e4d00623c2612f525b11d0a65f28400ba8a0cb3d21c700",
+              "request_id": "redrive-after-fix",
+              "status": "accepted",
+              "outcome": "redriven",
+              "accepted_at": "2026-12-21T00:11:03.309000Z",
+              "applied_at": "2026-12-21T00:11:03.309000Z"
+            }
+          }
+        },
+        {
+          "sequence": 3,
+          "event_type": "ActivityCompleted",
+          "timestamp": "2026-12-21T00:11:03.312000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZRG27FQEW84T14TXCAS",
+            "activity_class": "it.redrive.prepare",
+            "activity_type": "it.redrive.prepare",
+            "sequence": 1,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwoYcHJlcGFyZWQgby0x"
+            },
+            "payload_codec": "avro",
+            "reused_from_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "reused_activity_execution_id": "01MAAYZZEQGZ9CDJ2K6SAES1YX",
+            "reused_recorded_at": "2026-12-21T00:11:01.470+00:00"
+          }
+        },
+        {
+          "sequence": 4,
+          "event_type": "SideEffectRecorded",
+          "timestamp": "2026-12-21T00:11:03.313000Z",
+          "principal": null,
+          "payload": {
+            "sequence": 2,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwoSdG9rZW4tby0x"
+            },
+            "reused_from_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "reused_recorded_at": "2026-12-21T00:11:01.500+00:00"
+          }
+        },
+        {
+          "sequence": 5,
+          "event_type": "VersionMarkerRecorded",
+          "timestamp": "2026-12-21T00:11:03.313000Z",
+          "principal": null,
+          "payload": {
+            "change_id": "it.redrive.pricing",
+            "version": 2,
+            "min_supported": 1,
+            "max_supported": 2,
+            "sequence": 3,
+            "reused_from_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "reused_recorded_at": "2026-12-21T00:11:01.500+00:00"
+          }
+        },
+        {
+          "sequence": 6,
+          "event_type": "TimerScheduled",
+          "timestamp": "2026-12-21T00:11:03.313000Z",
+          "principal": null,
+          "payload": {
+            "fire_at": "2026-12-21T00:11:02.500000Z",
+            "sequence": 4,
+            "delay_seconds": 1,
+            "timer_id": "01MAAYZZRHHRJHH1D1NQHAMN7V"
+          }
+        },
+        {
+          "sequence": 7,
+          "event_type": "TimerFired",
+          "timestamp": "2026-12-21T00:11:03.313000Z",
+          "principal": null,
+          "payload": {
+            "fired_at": "2026-12-21T00:11:02.654Z",
+            "sequence": 4,
+            "delay_seconds": 1,
+            "fire_at": "2026-12-21T00:11:02.500000Z",
+            "reused_recorded_at": "2026-12-21T00:11:02.654+00:00",
+            "reused_from_run_id": "01MAAYZZEMZARCTJ21A489RT8J",
+            "timer_id": "01MAAYZZRHHRJHH1D1NQHAMN7V"
+          }
+        },
+        {
+          "sequence": 8,
+          "event_type": "ActivityScheduled",
+          "timestamp": "2026-12-21T00:11:03.345000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZSGFV7JGBMK21EXZ19N",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZSGFV7JGBMK21EXZ19N",
+              "idempotency_key": "01MAAYZZSGFV7JGBMK21EXZ19N",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "pending",
+              "attempt_count": 0,
+              "closed_at": null,
+              "attempt_id": null,
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "namespace_start_to_close_timeout_seconds": 3600
+            },
+            "task": {
+              "id": "01MAAYZZRJGY08CVTS9KT0RW7M",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:03.314000Z",
+              "leased_at": "2026-12-21T00:11:03.325000Z",
+              "lease_expires_at": "2026-12-21T00:12:03.325000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:03.314000Z",
+              "last_dispatched_at": "2026-12-21T00:11:03.314000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            }
+          }
+        },
+        {
+          "sequence": 9,
+          "event_type": "ActivityStarted",
+          "timestamp": "2026-12-21T00:11:03.367000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZSGFV7JGBMK21EXZ19N",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZSGFV7JGBMK21EXZ19N",
+              "idempotency_key": "01MAAYZZSGFV7JGBMK21EXZ19N",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "running",
+              "attempt_count": 1,
+              "closed_at": null,
+              "attempt_id": "01MAAYZZT7YTK0ACXM8JQJG2CP",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "started_at": "2026-12-21T00:11:03.367Z"
+            },
+            "activity_attempt_id": "01MAAYZZT7YTK0ACXM8JQJG2CP",
+            "attempt_number": 1,
+            "task": {
+              "id": "01MAAYZZSHSBCHZBVH2CGSD59K",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:03.345Z",
+              "leased_at": "2026-12-21T00:11:03.367Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:03.367Z",
+              "attempt_count": 1,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 10,
+          "event_type": "ActivityCompleted",
+          "timestamp": "2026-12-21T00:11:03.388000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAYZZSGFV7JGBMK21EXZ19N",
+            "activity_type": "it.redrive.charge",
+            "activity_class": "it.redrive.charge",
+            "sequence": 5,
+            "activity": {
+              "id": "01MAAYZZSGFV7JGBMK21EXZ19N",
+              "idempotency_key": "01MAAYZZSGFV7JGBMK21EXZ19N",
+              "sequence": 5,
+              "type": "it.redrive.charge",
+              "class": "it.redrive.charge",
+              "local_activity": false,
+              "activity_type": "it.redrive.charge",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChhwcmVwYXJlZCBvLTEA"
+              },
+              "retry_policy": {
+                "snapshot_version": 1,
+                "max_attempts": 1,
+                "backoff_seconds": [],
+                "non_retryable_error_types": [],
+                "start_to_close_timeout": null,
+                "schedule_to_start_timeout": null,
+                "schedule_to_close_timeout": null,
+                "heartbeat_timeout": null
+              },
+              "status": "completed",
+              "attempt_count": 1,
+              "closed_at": "2026-12-21T00:11:03.388Z",
+              "attempt_id": "01MAAYZZT7YTK0ACXM8JQJG2CP",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "started_at": "2026-12-21T00:11:03.367Z"
+            },
+            "activity_attempt_id": "01MAAYZZT7YTK0ACXM8JQJG2CP",
+            "attempt_number": 1,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwooY2hhcmdlZCBwcmVwYXJlZCBvLTE="
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MAAYZZSHSBCHZBVH2CGSD59K",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:03.345Z",
+              "leased_at": "2026-12-21T00:11:03.367Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673",
+              "lease_expires_at": "2026-12-21T00:16:03.367Z",
+              "attempt_count": 1,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 11,
+          "event_type": "WorkflowCompleted",
+          "timestamp": "2026-12-21T00:11:03.420000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "output": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4IDmNoYXJnZWQKKGNoYXJnZWQgcHJlcGFyZWQgby0xEHByZXBhcmVkChhwcmVwYXJlZCBvLTEOcHJpY2luZwQECnRva2VuChJ0b2tlbi1vLTEA"
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MAAYZZTYN19C6ATZSG2Q4TSC",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-redrive-2938486-mxwiri57-1",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:03.390000Z",
+              "leased_at": "2026-12-21T00:11:03.398000Z",
+              "lease_expires_at": "2026-12-21T00:12:03.398000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:03.390000Z",
+              "last_dispatched_at": "2026-12-21T00:11:03.390000Z",
+              "lease_owner": "ts-904ea48a-e567-426a-b995-186a8c561673"
+            },
+            "command": {
+              "type": "complete_workflow",
+              "source": "worker_protocol",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "result": {
+    "charged": "charged prepared o-1",
+    "prepared": "prepared o-1",
+    "pricing": 2,
+    "token": "token-o-1"
+  }
+}

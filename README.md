@@ -91,7 +91,7 @@ console.log(await handle.result()); // { orderId: 'order-42', receipt: 'receipt-
 ```
 
 A `WorkflowHandle` also sends signals, queries and updates, describes,
-cancels and terminates the run, and reads its history.
+cancels, terminates, repairs and redrives the run, and reads its history.
 [docs/design/client.md](docs/design/client.md) lists the routes and errors.
 
 The client lists the namespace's runs with a visibility query over run
@@ -188,6 +188,43 @@ Workflow code can also:
 
 [docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
 call's protocol form and the shapes the SDK refuses.
+
+## Redrive and repair
+
+A failed run can be continued in a new run that reuses its completed
+activities, timers, side effects and version markers and runs the failed
+activity again. The Server redrives a run only when the workers on its task
+queue still register the definition the run started with, so give the
+workflow a revision, and change it when the workflow's code changes in a
+way that would replay its histories differently:
+
+```ts
+const fulfil = defineWorkflow(
+  'orders.fulfil',
+  async (ctx, orderId: string, amount: number) => {
+    const receipt = await ctx.activity(charge, orderId, amount);
+    await ctx.sleep(60);
+    return { orderId, receipt };
+  },
+  { revision: 'orders-2' },
+);
+
+// The charge failed and the run failed with it. After fixing the cause:
+const failed = client.handle('order-42', failedRunId);
+const { handle, resumeStepSequence } = await failed.redrive();
+console.log(resumeStepSequence, await handle.result()); // 1, and the receipt
+```
+
+The worker registers the revision as the fingerprint `revision:v1:orders-2`,
+the same one a Go worker registers for that revision. A workflow without a
+revision cannot be redriven, and neither can a run that failed in workflow
+code rather than on an activity failure it let escape; the refusal is a
+`ServerError` with the Server's reason.
+
+`handle.repair()` asks the Server to redispatch the task an open run is
+waiting on when it is missing, overdue, held by an expired lease or blocked
+after a worker reported nondeterminism. The receipt's `outcome` is
+`repair_dispatched` or `repair_not_needed`.
 
 ## Payload codec
 

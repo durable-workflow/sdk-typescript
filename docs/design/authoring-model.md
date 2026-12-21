@@ -9,7 +9,7 @@ generator fallback is not needed. All three replay criteria pass on Node
 | Criterion | Evidence | Result |
 | --- | --- | --- |
 | Deterministic command ordering across 1,000 randomized replays | `test/workflow/randomized-replay.test.ts` | 1,000 replays of each of the 12 corpus scenarios. Per seed that is about 21,100 tasks (about 4,500 of them warm), 12,000 full cold replays and 4,000 upgrade replays. Every task sends exactly the corpus steps. Checked with seeds 1891 (the CI default), 7 and 424242. |
-| Suspended workflows keep nothing alive | `test/workflow/gc.test.ts` with `fixtures/gc-leak.ts` under `--expose-gc` | 4,000 runs are suspended across 8 shapes (one of them a saga awaiting a compensation) and 5 lifecycles, with 16,000 objects tracked by `FinalizationRegistry`. All are collected except one run kept deliberately as a negative control. 64 KiB of ArrayBuffer is retained, which is the control's payload. The long-lived worker signal has 0 `abort` listeners afterwards. |
+| Suspended workflows keep nothing alive | `test/workflow/gc.test.ts` with `fixtures/gc-leak.ts` under `--expose-gc` | 4,500 runs are suspended across 9 shapes (one of them a saga awaiting a compensation, another a redriven run) and 5 lifecycles, with 18,000 objects tracked by `FinalizationRegistry`. All are collected except one run kept deliberately as a negative control. 64 KiB of ArrayBuffer is retained, which is the control's payload. The long-lived worker signal has 0 `abort` listeners afterwards. |
 | No fatal `unhandledRejection` from losing or cancelled promises | `test/workflow/unhandled-rejection.test.ts` | In process: 8 targeted cases (one of them a saga whose compensation fails) and 645 corpus replays produce 0 `unhandledRejection`, 0 `rejectionHandled` and 0 rejection warnings. In child processes: 1,245 replays each under the default mode, `--unhandled-rejections=throw` and `--unhandled-rejections=strict`, all exiting 0 with empty stderr. |
 
 `node --test` runs the 111 authoring tests in about 4.5 seconds, or 395 with
@@ -108,6 +108,23 @@ Workflow definitions declare the messages they accept:
 declares them to Native when it registers, and Native refuses a signal,
 query or update the worker did not declare. [worker.md](worker.md) describes
 how signals, updates and condition wakes are applied live and on replay.
+
+A definition may also carry a revision:
+`defineWorkflow(name, run, { revision: 'orders-2' })`, 1 to 128 ASCII
+letters, digits, dots, underscores or hyphens, starting with a letter or
+digit. The worker registers it as the definition fingerprint
+`revision:v1:<revision>`, as a Go worker registers the same
+`WorkflowRegistrationOptions.Revision`. Native records the fingerprint at
+start, pins the run's tasks to workers that register it, and redrives a
+failed run only while the workers on its task queue still register it
+([client.md](client.md#redrive)). Keep the revision when the code changes
+compatibly (a refactor, a rebuild or a move to another file), and change it
+when the workflow would replay its existing histories differently. A
+definition without a revision registers no fingerprint, and its runs cannot
+be redriven. The PHP and Python SDKs compute a fingerprint from the
+workflow's source, and the Rust SDK takes the source text; a bundled or
+minified TypeScript function has no reliable source text, so the revision
+is explicit, as in Go.
 
 ### Combinators and their protocol forms
 
@@ -287,6 +304,19 @@ type and history position, which the worker reports as
 `payload_type_mismatch` (see [worker.md](worker.md#the-codec-at-the-wire-boundary)). Decoding with `{ longs: 'bigint' }`
 accepts such values. A decoding error never rejects the activity's promise
 inside workflow code.
+
+A redriven run starts with Native's `StartAccepted` and a `WorkflowStarted`
+with `recovery_kind: redrive`, followed by the steps it copied from the
+failed run, each marked `reused_from_run_id`: completed activities (an
+`ActivityCompleted` without its `ActivityScheduled`, which records the step
+and its result at once), fired timers, side effects and version markers.
+Replay matches them as it matches the steps the run recorded itself, so the
+workflow code takes the reused results and sends only the failed activity
+again. An activity failure that escapes the workflow, as is or through
+`Error.cause`, names its step on `fail_workflow`
+(`failed_step_sequence`, `failed_activity_execution_id`), which is what
+makes the run redrivable; `test/workflow/redrive.test.ts` and the recorded
+fixture `fixtures/replay/redrive.json` cover both.
 
 ## Corpus conformance
 

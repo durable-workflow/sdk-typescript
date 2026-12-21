@@ -34,10 +34,37 @@ const result = await handle.result();
 | `handle.requestCancellation(reason, { cleanupTimeoutSeconds })` | `POST …/request-cancellation` | Cooperative: the workflow observes a `CancelledError` at its current await, may clean up, and then closes as cancelled. Returns the `requestId` and whether it joined an earlier request (`duplicate`). |
 | `handle.terminate(reason)` | `POST …/terminate` | |
 | `handle.history()` | `GET /workflows/{id}/runs/{runId}/history` | Follows `next_page_token`. |
+| `handle.redrive({ requestId, signal })` | `POST /workflows/{id}/runs/{runId}/redrive` | Needs a handle with a run id. Optional `request_id` (non-blank, at most 191 characters, checked before sending). Continues the failed run in a new run that reuses its completed steps and runs the failed activity again. Returns a `RedriveReceipt` with `sourceRunId`, `runId`, `resumeStepSequence`, `taskId` and a `handle` on the new run. A run already redriven answers with its new run and `taskId: null`. Refusals are `ServerError` with Native's reason, for example `run_not_failed`, `workflow_definition_unavailable_or_changed`, `unrecorded_failure_boundary`, `service_redrive_history_not_qualified` or `request_id_already_used` (409), and `run_not_found` (404). An accepted answer that doesn't name a new run of the requested run is a `TransportError` (`invalid_response`). See [Redrive](#redrive). |
+| `handle.repair({ signal })` | `POST /workflows/{id}[/runs/{runId}]/repair` | An empty body. Returns a `RepairReceipt` with `runId`, `commandId`, `commandSequence`, `outcome` (`repair_dispatched` or `repair_not_needed`) and Native's `definitionRouting`. A closed run is refused with `run_not_active` (409; Native records the refused command), a run that is no longer current with `historical_run_command_rejected` (409), and an unknown workflow with `instance_not_found` (404). |
 
 A handle without a run id targets the current run through the instance
 routes. A handle with one uses the run routes, which Native refuses with
 `historical_run_command_rejected` once that run is no longer current.
+
+## Redrive
+
+Native redrives a failed run only when it can prove the workers would replay
+the same definition. At start it records the definition fingerprint the
+workers on the task queue agree on (`workflow_definition_fingerprint`, with
+source `worker`); at redrive it compares that with the fingerprint the live
+workers register now (in the run's build, or the unversioned workers). A
+TypeScript worker registers `revision:v1:<revision>` for each workflow
+defined with `defineWorkflow(name, run, { revision })`, the same fingerprint
+a Go worker registers for the same `WorkflowRegistrationOptions.Revision`.
+A workflow without a revision registers none, and Native refuses to redrive
+its runs (`workflow_definition_unavailable_or_changed`), as it refuses a run
+whose workers now register another revision.
+
+The failed step must be an activity failure the workflow let escape, as is
+or wrapped through `Error.cause`: the worker names its `failed_step_sequence`
+and `failed_activity_execution_id` on `fail_workflow`, and Native records
+them on `WorkflowFailed` when that `ActivityFailed` is the run's last event.
+A failure in workflow code records no boundary (`unrecorded_failure_boundary`).
+Native also refuses a run that applied a signal or update, completed a child
+workflow, or upserted memo or search attributes before it failed
+(`service_redrive_history_not_qualified`, `unsupported_visibility_metadata`).
+`handle.describe()` reports Native's decision before you try, in
+`raw.actions.can_redrive` and `raw.actions.redrive_blocked_reason`.
 
 ## Results and errors
 
@@ -89,4 +116,6 @@ instance refuses with `unsupported_payload_codec` is resent binary.
 
 ## Not implemented
 
-Schedule history and message streams.
+Schedule history and message streams. Repair's `retry_task_id` (advancing a
+workflow task's fault backoff, `targeted_workflow_retry_repair`), which no
+other SDK sends either.

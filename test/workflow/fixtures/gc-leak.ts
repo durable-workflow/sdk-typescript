@@ -29,6 +29,16 @@ if (typeof gc !== 'function') {
 const RUNS = Number(process.argv[2] ?? 200);
 const PAYLOAD_BYTES = 64 * 1024;
 const started: HistoryEvent[] = [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }];
+const redriven: HistoryEvent[] = [
+  { sequence: 1, event_type: 'WorkflowStarted', payload: { recovery_kind: 'redrive', continued_from_run_id: 'gc-source', workflow_run_id: 'gc-run' } },
+  {
+    sequence: 2,
+    event_type: 'ActivityCompleted',
+    payload: { sequence: 1, activity_type: 'gc.work', activity_execution_id: 'ax-1', result: 'done', reused_from_run_id: 'gc-source', reused_recorded_at: '2026-12-20T00:00:00+00:00' },
+  },
+  { sequence: 3, event_type: 'ActivityScheduled', payload: { sequence: 2, activity_type: 'gc.other', activity_execution_id: 'ax-2' } },
+  { sequence: 4, event_type: 'ActivityFailed', payload: { sequence: 2, activity_type: 'gc.other', activity_execution_id: 'ax-2', message: 'failed' } },
+];
 const work = defineActivity<[], string>('gc.work');
 const other = defineActivity<[], string>('gc.other');
 
@@ -100,6 +110,20 @@ const cases: Record<string, Body> = {
     await saga.compensate(new Error('the forward step failed'));
     hold();
   },
+  // A redriven run: a reused activity result, then a caught activity
+  // failure the engine keeps as a fail_workflow boundary, then a new await.
+  redriven: async (ctx, hold) => {
+    await ctx.activity(work);
+    let failure: unknown = null;
+    try {
+      await ctx.activity(other);
+    } catch (error) {
+      failure = error;
+    }
+    await ctx.activity(work);
+    hold();
+    return failure;
+  },
   // A non-durable promise that never resolves.
   'native-never': async (_ctx, hold) => {
     await new Promise(() => {});
@@ -153,7 +177,7 @@ async function suspend(caseName: string, body: Body, variant: Variant, cache: Ru
   }
   const run = new WorkflowRun(definition as never, options);
   track(`${label}#run`, run);
-  const result = await run.activate(started);
+  const result = await run.activate(caseName === 'redriven' ? redriven : started);
   if (caseName === 'refused' ? result.outcome !== 'refused' : result.outcome !== 'open') {
     throw new Error(`${label}: unexpected outcome ${result.outcome}`);
   }

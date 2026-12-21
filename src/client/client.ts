@@ -9,7 +9,7 @@
 
 import { randomUUID } from '../random.ts';
 import { ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
-import { HttpTransport, segment, ServerError, type TransportOptions } from '../transport/http.ts';
+import { HttpTransport, segment, ServerError, TransportError, type TransportOptions } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding } from '../transport/payload.ts';
 import {
   createdSchedule,
@@ -296,6 +296,76 @@ export interface SignalOptions {
   signal?: AbortSignal;
 }
 
+/** Options for {@link WorkflowHandle.redrive}. */
+export interface RedriveOptions {
+  /**
+   * A label the Server keeps on the redrive command: a non-blank,
+   * well-formed string of at most 191 characters, checked before anything is
+   * sent. None by default. A label an earlier redrive of the same workflow
+   * used is refused with a `ServerError` (status 409, reason
+   * `request_id_already_used`).
+   */
+  requestId?: string;
+  /** Aborts the redrive request. */
+  signal?: AbortSignal;
+}
+
+/** The Server's receipt for a redrive: the new run that continues the failed one. */
+export interface RedriveReceipt<Result = unknown> {
+  /** The workflow id. */
+  readonly workflowId: string;
+  /** The failed run that was redriven. */
+  readonly sourceRunId: string;
+  /** The new run. */
+  readonly runId: string;
+  /**
+   * The step sequence where the new run continues: the failed activity's
+   * step, which runs again. The new run reuses the recorded results of the
+   * steps before it.
+   */
+  readonly resumeStepSequence: number;
+  /**
+   * The new run's first workflow task, or null when the run had already
+   * been redriven and the Server returned that earlier redrive's run.
+   */
+  readonly taskId: string | null;
+  /** A handle on the new run. */
+  readonly handle: WorkflowHandle<Result>;
+}
+
+/** Options for {@link WorkflowHandle.repair}. */
+export interface RepairOptions {
+  /** Aborts the repair request. */
+  signal?: AbortSignal;
+}
+
+/**
+ * What a repair did: `repair_dispatched` when the Server recovered or
+ * created the task the run's progress depended on and dispatched it,
+ * `repair_not_needed` when the run already had the task it needed.
+ */
+export type RepairOutcome = 'repair_dispatched' | 'repair_not_needed';
+
+/** The Server's receipt for an accepted repair. */
+export interface RepairReceipt {
+  /** The workflow id. */
+  readonly workflowId: string;
+  /** The run that was repaired: the workflow's current run. */
+  readonly runId: string;
+  /** The repair command's id in the run's command record. */
+  readonly commandId: string;
+  /** The repair command's sequence among the run's commands, when the Server returned it. */
+  readonly commandSequence: number | null;
+  /** What the repair did. */
+  readonly outcome: RepairOutcome;
+  /**
+   * The Server's definition routing for the run's next workflow task (for
+   * example whether a worker with the run's recorded definition fingerprint
+   * is live), when it returned one.
+   */
+  readonly definitionRouting: Readonly<Record<string, unknown>> | null;
+}
+
 /** Options for {@link WorkflowHandle.update}. */
 export interface UpdateOptions {
   /** An idempotency key; a random one by default. Resending the same key returns the original outcome. */
@@ -392,6 +462,17 @@ function checkRequestId(kind: string, requestId: unknown): string {
   }
   if (kind !== 'update' && requestId.startsWith(WORKFLOW_SIGNAL_KEY_PREFIX)) {
     throw new TypeError(`a ${kind} requestId must not start with ${WORKFLOW_SIGNAL_KEY_PREFIX}, which the Server keeps for signals sent by workflow code`);
+  }
+  return requestId;
+}
+
+/** The longest redrive label Native accepts, in characters. */
+const MAX_REDRIVE_REQUEST_ID = 191;
+
+/** Checks a redrive label as Native does, before anything is sent. */
+function checkRedriveRequestId(requestId: unknown): string {
+  if (typeof requestId !== 'string' || requestId.trim() === '' || !requestId.isWellFormed() || [...requestId].length > MAX_REDRIVE_REQUEST_ID) {
+    throw new TypeError(`a redrive requestId is a non-blank, well-formed string of at most ${MAX_REDRIVE_REQUEST_ID} characters`);
   }
   return requestId;
 }
@@ -873,6 +954,112 @@ export class WorkflowHandle<Result = unknown> {
   /** Terminates the run immediately. */
   async terminate(reason?: string): Promise<void> {
     await this.#request('terminate workflow', this.#path('/terminate'), reason === undefined ? {} : { reason });
+  }
+
+  /**
+   * Continues the handle's failed run in a new run of the same workflow. The
+   * new run replays the failed run's history up to the step that failed,
+   * reusing its completed activity results, fired timers, side effects and
+   * version markers, and then runs the failed activity again. The receipt
+   * carries a handle on the new run.
+   *
+   * The handle needs a run id (`client.handle(id, runId)`, or the handle
+   * `start` returned). Native compares workflow definitions by revision, so
+   * the run must have started on workers that registered the workflow with a
+   * `revision` (see `defineWorkflow`), and the live workers on its task queue
+   * must still register that revision; otherwise it refuses with reason
+   * `workflow_definition_unavailable_or_changed`. A run is redrivable from an
+   * activity failure the workflow let escape, as is or wrapped through
+   * `Error.cause`; a run that failed in workflow code is refused with
+   * `unrecorded_failure_boundary`.
+   *
+   * Redriving a run that was already redriven returns its existing new run.
+   * A run that did not fail is refused with `run_not_failed`, and a run
+   * Native cannot redrive with another reason, for example
+   * `service_redrive_history_not_qualified` when the failed run had applied
+   * a signal or update or completed a child workflow before it failed. Each
+   * refusal is a `ServerError` (status 409, or 404 with `run_not_found`). The
+   * request is sent once and not retried.
+   */
+  async redrive(options: RedriveOptions = {}): Promise<RedriveReceipt<Result>> {
+    const operation = 'redrive workflow run';
+    const sourceRunId = this.runId;
+    if (sourceRunId === null || sourceRunId === '') {
+      throw new TypeError('redrive needs a handle on the failed run: pass its run id to client.handle(workflowId, runId)');
+    }
+    const body: Record<string, unknown> = {};
+    if (options.requestId !== undefined) {
+      body['request_id'] = checkRedriveRequestId(options.requestId);
+    }
+    const answer = await this.#request(operation, `/workflows/${segment(this.workflowId)}/runs/${segment(sourceRunId)}/redrive`, body, options.signal);
+    const runId = text(answer['run_id']);
+    const resume = answer['resume_step_sequence'];
+    if (
+      answer['workflow_id'] !== this.workflowId ||
+      answer['continued_from_run_id'] !== sourceRunId ||
+      runId === null ||
+      runId === sourceRunId ||
+      typeof resume !== 'number' ||
+      !Number.isSafeInteger(resume) ||
+      resume < 1 ||
+      answer['command_status'] !== 'accepted' ||
+      answer['outcome'] !== 'redriven'
+    ) {
+      throw new TransportError(operation, 'invalid_response', 'the redrive answer does not name a new run of the requested workflow and run');
+    }
+    return Object.freeze({
+      workflowId: this.workflowId,
+      sourceRunId,
+      runId,
+      resumeStepSequence: resume,
+      taskId: text(answer['task_id']),
+      handle: new WorkflowHandle<Result>(this.client, this.workflowId, runId, null),
+    });
+  }
+
+  /**
+   * Asks Native to repair the run. Repair recovers an open run whose
+   * progress depends on a task that is missing, overdue, held by an expired
+   * lease, or blocked after a replay failure (for example a worker's
+   * nondeterminism report): Native returns that task to ready, or creates the
+   * missing one, dispatches it, and records `RepairRequested` in the run's
+   * history. A run that already has the task it needs is left alone, and the
+   * receipt's outcome is `repair_not_needed`.
+   *
+   * Without a run id the handle repairs the workflow's current run. With one,
+   * that run must still be the current run, or Native refuses with reason
+   * `historical_run_command_rejected`. A closed run is refused with
+   * `run_not_active` (Native records the refused command, and
+   * `ServerError.body` carries its `command_id`), and an unknown workflow
+   * with `instance_not_found` (status 404). The request is sent once and not
+   * retried.
+   */
+  async repair(options: RepairOptions = {}): Promise<RepairReceipt> {
+    const operation = 'repair workflow';
+    const answer = await this.#request(operation, this.#path('/repair'), {}, options.signal);
+    const runId = text(answer['run_id']);
+    const commandId = text(answer['command_id']);
+    const outcome = answer['outcome'];
+    const sequence = answer['command_sequence'];
+    const routing = answer['definition_routing'];
+    if (
+      answer['workflow_id'] !== this.workflowId ||
+      runId === null ||
+      (this.runId !== null && runId !== this.runId) ||
+      commandId === null ||
+      answer['command_status'] !== 'accepted' ||
+      (outcome !== 'repair_dispatched' && outcome !== 'repair_not_needed')
+    ) {
+      throw new TransportError(operation, 'invalid_response', 'the repair answer is not an accepted repair of the requested run');
+    }
+    return Object.freeze({
+      workflowId: this.workflowId,
+      runId,
+      commandId,
+      commandSequence: typeof sequence === 'number' && Number.isSafeInteger(sequence) ? sequence : null,
+      outcome,
+      definitionRouting: routing !== null && typeof routing === 'object' && !Array.isArray(routing) ? Object.freeze({ ...(routing as Record<string, unknown>) }) : null,
+    });
   }
 
   /** The run's whole history, page by page. Needs a run id; the current run's id is read first when the handle has none. */
