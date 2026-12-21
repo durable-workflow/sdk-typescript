@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-21
 
 - **Worker sessions:** `ActivityOptions.workerSession` (`id`, `taskQueue`,
   `requirements`, `leaseSeconds`, `ttlSeconds`, `maxConcurrentActivities`,
