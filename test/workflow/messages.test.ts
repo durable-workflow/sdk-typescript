@@ -20,7 +20,7 @@ import {
   type WorkflowDefinition,
   WorkflowRun,
 } from '../../src/index.ts';
-import { drive, type History, options } from './support.ts';
+import { drive, History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -442,4 +442,59 @@ describe('refusals', () => {
     const { results } = await drive(definition as Definition, [(h) => h.update('bump', [1])]);
     assert.equal(refusalKind(results[1]), 'update_handler_not_settled');
   });
+});
+
+describe('an outcome recorded while the task of a signal or an update is leased', () => {
+  // Native lists the outcome before the application the task's completion
+  // records, so replay applies it first, while the warm run saw it last.
+  const flagged = defineWorkflow(
+    'test.flagged',
+    async (ctx) => {
+      let flag = 'unset';
+      ctx.setSignalHandler(approve, (by) => {
+        flag = by;
+      });
+      ctx.setUpdateHandler(bump, (amount) => {
+        flag = String(amount);
+        return amount;
+      });
+      await ctx.activity(work, 'first');
+      return ctx.activity(work, flag);
+    },
+    { signals: [approve], updates: [bump] },
+  );
+
+  for (const kind of ['signal', 'update'] as const) {
+    test(`a warm run refuses the task after a ${kind}, and a cold replay follows history`, async () => {
+      const { run, history, claimed } = await leased(kind);
+      history.complete(1, 'ok');
+      history.record(claimed.steps);
+      await assert.rejects(run.activate(history.events), /history records ActivityCompleted before the (MessageCursorAdvanced|SignalApplied|UpdateApplied|UpdateCompleted) this run had already applied/);
+      run.dispose();
+      const cold = await replay(flagged as Definition, history.events, options());
+      assert.deepEqual(commands(cold).map((command) => command.arguments), [['unset']]);
+    });
+
+    test(`a warm run goes on when the outcome follows the ${kind}`, async () => {
+      const { run, history, claimed } = await leased(kind);
+      history.record(claimed.steps);
+      history.complete(1, 'ok');
+      const warm = await run.activate(history.events);
+      const cold = await replay(flagged as Definition, history.events, options());
+      assert.deepEqual(commands(warm).map((command) => command.arguments), [['7']]);
+      assert.deepEqual(warm.steps, cold.steps);
+      run.dispose();
+    });
+  }
+
+  /** A run whose task for the signal or update ran, and is not recorded yet. */
+  async function leased(kind: 'signal' | 'update'): Promise<{ run: WorkflowRun; history: History; claimed: ActivationResult }> {
+    const history = new History();
+    const run = new WorkflowRun(flagged as Definition, options());
+    history.record((await run.activate(history.events)).steps);
+    const claim = kind === 'signal' ? history.signal('approve', ['7']) : history.update('bump', [7]);
+    const claimed = await run.activate(history.events, claim);
+    history.claimed(claim);
+    return { run, history, claimed };
+  }
 });
