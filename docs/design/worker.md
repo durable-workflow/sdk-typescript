@@ -572,6 +572,19 @@ or `null`. It throws `ActivityHeartbeatResumeUnavailable` when the claim
 carries neither field: the worker did not declare the capability, or the
 attempt is a local activity, which has no claim (as in Go and Rust).
 
+The details are plain JSON, never a payload envelope, so no codec or `longs`
+mode applies. Native 3.71.0 records a heartbeat's details as a flat object:
+keys of 1 to 64 characters from `A-Z a-z 0-9 _ . : -` that are not
+integers, with string (cut to 191 characters), number, boolean or null
+values. It drops other entries, and an array, so a checkpoint holds only
+what fits that shape.
+
+A claim whose fields do not hold together is refused before the activity
+runs, as in the other SDKs: only one of the two fields, a checkpoint on a
+first attempt, details that are not an object or array, a time that is not
+RFC 3339, or another namespace or task queue. The worker logs an error and
+reports nothing; the lease expires and the Server offers the attempt again.
+
 ### Worker sessions
 
 An activity reference configured with `workerSession` (`defineActivity` or
@@ -599,19 +612,6 @@ has finished. A claim's session is held from the claim on, even when the attempt
 fails before its function runs. `client.workerSessions()` and `client.workerSession(id)` read
 session diagnostics from `GET /api/worker-sessions` and
 `GET /api/worker-sessions/{id}`.
-
-The details are plain JSON, never a payload envelope, so no codec or `longs`
-mode applies. Native 3.71.0 records a heartbeat's details as a flat object:
-keys of 1 to 64 characters from `A-Z a-z 0-9 _ . : -` that are not
-integers, with string (cut to 191 characters), number, boolean or null
-values. It drops other entries, and an array, so a checkpoint holds only
-what fits that shape.
-
-A claim whose fields do not hold together is refused before the activity
-runs, as in the other SDKs: only one of the two fields, a checkpoint on a
-first attempt, details that are not an object or array, a time that is not
-RFC 3339, or another namespace or task queue. The worker logs an error and
-reports nothing; the lease expires and the Server offers the attempt again.
 
 ## Shutdown
 

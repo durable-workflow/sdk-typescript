@@ -80,6 +80,46 @@ shutdown drains running work before it deregisters. Throw
 `ApplicationFailure` from an activity or workflow to report a portable
 failure type, a non-retryable flag and details.
 
+The worker keeps up to `stickyCacheSize` runs in memory between tasks (100
+by default), and the Server then sends it only the new events. Another
+worker, or the same one after a restart, replays the whole history to the
+same result. `stickyCacheSize: 0` turns this off.
+
+## Worker sessions
+
+A worker session keeps a series of activities on one worker, for steps that
+share a downloaded file or a model in GPU memory. Name the session on each
+activity, and opt the workers in with `workerSessions`:
+
+```ts
+const download = defineActivity<[url: string], string>('documents.download');
+const convert = defineActivity<[path: string], string>('documents.convert');
+
+const convertDocument = defineWorkflow('documents.convert-document', async (ctx, jobId: string, url: string) => {
+  const session = {
+    scheduleToStartTimeout: 300,
+    workerSession: { id: `documents:${jobId}`, requirements: ['fs:documents'] },
+  };
+  const path = await ctx.activity(withActivityOptions(download, session), url);
+  return ctx.activity(withActivityOptions(convert, session), path);
+});
+
+const worker = new Worker({
+  endpoint: 'http://localhost:8080',
+  taskQueue: 'documents',
+  workflows: [convertDocument],
+  activities: [downloadFile, convertFile], // from implementActivity
+  workerSessions: { capabilities: ['fs:documents'], maxConcurrentSessions: 4 },
+});
+```
+
+The workers that run the workflow opt in too. The worker renews its sessions
+and closes them at shutdown; an activity can end its session early with
+`ctx.closeWorkerSession()`. If the worker is lost, another one takes the
+session over once the lease (`leaseSeconds`) lapses, and has to rebuild what
+the lost worker held; `noReacquire: true` refuses that. A closed session id
+can't be used again. `client.workerSessions()` lists the namespace's sessions.
+
 ## Starting and calling workflows
 
 ```ts
