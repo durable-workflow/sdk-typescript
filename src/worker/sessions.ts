@@ -20,7 +20,7 @@ const DEFAULT_LEASE_SECONDS = 120;
 const MAX_CONCURRENT_WORKER_SESSIONS = 4_294_967_295;
 
 /** How often the worker checks held sessions for lease renewal. */
-export const WORKER_SESSION_RENEWAL_CHECK_MS = 1_000;
+export const WORKER_SESSION_RENEWAL_CHECK_MS = 250;
 
 /** Activity refusal reasons indicating this worker no longer holds the activity's session. */
 export const SESSION_LOST_REASONS: ReadonlySet<string> = new Set([
@@ -245,20 +245,16 @@ export class WorkerSessionManager {
     }
   }
 
-  /** Drops a held session by id, if present. */
-  dropById(sessionId: string): void {
-    const held = this.#held.get(sessionId);
-    if (held !== undefined) {
-      this.drop(held);
-    }
-  }
-
   /** Remaining session slots reported on worker fleet heartbeats. */
   availableSlots(): number {
     return Math.max(0, this.limit - this.#held.size);
   }
 
-  /** Lists held sessions whose leases are at least half spent, dropping any whose TTL has passed. */
+  /**
+   * Lists held sessions whose leases are at least half spent, dropping any
+   * whose TTL has passed. Native cuts a lease's expiry to whole seconds, so a
+   * lease may last up to one second less than its length.
+   */
   due(nowMs = Date.now()): HeldWorkerSession[] {
     const renewals: HeldWorkerSession[] = [];
     for (const [id, held] of this.#held) {
@@ -267,7 +263,7 @@ export class WorkerSessionManager {
         this.#held.delete(id);
         continue;
       }
-      if (nowMs - held.renewedAtMs >= (held.leaseSeconds * 1_000) / 2) {
+      if (nowMs - held.renewedAtMs >= ((held.leaseSeconds - 1) * 1_000) / 2) {
         renewals.push(held);
       }
     }

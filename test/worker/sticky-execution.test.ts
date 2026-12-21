@@ -13,7 +13,7 @@ import {
   type WorkerOptions,
 } from '../../src/index.ts';
 import type { HistoryEvent } from '../../src/workflow/protocol.ts';
-import { preferEventWithLateSequence, reconcileFullHistory, sameHistoryEvent } from '../../src/workflow/sticky.ts';
+import { historyBytes, preferEventWithLateSequence, reconcileFullHistory, sameHistoryEvent, StickyState } from '../../src/workflow/sticky.ts';
 import { FakeServer } from './fake-server.ts';
 
 function rawWorkflowTask(fields: Record<string, unknown>): Record<string, unknown> {
@@ -240,7 +240,7 @@ describe('Sticky execution claims, suffix merge and miss refetch', () => {
         build_id: 'build-42',
         ttl_seconds: 120,
         history_last_sequence: 3,
-        metrics: { hit: 1, miss: 0, eviction: 0, forced_cold_replay: 0 },
+        metrics: { hit: 1, miss: 1, eviction: 0, forced_cold_replay: 0 },
       });
 
       // Deliver task 3 as a suffix after sequence 3; this completes the workflow.
@@ -390,8 +390,90 @@ describe('Sticky execution claims, suffix merge and miss refetch', () => {
       const [secondComplete] = await server.until('/wt-f2/complete');
       assert.equal(executions, 2, 'forced_cold_replay must drop the warm run and replay from scratch');
       const sticky = secondComplete?.body['sticky_cache'] as Record<string, unknown>;
-      assert.deepEqual(sticky['metrics'], { hit: 0, miss: 0, eviction: 0, forced_cold_replay: 1 });
+      assert.deepEqual(sticky['metrics'], { hit: 0, miss: 2, eviction: 0, forced_cold_replay: 1 });
     });
+  });
+});
+
+describe('Sticky histories that cannot be replayed', () => {
+  function suffixClaim(run: string, events: HistoryEvent[]): Record<string, unknown> {
+    return rawWorkflowTask({
+      task_id: `wt-${run}`,
+      workflow_id: `wf-${run}`,
+      run_id: run,
+      workflow_type: 'sticky.two-step',
+      arguments: encodeArguments(['ada']),
+      sticky_replay_mode: 'sticky_hit_expected',
+      history_after_sequence: 1,
+      history_last_sequence: 3,
+      history_events: events,
+    });
+  }
+
+  for (const [name, pages, message] of [
+    ['ends before the claim does', () => ({ history_events: [started(1)], next_history_page_token: null }), /does not reach the end/],
+    ['repeats a page cursor', () => ({ history_events: [], next_history_page_token: 'again' }), /repeats an earlier next_history_page_token/],
+    ['has a gap', () => ({ history_events: [started(1), activityCompleted(3, 1, 'ok')], next_history_page_token: null }), /has a gap/],
+  ] as const) {
+    test(`a refetched history that ${name} fails the task without running workflow code`, async () => {
+      const server = new FakeServer();
+      withSuffixClusterInfo(server, true);
+      server.handlers.set('/wt-short/history', () => ({ status: 200, body: pages() }));
+      let executions = 0;
+      const counting = defineWorkflow('sticky.two-step', async () => {
+        executions++;
+      });
+      server.workflowTasks.push(suffixClaim('short', [activityScheduled(2, 1, 'ada-1'), activityCompleted(3, 1, 'ok')]));
+      await running(createWorker(server, { workflows: [counting] }), async () => {
+        const [failed] = await server.until('/wt-short/fail');
+        assert.match(String((failed?.body['failure'] as Record<string, unknown>)['message']), message);
+      });
+      assert.equal(executions, 0);
+      assert.equal(server.calls('/wt-short/complete').length, 0);
+    });
+  }
+
+  test('a full claim whose history ends early fails the task', async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push({ ...suffixClaim('full', [started(1)]), sticky_replay_mode: 'cold_replay', history_after_sequence: 0 });
+    await running(createWorker(server), async () => {
+      const [failed] = await server.until('/wt-full/fail');
+      assert.match(String((failed?.body['failure'] as Record<string, unknown>)['message']), /does not reach the end/);
+    });
+  });
+});
+
+describe('StickyState bounds', () => {
+  const history = (text: string): HistoryEvent[] => [{ sequence: 1, id: 'ev-1', event_type: 'WorkflowStarted', payload: { text } }];
+
+  test('evicts the oldest histories past the byte bound and keeps none that alone exceeds it', () => {
+    const evicted: string[] = [];
+    const one = history('x'.repeat(100));
+    const state = new StickyState({ maxBytes: historyBytes(one) * 2, onEvict: (runId) => evicted.push(runId) });
+    for (const run of ['a', 'b', 'c']) {
+      assert.equal(state.set('wf', run, 'build', one, 60), true);
+    }
+    assert.deepEqual(evicted, ['a']);
+    assert.equal(state.size, 2);
+    const large = history('x'.repeat(1000));
+    assert.equal(state.fits(large), false);
+    assert.equal(state.set('wf', 'b', 'build', large, 60), false);
+    assert.equal(state.take('b'), undefined, 'the older history of the run is dropped too');
+    assert.deepEqual(state.metrics(), { hit: 0, miss: 0, eviction: 1, forced_cold_replay: 0 });
+  });
+
+  test('a task of any run evicts every expired history', () => {
+    let now = 0;
+    const evicted: string[] = [];
+    const state = new StickyState({ now: () => now, onEvict: (runId) => evicted.push(runId) });
+    state.set('wf', 'a', 'build', history('a'), 10);
+    now = 5_000;
+    state.set('wf', 'b', 'build', history('b'), 10);
+    now = 10_000;
+    assert.equal(state.take('unknown'), undefined);
+    assert.deepEqual(evicted, ['a']);
+    assert.equal(state.take('b')?.runId, 'b');
+    assert.equal(state.size, 0);
   });
 });
 

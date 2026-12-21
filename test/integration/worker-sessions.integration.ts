@@ -297,6 +297,34 @@ describe('worker sessions against a real Native Server', { skip }, () => {
     );
   });
 
+  test('a stopping worker keeps the session of an activity that outlives the lease', async () => {
+    const taskQueue = unique('ts-it-sess-drain');
+    const sessionId = unique('sess-drain');
+    const c = client();
+    const short = defineWorkflow('it.session.drain', async (ctx, id: string) =>
+      ctx.activity(withActivityOptions(step, { startToCloseTimeout: 30, workerSession: { id, leaseSeconds: 2, ttlSeconds: 120 } }), 'slow'),
+    );
+    let begun: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      begun = resolve;
+    });
+    let statusAtEnd: string | undefined;
+    const slow = implementActivity(step, async (_ctx, label) => {
+      begun();
+      await new Promise((resolve) => setTimeout(resolve, 5_000));
+      const session = await c.workerSession(sessionId);
+      statusAtEnd = `${session.status}:${Date.parse(session.leaseExpiresAt ?? '') > Date.now() ? 'leased' : 'lapsed'}`;
+      return `done:${label}`;
+    });
+    await withWorker({ taskQueue, workflows: [short], activities: [slow], workerSessions: true, activityShutdownGraceMs: 10_000 }, async () => {
+      await c.start(short, { workflowId: unique('wf-sess-drain'), taskQueue, args: [sessionId] });
+      await started;
+      // Leaving stops the worker, which waits for the running activity.
+    });
+    assert.equal(statusAtEnd, 'active:leased');
+    assert.equal((await c.workerSession(sessionId)).status, 'closed');
+  });
+
   test('a closed session leaves later activities to their schedule-to-start timeout', async () => {
     const taskQueue = unique('ts-it-sess-closed');
     const sessionId = unique('sess-closed');

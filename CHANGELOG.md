@@ -21,7 +21,15 @@
   `stickyCacheTtlSeconds`, 1 to 3600, default 300), merge sticky history
   suffixes onto cached runs, refetch full history from sequence 1 on a
   suffix miss or `forced_cold_replay`, and compare cached histories under the
-  late `SignalReceived.payload.workflow_sequence` rule.
+  late `SignalReceived.payload.workflow_sequence` rule. The histories kept for
+  warm runs are bounded at about 16 MiB per worker.
+- **Fixed:** a worker whose poll the Server refused for good (for example a
+  revoked token) rejected `run()` and deregistered while its other polls went
+  on. All of its polls now stop, tasks it already took finish, and then
+  `run()` rejects.
+- **Fixed:** a workflow history that ends before the task's claim does, or a
+  history page that repeats its cursor, now fails the workflow task before any
+  workflow code runs.
 
 ## 0.3.0 - 2026-12-21
 

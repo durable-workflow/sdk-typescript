@@ -12,6 +12,13 @@ export const DEFAULT_STICKY_TTL_SECONDS = 300;
 export const MAX_STICKY_TTL_SECONDS = 3600;
 /** Maximum character length Native accepts for sticky identity fields. */
 const MAX_STICKY_FIELD_LENGTH = 255;
+/**
+ * The estimated bytes of raw history kept for all warm runs, the bound the Go,
+ * Python and Rust workers use. A run whose history alone is larger is not kept.
+ */
+export const STICKY_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+/** A rough per-event cost beyond its strings and payload. */
+const STICKY_EVENT_OVERHEAD = 96;
 
 export const STICKY_HIT_EXPECTED = 'sticky_hit_expected';
 export const FORCED_COLD_REPLAY = 'forced_cold_replay';
@@ -19,7 +26,11 @@ export const FORCED_COLD_REPLAY = 'forced_cold_replay';
 /** Run statuses that clear sticky affinity on completion. */
 export const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'cancelled', 'terminated', 'continued']);
 
-/** Sticky cache counters reported on each sticky completion claim since the last claim. */
+/**
+ * Sticky cache counters a completion claim reports, cumulative since the
+ * worker started, as the Go, PHP and Python SDKs report them. Native keeps the
+ * last value it received. A forced cold replay counts as a miss too.
+ */
 export interface StickyMetrics {
   hit: number;
   miss: number;
@@ -43,8 +54,39 @@ export interface StickyRunRecord {
   readonly workflowId: string;
   readonly runId: string;
   readonly buildId: string;
-  readonly events: HistoryEvent[];
+  readonly events: readonly HistoryEvent[];
+  readonly bytes: number;
   readonly expiresAt: number;
+}
+
+/** Estimates the bytes a JSON value takes: string lengths, and a few bytes for everything else. */
+function estimatedBytes(value: unknown): number {
+  if (typeof value === 'string') {
+    return value.length + 2;
+  }
+  if (value === null || typeof value !== 'object') {
+    return 8;
+  }
+  let size = 2;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      size += estimatedBytes(item) + 1;
+    }
+    return size;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    size += key.length + 4 + estimatedBytes(item);
+  }
+  return size;
+}
+
+/** Estimates the bytes a history takes while it is kept for sticky reuse. */
+export function historyBytes(events: readonly HistoryEvent[]): number {
+  let size = 0;
+  for (const event of events) {
+    size += STICKY_EVENT_OVERHEAD + estimatedBytes(event.payload);
+  }
+  return size;
 }
 
 /** Whether `value` is a valid non-empty sticky identity string (1..=255 chars). */
@@ -199,63 +241,80 @@ export function reconcileFullHistory(cached: readonly HistoryEvent[], incoming: 
 }
 
 /**
- * Tracks sticky history snapshots and per-claim metrics synchronized with
- * `RunCache`. Metrics reset each time a completion claim snapshots them.
+ * Keeps the raw history of each warm run in `RunCache`, bounded by time and
+ * bytes, and the counters completion claims report. `onEvict` is called with
+ * each run whose history is dropped here, so the worker drops its warm run too.
  */
 export class StickyState {
   readonly #records = new Map<string, StickyRunRecord>();
   readonly #now: () => number;
-  #metrics: StickyMetrics = { hit: 0, miss: 0, eviction: 0, forced_cold_replay: 0 };
+  readonly #onEvict: (runId: string) => void;
+  readonly #maxBytes: number;
+  readonly #metrics: StickyMetrics = { hit: 0, miss: 0, eviction: 0, forced_cold_replay: 0 };
+  #bytes = 0;
 
-  constructor(now: () => number = () => Date.now()) {
-    this.#now = now;
+  constructor(options: { now?: () => number; onEvict?: (runId: string) => void; maxBytes?: number } = {}) {
+    this.#now = options.now ?? (() => Date.now());
+    this.#onEvict = options.onEvict ?? (() => undefined);
+    this.#maxBytes = options.maxBytes ?? STICKY_CACHE_MAX_BYTES;
   }
 
-  /** Takes the record for `runId` if present; drops expired entries first. */
-  take(runId: string): { record: StickyRunRecord | undefined; expired: boolean } {
+  /** The number of histories kept. */
+  get size(): number {
+    return this.#records.size;
+  }
+
+  /** Takes the record for `runId` if present; drops every expired entry first. */
+  take(runId: string): StickyRunRecord | undefined {
+    this.#expire();
     const record = this.#records.get(runId);
-    if (record === undefined) {
-      return { record: undefined, expired: false };
-    }
-    this.#records.delete(runId);
-    if (this.#now() >= record.expiresAt) {
-      this.#metrics.eviction++;
-      return { record: undefined, expired: true };
-    }
-    return { record, expired: false };
+    this.delete(runId);
+    return record;
   }
 
-  /** Stores a private copy of the run's history for sticky reuse. */
-  set(workflowId: string, runId: string, buildId: string, events: readonly HistoryEvent[], ttlSeconds: number): void {
-    this.#records.set(runId, {
-      workflowId,
-      runId,
-      buildId,
-      events: structuredClone(events) as HistoryEvent[],
-      expiresAt: this.#now() + ttlSeconds * 1000,
-    });
+  /** Whether a history can be kept at all: larger ones are not claimed or kept. */
+  fits(events: readonly HistoryEvent[]): boolean {
+    return historyBytes(events) <= this.#maxBytes;
+  }
+
+  /**
+   * Keeps the run's history for sticky reuse and evicts the oldest entries past
+   * the byte bound. Returns false, keeping nothing, when the history alone
+   * exceeds it. The events are kept as given; the caller must not change them.
+   */
+  set(workflowId: string, runId: string, buildId: string, events: readonly HistoryEvent[], ttlSeconds: number): boolean {
+    this.#expire();
+    this.delete(runId);
+    const bytes = historyBytes(events);
+    if (bytes > this.#maxBytes) {
+      return false;
+    }
+    for (const oldest of this.#records.keys()) {
+      if (this.#bytes + bytes <= this.#maxBytes) {
+        break;
+      }
+      this.#evict(oldest);
+    }
+    this.#records.set(runId, { workflowId, runId, buildId, events, bytes, expiresAt: this.#now() + ttlSeconds * 1000 });
+    this.#bytes += bytes;
+    return true;
   }
 
   /** Removes a record without counting an eviction (for example on terminal run close). */
   delete(runId: string): void {
+    this.#bytes -= this.#records.get(runId)?.bytes ?? 0;
     this.#records.delete(runId);
-  }
-
-  /** Removes a record and counts an eviction when one was present. */
-  evict(runId: string): void {
-    if (this.#records.delete(runId)) {
-      this.#metrics.eviction++;
-    }
   }
 
   /** Drops every record (for example on re-registration or shutdown). */
   clear(): void {
     this.#records.clear();
+    this.#bytes = 0;
   }
 
   /** Called by `RunCache` when capacity pressure evicts the oldest warm run. */
   noteCapacityEviction(runId: string): void {
-    this.#records.delete(runId);
+    this.delete(runId);
     this.#metrics.eviction++;
   }
 
@@ -267,19 +326,31 @@ export class StickyState {
     this.#metrics.miss++;
   }
 
+  /** Counts a miss the Server or the cache turned into a cold replay of a run this worker had claimed. */
   recordForcedColdReplay(): void {
+    this.#metrics.miss++;
     this.#metrics.forced_cold_replay++;
   }
 
-  /** Returns counters accumulated since the last claim and resets them to zero. */
-  takeMetrics(): StickyMetrics {
-    const snapshot: StickyMetrics = { ...this.#metrics };
-    this.#metrics = { hit: 0, miss: 0, eviction: 0, forced_cold_replay: 0 };
-    return snapshot;
+  /** The counters since the worker started. */
+  metrics(): StickyMetrics {
+    return { ...this.#metrics };
   }
 
-  /** Peeks at accumulated counters without resetting them (for diagnostics/tests). */
-  peekMetrics(): Readonly<StickyMetrics> {
-    return { ...this.#metrics };
+  /** Every entry has the same TTL and a newer one goes last, so the expired ones come first. */
+  #expire(): void {
+    const now = this.#now();
+    for (const [runId, record] of this.#records) {
+      if (now < record.expiresAt) {
+        return;
+      }
+      this.#evict(runId);
+    }
+  }
+
+  #evict(runId: string): void {
+    this.delete(runId);
+    this.#metrics.eviction++;
+    this.#onEvict(runId);
   }
 }
