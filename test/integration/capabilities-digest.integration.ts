@@ -62,8 +62,10 @@ async function runOnce(fetch: (url: string, init: RequestInit) => Promise<Respon
   const controller = new AbortController();
   const running = worker.run({ signal: controller.signal });
   try {
-    // One empty workflow poll first, as in the Server's measurement.
-    await eventually(async () => (answers.some((answer) => answer.kind === 'empty workflow poll') ? true : undefined));
+    // One empty workflow poll first, as in the Server's measurement, that
+    // sent a held digest when the worker opted in. A worker that negotiated a
+    // continue-as-new target build learns the digest after registration.
+    await eventually(async () => (answers.some((answer) => answer.kind === 'empty workflow poll' && answer.sent !== 'none') ? true : undefined));
     await start(workflowId, 'it.digest.flow', taskQueue, ['ada']);
     const run = await closed(workflowId);
     assert.equal(run['status'], 'completed');
@@ -80,6 +82,9 @@ async function runOnce(fetch: (url: string, init: RequestInit) => Promise<Respon
  * registration answer is once per worker, not per workflow, and always
  * carries the full (tagged) copy, so it is reported on its own row.
  */
+/** An answer whose capabilities are sent in full with the digest they hash to. */
+const TAGGED = /"server_capabilities":\{.*"digest":"sha256:[0-9a-f]{64}"/s;
+
 const ROWS = ['empty workflow poll', 'leased workflow poll', 'workflow completion', 'leased activity poll', 'activity completion'];
 
 function first(answers: readonly Answer[], name: string): Answer | undefined {
@@ -103,10 +108,21 @@ describe('capabilities digest against a real Native Server', { skip }, () => {
     assert.ok(!('digest' in digestCapabilities));
 
     assert.ok(full.every((answer) => answer.sent === undefined));
-    const [registration, ...later] = digested;
+    const [registration, ...rest] = digested;
+    let later = rest;
     assert.equal(registration?.kind, 'register');
     assert.equal(registration?.sent, 'none');
-    assert.match(registration?.text ?? '', /"server_capabilities":\{.*"digest":"sha256:[0-9a-f]{64}"/s, 'registration learns a tagged copy');
+    if (/"continue_as_new_target_build":true/.test(registration?.text ?? '')) {
+      // The registration answer adds the capability this worker negotiated,
+      // so it is not the current capabilities: Native sends it in full and
+      // untagged, and the worker learns the digest from its next answers.
+      assert.doesNotMatch(registration?.text ?? '', TAGGED, 'a negotiated registration answer is not tagged');
+      const learning = later.filter((answer) => answer.sent === 'none');
+      assert.ok(learning.length >= 1 && learning.every((answer) => TAGGED.test(answer.text)), 'the next answers carry a tagged copy');
+      later = later.filter((answer) => answer.sent !== 'none');
+    } else {
+      assert.match(registration?.text ?? '', TAGGED, 'registration learns a tagged copy');
+    }
     for (const answer of later) {
       assert.match(answer.sent ?? '', DIGEST, `${answer.kind} sends the held digest`);
       const capabilities = /"server_capabilities":("[^"]*"|\{)/.exec(answer.text)?.[1];
@@ -115,7 +131,8 @@ describe('capabilities digest against a real Native Server', { skip }, () => {
       }
     }
 
-    const rows = [...ROWS.map((name) => [name, first(full, name), first(digested, name)] as const), ['final workflow completion', final(full), final(digested)] as const];
+    // Each row compares the first answer of its kind that sent the held digest.
+    const rows = [...ROWS.map((name) => [name, first(full, name), first(later, name)] as const), ['final workflow completion', final(full), final(digested)] as const];
     let before = 0;
     let after = 0;
     const bytes = (answer: Answer | undefined): string => `${(answer?.bytes ?? 0).toLocaleString('en-US')} B`;
@@ -131,7 +148,7 @@ describe('capabilities digest against a real Native Server', { skip }, () => {
     lines.push(`| Registration (once per worker) | ${bytes(first(full, 'register'))} | ${bytes(registration)} |`);
     const sum = (answers: readonly Answer[]): number => answers.reduce((total, answer) => total + answer.bytes, 0);
     lines.push(`| Every worker answer (${full.length} and ${digested.length}) | ${sum(full).toLocaleString('en-US')} B | ${sum(digested).toLocaleString('en-US')} B |`);
-    const empty = first(digested, 'empty workflow poll') as Answer;
+    const empty = first(later, 'empty workflow poll') as Answer;
     assert.ok(empty.bytes < 1024, `an empty poll is ${empty.bytes} B with the digest`);
     assert.ok(after * 5 < before, `the workflow's answers shrink from ${before} B to ${after} B`);
     console.log(lines.join('\n'));

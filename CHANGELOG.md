@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Retiring a patch:** `ctx.deprecatePatch(changeId)` replaces
+  `ctx.patched(changeId)` once the legacy branch is deleted. A new run
+  records the same version marker, and runs that recorded it still replay,
+  as in the Go, Python and Rust SDKs.
+- **Schedule origin:** `ctx.scheduleOrigin()` returns the schedule fire that
+  started the run (`scheduleId`, `occurrenceTime`, `triggerNumber`), read
+  from its recorded `ScheduleTriggered` event, or `null`.
+- **History budget:** `ctx.historyBudget()` records the Server's event
+  count, size, fan-out and continue-as-new pressure for the run as a side
+  effect, with the value the Go, PHP, Python and Rust SDKs record, so a
+  loop can continue as new on the Server's recommendation and decide the
+  same way on replay.
+- **Continue-as-new target build:** `ctx.continueAsNew(args, { targetBuild })`
+  starts the next run on the inherited or the promoted build. Workers that
+  run workflows negotiate `continue_as_new_target_build` (protocol 1.21) at
+  registration. When the task queue has no promoted build, the worker fails
+  the task with `promoted_build_unavailable`, and Native retries it later.
+- **Timeout cleanup:** `timeoutCleanupSeconds` on `client.start`,
+  `client.signalWithStart` and `ctx.child` reserves the end of the run's
+  timeout for cleanup. At the work deadline the workflow receives a
+  `CancelledError` with the new `cancellationCause: 'timeout'`, may run
+  cleanup, and the run closes timed out. Letting that error escape records
+  the cleanup as completed. Workers that run workflows advertise
+  `timeout_cleanup`; a start with no such worker on its queue is a
+  `TimeoutCleanupNotSupportedError`.
+
 - **Digest fallback reads the answer capabilities:** when a worker answer
   names a capabilities digest the transport cannot resolve, it now puts
   `worker_protocol.answer_capabilities` from `GET /api/cluster/info` in its

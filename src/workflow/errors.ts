@@ -96,12 +96,20 @@ export class CancelledError extends Error {
   readonly scopeId: string | null;
   /** The reason given when the scope was cancelled, if any. */
   readonly reason: string | null;
+  /**
+   * Why the run's cooperative cancellation was requested: `cancellation`
+   * for a cancellation request, or `timeout` when the run's work deadline
+   * passed and the Server started its timeout cleanup. `null` for a
+   * cancellation scope's cancellation.
+   */
+  readonly cancellationCause: 'cancellation' | 'timeout' | null;
 
-  constructor(message: string, scopeId: string | null = null, reason: string | null = null) {
+  constructor(message: string, scopeId: string | null = null, reason: string | null = null, cancellationCause: 'cancellation' | 'timeout' | null = null) {
     super(message);
     this.name = 'CancelledError';
     this.scopeId = scopeId;
     this.reason = reason;
+    this.cancellationCause = cancellationCause;
   }
 }
 

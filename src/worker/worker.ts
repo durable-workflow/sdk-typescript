@@ -112,7 +112,14 @@ interface WorkflowTaskFault {
   message: string;
   reason?: string;
   sequence?: number;
+  /** The worker protocol version the failure report sends, when it needs a later one. */
+  protocolVersion?: string;
 }
+
+/** The protocol version at which Native reads a continue-as-new target build. */
+const TARGET_BUILD_PROTOCOL_VERSION = '1.21';
+/** Native's retryable refusal of a promoted target build when the task queue has none. */
+const PROMOTED_BUILD_UNAVAILABLE = 'promoted_build_unavailable';
 
 /** What registration returned. */
 export interface Registration {
@@ -144,6 +151,13 @@ interface WorkflowTask {
   open_wait_id?: string | null;
   lease_expires_at?: string | null;
   cancellation_request?: unknown;
+  total_history_events?: unknown;
+  last_history_sequence?: unknown;
+  history_size_bytes?: unknown;
+  history_fan_out?: unknown;
+  continue_as_new_recommended?: unknown;
+  history_budget_pressure?: unknown;
+  history_budget_pressure_dimensions?: unknown;
 }
 
 interface QueryTask {
@@ -414,6 +428,10 @@ function engineCapabilities(server: Record<string, unknown>, cluster: Record<str
   const commands = server['supported_workflow_task_commands'];
   if ((external === true || objectBlock(external)?.['supported'] === true) && (!Array.isArray(commands) || commands.includes('signal_external_workflow'))) {
     capabilities.signal_external_workflow = true;
+  }
+  const cleanup = objectBlock(server['timeout_cleanup']);
+  if (cleanup !== null && cleanup['supported'] === true && cleanup['version'] === 1) {
+    capabilities.timeout_cleanup = true;
   }
   return capabilities;
 }
@@ -825,6 +843,8 @@ export class Worker {
   readonly #cache: RunCache;
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
+  /** Whether the registration negotiated `continue_as_new_target_build` (protocol 1.21). */
+  #targetBuild = false;
   #registering: Promise<Registration> | null = null;
   /** The top-level `capabilities` of the cluster info read at the last registration. */
   #clusterCapabilities: Record<string, unknown> = {};
@@ -1028,6 +1048,14 @@ export class Worker {
     }
     const interval = answer['heartbeat_interval_seconds'];
     const capabilities = answer['server_capabilities'];
+    // Native acknowledges the target build entry with protocol 1.21 and the
+    // capability in this answer only; later answers leave it out.
+    this.#targetBuild =
+      this.#workflows.size > 0 &&
+      answer['protocol_version'] === TARGET_BUILD_PROTOCOL_VERSION &&
+      capabilities !== null &&
+      typeof capabilities === 'object' &&
+      (capabilities as Record<string, unknown>)['continue_as_new_target_build'] === true;
     this.#registration = Object.freeze({
       workerId: this.workerId,
       registrationToken: token,
@@ -1060,9 +1088,16 @@ export class Worker {
     }
   }
 
-  /** The capabilities the engine may use, from the registration's answer and the cluster info. */
+  /**
+   * The capabilities the engine may use, from the registration's answer and
+   * the cluster info, and what this registration negotiated.
+   */
   #engineCapabilities(): ServerCapabilities {
-    return engineCapabilities(this.#registration?.serverCapabilities ?? {}, this.#clusterCapabilities);
+    const capabilities = engineCapabilities(this.#registration?.serverCapabilities ?? {}, this.#clusterCapabilities);
+    if (this.#targetBuild) {
+      capabilities.continue_as_new_target_build = true;
+    }
+    return capabilities;
   }
 
   #registrationBody(): Record<string, unknown> {
@@ -1098,6 +1133,16 @@ export class Worker {
     }
     if (this.#workflows.size > 0) {
       (body['capabilities'] as string[]).push('local_activities');
+      // Timeout cleanup arrives as the run's cooperative cancellation, which
+      // this worker delivers, so it takes it, as the Go, PHP, Python and Rust
+      // SDKs do. Native admits a start that reserves cleanup time only when
+      // a live worker on its queue declares it.
+      (body['capabilities'] as string[]).push('timeout_cleanup');
+      const manifest = body['capability_manifest'] as Record<string, unknown>;
+      manifest['timeout_cleanup'] = { supported: true, minimum_protocol_version: WORKER_PROTOCOL_VERSION, version: 1 };
+      // Native acknowledges this entry with protocol 1.21, which the worker
+      // sends only on the requests that carry a target build.
+      manifest['continue_as_new_target_build'] = { supported: true, minimum_protocol_version: TARGET_BUILD_PROTOCOL_VERSION };
     }
     const fingerprints = this.#definitionFingerprints();
     if (Object.keys(fingerprints).length > 0) {
@@ -1675,13 +1720,28 @@ export class Worker {
       }
       throw error;
     }
+    const targeted = commands.find((command) => command['type'] === 'continue_as_new' && command['target_build'] !== undefined);
     try {
       await this.#transport.request('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
         plane: 'worker',
         body: completion,
+        // Native reads a target build only at protocol 1.21 or later.
+        ...(targeted === undefined ? {} : { protocolVersion: TARGET_BUILD_PROTOCOL_VERSION }),
       });
     } catch (error) {
       run.dispose();
+      if (targeted?.['target_build'] === 'promoted' && error instanceof ServerError && error.status === 409 && error.reason === PROMOTED_BUILD_UNAVAILABLE) {
+        // The task queue has no promoted build. Native recorded the refusal;
+        // failing the task with its reason makes the task available again
+        // later, as the Go SDK does.
+        await this.#failWorkflowTask(task, {
+          type: 'PromotedBuildUnavailable',
+          message: 'The promoted build is unavailable for the successor workflow.',
+          reason: PROMOTED_BUILD_UNAVAILABLE,
+          protocolVersion: TARGET_BUILD_PROTOCOL_VERSION,
+        });
+        return;
+      }
       throw error;
     }
     if (result.outcome === 'open') {
@@ -1741,6 +1801,15 @@ export class Worker {
           throw error;
         }
       },
+      historyBudget: () => ({
+        total_history_events: task.total_history_events,
+        last_history_sequence: task.last_history_sequence,
+        history_size_bytes: task.history_size_bytes,
+        history_fan_out: task.history_fan_out,
+        continue_as_new_recommended: task.continue_as_new_recommended,
+        history_budget_pressure: task.history_budget_pressure,
+        history_budget_pressure_dimensions: task.history_budget_pressure_dimensions,
+      }),
       deliverRunCancellation: async (request) => {
         const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
         return { delivered: answer['delivered'] === true };
@@ -2053,6 +2122,7 @@ export class Worker {
     }
     await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
       plane: 'worker',
+      ...(failure.protocolVersion === undefined ? {} : { protocolVersion: failure.protocolVersion }),
       body: {
         lease_owner: task.lease_owner,
         workflow_task_attempt: task.workflow_task_attempt,

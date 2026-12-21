@@ -8,11 +8,12 @@ import {
   defineSignal,
   defineUpdate,
   defineWorkflow,
+  ServerError,
+  TimeoutCleanupNotSupportedError,
   toEnvelope,
   WorkflowClosedError,
   WorkflowContinuedAsNewError,
   WorkflowFailedError,
-  ServerError,
   TransportError,
   WorkflowQueryFailedError,
   WorkflowUpdateFailedError,
@@ -512,5 +513,60 @@ describe('Client redrive and repair', () => {
       const { client: odd } = server({ 'POST /workflows/order-42/runs/run-1/repair': () => repaired(extra) });
       await assert.rejects(odd.handle('order-42', 'run-1').repair(), TransportError, JSON.stringify(extra));
     }
+  });
+});
+
+describe('Client timeout cleanup', () => {
+  test('start and signal-with-start send the allowance', async () => {
+    const { calls, client } = server({
+      'POST /workflows': (body) => ({ status: 201, body: { workflow_id: body['workflow_id'], run_id: 'run-1', outcome: 'started_new' } }),
+      'POST /workflows/order-7/signal-with-start/rush': () => ({ body: { workflow_id: 'order-7', run_id: 'run-2', start_outcome: 'started_new' } }),
+    });
+    await client.start(order, { workflowId: 'order-7', taskQueue: 'orders', executionTimeoutSeconds: 600, timeoutCleanupSeconds: 60 });
+    await client.signalWithStart(order, 'rush', { workflowId: 'order-7', taskQueue: 'orders', runTimeoutSeconds: 120, timeoutCleanupSeconds: 30 });
+    assert.equal(calls[0]?.body['timeout_cleanup_seconds'], 60);
+    assert.equal(calls[1]?.body['timeout_cleanup_seconds'], 30);
+    assert.equal(calls[1]?.body['run_timeout_seconds'], 120);
+  });
+
+  test('an allowance out of range, without a timeout, or not shorter than each timeout is refused before sending', async () => {
+    const { calls, client } = server({});
+    for (const [options, pattern] of [
+      [{ executionTimeoutSeconds: 600, timeoutCleanupSeconds: 0 }, /from 1 to 86400/],
+      [{ executionTimeoutSeconds: 600, timeoutCleanupSeconds: 1.5 }, /from 1 to 86400/],
+      [{ executionTimeoutSeconds: 200_000, timeoutCleanupSeconds: 86_401 }, /from 1 to 86400/],
+      [{ timeoutCleanupSeconds: 10 }, /needs executionTimeoutSeconds or runTimeoutSeconds/],
+      [{ executionTimeoutSeconds: 600, runTimeoutSeconds: 10, timeoutCleanupSeconds: 10 }, /each longer/],
+    ] as const) {
+      await assert.rejects(client.start(order, { workflowId: 'order-8', taskQueue: 'orders', ...options }), pattern);
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  test("Native's refusal when no worker on the queue advertises timeout cleanup is a TimeoutCleanupNotSupportedError", async () => {
+    const refusal = { reason: 'timeout_cleanup_not_supported', task_queue: 'orders', message: 'No live worker on task queue [orders] advertises timeout cleanup.' };
+    const { client } = server({
+      'POST /workflows': () => ({ status: 422, body: refusal }),
+      'POST /workflows/order-9/signal-with-start/rush': () => ({ status: 422, body: { reason: 'timeout_cleanup_not_supported' } }),
+    });
+    await assert.rejects(client.start(order, { workflowId: 'order-9', taskQueue: 'orders', executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }), (error: unknown) => {
+      assert.ok(error instanceof TimeoutCleanupNotSupportedError);
+      assert.ok(error instanceof ServerError);
+      assert.equal(error.name, 'TimeoutCleanupNotSupportedError');
+      assert.equal(error.status, 422);
+      assert.equal(error.reason, 'timeout_cleanup_not_supported');
+      assert.equal(error.taskQueue, 'orders');
+      assert.match(error.message, /No live worker on task queue \[orders\]/);
+      return true;
+    });
+    await assert.rejects(
+      client.signalWithStart(order, 'rush', { workflowId: 'order-9', taskQueue: 'fallback', executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }),
+      (error: unknown) => error instanceof TimeoutCleanupNotSupportedError && error.taskQueue === 'fallback',
+    );
+  });
+
+  test('another refusal stays a ServerError', async () => {
+    const { client } = server({ 'POST /workflows': () => ({ status: 409, body: { reason: 'timeout_cleanup_not_supported' } }) });
+    await assert.rejects(client.start(order, { workflowId: 'order-10', taskQueue: 'orders' }), (error: unknown) => error instanceof ServerError && !(error instanceof TimeoutCleanupNotSupportedError));
   });
 });

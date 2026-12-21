@@ -72,6 +72,13 @@ export interface RequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
   /** Aborts the request; an abort is a {@link TransportError} with code `aborted`. */
   signal?: AbortSignal;
+  /**
+   * The worker protocol version a worker-plane request sends in place of
+   * {@link WORKER_PROTOCOL_VERSION}, for a request that needs a feature of a
+   * later version the registration negotiated, such as a continue-as-new
+   * target build at 1.21.
+   */
+  protocolVersion?: string;
 }
 
 /** Options for one {@link HttpTransport.exchange}. */
@@ -255,6 +262,9 @@ export class HttpTransport {
    */
   async #requestJson<T>(operation: string, path: string, method: string, body: string | undefined, options: RequestOptions): Promise<T> {
     const headers = this.#headers(options.plane);
+    if (options.plane === 'worker' && options.protocolVersion !== undefined) {
+      headers[WORKER_PROTOCOL_HEADER] = options.protocolVersion;
+    }
     headers['Accept'] = 'application/json';
     // Captured when the request is sent: its answer names this pair.
     const sent = options.plane === 'worker' ? this.#capabilities.capture() : undefined;

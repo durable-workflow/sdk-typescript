@@ -63,8 +63,8 @@ jobs:
     timeout-minutes: 15
     services:
       server:
-        # Native Server 3.68.0 (SQLite), pinned by digest.
-        image: ghcr.io/durable-workflow/server@sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
+        # Native Server 3.71.0 (SQLite), pinned by digest.
+        image: ghcr.io/durable-workflow/server@sha256:aaf452efb1837c8b056da8e6e8993c00545ce5ddb59ad107764f45256261704b
         env:
           DW_AUTH_DRIVER: token
           DW_AUTH_TOKEN: ci-integration-token
@@ -282,8 +282,8 @@ jobs:
     timeout-minutes: 15
     services:
       server:
-        # Native Server 3.68.0 (SQLite), pinned by digest.
-        image: ghcr.io/durable-workflow/server@sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
+        # Native Server 3.71.0 (SQLite), pinned by digest.
+        image: ghcr.io/durable-workflow/server@sha256:aaf452efb1837c8b056da8e6e8993c00545ce5ddb59ad107764f45256261704b
         env:
           DW_AUTH_DRIVER: token
           DW_AUTH_TOKEN: ci-workerd-token

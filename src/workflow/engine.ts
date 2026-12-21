@@ -38,6 +38,7 @@ import {
   type DeliverScopeStep,
   FRAME_FIELDS,
   groupPrefix,
+  type HistoryBudgetFigures,
   type HistoryEvent,
   INFORMATION_EVENTS,
   isRecordEvent,
@@ -48,6 +49,7 @@ import {
   type ServerCapabilities,
   type Step,
   type TaskClaim,
+  timeoutCleanupOutcome,
   WAIT_TIMER_KINDS,
   WAKE_EVENTS,
   type WorkflowTaskRoutes,
@@ -69,6 +71,13 @@ import {
 import { newSaga, type Saga } from './saga.ts';
 
 const MAX_GROUP_SIZE = 1000;
+/** The largest timeout cleanup allowance Native admits. */
+const MAX_TIMEOUT_CLEANUP_SECONDS = 86_400;
+/** Tags a recorded history budget reading, as the Go, PHP, Python and Rust SDKs record it. */
+const HISTORY_BUDGET_RECORD_TYPE = 'durable-workflow.history-budget';
+const HISTORY_BUDGET_PRESSURES: ReadonlySet<string> = new Set(['ok', 'approaching', 'continue_as_new_recommended']);
+const HISTORY_BUDGET_DIMENSIONS: ReadonlySet<string> = new Set(['event_count', 'size_bytes', 'fan_out']);
+const HISTORY_BUDGET_FIELDS = ['type', 'event_count', 'size_bytes', 'fan_out', 'continue_as_new_recommended', 'pressure', 'pressure_dimensions'];
 const MAX_SCOPE_REASON_LENGTH = 1000;
 
 /**
@@ -255,7 +264,15 @@ type Slot =
   | { type: 'request-cancel'; scope: ScopeState }
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
   | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean }
-  | { type: 'side-effect'; promise: DurablePromise<unknown>; fn: () => unknown }
+  | {
+      type: 'side-effect';
+      promise: DurablePromise<unknown>;
+      fn: () => unknown;
+      /** Reads the recorded value into what workflow code gets; `undefined` when the record is not one this call makes. */
+      read?: (recorded: unknown) => unknown;
+      /** What the call records, for a nondeterminism report. */
+      label?: string;
+    }
   | { type: 'upsert'; command: Command; event: 'MemoUpserted' | 'SearchAttributesUpserted'; label: string }
   | { type: 'external-signal'; promise: DurablePromise<unknown>; command: Command; label: string }
   | { type: 'local'; promise: DurablePromise<unknown>; activityType: string; args: unknown[]; fields: Record<string, unknown>; label: string }
@@ -601,6 +618,16 @@ export interface ChildWorkflowOptions {
    * outcome. Needs the Server's `child_workflow_retry_policy` capability.
    */
   retryPolicy?: ActivityRetryPolicy;
+  /**
+   * Reserves the last part of the child's execution or run timeout, in
+   * whole seconds (1 to 86,400), for its own timeout cleanup: at the work
+   * deadline the child's workflow code receives a {@link CancelledError}
+   * with `cancellationCause: 'timeout'` and may clean up before the hard
+   * deadline. Needs `executionTimeoutSeconds` or `runTimeoutSeconds`, each
+   * longer than the allowance, and the Server's `timeout_cleanup`
+   * capability; a worker on the child's queue must advertise it too.
+   */
+  timeoutCleanupSeconds?: number;
 }
 
 /** Options for `ctx.continueAsNew()`. */
@@ -609,6 +636,59 @@ export interface ContinueAsNewOptions {
   workflowType?: string;
   /** The task queue of the new run; this one by default. */
   taskQueue?: string;
+  /**
+   * The build the new run starts on: `inherited` (the Server's default)
+   * keeps this run's build, and `promoted` moves it to the task queue's
+   * promoted build. Needs the `continue_as_new_target_build` capability,
+   * which the worker negotiates at registration (protocol 1.21). When the
+   * queue has no promoted build, the Server refuses the completion and the
+   * worker fails the task, so it is retried later.
+   */
+  targetBuild?: 'inherited' | 'promoted';
+}
+
+/**
+ * The schedule fire that started a run, from its `ScheduleTriggered` event.
+ * See {@link WorkflowContext.scheduleOrigin}.
+ */
+export interface ScheduleOrigin {
+  /** The schedule's id in the run's namespace. */
+  readonly scheduleId: string;
+  /**
+   * The time the scheduler evaluated, as the Server recorded it (RFC 3339):
+   * the jittered fire time of a tick, or the enumerated time of a backfill.
+   * It is not the run's start time. `null` for a fire recorded without
+   * one, such as a manual trigger.
+   */
+  readonly occurrenceTime: string | null;
+  /** Which of the schedule's fires started the run, counting from 1, or `null` when none was recorded. */
+  readonly triggerNumber: number | null;
+}
+
+/** How close a run's history is to the Server's continue-as-new thresholds. */
+export type HistoryBudgetPressure = 'ok' | 'approaching' | 'continue_as_new_recommended';
+
+/** One measure of a run's history. */
+export type HistoryBudgetDimension = 'event_count' | 'size_bytes' | 'fan_out';
+
+/**
+ * The Server's history budget for a run, as {@link WorkflowContext.historyBudget}
+ * recorded it: the figures when the workflow task that made the reading
+ * began.
+ */
+export interface HistoryBudget {
+  /** The number of history events. */
+  readonly eventCount: number;
+  /** The Server's measure of the history's size, or `null` when it reported none. */
+  readonly sizeBytes: number | null;
+  /** The activities, children and other work the run opened, or `null` when the Server reported none. */
+  readonly fanOut: number | null;
+  /** Whether the history reached one of the Server's continue-as-new thresholds. */
+  readonly continueAsNewRecommended: boolean;
+  /** How close the history is to the thresholds, or `null` when the Server reported none. */
+  readonly pressure: HistoryBudgetPressure | null;
+  /** The measures behind `pressure`. */
+  readonly pressureDimensions: readonly HistoryBudgetDimension[];
 }
 
 /** Options for `ctx.cancellationScope()`. */
@@ -1032,7 +1112,9 @@ class RunCore {
   /** The task ends without steps: a delivery waits for history, or Native released the task. */
   #halt: 'waiting' | 'released' | null = null;
   /** The run's cooperative cancellation request, from CooperativeCancellationRequested. */
-  #runRequest: { requestId: string; reason: string | null; delivered: boolean } | null = null;
+  #runRequest: { requestId: string; reason: string | null; delivered: boolean; cause: 'cancellation' | 'timeout'; rootTimeout: boolean } | null = null;
+  /** The interruption a root timeout-cleanup delivery gave workflow code; `fail_workflow` marks it when it escapes unchanged. */
+  #timeoutInterruption: CancelledError | null = null;
   #appliedSignals = new Set<string>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
@@ -2359,6 +2441,9 @@ class RunCore {
     if (options.retryPolicy !== undefined) {
       fields['retry_policy'] = retryPolicyField(options.retryPolicy);
     }
+    if (options.timeoutCleanupSeconds !== undefined) {
+      fields['timeout_cleanup_seconds'] = options.timeoutCleanupSeconds;
+    }
     return this.createOp(scope, member, 'child', fields, `child workflow ${workflowType}`);
   }
 
@@ -2367,6 +2452,40 @@ class RunCore {
     const promise = this.#track(new DurablePromise<unknown>());
     this.#slots.push({ type: 'side-effect', promise, fn });
     return promise;
+  }
+
+  /**
+   * Records the task's history budget as a side effect, tagged so replay
+   * never reads another side effect as a budget, or replays the recorded
+   * reading.
+   */
+  createHistoryBudget(): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    const promise = this.#track(new DurablePromise<unknown>());
+    this.#slots.push({
+      type: 'side-effect',
+      promise,
+      fn: () => historyBudgetRecord(this.#routes?.historyBudget?.() ?? {}, this.#history.length),
+      read: readHistoryBudget,
+      label: 'a history budget reading',
+    });
+    return promise;
+  }
+
+  /** The fire that started the run, from its first `ScheduleTriggered` event, or null. */
+  scheduleOrigin(): ScheduleOrigin | null {
+    const event = this.#history.find((candidate) => candidate.event_type === 'ScheduleTriggered');
+    const scheduleId = event === undefined ? null : text(event.payload['schedule_id']);
+    if (event === undefined || scheduleId === null) {
+      return null;
+    }
+    const occurrence = event.payload['occurrence_time'];
+    const trigger = event.payload['trigger_number'];
+    return Object.freeze({
+      scheduleId,
+      occurrenceTime: typeof occurrence === 'string' && occurrence !== '' ? occurrence : null,
+      triggerNumber: typeof trigger === 'number' && Number.isSafeInteger(trigger) && trigger > 0 ? trigger : null,
+    });
   }
 
   /** Records a memo or search-attribute upsert at its place in the command stream. */
@@ -2478,6 +2597,9 @@ class RunCore {
     }
     if (options.taskQueue !== undefined) {
       command['queue'] = options.taskQueue;
+    }
+    if (options.targetBuild !== undefined) {
+      command['target_build'] = options.targetBuild;
     }
     this.#completion = { kind: 'continued' };
     this.#slots.push({ type: 'continue', command });
@@ -3058,7 +3180,16 @@ class RunCore {
   #applyRunCancellationRequested(payload: Record<string, unknown>): void {
     const requestId = text(payload['workflow_command_id']) ?? text(payload['request_id']);
     if (requestId !== null && this.#runRequest === null) {
-      this.#runRequest = { requestId, reason: text(payload['reason']), delivered: false };
+      const block = payload['cancellation'];
+      const context = block !== null && typeof block === 'object' ? (block as Record<string, unknown>) : {};
+      const cause = context['cause'] === 'timeout' ? 'timeout' : 'cancellation';
+      // The run's own timeout request: the engine's, at the root of its lineage.
+      const rootTimeout =
+        cause === 'timeout' &&
+        text(context['request_id']) === requestId &&
+        text(context['root_request_id']) === requestId &&
+        (context['parent_request_id'] ?? null) === null;
+      this.#runRequest = { requestId, reason: text(payload['reason']), delivered: false, cause, rootTimeout };
     }
   }
 
@@ -3315,9 +3446,15 @@ class RunCore {
   #commitSlot(slot: Exclude<Slot, { type: 'scope' | 'local' }>): boolean {
     switch (slot.type) {
       case 'op':
+        if (this.#refusesNewChild([slot.op])) {
+          return false;
+        }
         this.#commitOp(slot.op, this.#allocate());
         return true;
       case 'combinator':
+        if (this.#refusesNewChild(slot.combinator.members.flatMap((member) => (member.group === null ? [member.op] : member.group.members.map((inner) => inner.op))))) {
+          return false;
+        }
         this.#commitCombinator(slot.combinator);
         return true;
       case 'request-cancel':
@@ -3353,6 +3490,17 @@ class RunCore {
 
   /** Sends continue-as-new. */
   #commitContinue(command: Command): void {
+    if (command['target_build'] !== undefined && this.#nextRecord() === undefined && this.#options.capabilities?.continue_as_new_target_build !== true) {
+      // A recorded continuation replays on any worker; a new one needs the negotiated capability.
+      this.#refuse(
+        new WorkflowShapeError(
+          'unsupported_capability',
+          "continue-as-new with a target build needs the continue_as_new_target_build capability, which this worker's registration did not negotiate",
+          'continue_as_new_target_build',
+        ),
+      );
+      return;
+    }
     const sequence = this.#allocate();
     this.#push(
       { kind: 'command', sequence, command },
@@ -3386,7 +3534,7 @@ class RunCore {
   /** Fails the workflow with the error its code threw. */
   #commitFail(error: unknown): void {
     this.#push(
-      { kind: 'command', sequence: null, command: failWorkflowCommand(error) },
+      { kind: 'command', sequence: null, command: failWorkflowCommand(error, error !== null && error === this.#timeoutInterruption) },
       null,
       (event) => (event.event_type === 'WorkflowFailed' || this.#cancelledClose(event) ? null : 'the workflow failed where history records otherwise'),
       () => {
@@ -3395,9 +3543,19 @@ class RunCore {
     );
   }
 
-  /** After the run's cancellation was delivered, Native closes the run as cancelled whatever terminal command it gets. */
+  /**
+   * After the run's cancellation was delivered, Native closes the run as
+   * cancelled whatever terminal command it gets; during timeout cleanup, as
+   * timed out, with the command's cleanup outcome.
+   */
   #cancelledClose(event: HistoryEvent): boolean {
-    return event.event_type === 'WorkflowCancelled' && this.#runRequest?.delivered === true;
+    if (this.#runRequest?.delivered !== true) {
+      return false;
+    }
+    if (event.event_type === 'WorkflowTimedOut') {
+      return this.#runRequest.cause === 'timeout' && timeoutCleanupOutcome(event) !== null;
+    }
+    return event.event_type === 'WorkflowCancelled';
   }
 
   #commitSideEffect(slot: Extract<Slot, { type: 'side-effect' }>): boolean {
@@ -3410,6 +3568,11 @@ class RunCore {
         return false;
       }
       value = this.#recordedValue(recorded.payload['result'] ?? null, recorded);
+      if (slot.read !== undefined && slot.read(value) === undefined) {
+        const at = recorded.payload['sequence'];
+        this.#nondeterministic(`the workflow read ${slot.label ?? 'a side effect'} where history records another side effect`, typeof at === 'number' ? at : null, recorded.event_type);
+        return false;
+      }
     } else {
       try {
         value = slot.fn();
@@ -3438,7 +3601,7 @@ class RunCore {
         ? null
         : `the workflow recorded a side effect at sequence ${sequence}, where history records ${event.event_type}`,
     );
-    settle(slot.promise, true, value);
+    settle(slot.promise, true, slot.read === undefined ? value : slot.read(value));
     this.#resettle = true;
     return true;
   }
@@ -3684,6 +3847,21 @@ class RunCore {
       op.identity = typeof identity === 'string' ? identity : null;
       this.#takeBufferedSignal(op);
     });
+  }
+
+  /**
+   * Refuses a new child that reserves timeout cleanup when the Server does
+   * not advertise it. A recorded child replays on any Server.
+   */
+  #refusesNewChild(ops: ReadonlyArray<OpState | null>): boolean {
+    const reserves = ops.some((op) => op !== null && op.kind === 'child' && op.fields['timeout_cleanup_seconds'] !== undefined);
+    if (!reserves || this.#options.capabilities?.timeout_cleanup === true || this.#nextRecord() !== undefined) {
+      return false;
+    }
+    this.#refuse(
+      new WorkflowShapeError('unsupported_capability', "a child's timeoutCleanupSeconds needs the Server's timeout_cleanup capability, which it does not advertise", 'timeout_cleanup'),
+    );
+    return true;
   }
 
   /** How a recorded op differs from this one in cancellation scope or frame, or null. */
@@ -4244,7 +4422,7 @@ class RunCore {
   }
 
   async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null): Promise<'none' | 'delivered' | 'released'> {
-    const request = this.#runRequest as { requestId: string; reason: string | null; delivered: boolean };
+    const request = this.#runRequest as { requestId: string; reason: string | null; delivered: boolean; cause: 'cancellation' | 'timeout'; rootTimeout: boolean };
     this.#admitBoundary(boundary, 'the run');
     const sequence = boundary.sequence ?? this.#peekSequence();
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
@@ -4284,7 +4462,15 @@ class RunCore {
           : `the workflow delivered the run's cancellation at sequence ${sequence}, where history records ${event.event_type}`,
     );
     request.delivered = true;
-    const reason = new CancelledError('the workflow run was cancelled', 'root', request.reason);
+    const reason = new CancelledError(
+      request.cause === 'timeout' ? "the workflow run's work deadline passed" : 'the workflow run was cancelled',
+      'root',
+      request.reason,
+      request.cause,
+    );
+    if (request.rootTimeout) {
+      this.#timeoutInterruption = reason;
+    }
     this.#cancelAtBoundary(boundary, reason);
     this.rootScope.controller.abort(reason);
     return 'delivered';
@@ -4680,8 +4866,73 @@ function failedActivityBoundary(error: unknown): { sequence: number; executionId
   return null;
 }
 
-/** The `fail_workflow` command for workflow code that threw `error`. */
-function failWorkflowCommand(error: unknown): Command {
+/** A non-negative whole figure, or null. A bigint (from `longs: 'bigint'`) is read as a number. */
+function budgetCount(value: unknown): number | null {
+  const number = typeof value === 'bigint' ? Number(value) : value;
+  return typeof number === 'number' && Number.isSafeInteger(number) && number >= 0 ? number : null;
+}
+
+/**
+ * The value a history budget reading records, from the task's figures.
+ * Missing or malformed figures fall back to the history the run received,
+ * as the Go, PHP, Python and Rust SDKs read them.
+ */
+function historyBudgetRecord(figures: HistoryBudgetFigures, historyLength: number): Record<string, unknown> {
+  const pressure = figures.history_budget_pressure;
+  const dimensions = figures.history_budget_pressure_dimensions;
+  return {
+    type: HISTORY_BUDGET_RECORD_TYPE,
+    event_count: budgetCount(figures.total_history_events) ?? budgetCount(figures.last_history_sequence) ?? historyLength,
+    size_bytes: budgetCount(figures.history_size_bytes),
+    fan_out: budgetCount(figures.history_fan_out),
+    continue_as_new_recommended: figures.continue_as_new_recommended === true,
+    pressure: typeof pressure === 'string' && HISTORY_BUDGET_PRESSURES.has(pressure) ? pressure : null,
+    pressure_dimensions: Array.isArray(dimensions) ? dimensions.filter((dimension) => typeof dimension === 'string' && HISTORY_BUDGET_DIMENSIONS.has(dimension)) : [],
+  };
+}
+
+/** A recorded history budget reading as workflow code gets it, or `undefined` when the record is not one. */
+function readHistoryBudget(record: unknown): HistoryBudget | undefined {
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) {
+    return undefined;
+  }
+  const value = record as Record<string, unknown>;
+  const keys = Object.keys(value);
+  if (keys.length !== HISTORY_BUDGET_FIELDS.length || !HISTORY_BUDGET_FIELDS.every((field) => field in value) || value['type'] !== HISTORY_BUDGET_RECORD_TYPE) {
+    return undefined;
+  }
+  const eventCount = budgetCount(value['event_count']);
+  const sizeBytes = value['size_bytes'] === null ? null : budgetCount(value['size_bytes']);
+  const fanOut = value['fan_out'] === null ? null : budgetCount(value['fan_out']);
+  const pressure = value['pressure'];
+  const dimensions = value['pressure_dimensions'];
+  if (
+    eventCount === null ||
+    (value['size_bytes'] !== null && sizeBytes === null) ||
+    (value['fan_out'] !== null && fanOut === null) ||
+    typeof value['continue_as_new_recommended'] !== 'boolean' ||
+    (pressure !== null && !(typeof pressure === 'string' && HISTORY_BUDGET_PRESSURES.has(pressure))) ||
+    !Array.isArray(dimensions) ||
+    !dimensions.every((dimension) => typeof dimension === 'string' && HISTORY_BUDGET_DIMENSIONS.has(dimension))
+  ) {
+    return undefined;
+  }
+  return Object.freeze({
+    eventCount,
+    sizeBytes,
+    fanOut,
+    continueAsNewRecommended: value['continue_as_new_recommended'] as boolean,
+    pressure: pressure as HistoryBudgetPressure | null,
+    pressureDimensions: Object.freeze([...(dimensions as HistoryBudgetDimension[])]),
+  });
+}
+
+/**
+ * The `fail_workflow` command for workflow code that threw `error`.
+ * `interrupted` marks the run's own timeout-cleanup interruption escaping
+ * unchanged, which Native records as completed cleanup.
+ */
+function failWorkflowCommand(error: unknown, interrupted = false): Command {
   const classified = classifyFailure(error);
   const message = errorMessage(classified === null ? error : classified.failure);
   const type = error instanceof Error ? error.name : 'Error';
@@ -4697,6 +4948,9 @@ function failWorkflowCommand(error: unknown): Command {
   if (boundary !== null) {
     command['failed_step_sequence'] = boundary.sequence;
     command['failed_activity_execution_id'] = boundary.executionId;
+  }
+  if (interrupted) {
+    command['failure'] = { interruption: 'timeout_cleanup' };
   }
   return command;
 }
@@ -4767,6 +5021,16 @@ function checkChildOptions(options: ChildWorkflowOptions): void {
   }
   if (options.retryPolicy !== undefined) {
     checkRetryPolicy(options.retryPolicy, 'ctx.child() retryPolicy');
+  }
+  const cleanup = options.timeoutCleanupSeconds;
+  if (cleanup !== undefined) {
+    if (!Number.isSafeInteger(cleanup) || cleanup < 1 || cleanup > MAX_TIMEOUT_CLEANUP_SECONDS) {
+      throw new TypeError(`ctx.child() timeoutCleanupSeconds is a whole number of seconds from 1 to ${MAX_TIMEOUT_CLEANUP_SECONDS}`);
+    }
+    const timeouts = [options.executionTimeoutSeconds, options.runTimeoutSeconds].filter((value): value is number => value !== undefined);
+    if (timeouts.length === 0 || timeouts.some((timeout) => cleanup >= timeout)) {
+      throw new TypeError('ctx.child() timeoutCleanupSeconds needs executionTimeoutSeconds or runTimeoutSeconds, each longer than the allowance');
+    }
   }
 }
 
@@ -5156,6 +5420,59 @@ export class WorkflowContext {
   }
 
   /**
+   * Keeps a patch's change point after the legacy branch is deleted.
+   * Replace `patched(changeId)` with `deprecatePatch(changeId)` at the same
+   * place, with the same id, once no open run took the legacy branch (check
+   * version usage with a minimum version of 1). Runs that recorded the
+   * marker still find a call that matches it, and a new run records version
+   * 1, as `patched()` would. It returns no decision.
+   */
+  deprecatePatch(changeId: string): DurablePromise<void> {
+    wireName('change', changeId);
+    const run = core(this);
+    return guarded(
+      run,
+      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1), () => undefined),
+      () => run.inert(),
+    ) as DurablePromise<void>;
+  }
+
+  /**
+   * The schedule fire that started this run, or `null` when no schedule
+   * started it. It is read from the run's recorded `ScheduleTriggered`
+   * event, which a run that continued as new keeps, so it is the same on
+   * every replay. Reading it sends nothing.
+   */
+  scheduleOrigin(): ScheduleOrigin | null {
+    return core(this).scheduleOrigin();
+  }
+
+  /**
+   * Reads the Server's history budget for the run: the event count, size,
+   * fan-out and pressure when the current workflow task began. The first
+   * time a call is reached it records the reading as a side effect, and
+   * replay returns the recorded reading, so a loop that continues as new on
+   * the Server's recommendation decides the same way on replay:
+   *
+   * ```ts
+   * const budget = await ctx.historyBudget();
+   * if (budget.continueAsNewRecommended) {
+   *   await ctx.continueAsNew([state]);
+   * }
+   * ```
+   *
+   * Each call records its own reading. A recorded side effect that is not a
+   * budget reading at this position is nondeterminism. Without the
+   * Server's figures, as in offline replay that reaches a new reading, the
+   * event count is the history the run received and the other figures are
+   * `null`. The Go, PHP, Python and Rust SDKs record the same value.
+   */
+  historyBudget(): DurablePromise<HistoryBudget> {
+    const run = core(this);
+    return guarded(run, () => run.createHistoryBudget(), () => run.inert()) as DurablePromise<HistoryBudget>;
+  }
+
+  /**
    * Closes this run and starts a new run of the workflow with `args`. The
    * returned promise never settles; nothing after it runs.
    */
@@ -5169,6 +5486,12 @@ export class WorkflowContext {
     }
     if (options.taskQueue !== undefined) {
       checked.taskQueue = wireName('task queue', options.taskQueue);
+    }
+    if (options.targetBuild !== undefined) {
+      if (options.targetBuild !== 'inherited' && options.targetBuild !== 'promoted') {
+        throw new TypeError("ctx.continueAsNew() targetBuild is 'inherited' or 'promoted'");
+      }
+      checked.targetBuild = options.targetBuild;
     }
     const run = core(this);
     return guarded(run, () => run.continueAsNew(args, checked), () => run.inert()) as DurablePromise<never>;

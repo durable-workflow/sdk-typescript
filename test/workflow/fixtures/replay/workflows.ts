@@ -2,7 +2,7 @@
 // suite (test/integration) runs them against a real Native Server and can
 // write the fixtures; test/workflow/replay-fixtures.test.ts replays them.
 
-import { ActivityFailure, ApplicationFailure, ChildWorkflowFailure, defineActivity, defineSignal, defineWorkflow, SagaCompensationFailed } from '../../../../src/index.ts';
+import { ActivityFailure, ApplicationFailure, CancelledError, ChildWorkflowFailure, defineActivity, defineSignal, defineWorkflow, SagaCompensationFailed } from '../../../../src/index.ts';
 
 export const echo = defineActivity<[number], number>('it.identity.echo');
 
@@ -162,3 +162,37 @@ export const redriveOrder = defineWorkflow(
   },
   { revision: 'r1' },
 );
+
+/**
+ * Keeps a deprecated patch's change point, reads the Server's history
+ * budget twice around an activity, and returns the budgets with the schedule
+ * fire that started the run.
+ */
+export const scheduledBudget = defineWorkflow('it.versioning.scheduled', async (ctx) => {
+  await ctx.deprecatePatch('it-versioning-deprecated');
+  const before = await ctx.historyBudget();
+  await ctx.activity(echo, 1);
+  const after = await ctx.historyBudget();
+  return { origin: ctx.scheduleOrigin(), before, after };
+});
+
+export const cleanupStep = defineActivity<[string], string>('it.timeout.cleanup-step');
+
+/**
+ * Waits past its work deadline. The timeout cleanup interrupts the timer;
+ * the workflow runs a cleanup activity and lets the interruption escape, so
+ * the Server records the cleanup as completed.
+ */
+export const timeoutCleanup = defineWorkflow('it.timeout.cleanup', async (ctx) => {
+  try {
+    await ctx.sleep(3600);
+    return 'not interrupted';
+  } catch (error) {
+    if (!(error instanceof CancelledError) || error.cancellationCause !== 'timeout') {
+      throw error;
+    }
+    ctx.logger.info('cleaning up', { cause: error.cancellationCause });
+    await ctx.activity(cleanupStep, 'released');
+    throw error;
+  }
+});

@@ -1,0 +1,504 @@
+{
+  "description": "it.timeout.cleanup: the work deadline interrupts a timer, the workflow runs a cleanup activity and lets the interruption escape, and the run closes timed out with completed cleanup. Recorded on Native 3.71.0.",
+  "workflow_type": "it.timeout.cleanup",
+  "workflow_id": "cleanup-2938551-mxwirr1g-15",
+  "runs": [
+    {
+      "run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+      "input": [],
+      "outcome": "failed",
+      "history": [
+        {
+          "sequence": 1,
+          "event_type": "StartAccepted",
+          "timestamp": "2026-12-21T00:11:12.677000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "cleanup-2938551-mxwirr1g-15",
+            "workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+            "workflow_type": "it.timeout.cleanup",
+            "workflow_class": "it.timeout.cleanup",
+            "workflow_command_id": "01MAAZ08X4VNAC28X8TEFTAY3E",
+            "memo": null,
+            "business_key": null,
+            "visibility_labels": null,
+            "search_attributes": null,
+            "outcome": "started_new",
+            "command": {
+              "id": "01MAAZ08X4VNAC28X8TEFTAY3E",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwA"
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:e093dcdf5fc3a24b983accfc45a5a329c50256bf4c2f1e5d599a9acfecb15280",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T00:11:12.676000Z",
+              "applied_at": "2026-12-21T00:11:12.676000Z"
+            }
+          }
+        },
+        {
+          "sequence": 2,
+          "event_type": "WorkflowStarted",
+          "timestamp": "2026-12-21T00:11:12.678000Z",
+          "principal": {
+            "type": "auth:token",
+            "id": "legacy-token",
+            "label": "Admin"
+          },
+          "payload": {
+            "workflow_instance_id": "cleanup-2938551-mxwirr1g-15",
+            "workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+            "workflow_type": "it.timeout.cleanup",
+            "workflow_class": "it.timeout.cleanup",
+            "workflow_command_id": "01MAAZ08X4VNAC28X8TEFTAY3E",
+            "execution_timeout_seconds": 8,
+            "execution_deadline_at": "2026-12-21T00:11:20.676Z",
+            "timeout_cleanup": {
+              "allowance_seconds": 5,
+              "work_deadlines": {
+                "execution": "2026-12-21T00:11:15+00:00"
+              }
+            },
+            "declared_signals": [],
+            "declared_signal_contracts": [],
+            "declared_queries": [],
+            "declared_query_contracts": [],
+            "declared_updates": [],
+            "declared_update_contracts": [],
+            "declared_update_validators": [],
+            "declared_entry_method": "handle",
+            "declared_entry_mode": "canonical",
+            "declared_entry_declaring_class": "external:it.timeout.cleanup",
+            "command": {
+              "id": "01MAAZ08X4VNAC28X8TEFTAY3E",
+              "sequence": 1,
+              "type": "start",
+              "target_scope": "instance",
+              "resolved_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwA"
+              },
+              "source": "control_plane",
+              "context": {
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                }
+              },
+              "caller_label": "Standalone Server",
+              "principal_type": "auth:token",
+              "principal_id": "legacy-token",
+              "principal_label": "Admin",
+              "auth_status": "authorized",
+              "auth_method": "token",
+              "request_method": "POST",
+              "request_path": "/api/workflows",
+              "request_fingerprint": "sha256:e093dcdf5fc3a24b983accfc45a5a329c50256bf4c2f1e5d599a9acfecb15280",
+              "status": "accepted",
+              "outcome": "started_new",
+              "accepted_at": "2026-12-21T00:11:12.676000Z",
+              "applied_at": "2026-12-21T00:11:12.676000Z"
+            }
+          }
+        },
+        {
+          "sequence": 3,
+          "event_type": "TimerScheduled",
+          "timestamp": "2026-12-21T00:11:12.694000Z",
+          "principal": null,
+          "payload": {
+            "timer_id": "01MAAZ08XP1BYARYDPCTZFJW75",
+            "sequence": 1,
+            "delay_seconds": 3600,
+            "fire_at": "2026-12-21T01:11:12.694000Z",
+            "task": {
+              "id": "01MAAZ08X6EJ1EM1C5X2M85524",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:12.678000Z",
+              "leased_at": "2026-12-21T00:11:12.684000Z",
+              "lease_expires_at": "2026-12-21T00:12:12.684000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:12.678000Z",
+              "last_dispatched_at": "2026-12-21T00:11:12.678000Z",
+              "lease_owner": "ts-a8738664-9f30-4b76-b957-1ae9df119229"
+            }
+          }
+        },
+        {
+          "sequence": 4,
+          "event_type": "WorkflowTimeoutCleanupStarted",
+          "timestamp": "2026-12-21T00:11:15.700000Z",
+          "principal": null,
+          "payload": {
+            "workflow_command_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+            "timeout_kind": "execution",
+            "work_deadline_at": "2026-12-21T00:11:15+00:00",
+            "cleanup_deadline_at": "2026-12-21T00:11:20+00:00",
+            "hard_deadline_at": "2026-12-21T00:11:20+00:00",
+            "detected_at": "2026-12-21T00:11:15+00:00",
+            "command": {
+              "id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+              "sequence": 2,
+              "type": "request_cancellation",
+              "target_scope": "run",
+              "requested_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "resolved_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNw4GGGNhbmNlbGxhdGlvbg4aCmNhdXNlCg50aW1lb3V0JmNsZWFudXBfZGVhZGxpbmVfYXQKNjIwMjYtMTItMjFUMDA6MTE6MjAuNjc2MDAwWg5saW5lYWdlDAIOBhRyZXF1ZXN0X2lkCjQwMU1BQVowQlZNSjdBNDdBMjE5VkREV0o0Rih3b3JrZmxvd19pbnN0YW5jZV9pZAo2Y2xlYW51cC0yOTM4NTUxLW14d2lycjFnLTE1HndvcmtmbG93X3J1bl9pZAo0MDFNQUFaMDhYNFZOQUMyOFg4VEVGVEFZM0QAACJwYXJlbnRfcmVxdWVzdF9pZAAMcmVhc29uCnJXb3JrZmxvdyB3b3JrIGRlYWRsaW5lIHBhc3NlZDsgdGltZW91dCBjbGVhbnVwIHJlcXVlc3RlZC4UcmVxdWVzdF9pZAo0MDFNQUFaMEJWTUo3QTQ3QTIxOVZERFdKNEYYcmVxdWVzdGVkX2F0CjYyMDI2LTEyLTIxVDAwOjExOjE1LjcwMDAwMFoScmVxdWVzdGVyDgQEaWQKHnRpbWVvdXRfY2xlYW51cAh0eXBlCgxzeXN0ZW0AHnJvb3RfcmVxdWVzdF9pZAo0MDFNQUFaMEJWTUo3QTQ3QTIxOVZERFdKNEYycm9vdF93b3JrZmxvd19pbnN0YW5jZV9pZAo2Y2xlYW51cC0yOTM4NTUxLW14d2lycjFnLTE1KHJvb3Rfd29ya2Zsb3dfcnVuX2lkCjQwMU1BQVowOFg0Vk5BQzI4WDhURUZUQVkzRAxzY2hlbWEKUGR1cmFibGUtd29ya2Zsb3cuY2FuY2VsbGF0aW9uLWNvbnRleHQvdjEMc291cmNlCgxzeXN0ZW0AJmNsZWFudXBfZGVhZGxpbmVfYXQKNjIwMjYtMTItMjFUMDA6MTE6MjAuNjc2MDAwWgxyZWFzb24KcldvcmtmbG93IHdvcmsgZGVhZGxpbmUgcGFzc2VkOyB0aW1lb3V0IGNsZWFudXAgcmVxdWVzdGVkLgA="
+              },
+              "source": "system",
+              "caller_label": "timeout_cleanup",
+              "auth_status": "not_applicable",
+              "auth_method": "none",
+              "status": "accepted",
+              "outcome": "cancellation_requested",
+              "accepted_at": "2026-12-21T00:11:15.700000Z",
+              "applied_at": "2026-12-21T00:11:15.700000Z"
+            }
+          }
+        },
+        {
+          "sequence": 5,
+          "event_type": "CooperativeCancellationRequested",
+          "timestamp": "2026-12-21T00:11:15.700000Z",
+          "principal": null,
+          "payload": {
+            "workflow_command_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+            "workflow_instance_id": "cleanup-2938551-mxwirr1g-15",
+            "workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+            "command_type": "request_cancellation",
+            "reason": "Workflow work deadline passed; timeout cleanup requested.",
+            "cleanup_deadline_at": "2026-12-21T00:11:20.676000Z",
+            "cancellation": {
+              "schema": "durable-workflow.cancellation-context/v1",
+              "request_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+              "root_request_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+              "root_workflow_instance_id": "cleanup-2938551-mxwirr1g-15",
+              "root_workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "parent_request_id": null,
+              "reason": "Workflow work deadline passed; timeout cleanup requested.",
+              "requester": {
+                "type": "system",
+                "id": "timeout_cleanup"
+              },
+              "source": "system",
+              "requested_at": "2026-12-21T00:11:15.700000Z",
+              "cleanup_deadline_at": "2026-12-21T00:11:20.676000Z",
+              "lineage": [
+                {
+                  "request_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+                  "workflow_instance_id": "cleanup-2938551-mxwirr1g-15",
+                  "workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D"
+                }
+              ],
+              "cause": "timeout"
+            },
+            "command": {
+              "id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+              "sequence": 2,
+              "type": "request_cancellation",
+              "target_scope": "run",
+              "requested_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "resolved_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "payload_codec": "avro",
+              "payload": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNw4GGGNhbmNlbGxhdGlvbg4aCmNhdXNlCg50aW1lb3V0JmNsZWFudXBfZGVhZGxpbmVfYXQKNjIwMjYtMTItMjFUMDA6MTE6MjAuNjc2MDAwWg5saW5lYWdlDAIOBhRyZXF1ZXN0X2lkCjQwMU1BQVowQlZNSjdBNDdBMjE5VkREV0o0Rih3b3JrZmxvd19pbnN0YW5jZV9pZAo2Y2xlYW51cC0yOTM4NTUxLW14d2lycjFnLTE1HndvcmtmbG93X3J1bl9pZAo0MDFNQUFaMDhYNFZOQUMyOFg4VEVGVEFZM0QAACJwYXJlbnRfcmVxdWVzdF9pZAAMcmVhc29uCnJXb3JrZmxvdyB3b3JrIGRlYWRsaW5lIHBhc3NlZDsgdGltZW91dCBjbGVhbnVwIHJlcXVlc3RlZC4UcmVxdWVzdF9pZAo0MDFNQUFaMEJWTUo3QTQ3QTIxOVZERFdKNEYYcmVxdWVzdGVkX2F0CjYyMDI2LTEyLTIxVDAwOjExOjE1LjcwMDAwMFoScmVxdWVzdGVyDgQEaWQKHnRpbWVvdXRfY2xlYW51cAh0eXBlCgxzeXN0ZW0AHnJvb3RfcmVxdWVzdF9pZAo0MDFNQUFaMEJWTUo3QTQ3QTIxOVZERFdKNEYycm9vdF93b3JrZmxvd19pbnN0YW5jZV9pZAo2Y2xlYW51cC0yOTM4NTUxLW14d2lycjFnLTE1KHJvb3Rfd29ya2Zsb3dfcnVuX2lkCjQwMU1BQVowOFg0Vk5BQzI4WDhURUZUQVkzRAxzY2hlbWEKUGR1cmFibGUtd29ya2Zsb3cuY2FuY2VsbGF0aW9uLWNvbnRleHQvdjEMc291cmNlCgxzeXN0ZW0AJmNsZWFudXBfZGVhZGxpbmVfYXQKNjIwMjYtMTItMjFUMDA6MTE6MjAuNjc2MDAwWgxyZWFzb24KcldvcmtmbG93IHdvcmsgZGVhZGxpbmUgcGFzc2VkOyB0aW1lb3V0IGNsZWFudXAgcmVxdWVzdGVkLgA="
+              },
+              "source": "system",
+              "caller_label": "timeout_cleanup",
+              "auth_status": "not_applicable",
+              "auth_method": "none",
+              "status": "accepted",
+              "outcome": "cancellation_requested",
+              "accepted_at": "2026-12-21T00:11:15.700000Z",
+              "applied_at": "2026-12-21T00:11:15.700000Z"
+            }
+          }
+        },
+        {
+          "sequence": 6,
+          "event_type": "TimerCancelled",
+          "timestamp": "2026-12-21T00:11:15.718000Z",
+          "principal": null,
+          "payload": {
+            "timer_id": "01MAAZ08XP1BYARYDPCTZFJW75",
+            "sequence": 1,
+            "delay_seconds": 3600,
+            "fire_at": "2026-12-21T01:11:12.694000Z",
+            "cancelled_at": "2026-12-21T00:11:15.717Z"
+          }
+        },
+        {
+          "sequence": 7,
+          "event_type": "CooperativeCancellationDelivered",
+          "timestamp": "2026-12-21T00:11:15.718000Z",
+          "principal": null,
+          "payload": {
+            "workflow_command_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+            "workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+            "sequence": 1,
+            "call_kind": "timer",
+            "cancellation": {
+              "schema": "durable-workflow.cancellation-context/v1",
+              "request_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+              "root_request_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+              "root_workflow_instance_id": "cleanup-2938551-mxwirr1g-15",
+              "root_workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D",
+              "parent_request_id": null,
+              "reason": "Workflow work deadline passed; timeout cleanup requested.",
+              "requester": {
+                "type": "system",
+                "id": "timeout_cleanup"
+              },
+              "source": "system",
+              "requested_at": "2026-12-21T00:11:15.700000Z",
+              "cleanup_deadline_at": "2026-12-21T00:11:20.676000Z",
+              "lineage": [
+                {
+                  "request_id": "01MAAZ0BVMJ7A47A219VDDWJ4F",
+                  "workflow_instance_id": "cleanup-2938551-mxwirr1g-15",
+                  "workflow_run_id": "01MAAZ08X4VNAC28X8TEFTAY3D"
+                }
+              ],
+              "cause": "timeout"
+            },
+            "task": {
+              "id": "01MAAZ0BVNRQXS6RZKSP9S6DBR",
+              "type": "workflow",
+              "status": "leased",
+              "available_at": "2026-12-21T00:11:15.701Z",
+              "leased_at": "2026-12-21T00:11:15.708Z",
+              "lease_owner": "ts-a8738664-9f30-4b76-b957-1ae9df119229",
+              "lease_expires_at": "2026-12-21T00:11:20.676Z",
+              "attempt_count": 1
+            }
+          }
+        },
+        {
+          "sequence": 8,
+          "event_type": "ActivityScheduled",
+          "timestamp": "2026-12-21T00:11:15.737000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+            "activity_type": "it.timeout.cleanup-step",
+            "activity_class": "it.timeout.cleanup-step",
+            "sequence": 2,
+            "activity": {
+              "id": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+              "idempotency_key": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+              "sequence": 2,
+              "type": "it.timeout.cleanup-step",
+              "class": "it.timeout.cleanup-step",
+              "local_activity": false,
+              "activity_type": "it.timeout.cleanup-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChByZWxlYXNlZAA="
+              },
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14",
+              "status": "pending",
+              "attempt_count": 0,
+              "closed_at": null,
+              "attempt_id": null,
+              "exception": null,
+              "payload_codec": "avro",
+              "namespace_start_to_close_timeout_seconds": 3600
+            },
+            "task": {
+              "id": "01MAAZ0BVNRQXS6RZKSP9S6DBR",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:15.701000Z",
+              "leased_at": "2026-12-21T00:11:15.708000Z",
+              "lease_expires_at": "2026-12-21T00:11:20.676000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:15.701000Z",
+              "last_dispatched_at": "2026-12-21T00:11:15.701000Z",
+              "lease_owner": "ts-a8738664-9f30-4b76-b957-1ae9df119229"
+            }
+          }
+        },
+        {
+          "sequence": 9,
+          "event_type": "ActivityStarted",
+          "timestamp": "2026-12-21T00:11:15.749000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+            "activity_type": "it.timeout.cleanup-step",
+            "activity_class": "it.timeout.cleanup-step",
+            "sequence": 2,
+            "activity": {
+              "id": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+              "idempotency_key": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+              "sequence": 2,
+              "type": "it.timeout.cleanup-step",
+              "class": "it.timeout.cleanup-step",
+              "local_activity": false,
+              "activity_type": "it.timeout.cleanup-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChByZWxlYXNlZAA="
+              },
+              "started_at": "2026-12-21T00:11:15.749Z",
+              "status": "running",
+              "attempt_count": 1,
+              "closed_at": null,
+              "attempt_id": "01MAAZ0BX5N6HS4TECVGGPR7BS",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14"
+            },
+            "activity_attempt_id": "01MAAZ0BX5N6HS4TECVGGPR7BS",
+            "attempt_number": 1,
+            "task": {
+              "id": "01MAAZ0BWS0KCDXDSEV80RSB2M",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:15.737Z",
+              "leased_at": "2026-12-21T00:11:15.749Z",
+              "lease_owner": "ts-a8738664-9f30-4b76-b957-1ae9df119229",
+              "lease_expires_at": "2026-12-21T00:11:20.676Z",
+              "attempt_count": 1,
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 10,
+          "event_type": "ActivityCompleted",
+          "timestamp": "2026-12-21T00:11:15.758000Z",
+          "principal": null,
+          "payload": {
+            "activity_execution_id": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+            "activity_type": "it.timeout.cleanup-step",
+            "activity_class": "it.timeout.cleanup-step",
+            "sequence": 2,
+            "activity": {
+              "id": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+              "idempotency_key": "01MAAZ0BWRXAKAA0CMZ7ETG241",
+              "sequence": 2,
+              "type": "it.timeout.cleanup-step",
+              "class": "it.timeout.cleanup-step",
+              "local_activity": false,
+              "activity_type": "it.timeout.cleanup-step",
+              "arguments": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwCChByZWxlYXNlZAA="
+              },
+              "started_at": "2026-12-21T00:11:15.749Z",
+              "status": "completed",
+              "attempt_count": 1,
+              "closed_at": "2026-12-21T00:11:15.758Z",
+              "attempt_id": "01MAAZ0BX5N6HS4TECVGGPR7BS",
+              "exception": null,
+              "payload_codec": "avro",
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14"
+            },
+            "activity_attempt_id": "01MAAZ0BX5N6HS4TECVGGPR7BS",
+            "attempt_number": 1,
+            "result": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwoQcmVsZWFzZWQ="
+            },
+            "payload_codec": "avro",
+            "task": {
+              "id": "01MAAZ0BWS0KCDXDSEV80RSB2M",
+              "type": "activity",
+              "status": "leased",
+              "repair_count": 0,
+              "available_at": "2026-12-21T00:11:15.737Z",
+              "leased_at": "2026-12-21T00:11:15.749Z",
+              "lease_owner": "ts-a8738664-9f30-4b76-b957-1ae9df119229",
+              "lease_expires_at": "2026-12-21T00:11:20.676Z",
+              "attempt_count": 1,
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14",
+              "connection": "sqlite"
+            }
+          }
+        },
+        {
+          "sequence": 11,
+          "event_type": "WorkflowTimedOut",
+          "timestamp": "2026-12-21T00:11:15.774000Z",
+          "principal": null,
+          "payload": {
+            "failure_id": "01MAAZ0BXY52E10H392MQGAH9V",
+            "timeout_kind": "execution_timeout",
+            "failure_category": "timeout",
+            "message": "Workflow execution deadline expired at 2026-12-21T00:11:20+00:00. Timeout cleanup completed.",
+            "exception_class": "Workflow\\V2\\Exceptions\\WorkflowTimeoutException",
+            "execution_deadline_at": "2026-12-21T00:11:20+00:00",
+            "run_deadline_at": null,
+            "timeout_cleanup": {
+              "outcome": "completed",
+              "timeout_kind": "execution",
+              "started_at": "2026-12-21T00:11:15+00:00",
+              "cleanup_deadline_at": "2026-12-21T00:11:20+00:00",
+              "finished_at": "2026-12-21T00:11:15+00:00"
+            },
+            "task": {
+              "id": "01MAAZ0BXEWNZZ0JA9JSREBSF5",
+              "type": "workflow",
+              "status": "leased",
+              "attempt_count": 1,
+              "repair_count": 0,
+              "queue": "ts-it-cleanup-2938551-mxwirqvh-14",
+              "connection": "sqlite",
+              "available_at": "2026-12-21T00:11:15.758000Z",
+              "leased_at": "2026-12-21T00:11:15.764000Z",
+              "lease_expires_at": "2026-12-21T00:11:20.676000Z",
+              "last_dispatch_attempt_at": "2026-12-21T00:11:15.758000Z",
+              "last_dispatched_at": "2026-12-21T00:11:15.758000Z",
+              "lease_owner": "ts-a8738664-9f30-4b76-b957-1ae9df119229"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "result": null
+}
