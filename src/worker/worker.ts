@@ -1138,6 +1138,9 @@ export class Worker {
       // SDKs do. Native admits a start that reserves cleanup time only when
       // a live worker on its queue declares it.
       (body['capabilities'] as string[]).push('timeout_cleanup');
+      // Message streams arrive as Native's reserved signal; this worker
+      // receives them and reports cursors and waits with each completion.
+      (body['capabilities'] as string[]).push('message_streams');
       const manifest = body['capability_manifest'] as Record<string, unknown>;
       manifest['timeout_cleanup'] = { supported: true, minimum_protocol_version: WORKER_PROTOCOL_VERSION, version: 1 };
       // Native acknowledges this entry with protocol 1.21, which the worker
@@ -1710,6 +1713,13 @@ export class Worker {
       registration_token: this.#token(),
       commands,
     };
+    const streams = run.messageStreamProgress();
+    if (streams.cursors.length > 0) {
+      completion['message_stream_cursors'] = streams.cursors;
+    }
+    if (streams.waits.length > 0) {
+      completion['message_stream_waits'] = streams.waits;
+    }
     try {
       await this.#offloadCommands(completion, commands);
     } catch (error) {

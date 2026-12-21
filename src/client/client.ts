@@ -327,6 +327,35 @@ export interface SignalReceipt {
   readonly intentVerified: boolean;
 }
 
+/** What appending a message to a workflow's message stream did. */
+export interface MessageAppendReceipt {
+  /** Whether Native holds the message: a new message, or the same message again. */
+  readonly accepted: boolean;
+  /** Whether the message id was already appended with the same arguments, so nothing was delivered again. */
+  readonly duplicate: boolean;
+  /** `accepted` or `duplicate`. */
+  readonly outcome: string | null;
+  /** The stream's name. */
+  readonly streamName: string;
+  /** The message's id. */
+  readonly messageId: string;
+  /** The message's position in the stream, from 1. */
+  readonly position: number | null;
+  /** The position the workflow had consumed through when the message was appended. */
+  readonly cursorPosition: number | null;
+  /** The run the message was delivered to; `null` for a duplicate. */
+  readonly runId: string | null;
+}
+
+/** Options for {@link WorkflowHandle.appendMessageWithOptions}. */
+export interface AppendMessageOptions {
+  /** Aborts the request. */
+  signal?: AbortSignal;
+}
+
+/** A message id or stream name as Native admits it. */
+const STREAM_IDENTIFIER = /^[A-Za-z0-9._:-]+$/;
+
 /** Options for {@link WorkflowHandle.signalWithOptions}. */
 export interface SignalOptions {
   /**
@@ -882,6 +911,50 @@ export class WorkflowHandle<Result = unknown> {
       requestId: text(answer['request_id']) ?? requestId,
       retained: answer['retained'] === true,
       intentVerified: answer['retained'] !== true || answer['intent_verified'] === true,
+    });
+  }
+
+  /**
+   * Appends a message to the workflow's inbound message stream `stream`,
+   * which workflow code reads with `ctx.messageStream(stream).receive()`.
+   * Native assigns the message the stream's next position and delivers it
+   * to the current run; appending the same `messageId` again with the same
+   * arguments returns the original position (`duplicate: true`) and
+   * delivers nothing, and with other arguments is a `ServerError` (409,
+   * `message_identity_conflict`). Unconsumed messages carry over when the
+   * run continues as new. The stream name is 1 to 128 and the message id 1
+   * to 191 letters, digits, `.`, `_`, `:` or `-`, checked before sending.
+   * Messages always target the workflow's current run. The arguments are
+   * sent inline, never offloaded to external payload storage, which Native
+   * does not resolve for message streams.
+   */
+  async appendMessage(stream: string, messageId: string, ...args: readonly unknown[]): Promise<MessageAppendReceipt> {
+    return this.appendMessageWithOptions(stream, messageId, args);
+  }
+
+  /** {@link WorkflowHandle.appendMessage} with request options. */
+  async appendMessageWithOptions(stream: string, messageId: string, args: readonly unknown[], options: AppendMessageOptions = {}): Promise<MessageAppendReceipt> {
+    if (typeof stream !== 'string' || stream.length > 128 || !STREAM_IDENTIFIER.test(stream)) {
+      throw new TypeError('a message stream name is 1 to 128 letters, digits, dots, underscores, colons or hyphens');
+    }
+    if (typeof messageId !== 'string' || messageId.length > 191 || !STREAM_IDENTIFIER.test(messageId)) {
+      throw new TypeError('a message id is 1 to 191 letters, digits, dots, underscores, colons or hyphens');
+    }
+    // Native does not resolve a message's external payload reference (501
+    // message_stream_external_payload_unavailable), so the input is inline.
+    const body = { message_id: messageId, input: encodeArguments(args) };
+    const answer = await this.#request('append message', `/workflows/${segment(this.workflowId)}/message-streams/${segment(stream)}/messages`, body, options.signal);
+    const position = answer['position'];
+    const cursor = answer['cursor_position'];
+    return Object.freeze({
+      accepted: answer['accepted'] === true,
+      duplicate: answer['duplicate'] === true,
+      outcome: text(answer['outcome']),
+      streamName: text(answer['stream_name']) ?? stream,
+      messageId: text(answer['message_id']) ?? messageId,
+      position: typeof position === 'number' && Number.isSafeInteger(position) ? position : null,
+      cursorPosition: typeof cursor === 'number' && Number.isSafeInteger(cursor) ? cursor : null,
+      runId: text(answer['run_id']),
     });
   }
 

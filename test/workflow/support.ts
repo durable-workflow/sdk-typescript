@@ -50,6 +50,22 @@ interface Received {
   waitId: string;
   args: unknown[];
   claimed: boolean;
+  /** The instance message sequence Native numbers the signal with. */
+  messageSequence: number;
+}
+
+/** The reserved signal Native delivers message stream messages and cursor checkpoints as. */
+export const MESSAGE_STREAM_SIGNAL = '__durable_workflow_message_stream';
+
+/**
+ * Decodes the scripted message envelopes (`{ codec: 'test', blob: args }`)
+ * and leaves every other payload as it is.
+ */
+export function decodeTestEnvelopes(payload: unknown): unknown {
+  if (payload !== null && typeof payload === 'object' && (payload as { codec?: unknown }).codec === 'test') {
+    return (payload as { blob: unknown }).blob;
+  }
+  return payload;
 }
 
 const EPOCH = Date.parse('2026-01-01T00:00:00Z');
@@ -65,6 +81,9 @@ export class History {
   #signalWaits = new Map<number, { name: string; waitId: string; applied: boolean; timed: boolean }>();
   #resolved = new Set<string>();
   #received: Received[] = [];
+  /** The instance message cursor: the last message sequence a task applied. */
+  #messageCursor = 0;
+  #messageSequence = 0;
   #conditions = new Map<number, { waitId: string; timed: boolean; open: boolean }>();
   #applications: Array<() => void> = [];
   #updates = new Map<string, { name: string; args: unknown[] }>();
@@ -157,10 +176,40 @@ export class History {
         waitId = wait.waitId;
       }
     }
-    const received: Received = { signalId, name, waitId, args, claimed: false };
+    const messageSequence = ++this.#messageSequence;
+    const received: Received = { signalId, name, waitId, args, claimed: false, messageSequence };
     this.#received.push(received);
-    this.add('SignalReceived', { signal_id: signalId, signal_name: name, signal_wait_id: waitId, arguments: args });
+    this.add('SignalReceived', {
+      signal_id: signalId,
+      signal_name: name,
+      signal_wait_id: waitId,
+      arguments: args,
+      command: { message_sequence: messageSequence },
+    });
     return { kind: 'signal', signalId };
+  }
+
+  /**
+   * A producer appended a message to stream `stream`: Native delivers it as
+   * its reserved signal, the payload envelope holding the arguments.
+   */
+  message(stream: string, messageId: string, position: number, args: unknown[] = []): TaskClaim {
+    return this.signal(MESSAGE_STREAM_SIGNAL, [
+      {
+        schema: 'durable-workflow.v2.message-stream.message',
+        stream_name: stream,
+        message_id: messageId,
+        position,
+        payload_envelope: { codec: 'test', blob: args },
+      },
+    ]);
+  }
+
+  /** Native delivers a continued run's cursor checkpoint for `stream`. */
+  streamCheckpoint(stream: string, through: number): TaskClaim {
+    return this.signal(MESSAGE_STREAM_SIGNAL, [
+      { schema: 'durable-workflow.v2.message-stream.cursor', stream_name: stream, through_position: through },
+    ]);
   }
 
   /** Native applies the claimed signal when the task that handles it completes. */
@@ -170,7 +219,19 @@ export class History {
       return;
     }
     received.claimed = true;
-    this.add('MessageCursorAdvanced', { stream_key: 'instance:test' });
+    const previous = this.#messageCursor;
+    this.#messageCursor = Math.max(previous, received.messageSequence);
+    this.add('MessageCursorAdvanced', { stream_key: 'instance:test', previous_position: previous, new_position: this.#messageCursor });
+    if (received.name === MESSAGE_STREAM_SIGNAL) {
+      // Native records no SignalApplied for its reserved signal: the
+      // conditions it satisfies name it.
+      for (const [sequence, condition] of this.#conditions) {
+        if (condition.open) {
+          this.#closeCondition(sequence, { workflow_signal_id: signalId, signal_name: MESSAGE_STREAM_SIGNAL });
+        }
+      }
+      return;
+    }
     let bound: number | undefined;
     for (const [sequence, wait] of this.#signalWaits) {
       if (wait.waitId === received.waitId && !wait.applied) {

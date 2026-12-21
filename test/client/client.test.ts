@@ -570,3 +570,72 @@ describe('Client timeout cleanup', () => {
     await assert.rejects(client.start(order, { workflowId: 'order-10', taskQueue: 'orders' }), (error: unknown) => error instanceof ServerError && !(error instanceof TimeoutCleanupNotSupportedError));
   });
 });
+
+describe('Client message streams', () => {
+  test('appendMessage posts the message id and encoded arguments to the stream, and returns the receipt', async () => {
+    const { calls, client } = server({
+      'POST /workflows/order-7/message-streams/orders/messages': (body) => ({
+        status: 202,
+        body: {
+          accepted: true,
+          duplicate: false,
+          workflow_id: 'order-7',
+          run_id: 'run-3',
+          stream_name: 'orders',
+          message_id: body['message_id'],
+          position: 4,
+          cursor_position: 2,
+          outcome: 'accepted',
+          reason: null,
+        },
+      }),
+    });
+    const receipt = await client.handle('order-7', 'run-1').appendMessage('orders', 'order-7:line-4', { sku: 'a' }, 2);
+    assert.deepEqual(calls[0]?.body, { message_id: 'order-7:line-4', input: toEnvelope([{ sku: 'a' }, 2]) });
+    assert.deepEqual(receipt, {
+      accepted: true,
+      duplicate: false,
+      outcome: 'accepted',
+      streamName: 'orders',
+      messageId: 'order-7:line-4',
+      position: 4,
+      cursorPosition: 2,
+      runId: 'run-3',
+    });
+    assert.ok(Object.isFrozen(receipt));
+  });
+
+  test('a duplicate keeps its position, and a conflicting payload is a ServerError', async () => {
+    const { client } = server({
+      'POST /workflows/order-7/message-streams/orders/messages': (body) =>
+        body['message_id'] === 'same'
+          ? { body: { accepted: true, duplicate: true, stream_name: 'orders', message_id: 'same', position: 1, cursor_position: 1, outcome: 'duplicate', reason: null } }
+          : { status: 409, body: { accepted: false, duplicate: false, outcome: 'rejected', reason: 'message_identity_conflict', position: 1 } },
+    });
+    const duplicate = await client.handle('order-7').appendMessage('orders', 'same');
+    assert.deepEqual([duplicate.duplicate, duplicate.position, duplicate.runId], [true, 1, null]);
+    await assert.rejects(client.handle('order-7').appendMessage('orders', 'other'), (error: unknown) => {
+      assert.ok(error instanceof ServerError);
+      assert.equal(error.status, 409);
+      assert.equal(error.reason, 'message_identity_conflict');
+      return true;
+    });
+  });
+
+  test('stream names and message ids are checked before sending', async () => {
+    const { calls, client } = server({});
+    const handle = client.handle('order-7');
+    for (const [stream, id] of [
+      ['', 'a'],
+      ['a b', 'a'],
+      ['x'.repeat(129), 'a'],
+      ['orders', ''],
+      ['orders', 'a/b'],
+      ['orders', 'x'.repeat(192)],
+    ] as const) {
+      await assert.rejects(handle.appendMessage(stream, id), TypeError);
+    }
+    assert.equal(calls.length, 0);
+  });
+});
+

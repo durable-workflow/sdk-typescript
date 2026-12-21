@@ -196,3 +196,25 @@ export const timeoutCleanup = defineWorkflow('it.timeout.cleanup', async (ctx) =
     throw error;
   }
 });
+
+/** One received message as the stream fixtures return it. */
+type Received = { position: number; messageId: string; args: readonly unknown[] };
+
+/**
+ * Receives messages of stream `orders` three at a time until it holds
+ * `wanted`. With `continueAt`, the first run continues as new once it holds
+ * that many, passing what it received; the next run receives the rest.
+ */
+export const streamConsumer = defineWorkflow('it.streams.consumer', async (ctx, wanted: number, continueAt: number, seen: Received[]) => {
+  const stream = ctx.messageStream('orders');
+  const received = [...seen];
+  while (received.length < wanted) {
+    for (const message of await stream.receive(3)) {
+      received.push({ position: message.position, messageId: message.messageId, args: message.args });
+    }
+    if (continueAt > 0 && seen.length === 0 && received.length >= continueAt && received.length < wanted) {
+      return ctx.continueAsNew([wanted, 0, received]);
+    }
+  }
+  return received;
+});

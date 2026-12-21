@@ -15,8 +15,10 @@
  * @module \@durable-workflow/sdk/client
  */
 export {
+  type AppendMessageOptions,
   Client,
   type ClientOptions,
+  type MessageAppendReceipt,
   type DuplicatePolicy,
   type ResultOptions,
   type CancellationRequestOptions,

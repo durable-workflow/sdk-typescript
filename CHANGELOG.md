@@ -27,6 +27,16 @@
   the cleanup as completed. Workers that run workflows advertise
   `timeout_cleanup`; a start with no such worker on its queue is a
   `TimeoutCleanupNotSupportedError`.
+- **Message streams:** `handle.appendMessage(stream, messageId, ...args)`
+  appends a message to a workflow's inbound stream, and returns a
+  `MessageAppendReceipt` with the position Native assigned; a repeated
+  message id returns its original position and delivers nothing. Workflow
+  code reads the stream with `ctx.messageStream(stream).receive(maxItems)`
+  or `.receiveOne()`, as in the PHP, Python and Rust SDKs: each message
+  once, in position order, across replay, a replaced worker and
+  continue-as-new. Workers that run workflows declare `message_streams`
+  and report `message_stream_cursors` and `message_stream_waits` with each
+  completion.
 
 - **Digest fallback reads the answer capabilities:** when a worker answer
   names a capabilities digest the transport cannot resolve, it now puts

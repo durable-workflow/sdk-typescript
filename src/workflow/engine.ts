@@ -71,6 +71,13 @@ import {
 import { newSaga, type Saga } from './saga.ts';
 
 const MAX_GROUP_SIZE = 1000;
+/** The runtime-reserved signal Native delivers message stream messages and cursor checkpoints as. */
+export const MESSAGE_STREAM_SIGNAL = '__durable_workflow_message_stream';
+const MESSAGE_STREAM_SCHEMA = 'durable-workflow.v2.message-stream.message';
+const MESSAGE_STREAM_CURSOR_SCHEMA = 'durable-workflow.v2.message-stream.cursor';
+/** The most messages one `receive` returns. */
+const MESSAGE_STREAM_MAX_BATCH = 100;
+const MESSAGE_STREAM_NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 /** The largest timeout cleanup allowance Native admits. */
 const MAX_TIMEOUT_CLEANUP_SECONDS = 86_400;
 /** Tags a recorded history budget reading, as the Go, PHP, Python and Rust SDKs record it. */
@@ -647,6 +654,42 @@ export interface ContinueAsNewOptions {
   targetBuild?: 'inherited' | 'promoted';
 }
 
+/** One message a {@link MessageStream} received, in the order Native assigned. */
+export interface MessageStreamMessage {
+  /** The stream's name. */
+  readonly streamName: string;
+  /** The producer's id for the message, which Native deduplicates on. */
+  readonly messageId: string;
+  /** The message's position in the stream, from 1. */
+  readonly position: number;
+  /** The arguments the producer appended. */
+  readonly args: readonly unknown[];
+}
+
+/** One `message_stream_cursors` entry: the position a run consumed a stream through. */
+export interface MessageStreamCursor {
+  /** The stream's name. */
+  readonly stream_name: string;
+  /** The last position the run consumed. */
+  readonly through_position: number;
+}
+
+/** One `message_stream_waits` entry: a stream a receive waits on. */
+export interface MessageStreamWait {
+  /** The stream's name. */
+  readonly stream_name: string;
+  /** The position the receive waits after: the stream's cursor. */
+  readonly after_position: number;
+}
+
+/** What a run's message streams send with a workflow task completion. */
+export interface MessageStreamProgress {
+  /** Each stream's consumed position, as `message_stream_cursors` entries. */
+  readonly cursors: readonly MessageStreamCursor[];
+  /** Each stream a `receive` waits on, as `message_stream_waits` entries. */
+  readonly waits: readonly MessageStreamWait[];
+}
+
 /**
  * The schedule fire that started a run, from its `ScheduleTriggered` event.
  * See {@link WorkflowContext.scheduleOrigin}.
@@ -1118,6 +1161,12 @@ class RunCore {
   #appliedSignals = new Set<string>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
+  /** Received, unconsumed message stream messages by stream, in position order. */
+  #streamMessages = new Map<string, MessageStreamMessage[]>();
+  /** The highest consumed (or checkpointed) position of each stream. */
+  #streamCursors = new Map<string, number>();
+  /** The position each waiting `receive` waits after. */
+  #streamWaits = new Map<string, number>();
   /** Buffered signals by the wait identity Native gave them, for a wait that takes one when it opens. */
   #bufferedByWait = new Map<string, { name: string; args: unknown[] }>();
   #signalHandlers = new Map<string, HandlerFunction>();
@@ -1445,7 +1494,151 @@ class RunCore {
       if (writtenByTask(event) || this.#reusedResults.has(event.sequence)) {
         this.#horizon = index + 1;
       }
+      this.#seedStreamCheckpoint(event);
     }
+  }
+
+  /**
+   * A continued run's cursor checkpoints describe the instance's streams
+   * before this run, so they count from the history's first task, before
+   * any receive reports a wait: Native requires a wait to start at its
+   * durable cursor. Native delivers them when the run starts.
+   */
+  #seedStreamCheckpoint(event: HistoryEvent): void {
+    if (event.event_type !== 'SignalReceived' || event.payload['signal_name'] !== MESSAGE_STREAM_SIGNAL) {
+      return;
+    }
+    const [delivery] = this.#recordedArgs(event.payload['arguments'], event);
+    if (isRecord(delivery) && delivery['schema'] === MESSAGE_STREAM_CURSOR_SCHEMA) {
+      this.#acceptMessageStream([delivery], event);
+    }
+  }
+
+  /**
+   * Takes one reserved delivery: a message, kept until a receive consumes
+   * it unless the stream's cursor already passed it or it is already held,
+   * or a cursor checkpoint, which moves the cursor and drops what it passed.
+   * Anything else is ignored, as in the Python and Rust SDKs.
+   */
+  #acceptMessageStream(args: unknown[], event: HistoryEvent | undefined): void {
+    const delivery = args.length === 1 ? args[0] : undefined;
+    if (!isRecord(delivery)) {
+      return;
+    }
+    const stream = delivery['stream_name'];
+    if (typeof stream !== 'string') {
+      return;
+    }
+    if (delivery['schema'] === MESSAGE_STREAM_CURSOR_SCHEMA) {
+      const through = streamPosition(delivery['through_position'], 0);
+      if (through !== null) {
+        this.#streamCursors.set(stream, Math.max(through, this.#streamCursors.get(stream) ?? 0));
+        const held = (this.#streamMessages.get(stream) ?? []).filter((message) => message.position > through);
+        this.#streamMessages.set(stream, held);
+      }
+      return;
+    }
+    const messageId = delivery['message_id'];
+    const position = streamPosition(delivery['position'], 1);
+    if (delivery['schema'] !== MESSAGE_STREAM_SCHEMA || typeof messageId !== 'string' || position === null || !isRecord(delivery['payload_envelope'])) {
+      return;
+    }
+    if (position <= (this.#streamCursors.get(stream) ?? 0)) {
+      return;
+    }
+    const held = this.#streamMessages.get(stream) ?? [];
+    if (held.some((message) => message.position === position || message.messageId === messageId)) {
+      return;
+    }
+    const values = this.#recordedValue(delivery['payload_envelope'], event);
+    const messageArgs = Array.isArray(values) ? [...(values as unknown[])] : values === null || values === undefined ? [] : [values];
+    held.push(Object.freeze({ streamName: stream, messageId, position, args: Object.freeze(messageArgs) }));
+    held.sort((left, right) => left.position - right.position);
+    this.#streamMessages.set(stream, held);
+  }
+
+  /**
+   * Native records no `SignalApplied` for its reserved message stream
+   * signal. The task that applied one records the instance's message cursor
+   * moving past the signal's `message_sequence` first, so replay applies
+   * each reserved signal the cursor passed there, in message order, as the
+   * live task applied its claim.
+   */
+  #applyInstanceCursor(event: HistoryEvent): void {
+    const key = event.payload['stream_key'];
+    const previous = streamPosition(event.payload['previous_position'], 0);
+    const next = streamPosition(event.payload['new_position'], 0);
+    if (typeof key !== 'string' || !key.startsWith('instance:') || previous === null || next === null) {
+      return;
+    }
+    const passed: Array<{ sequence: number; signalId: string }> = [];
+    for (const candidate of this.#history) {
+      if (candidate.event_type !== 'SignalReceived' || candidate.payload['signal_name'] !== MESSAGE_STREAM_SIGNAL) {
+        continue;
+      }
+      const command = candidate.payload['command'];
+      const sequence = isRecord(command) ? streamPosition(command['message_sequence'], 1) : null;
+      const signalId = candidate.payload['signal_id'];
+      if (sequence !== null && sequence > previous && sequence <= next && typeof signalId === 'string') {
+        passed.push({ sequence, signalId });
+      }
+    }
+    passed.sort((left, right) => left.sequence - right.sequence);
+    for (const { signalId } of passed) {
+      this.#applyStreamDelivery(signalId);
+    }
+  }
+
+  /** Applies a recorded reserved message stream signal once. */
+  #applyStreamDelivery(signalId: string): void {
+    if (this.#appliedSignals.has(signalId)) {
+      return;
+    }
+    const received = this.#findEvent('SignalReceived', (payload) => payload['signal_id'] === signalId);
+    if (received === undefined || received.payload['signal_name'] !== MESSAGE_STREAM_SIGNAL) {
+      return;
+    }
+    this.#appliedSignals.add(signalId);
+    this.#deliverSignal(MESSAGE_STREAM_SIGNAL, this.#recordedArgs(received.payload['arguments'], received), recordedTime(received), null, received);
+  }
+
+  /** Whether a received message of `stream` waits to be consumed. */
+  streamPending(stream: string): boolean {
+    return (this.#streamMessages.get(stream)?.length ?? 0) > 0;
+  }
+
+  /** The position a receive of `stream` waits after: the stream's cursor. */
+  streamCursor(stream: string): number {
+    return this.#streamCursors.get(stream) ?? 0;
+  }
+
+  /** Records, or clears, the wait a receive of `stream` reports with the completion. */
+  setStreamWait(stream: string, after: number | null): void {
+    if (after === null) {
+      this.#streamWaits.delete(stream);
+    } else {
+      this.#streamWaits.set(stream, after);
+    }
+  }
+
+  /** Consumes up to `max` held messages of `stream`, in position order, and moves its cursor past them. */
+  takeStreamBatch(stream: string, max: number): MessageStreamMessage[] {
+    const held = this.#streamMessages.get(stream) ?? [];
+    const batch = held.splice(0, max);
+    const last = batch.at(-1);
+    if (last !== undefined) {
+      this.#streamCursors.set(stream, last.position);
+    }
+    return batch;
+  }
+
+  /** The cursors and waits the run's next completion reports, by stream name. */
+  messageStreamProgress(): MessageStreamProgress {
+    const byName = (left: [string, number], right: [string, number]): number => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
+    return {
+      cursors: [...this.#streamCursors].sort(byName).map(([stream_name, through_position]) => ({ stream_name, through_position })),
+      waits: [...this.#streamWaits].sort(byName).map(([stream_name, after_position]) => ({ stream_name, after_position })),
+    };
   }
 
   /**
@@ -2200,7 +2393,14 @@ class RunCore {
   }
 
   /** A signal Native applied outside a signal wait: the handler takes it, or it waits for the next `waitForSignal`. */
-  #deliverSignal(name: string, args: unknown[], at: number | null, waitId: string | null = null): void {
+  #deliverSignal(name: string, args: unknown[], at: number | null, waitId: string | null = null, event?: HistoryEvent): void {
+    if (name === MESSAGE_STREAM_SIGNAL) {
+      // Native's reserved delivery goes to the message streams, never to
+      // a signal wait or handler, and wakes the conditions receives wait on.
+      this.#acceptMessageStream(args, event);
+      this.#wakeConditions(at);
+      return;
+    }
     const handler = this.#signalHandlers.get(name);
     const taker = waitId === null ? undefined : this.#waitWithIdentity(waitId, name);
     if (taker !== undefined) {
@@ -2843,7 +3043,7 @@ class RunCore {
       return;
     }
     const waitId = payload['signal_wait_id'];
-    this.#deliverSignal(name, args, recordedTime(received ?? event), typeof waitId === 'string' ? waitId : null);
+    this.#deliverSignal(name, args, recordedTime(received ?? event), typeof waitId === 'string' ? waitId : null, received ?? event);
   }
 
   #applyWaitTimer(event: HistoryEvent): void {
@@ -2903,7 +3103,7 @@ class RunCore {
         return true;
       }
     }
-    this.#deliverSignal(String(received.payload['signal_name']), args, recordedTime(received));
+    this.#deliverSignal(String(received.payload['signal_name']), args, recordedTime(received), null, received);
     return true;
   }
 
@@ -3085,6 +3285,10 @@ class RunCore {
       this.#applyWaitTimer(event);
       return true;
     }
+    if (type === 'MessageCursorAdvanced') {
+      this.#applyInstanceCursor(event);
+      return true;
+    }
     if (INFORMATION_EVENTS.has(type)) {
       return true;
     }
@@ -3149,9 +3353,15 @@ class RunCore {
       case 'UpdateCompleted':
         this.#applyUpdateCompleted(payload, sequence);
         return true;
-      case 'ConditionWaitSatisfied':
+      case 'ConditionWaitSatisfied': {
+        // A message that satisfied the wait was applied by the same task.
+        const signalId = payload['workflow_signal_id'];
+        if (payload['signal_name'] === MESSAGE_STREAM_SIGNAL && typeof signalId === 'string') {
+          this.#applyStreamDelivery(signalId);
+        }
         this.#applyConditionSatisfied(event, sequence);
         return true;
+      }
       case 'ExternalSignalDelivered':
       case 'ExternalSignalFailed':
         this.#applyExternalSignalOutcome(event, sequence);
@@ -4866,6 +5076,17 @@ function failedActivityBoundary(error: unknown): { sequence: number; executionId
   return null;
 }
 
+/** A record: a non-null, non-array object. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A stream position (a whole number from `min`), or null. A bigint (from `longs: 'bigint'`) is read as a number. */
+function streamPosition(value: unknown, min: number): number | null {
+  const number = typeof value === 'bigint' ? Number(value) : value;
+  return typeof number === 'number' && Number.isSafeInteger(number) && number >= min ? number : null;
+}
+
 /** A non-negative whole figure, or null. A bigint (from `longs: 'bigint'`) is read as a number. */
 function budgetCount(value: unknown): number | null {
   const number = typeof value === 'bigint' ? Number(value) : value;
@@ -5448,6 +5669,21 @@ export class WorkflowContext {
   }
 
   /**
+   * The run's inbound message stream `name` (1 to 128 letters, digits,
+   * `.`, `_`, `:` or `-`), which producers append to with
+   * `handle.appendMessage(name, messageId, ...args)`. Native orders the
+   * messages, drops a repeated message id, and carries unconsumed messages
+   * and the consumed position across continue-as-new.
+   */
+  messageStream(name: string): MessageStream {
+    if (typeof name !== 'string' || !MESSAGE_STREAM_NAME.test(name)) {
+      throw new TypeError('a message stream name is 1 to 128 letters, digits, dots, underscores, colons or hyphens');
+    }
+    core(this);
+    return new MessageStream(this, name);
+  }
+
+  /**
    * Reads the Server's history budget for the run: the event count, size,
    * fan-out and pressure when the current workflow task began. The first
    * time a call is reached it records the reading as a side effect, and
@@ -5545,6 +5781,62 @@ export class WorkflowContext {
   /** Aborts when a cancellation of this context's scope is delivered. */
   get signal(): AbortSignal {
     return (scopeOf.get(this) as ScopeState).controller.signal;
+  }
+}
+
+/**
+ * A run's inbound message stream; see {@link WorkflowContext.messageStream}.
+ * The PHP, Python and Rust SDKs receive the same streams.
+ */
+export class MessageStream {
+  /** The stream's name. */
+  readonly name: string;
+  readonly #context: WorkflowContext;
+
+  constructor(context: WorkflowContext, name: string) {
+    this.#context = context;
+    this.name = name;
+  }
+
+  /**
+   * Waits for the stream's next message, then resolves with up to
+   * `maxItems` (1 to 100, default 1) of the messages received so far, in
+   * position order. Each message is returned once: the run's completion
+   * reports the consumed position to Native, and replay consumes the same
+   * messages at the same calls. While no message is held, it waits on a
+   * condition (`message-stream:<name>:<position>`) that the next message
+   * satisfies, and the completion reports the wait.
+   *
+   * Native applies one message per workflow task, so a batch holds the
+   * messages applied while the workflow was busy elsewhere. A receive is
+   * awaited on its own, as in the PHP, Python and Rust SDKs: it is not a
+   * combinator member, and two receives awaited at once are refused like
+   * any other ungrouped wait.
+   */
+  async receive(maxItems = 1): Promise<MessageStreamMessage[]> {
+    if (!Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > MESSAGE_STREAM_MAX_BATCH) {
+      throw new TypeError(`a message stream receive takes 1 to ${MESSAGE_STREAM_MAX_BATCH} messages`);
+    }
+    const run = core(this.#context);
+    const name = this.name;
+    while (!run.streamPending(name)) {
+      const cursor = run.streamCursor(name);
+      run.setStreamWait(name, cursor);
+      try {
+        await this.#context.condition(`message-stream:${name}:${cursor}`, () => run.streamPending(name));
+      } catch (error) {
+        run.setStreamWait(name, null);
+        throw error;
+      }
+    }
+    run.setStreamWait(name, null);
+    return run.takeStreamBatch(name, maxItems);
+  }
+
+  /** Waits for the stream's next message and resolves with it. */
+  async receiveOne(): Promise<MessageStreamMessage> {
+    const [message] = await this.receive(1);
+    return message as MessageStreamMessage;
   }
 }
 
@@ -5681,6 +5973,15 @@ export class WorkflowRun {
    */
   validateUpdate(name: string, args: readonly unknown[] = []): UpdateValidation {
     return this.#core.validateUpdate(name, args);
+  }
+
+  /**
+   * The message stream cursors and waits the run's next workflow task
+   * completion reports (`message_stream_cursors`, `message_stream_waits`),
+   * after the last activation.
+   */
+  messageStreamProgress(): MessageStreamProgress {
+    return this.#core.messageStreamProgress();
   }
 
   /** Releases the run. Pending durable promises are dropped without running workflow code. */
