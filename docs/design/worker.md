@@ -141,6 +141,14 @@ Encoding failures:
 
 ## Registration and liveness
 
+Before each registration the worker reads `GET /api/cluster/info` for the
+capabilities registration does not return: those a worker must declare when
+it registers (`worker_protocol.server_capabilities.activity_heartbeat_resume`)
+and the top-level `capabilities` (`child_workflow_retry_policy`, which the
+engine needs to send a child's retry policy). A retryable failure of that
+read fails the registration attempt, which is retried; a refusal registers
+without those capabilities.
+
 `Worker.run({ signal })` registers with:
 
 - `runtime: "typescript"`, `sdk_version` (`durable-workflow-typescript/<version>`,
@@ -158,9 +166,12 @@ Encoding failures:
   `condition_wait_update_settlement`, `cooperative_cancellation`,
   `activity_cancellation_acknowledgement`, `memo_upserts` and
   `typed_search_attributes`, plus `update_validation_tasks`
-  when a workflow type declares an update validator, and `local_activities`
+  when a workflow type declares an update validator, `local_activities`
   when the worker runs a workflow type (Native refuses a registration whose
-  flat capability and manifest entry disagree);
+  flat capability and manifest entry disagree), and
+  `activity_heartbeat_resume` when the worker runs activities and the
+  cluster info advertises it as `{ supported: true, version: 1 }` (see
+  [Heartbeat resume](#heartbeat-resume));
 - `workflow_command_contracts`: for each workflow type, the signal, query
   and update names its definition declares
   (`defineWorkflow(name, run, { signals, queries, updates, updateValidators })`),
@@ -387,6 +398,9 @@ implementation. The function receives an `ActivityContext`:
   cancellation scope, is cancelled); `can_continue: false` or a 409 aborts it
   with `lease_lost`. An activity sees a cancellation only at a heartbeat, so a
   `wait_cancellation_completed` activity must heartbeat.
+- `lastHeartbeatCheckpoint()`: the last heartbeat details an earlier
+  attempt recorded, for a retry to resume from; see
+  [Heartbeat resume](#heartbeat-resume).
 
 Outcomes:
 
@@ -404,6 +418,35 @@ Outcomes:
   receipt's `request_id`, which releases a delivery held for the stop;
 - a 409 on `complete` or `fail` (a cancelled run, a stale attempt) is logged
   and dropped.
+
+### Heartbeat resume
+
+A worker that declared `activity_heartbeat_resume` gets two more fields in
+each activity claim, as the Go, PHP, Python and Rust workers do:
+`last_heartbeat_details` and `last_heartbeat_at`. On a retry they carry the
+`progress.details` and `heartbeat_at` of the last `ActivityHeartbeatRecorded`
+with details that an earlier attempt of the same activity execution
+recorded; a heartbeat without details does not replace it. A first attempt,
+and a retry whose earlier attempts recorded no details, carry `null` for
+both. `ctx.lastHeartbeatCheckpoint()` returns them as an
+`ActivityHeartbeatCheckpoint` (`details()`, a fresh copy on each call,
+`acknowledgedAt`, the RFC 3339 text as received, and `contractVersion` 1),
+or `null`. It throws `ActivityHeartbeatResumeUnavailable` when the claim
+carries neither field: the worker did not declare the capability, or the
+attempt is a local activity, which has no claim (as in Go and Rust).
+
+The details are plain JSON, never a payload envelope, so no codec or `longs`
+mode applies. Native 3.71.0 records a heartbeat's details as a flat object:
+keys of 1 to 64 characters from `A-Z a-z 0-9 _ . : -` that are not
+integers, with string (cut to 191 characters), number, boolean or null
+values. It drops other entries, and an array, so a checkpoint holds only
+what fits that shape.
+
+A claim whose fields do not hold together is refused before the activity
+runs, as in the other SDKs: only one of the two fields, a checkpoint on a
+first attempt, details that are not an object or array, a time that is not
+RFC 3339, or another namespace or task queue. The worker logs an error and
+reports nothing; the lease expires and the Server offers the attempt again.
 
 ## Shutdown
 
@@ -485,6 +528,14 @@ their work here:
   details, a start-to-close timeout, an unregistered activity, a Server
   without the capability, and the claims abandoned on a refused renewal, a
   run cancellation and shutdown.
+- `test/worker/heartbeat-resume.test.ts`: the declared
+  `activity_heartbeat_resume` and when it is left out, the checkpoint a
+  retry reads, `null` on a first attempt, a claim without the fields, the
+  inconsistent claims refused before the activity runs, and the cluster
+  info's `child_workflow_retry_policy` reaching the engine.
+  `test/integration/heartbeat-resume.integration.ts` runs an activity that
+  heartbeats a checkpoint, fails, and resumes from it on its retry against
+  a real Native Server.
 - `test/worker/worker.test.ts`: the worker against a scripted fake Server
   (`test/worker/fake-server.ts`): registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,

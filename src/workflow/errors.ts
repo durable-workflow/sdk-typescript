@@ -195,3 +195,44 @@ export class ChildWorkflowFailure extends Error {
     this.childRunId = details.childRunId ?? null;
   }
 }
+
+/**
+ * A saga compensation failed while the saga undid an earlier failure. It
+ * keeps both: `initiatingFailure` is what `compensate()` was given (the
+ * failure that started compensation), and `compensationFailure` (also the
+ * error's `cause`) is what the compensation threw. The compensations
+ * registered before the failed one did not run.
+ */
+export class SagaCompensationFailed extends Error {
+  /** The failure passed to `saga.compensate()`, or thrown by the forward function of `saga.run()`. */
+  readonly initiatingFailure: unknown;
+  /** What the failed compensation threw, usually an {@link ActivityFailure}. */
+  readonly compensationFailure: unknown;
+  /** The failed compensation's name: its activity's wire name, or the name it was registered with. */
+  readonly compensationName: string;
+  /** The failed compensation's activity type, or `null` for a compensation registered as a function. */
+  readonly compensationActivityType: string | null;
+  /** The failed compensation's 1-based registration position. */
+  readonly compensationRegistrationOrder: number;
+
+  constructor(
+    initiatingFailure: unknown,
+    compensationFailure: unknown,
+    compensation: { name: string; activityType: string | null; registrationOrder: number },
+  ) {
+    super(
+      `saga compensation ${compensation.name} (registration ${compensation.registrationOrder}) failed: ${describe(compensationFailure)}; initiating failure: ${describe(initiatingFailure)}`,
+      { cause: compensationFailure },
+    );
+    this.name = 'SagaCompensationFailed';
+    this.initiatingFailure = initiatingFailure;
+    this.compensationFailure = compensationFailure;
+    this.compensationName = compensation.name;
+    this.compensationActivityType = compensation.activityType;
+    this.compensationRegistrationOrder = compensation.registrationOrder;
+  }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

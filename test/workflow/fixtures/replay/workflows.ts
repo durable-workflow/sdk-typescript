@@ -2,7 +2,7 @@
 // suite (test/integration) runs them against a real Native Server and can
 // write the fixtures; test/workflow/replay-fixtures.test.ts replays them.
 
-import { defineActivity, defineSignal, defineWorkflow } from '../../../../src/index.ts';
+import { ActivityFailure, ApplicationFailure, ChildWorkflowFailure, defineActivity, defineSignal, defineWorkflow, SagaCompensationFailed } from '../../../../src/index.ts';
 
 export const echo = defineActivity<[number], number>('it.identity.echo');
 
@@ -43,4 +43,97 @@ export const sender = defineWorkflow('it.external.sender', async (ctx, target: s
   const self = await ctx.signalExternalWorkflow(ctx.workflowId, ping, 'me');
   ctx.logger.info('self', { outcome: self.outcome });
   return { delivered, missing, self };
+});
+
+/** Counts the calls for a key in the worker's process: the run number of a child that calls it once per run. */
+export const childAttempt = defineActivity<[string], number>('it.child-retry.attempt');
+
+/**
+ * A child that fails or succeeds by `mode`: `once` fails its first run and
+ * succeeds on the retry, `always` always fails, `fatal` fails with type
+ * `FatalError` (which the parent's policy lists as non-retryable), and
+ * `flagged` fails with a non-retryable `ApplicationFailure`.
+ */
+export const flakyChild = defineWorkflow('it.child-retry.flaky', async (ctx, mode: string) => {
+  const attempt = await ctx.activity(childAttempt, ctx.workflowId);
+  if (mode === 'once' && attempt > 1) {
+    return { attempt, runId: ctx.runId };
+  }
+  if (mode === 'fatal') {
+    throw new ApplicationFailure(`fatal on run ${attempt}`, { type: 'FatalError' });
+  }
+  if (mode === 'flagged') {
+    throw ApplicationFailure.nonRetryable(`stopped on run ${attempt}`, 'Stopped');
+  }
+  throw new ApplicationFailure(`run ${attempt} failed`, { type: 'Flaky' });
+});
+
+function childOutcome(error: unknown): Record<string, unknown> {
+  if (!(error instanceof ChildWorkflowFailure)) {
+    throw error;
+  }
+  return { message: error.message, failureType: error.failureType, nonRetryable: error.nonRetryable, childWorkflowId: error.childWorkflowId, childRunId: error.childRunId };
+}
+
+/**
+ * Starts four children under retry policies: one that succeeds on its
+ * retry, one that exhausts its two attempts, and one each that fails with a
+ * listed non-retryable type and a non-retryable flag. Returns each outcome.
+ */
+export const retryingParent = defineWorkflow('it.child-retry.parent', async (ctx) => {
+  const policy = { maxAttempts: 3, backoffSeconds: [1], nonRetryableErrorTypes: ['FatalError'] };
+  const recovered = await ctx.child(flakyChild, { args: ['once'], workflowId: `${ctx.workflowId}-once`, retryPolicy: policy });
+  const exhausted = await ctx.child(flakyChild, { args: ['always'], workflowId: `${ctx.workflowId}-always`, retryPolicy: { maxAttempts: 2, backoffSeconds: [1] } }).then(
+    () => null,
+    childOutcome,
+  );
+  const fatal = await ctx.child(flakyChild, { args: ['fatal'], workflowId: `${ctx.workflowId}-fatal`, retryPolicy: policy }).then(() => null, childOutcome);
+  const flagged = await ctx.child(flakyChild, { args: ['flagged'], workflowId: `${ctx.workflowId}-flagged`, retryPolicy: policy }).then(() => null, childOutcome);
+  return { recovered, exhausted, fatal, flagged };
+});
+
+/** A forward step of the saga fixture: returns `done:<name>`, or fails non-retryably when `fail` is set. */
+export const sagaStep = defineActivity<[string, boolean], string>('it.saga.step');
+/** A compensation of the saga fixture: returns `undone:<target>`, or fails non-retryably when `fail` is set. */
+export const sagaUndo = defineActivity<[string, boolean], string>('it.saga.undo');
+
+/**
+ * Books a flight, a hotel and a car, registering a compensation after each
+ * (the car's as a named function), then fails to charge. The saga undoes
+ * the car, the hotel and the flight in that order; with
+ * `failHotelUndo`, the hotel's compensation fails and the flight's never
+ * runs. Returns what the saga reported.
+ */
+export const sagaTrip = defineWorkflow('it.saga.trip', async (ctx, failHotelUndo: boolean) => {
+  const saga = ctx.saga();
+  try {
+    return await saga.run(async (trip) => {
+      const flight = await ctx.activity(sagaStep, 'flight', false);
+      trip.addCompensation(sagaUndo, flight, false);
+      const hotel = await ctx.activity(sagaStep, 'hotel', false);
+      trip.addCompensation(sagaUndo, hotel, failHotelUndo);
+      const car = await ctx.activity(sagaStep, 'car', false);
+      trip.addCompensation('release-car', (root) => root.activity(sagaUndo, car, false));
+      await ctx.activity(sagaStep, 'charge', true);
+      return { outcome: 'booked' };
+    });
+  } catch (error) {
+    if (error instanceof SagaCompensationFailed) {
+      const initiating = error.initiatingFailure as ActivityFailure;
+      const compensation = error.compensationFailure as ActivityFailure;
+      return {
+        outcome: 'compensation_failed',
+        compensationName: error.compensationName,
+        compensationActivityType: error.compensationActivityType,
+        compensationRegistrationOrder: error.compensationRegistrationOrder,
+        initiating: initiating.message,
+        compensation: compensation.message,
+        message: error.message,
+      };
+    }
+    if (error instanceof ActivityFailure) {
+      return { outcome: 'compensated', initiating: error.message, failureType: error.failureType };
+    }
+    throw error;
+  }
 });

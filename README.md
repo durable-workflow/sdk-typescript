@@ -137,6 +137,20 @@ await handle.query(status); // '1 items'
 await handle.signal(approve, 'carol');
 ```
 
+An activity retry can resume from the last heartbeat details an earlier
+attempt recorded, when the Server advertises `activity_heartbeat_resume`:
+
+```ts
+implementActivity(importRows, async (ctx, file) => {
+  const checkpoint = ctx.lastHeartbeatCheckpoint();
+  let row = checkpoint === null ? 0 : Number((checkpoint.details() as { row: number }).row);
+  for (; row < 1000; row++) {
+    await importRow(file, row);
+    await ctx.heartbeat({ details: { row: row + 1 } });
+  }
+});
+```
+
 Every signal carries a request key, random unless you pass one. To retry a
 signal safely after an uncertain outcome, send it with your own key: the
 Server admits it once and returns the original receipt (`retained: true`).
@@ -150,7 +164,13 @@ Workflow code can also:
 - wait for state with `ctx.condition(key, predicate, { timeout })`, woken
   by signal handlers and updates;
 - start child workflows with `ctx.child(workflow, { args })`, alone or as
-  `ctx.all` members;
+  `ctx.all` members, and have the Server retry a failed child run with
+  `retryPolicy: { maxAttempts, backoffSeconds, nonRetryableErrorTypes }`
+  (needs the Server's `child_workflow_retry_policy` capability);
+- undo completed steps when a later one fails with `ctx.saga()`: register a
+  compensation after each step, and `saga.run(forward)` runs them in
+  reverse order, under a cancellation shield, stopping at the first that
+  fails with a `SagaCompensationFailed` that keeps both failures;
 - record a non-deterministic value once with `ctx.sideEffect(fn)`;
 - branch on code changes with `ctx.patched(changeId)` or
   `ctx.getVersion(changeId, min, max)`;

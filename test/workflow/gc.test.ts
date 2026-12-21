@@ -43,8 +43,8 @@ test('suspended workflows are collected once a task completes', (t) => {
       assert.equal(finalized, RUNS, `${label}: ${RUNS - finalized} of ${RUNS} are still reachable`);
     }
   }
-  // 7 suspension shapes x 5 lifecycles x 4 tracked objects.
-  assert.equal(labels, 140);
+  // 8 suspension shapes x 5 lifecycles x 4 tracked objects.
+  assert.equal(labels, 160);
   assert.equal(result.retained_runs, 1);
   assert.equal(result.cached_before_clear, 4, 'the sticky cache holds at most its capacity');
   assert.equal(result.worker_signal_abort_listeners, 0, 'no listener stays on the long-lived worker signal');
@@ -54,6 +54,6 @@ test('suspended workflows are collected once a task completes', (t) => {
     `${retainedBytes} ArrayBuffer bytes outlive the runs; only the control's ${result.payload_bytes} may`,
   );
   t.diagnostic(
-    `node=${result.node} suspended_runs=${35 * RUNS} tracked_objects=${labels * RUNS} retained_array_buffer_bytes=${retainedBytes} worker_signal_listeners=${result.worker_signal_abort_listeners}`,
+    `node=${result.node} suspended_runs=${40 * RUNS} tracked_objects=${labels * RUNS} retained_array_buffer_bytes=${retainedBytes} worker_signal_listeners=${result.worker_signal_abort_listeners}`,
   );
 });

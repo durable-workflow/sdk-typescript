@@ -71,6 +71,58 @@ export class ActivityStopped extends Error {
   }
 }
 
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+/**
+ * The last heartbeat with details that the Server recorded for an earlier
+ * attempt of this activity, as the claim of a retry carries it. It is a
+ * snapshot taken when the attempt was claimed: heartbeats this attempt sends
+ * never change it. A recorded heartbeat does not commit an external effect,
+ * so keep repeatable effects idempotent.
+ */
+export class ActivityHeartbeatCheckpoint {
+  /** When the Server recorded the heartbeat, as the RFC 3339 text it sent, with its full precision. */
+  readonly acknowledgedAt: string;
+  /** The negotiated `activity_heartbeat_resume` contract version, always 1. It is not a sequence number of the heartbeat. */
+  readonly contractVersion = 1;
+  readonly #details: string;
+
+  /** @internal Built by the worker from a claim. */
+  constructor(details: Record<string, unknown> | unknown[], acknowledgedAt: string) {
+    if (details === null || typeof details !== 'object' || typeof acknowledgedAt !== 'string' || !TIMESTAMP.test(acknowledgedAt) || Number.isNaN(Date.parse(acknowledgedAt))) {
+      throw new TypeError('an activity heartbeat checkpoint has object or array details and an RFC 3339 time');
+    }
+    this.#details = JSON.stringify(details);
+    this.acknowledgedAt = acknowledgedAt;
+  }
+
+  /**
+   * The heartbeat's `details`, as the Server recorded them: a fresh copy on
+   * every call. Native 3.71.0 records a flat object of string, number,
+   * boolean and null values, with keys of 1 to 64 characters from
+   * `A-Z a-z 0-9 _ . : -` that are not integers, and strings cut to 191
+   * characters; it drops other entries, so the checkpoint holds only what
+   * fits that shape.
+   */
+  details(): Record<string, unknown> | unknown[] {
+    return JSON.parse(this.#details) as Record<string, unknown> | unknown[];
+  }
+}
+
+/**
+ * Thrown by {@link ActivityContext.lastHeartbeatCheckpoint} when the attempt
+ * carries no checkpoint information at all: the Server does not advertise
+ * `activity_heartbeat_resume`, the claim does not carry it, or the attempt is
+ * a local activity. An attempt that carries it but has no checkpoint gets
+ * `null` instead.
+ */
+export class ActivityHeartbeatResumeUnavailable extends Error {
+  constructor(message = 'activity_heartbeat_resume is unavailable for this attempt') {
+    super(message);
+    this.name = 'ActivityHeartbeatResumeUnavailable';
+  }
+}
+
 /** The context an activity implementation receives as its first argument. */
 export interface ActivityContext {
   /** What the worker knows about this attempt. */
@@ -88,6 +140,17 @@ export interface ActivityContext {
    * activity has recorded 1,000 heartbeats.
    */
   heartbeat(progress?: HeartbeatOptions): Promise<void>;
+  /**
+   * The last heartbeat with details that an earlier attempt of this activity
+   * recorded, so a retry can resume from it, or `null` on a first attempt
+   * and on a retry whose earlier attempts recorded no details. The worker
+   * declares `activity_heartbeat_resume` when the Server advertises it
+   * (Native 3.71.0 and later), and the Server then carries the checkpoint in
+   * the claim of every retry. Throws {@link ActivityHeartbeatResumeUnavailable}
+   * when the claim carries no checkpoint information, which is always the
+   * case for a local activity, as in the Go and Rust SDKs.
+   */
+  lastHeartbeatCheckpoint(): ActivityHeartbeatCheckpoint | null;
 }
 
 /** An activity implementation: receives the {@link ActivityContext} followed by the activity's arguments. */

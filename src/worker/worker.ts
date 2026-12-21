@@ -36,6 +36,8 @@ import type {
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import {
   type ActivityContext,
+  ActivityHeartbeatCheckpoint,
+  ActivityHeartbeatResumeUnavailable,
   type ActivityImplementation,
   type ActivityInfo,
   ActivityStopped,
@@ -224,6 +226,61 @@ interface ActivityTask {
   lease_owner: string;
   idempotency_key?: string | null;
   arguments?: unknown;
+  task_queue?: string | null;
+  /** The last heartbeat details of an earlier attempt, for a worker that declared `activity_heartbeat_resume`. */
+  last_heartbeat_details?: unknown;
+  /** When the Server recorded those details. */
+  last_heartbeat_at?: unknown;
+}
+
+/** What an activity claim says about heartbeat resume: nothing, a checkpoint or none, or a claim that does not hold together. */
+type HeartbeatResume = { kind: 'unavailable' } | { kind: 'available'; checkpoint: ActivityHeartbeatCheckpoint | null } | { kind: 'invalid'; reason: string };
+
+/**
+ * Reads a claim's heartbeat checkpoint, as the Go, PHP, Python and Rust
+ * workers do. A claim without either field carries no checkpoint
+ * information. Otherwise both fields must be present, both null (no
+ * checkpoint) or both set, with object or array details and an RFC 3339
+ * time, a checkpoint only on a retry, and the claim must name this worker's
+ * namespace and task queue.
+ */
+function heartbeatResume(task: ActivityTask, namespace: string, taskQueue: string): HeartbeatResume {
+  const hasDetails = Object.hasOwn(task, 'last_heartbeat_details');
+  const hasAt = Object.hasOwn(task, 'last_heartbeat_at');
+  if (!hasDetails && !hasAt) {
+    return { kind: 'unavailable' };
+  }
+  if (!hasDetails || !hasAt) {
+    return { kind: 'invalid', reason: 'the claim carries only one of last_heartbeat_details and last_heartbeat_at' };
+  }
+  if (typeof task.namespace === 'string' && task.namespace.toLowerCase() !== namespace.toLowerCase()) {
+    return { kind: 'invalid', reason: `the claim names namespace ${task.namespace}, not this worker's` };
+  }
+  if (typeof task.task_queue === 'string' && task.task_queue !== taskQueue) {
+    return { kind: 'invalid', reason: `the claim names task queue ${task.task_queue}, not this worker's` };
+  }
+  if (!Number.isSafeInteger(task.attempt_number) || task.attempt_number < 1) {
+    return { kind: 'invalid', reason: 'the claim has no attempt number' };
+  }
+  const details = task.last_heartbeat_details;
+  const at = task.last_heartbeat_at;
+  if (details === null && at === null) {
+    return { kind: 'available', checkpoint: null };
+  }
+  if (task.attempt_number < 2 || details === null || typeof details !== 'object' || typeof at !== 'string') {
+    return { kind: 'invalid', reason: 'the claim carries a checkpoint that is not an earlier attempt\'s object or array details with a time' };
+  }
+  try {
+    return { kind: 'available', checkpoint: new ActivityHeartbeatCheckpoint(details as Record<string, unknown> | unknown[], at) };
+  } catch {
+    return { kind: 'invalid', reason: `the claim's checkpoint time ${at} is not RFC 3339` };
+  }
+}
+
+/** Whether a capability descriptor is exactly `{ supported: true, version }`. */
+function advertisedVersion(descriptor: unknown, version: number): boolean {
+  const block = objectBlock(descriptor);
+  return block !== null && block['supported'] === true && block['version'] === version;
 }
 
 const NOOP_LOGGER: WorkerLogger = {};
@@ -326,8 +383,12 @@ export function toWireCommand(command: Command): Record<string, unknown> {
  * worker-side contract it does not implement yet, so the engine refuses those
  * shapes with a typed refusal instead of sending them.
  */
-function engineCapabilities(server: Record<string, unknown>): ServerCapabilities {
+function engineCapabilities(server: Record<string, unknown>, cluster: Record<string, unknown>): ServerCapabilities {
   const capabilities: ServerCapabilities = {};
+  // Child retries are a top-level capability of the cluster info, read at registration.
+  if (cluster['child_workflow_retry_policy'] === true) {
+    capabilities.child_workflow_retry_policy = true;
+  }
   if (objectBlock(server['workflow_memo_updates'])?.['supported'] === true) {
     capabilities.memo_upserts = true;
   }
@@ -765,6 +826,10 @@ export class Worker {
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
   #registering: Promise<Registration> | null = null;
+  /** The top-level `capabilities` of the cluster info read at the last registration. */
+  #clusterCapabilities: Record<string, unknown> = {};
+  /** Whether the last registration declared `activity_heartbeat_resume`. */
+  #heartbeatResume = false;
   #running = false;
   #stop: AbortController | null = null;
   #activityControllers = new Set<AbortController>();
@@ -938,7 +1003,16 @@ export class Worker {
 
   /** One registration request; throws what the request throws. */
   async #registerOnce(signal: AbortSignal): Promise<Registration> {
+    const info = await this.#clusterInfo(signal);
+    const cluster = objectBlock(info['capabilities']) ?? {};
+    const protocol = objectBlock(info['worker_protocol']);
+    // Retry attempts carry the last heartbeat details of earlier attempts
+    // only for a worker that declares activity_heartbeat_resume.
+    const heartbeatResume = this.#activities.size > 0 && advertisedVersion(objectBlock(protocol?.['server_capabilities'])?.['activity_heartbeat_resume'], 1);
     const body = this.#registrationBody();
+    if (heartbeatResume) {
+      (body['capabilities'] as string[]).push('activity_heartbeat_resume');
+    }
     const avroJson = this.#workflows.size > 0 ? await this.#transport.avroJsonResponsesFlag() : null;
     if (avroJson !== null) {
       (body['capabilities'] as string[]).push(avroJson);
@@ -960,8 +1034,35 @@ export class Worker {
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
       serverCapabilities: capabilities !== null && typeof capabilities === 'object' ? (capabilities as Record<string, unknown>) : {},
     });
+    this.#clusterCapabilities = cluster;
+    this.#heartbeatResume = heartbeatResume;
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
+  }
+
+  /**
+   * `GET /api/cluster/info`, read before each registration for the
+   * capabilities registration does not return: the top-level ones (such as
+   * `child_workflow_retry_policy`) and those a worker must declare when it
+   * registers (such as `activity_heartbeat_resume`). A retryable failure
+   * fails the registration attempt, which is retried; a refusal registers
+   * without those capabilities.
+   */
+  async #clusterInfo(signal: AbortSignal): Promise<Record<string, unknown>> {
+    try {
+      return await this.#transport.request<Record<string, unknown>>('discover server capabilities', '/cluster/info', { plane: 'control', signal });
+    } catch (error) {
+      if (signal.aborted || retryable(error)) {
+        throw error;
+      }
+      this.#logger.warn?.('reading the cluster info failed; registering without the capabilities it advertises', { error: String(error) });
+      return {};
+    }
+  }
+
+  /** The capabilities the engine may use, from the registration's answer and the cluster info. */
+  #engineCapabilities(): ServerCapabilities {
+    return engineCapabilities(this.#registration?.serverCapabilities ?? {}, this.#clusterCapabilities);
   }
 
   #registrationBody(): Record<string, unknown> {
@@ -1233,7 +1334,7 @@ export class Worker {
       await this.#resolvePayloads(task, ['workflow_arguments', 'query_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
-        capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
+        capabilities: this.#engineCapabilities(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
       });
@@ -1300,7 +1401,7 @@ export class Worker {
       await this.#resolvePayloads(task, ['workflow_arguments', 'update_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
-        capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
+        capabilities: this.#engineCapabilities(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
       });
@@ -1416,7 +1517,7 @@ export class Worker {
     const longs = this.#options.longs ?? 'number';
     return new WorkflowRun(definition, {
       input: decodeArguments(task.arguments, { longs }),
-      capabilities: engineCapabilities(this.#registration?.serverCapabilities ?? {}),
+      capabilities: this.#engineCapabilities(),
       decodePayload: (payload) => fromEnvelope(payload, { longs }),
       workflowId: task.workflow_id,
       runId: task.run_id,
@@ -1789,6 +1890,10 @@ export class Worker {
       heartbeat: async (progress: HeartbeatOptions = {}): Promise<void> => {
         recordLocalHeartbeat(beats, controller.signal, budget, started, progress);
       },
+      // A local attempt has no claim, so no checkpoint information, as in Go and Rust.
+      lastHeartbeatCheckpoint: (): never => {
+        throw new ActivityHeartbeatResumeUnavailable('a local activity carries no heartbeat checkpoint; its attempts run in one workflow task');
+      },
     });
     const close = (): LocalActivityHeartbeatReport[] => {
       beats.active = false;
@@ -1968,6 +2073,18 @@ export class Worker {
       await this.#failActivity(task, { type: 'ActivityNotRegistered', message: `activity type ${task.activity_type} is not registered on this worker`, non_retryable: false });
       return;
     }
+    const resume: HeartbeatResume = this.#heartbeatResume ? heartbeatResume(task, this.#transport.namespace, this.taskQueue) : { kind: 'unavailable' };
+    if (resume.kind === 'invalid') {
+      // Refused before the activity runs, as in the Go, PHP, Python and Rust
+      // SDKs: nothing is reported, the lease expires and the Server offers
+      // the attempt again.
+      this.#logger.error?.('activity claim has an inconsistent heartbeat checkpoint; the attempt is not run', {
+        taskId: task.task_id,
+        activityType: task.activity_type,
+        reason: resume.reason,
+      });
+      return;
+    }
     const args = await this.#activityArguments(task);
     if (args === null) {
       return;
@@ -1990,6 +2107,12 @@ export class Worker {
       info,
       signal: controller.signal,
       heartbeat: (progress?: HeartbeatOptions) => this.#heartbeatActivity(task, controller, progress),
+      lastHeartbeatCheckpoint: (): ActivityHeartbeatCheckpoint | null => {
+        if (resume.kind !== 'available') {
+          throw new ActivityHeartbeatResumeUnavailable();
+        }
+        return resume.checkpoint;
+      },
     });
     let value: unknown;
     try {

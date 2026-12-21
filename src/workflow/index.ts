@@ -48,8 +48,10 @@ export {
   NondeterminismError,
   type Refusal,
   type RefusalKind,
+  SagaCompensationFailed,
   WorkflowShapeError,
 } from './errors.ts';
+export { Saga } from './saga.ts';
 export type {
   CancellationScopeCapability,
   CheckpointStep,
