@@ -14,6 +14,14 @@
   `ActivityContext.closeWorkerSession(reason?)` and
   `ActivityInfo.workerSessionId`. Added `client.workerSessions()` and
   `client.workerSession(id)` for session diagnostics.
+- **Staged patches:** `WorkerOptions.supportedPatchIds` declares change ids
+  whose `ctx.patched(id)` branch an operator turns on. Runs take the legacy
+  branch until every live workflow worker on the task queue declares the id
+  and an operator activates it, and each run keeps its first decision. Needs
+  a Server with `DW_WORKFLOW_TURN_ENROLLMENT=true` (worker protocol 1.24).
+  `replay()` takes `stagedPatchIds` and `turns`, and rejects with the new
+  `UnsupportedWorkflowPatchError` for a recorded staged patch that is not
+  listed.
 - **Sticky execution and history suffixes:** workers that run workflows with
   `stickyCacheSize > 0` now declare `sticky_execution` (and
   `sticky_history_suffix` when the Server advertises version 1), send
@@ -27,6 +35,11 @@
   revoked token) rejected `run()` and deregistered while its other polls went
   on. All of its polls now stop, tasks it already took finish, and then
   `run()` rejects.
+- **Fixed:** an activity, timer or child that finished while the task of a
+  signal, an update or a condition input was running is recorded before that
+  input. The run kept in memory had handled the input first, so its next task
+  could take another branch than a replay of its history takes. Such a task
+  now replays from history.
 - **Fixed:** a workflow history that ends before the task's claim does, or a
   history page that repeats its cursor, now fails the workflow task before any
   workflow code runs.

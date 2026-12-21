@@ -253,7 +253,9 @@ stop the worker, because retrying cannot fix them.
    an event without `workflow_sequence` matches the same `SignalReceived`
    with it (keeping the copy that carries `workflow_sequence`), while
    conflicting values or any other mismatch drop the warm run and replay
-   cold without failing the task. A warm run that refuses the history (for
+   cold without failing the task. The warm run also refuses a task whose new
+   events list an outcome before the application of a claim it already
+   applied (see [Claims](#claims-signals-updates-and-condition-input)). A warm run that refuses the history (for
    example after a task retry) is disposed and the task replays cold once.
 3. `run.activate(history, claim)`. The engine accepts Native's history as
    recorded: a leading `StartAccepted`, and the informational
@@ -297,6 +299,14 @@ handler, and `ConditionWaitSatisfied` or the wait's `condition_timeout`
 wait (same key, fingerprint and occurrence id) with the time left until the
 first opening's deadline, measured from the signal's `recorded_at`.
 
+An activity, timer or child can finish while a claim's task is leased.
+Native then records the outcome before the application that the task's
+completion records, so replay applies the outcome first, although the run
+that held the claim had not seen it. A warm run in that position refuses its
+next task, and the worker replays cold. A run whose turns are known (see
+[Staged patches](#staged-patches)) keeps the order of its turns instead,
+warm and cold.
+
 ### Sequences
 
 The Server assigns authored sequences itself, and the engine's numbering
@@ -336,6 +346,59 @@ history alone is larger is neither claimed nor kept. A history that has a gap,
 ends before the claim does or repeats a page cursor fails the task before any
 workflow code runs. When `stickyCacheSize` is `0` or the worker runs only activities, it declares
 `sticky_execution` unsupported and replays cold.
+
+### Staged patches
+
+With `supportedPatchIds` set, a worker that runs workflows offers the
+manifest entries `workflow_task_turns` and `staged_workflow_patches`
+(`minimum_protocol_version: 1.24`) and the top-level `supported_patch_ids`,
+when the cluster info advertises both entries at 1.24. Native confirms with
+`protocol_version: 1.24` and both capabilities. From then on workflow-task
+polls, history pages, scope-prefix checkpoints, completions and failures are
+sent at 1.24, also when a completion carries a target build. Native accepts
+1.24 on no other workflow-task route, so heartbeats, cancellation deliveries
+and the other scope routes stay at 1.20.
+
+A claim of a run Native tracks carries:
+
+- `workflow_task_turn`, the open turn, and `workflow_task_turns`, every turn,
+  paged beside the history. A turn covers the history between its start and
+  end sequences, and a retried attempt keeps its turn;
+- `staged_workflow_patch_state`, the state of each staged id on the queue,
+  frozen when the turn opened: `unready`, `inactive` or `active`.
+
+The list must run from turn 1 to the claim's open turn without a gap, and the
+states must name that turn; anything else fails the task before workflow code
+runs. `src/workflow/turns.ts` checks the list and follows which turn runs the
+workflow's code: after an event a task wrote, the turn that wrote it; after
+an outcome, the first turn that opened once it was recorded.
+
+`ctx.patched(id)` and `ctx.deprecatePatch(id)` with a declared id then decide:
+
+| Where the call runs | Decision |
+| --- | --- |
+| its marker is the next record, within the turn | the recorded version |
+| the open turn, `active` | records version 1 |
+| the open turn, `inactive` | records version -1 |
+| the open turn, `unready` or not staged | the legacy branch, nothing recorded |
+| a committed turn without the marker, or before a later record | the legacy branch, nothing recorded |
+| a query, an update validation, or a run without turns | the legacy branch, nothing recorded |
+
+A marker has `min_supported` -1 and `max_supported` 1, and its task sends it
+even when it is the only command, because the decision belongs to that turn.
+`ctx.getVersion` with a declared id is refused
+(`staged_patch_version_conflict`).
+
+A history whose marker has `staged_workflow_patch: true` and an id the worker
+does not declare is not replayed. The worker releases the task with failure
+type `worker_incompatibility`, reason `unsupported_workflow_patch`,
+`change_id` and `recorded_version`, and Native offers it to another worker.
+Queries and update validations are released the same way.
+
+One case is not reproduced exactly: a lease expires, the retry of the same
+turn handles an outcome recorded after the first attempt began, that outcome
+leads to an `unready` patch, and the turn records nothing after it. The next
+turn asks for that decision again.
 
 ## Query tasks
 
@@ -570,7 +633,6 @@ Aborting the run signal:
 These worker-side contracts are not declared, so the Server never routes
 their work here:
 
-- worker sessions and the sticky history suffix;
 - the prepared local activity routes and the `prepared_local_activities`
   capabilities, which a scoped or grouped local activity needs; those
   shapes are refused instead (see
@@ -620,6 +682,11 @@ their work here:
   workflow was busy, repeated ids and positions, a continued run's cursor
   checkpoint, the cursors and waits a completion reports, and the names and
   batch sizes refused.
+- `test/workflow/staged-patches.test.ts` and
+  `test/worker/staged-patches.test.ts`: every staged decision, turn order,
+  400 seeded rollouts whose warm runs, cold replays and reads must agree,
+  the registration offer, the protocol version of each request, malformed
+  claims and releases.
 - `test/workflow/validators.test.ts`: update validators declared on the
   definition, approving and rejecting against replayed state, and the
   faults (an async validator, a durable call).
@@ -677,5 +744,8 @@ their work here:
   run, failed for a child, and the refused start), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
-  3.71.0 (SQLite, pinned by digest) as a service container on every pull
-  request and push to `main`.
+  3.73.0 (SQLite, pinned by digest) as a service container on every pull
+  request and push to `main`. A second leg, `(staged patches)`,
+  runs the suite with `DW_STAGED_PATCHES=1` against a Server with
+  `DW_WORKFLOW_TURN_ENROLLMENT=true`: every worker opts in, so workflow
+  tasks run at protocol 1.24, and the staged rollout tests run too.

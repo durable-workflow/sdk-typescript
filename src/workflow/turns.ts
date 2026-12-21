@@ -143,6 +143,16 @@ export class TurnCursor {
     this.#enter(this.#turns.findIndex((turn) => turn.history_start_sequence >= sequence));
   }
 
+  /**
+   * The last history sequence of the turn that held its lease when the event
+   * at `sequence` was recorded (infinity while it is open), or null when the
+   * event was recorded between two turns.
+   */
+  leaseEnd(sequence: number): number | null {
+    const turn = this.#turns.find((candidate) => candidate.history_end_sequence === null || candidate.history_end_sequence >= sequence);
+    return turn === undefined || sequence <= turn.history_start_sequence ? null : (turn.history_end_sequence ?? Number.POSITIVE_INFINITY);
+  }
+
   /** Whether a committed turn covers the event at `sequence`, so workflow code can have seen it. */
   committed(sequence: number): boolean {
     return this.#turns.some((turn) => turn.history_end_sequence !== null && turn.history_end_sequence >= sequence);

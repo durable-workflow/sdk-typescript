@@ -47,6 +47,7 @@ export {
   type WorkflowLogger,
   type WorkflowLogSink,
   WorkflowRun,
+  type ReplayOptions,
   type WorkflowRunOptions,
 } from './engine.ts';
 export {

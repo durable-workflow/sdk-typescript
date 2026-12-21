@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, implementActivity } from '../../src/index.ts';
-import { client, closed, eventTypes, history, registered, skip, start, unique, withWorker } from './support.ts';
+import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, type WorkflowDefinition } from '../../src/index.ts';
+import { client, closed, eventTypes, eventually, history, registered, skip, start, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[string], string>('it.sticky.work');
 const proceed = defineSignal<[string]>('it.sticky.proceed');
@@ -195,5 +195,65 @@ describe('sticky execution against a real Native Server', { skip }, () => {
       secondPolls.some((poll) => poll.stickyReplayMode === 'forced_cold_replay'),
       `expected worker-b claim to be forced_cold_replay, polls=${JSON.stringify(secondPolls)}`,
     );
+  });
+
+  test('an activity that finishes while a signal task runs leaves the run on the branch its history replays', async () => {
+    const taskQueue = unique('ts-sticky-order');
+    const flagged = defineWorkflow(
+      'it.sticky.flagged',
+      async (ctx) => {
+        let flag = 'unset';
+        ctx.setSignalHandler(proceed, (value) => {
+          flag = value;
+        });
+        await ctx.activity(work, 'first');
+        return ctx.activity(work, flag);
+      },
+      { signals: [proceed] },
+    );
+    let finishFirst!: () => void;
+    const mayFinish = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    let recorded!: () => void;
+    const firstRecorded = new Promise<void>((resolve) => {
+      recorded = resolve;
+    });
+    let reports = 0;
+    // Holds the signal task's report (it sends no command) until Native recorded the activity's outcome.
+    const holding: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (/\/workflow-tasks\/[^/]+\/(complete|fail)$/.test(path) && ++reports === 2) {
+        finishFirst();
+        await firstRecorded;
+      }
+      const answer = await fetch(input, init);
+      if (/\/activity-tasks\/[^/]+\/complete$/.test(path)) {
+        recorded();
+      }
+      return answer;
+    };
+    const slow = implementActivity(work, async (_ctx, label) => {
+      if (label === 'first') {
+        await mayFinish;
+      }
+      return `done:${label}`;
+    });
+    await withWorker({ taskQueue, workflows: [flagged], activities: [slow], fetch: holding }, async () => {
+      await registered(taskQueue);
+      const handle = await client().start(flagged, { workflowId: unique('sticky-order'), taskQueue, args: [] });
+      await eventually(async () => (eventTypes(await history(handle.workflowId, handle.runId as string)).includes('ActivityStarted') ? true : undefined));
+      await handle.signal(proceed, 'set');
+      const result = await handle.result({ signal: AbortSignal.timeout(30_000) });
+      const events = (await handle.history()) as unknown as HistoryEvent[];
+      const types = events.map((event) => event.event_type);
+      assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('SignalApplied'), types.join(' '));
+      // Replaying the history up to the second activity sends what the worker sent.
+      const second = types.lastIndexOf('ActivityScheduled');
+      const replayed = await replay(flagged as unknown as WorkflowDefinition<readonly unknown[], unknown>, events.slice(0, second), { decodePayload: (payload) => fromEnvelope(payload) });
+      const [next] = replayed.steps;
+      assert.ok(next?.kind === 'command' && next.command.type === 'schedule_activity');
+      assert.equal(result, `done:${String((next.command.arguments as unknown[])[0])}`);
+    });
   });
 });

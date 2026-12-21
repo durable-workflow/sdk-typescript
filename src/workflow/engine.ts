@@ -68,7 +68,7 @@ import {
   type WorkflowDefinition,
   wireName,
 } from './references.ts';
-import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTurns } from './turns.ts';
+import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
 
 const MAX_GROUP_SIZE = 1000;
@@ -927,6 +927,11 @@ function externalSignalResult(event: HistoryEvent): ExternalSignalResult {
 /** Outcomes a workflow-task completion records, besides the steps it sends. */
 const TASK_OUTCOME_EVENTS: ReadonlySet<string> = new Set(['SignalApplied', 'UpdateApplied', 'UpdateCompleted', 'ConditionWaitSatisfied']);
 
+/** Whether the event records what a task's completion applied: a signal, an update or a satisfied condition. */
+function isApplication(event: HistoryEvent): boolean {
+  return TASK_OUTCOME_EVENTS.has(event.event_type) || event.event_type === 'MessageCursorAdvanced';
+}
+
 /** The failed run a redriven run continues, from its `WorkflowStarted`, or null for any other run. */
 function redriveSource(started: HistoryEvent): string | null {
   return started.payload?.['recovery_kind'] === 'redrive' ? text(started.payload['continued_from_run_id']) : null;
@@ -1198,6 +1203,8 @@ class RunCore {
   /** The run's logical turns for the task being processed, when Native tracks them. */
   #turns: WorkflowTurns | undefined;
   readonly #turnCursor = new TurnCursor();
+  /** The recorded applications applied before the history cursor reached them. */
+  readonly #appliedAhead = new Set<number>();
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
   #localPromises = new WeakSet<DurablePromise<unknown>>();
@@ -1308,6 +1315,10 @@ class RunCore {
     }
     this.#turns = turns;
     this.#turnCursor.load(turns?.turns ?? []);
+    if (turns === undefined) {
+      // With its turns, a run applies a claim where its turn did instead.
+      this.#checkClaimOrder(events);
+    }
     this.#ingest(events);
     this.#activation++;
     this.#claim = claim ?? null;
@@ -1370,10 +1381,21 @@ class RunCore {
         break;
       }
       if (step === 'apply') {
-        const event = this.#history[this.#cursor] as HistoryEvent;
-        this.#cursor++;
-        if (this.#unseenByReader(event)) {
+        let event = this.#history[this.#cursor] as HistoryEvent;
+        const ahead = this.#applicationAhead(event);
+        if (ahead === 'claim') {
+          this.#applyPendingClaim();
+          await this.#settleTurn();
           continue;
+        }
+        if (ahead !== null) {
+          this.#appliedAhead.add(ahead.sequence);
+          event = ahead;
+        } else {
+          this.#cursor++;
+          if (this.#appliedAhead.has(event.sequence) || this.#unseenByReader(event)) {
+            continue;
+          }
         }
         await this.#chaosHops();
         this.#enterTurnOf(event);
@@ -1398,11 +1420,51 @@ class RunCore {
     }
     // Native records a selection's winner right after the outcome that won.
     const cause = event.event_type === 'SelectionResolved' ? (this.#history[event.sequence - 2] ?? event) : event;
-    if (writtenByTask(cause) || cause.event_type === 'MessageCursorAdvanced') {
+    if (writtenByTask(cause) || isApplication(cause)) {
       this.#turnCursor.enterWriterOf(event.sequence);
     } else {
       this.#turnCursor.enterAfter(event.sequence);
     }
+  }
+
+  /**
+   * What a turn applied before `event`, an outcome recorded while the turn
+   * held its lease: the claim this task still has to apply, or the recorded
+   * application of the turn's claim, which history lists after the outcome.
+   * Null for any other event, and for a run without turns.
+   */
+  #applicationAhead(event: HistoryEvent): HistoryEvent | 'claim' | null {
+    if (this.#turns === undefined || writtenByTask(event) || !WAKE_EVENTS.has(event.event_type)) {
+      return null;
+    }
+    const end = this.#turnCursor.leaseEnd(event.sequence);
+    if (end === null) {
+      return null;
+    }
+    for (let index = this.#cursor + 1; index < this.#history.length; index++) {
+      const later = this.#history[index] as HistoryEvent;
+      if (later.sequence > end) {
+        break;
+      }
+      if (isApplication(later) && !this.#appliedAhead.has(later.sequence)) {
+        return later;
+      }
+    }
+    return end === Number.POSITIVE_INFINITY && this.#claim !== null ? 'claim' : null;
+  }
+
+  /** Applies the claim this task was leased for, once. Returns whether anything changed. */
+  #applyPendingClaim(): boolean {
+    const pending = this.#claim;
+    this.#claim = null;
+    if (pending === null) {
+      return false;
+    }
+    // No earlier task applied the claim: from here on code runs for the first time.
+    this.#atClaim = true;
+    this.#enterTurnOf(undefined);
+    this.#claimApplied = this.#applyClaim(pending);
+    return this.#claimApplied;
   }
 
   /**
@@ -1450,18 +1512,7 @@ class RunCore {
    */
   #historyStep(): 'stop' | 'settle' | 'apply' {
     if (this.#poisoned() || this.#cursor >= this.#history.length) {
-      const pending = this.#claim;
-      this.#claim = null;
-      if (pending !== null && !this.#poisoned()) {
-        // No earlier task applied the claim: from here on code runs for the first time.
-        this.#atClaim = true;
-        this.#enterTurnOf(undefined);
-        if (this.#applyClaim(pending)) {
-          this.#claimApplied = true;
-          return 'settle';
-        }
-      }
-      return 'stop';
+      return !this.#poisoned() && this.#applyPendingClaim() ? 'settle' : 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
     if (this.#isRecord(event)) {
@@ -1546,6 +1597,32 @@ class RunCore {
     this.#reusedResults.clear();
     this.#reusedMatched.clear();
     this.#claim = null;
+  }
+
+  /**
+   * Refuses a task this run cannot take because it saw another order than
+   * history records. A claimed signal, update or condition input is applied
+   * at the end of its task's history, but Native records the application when
+   * the task completes. An outcome recorded in between comes first in
+   * history, so a cold replay applies it first. The caller replays the
+   * history cold instead.
+   */
+  #checkClaimOrder(events: readonly HistoryEvent[]): void {
+    if (!this.#claimApplied || !Array.isArray(events)) {
+      return;
+    }
+    let outcome: HistoryEvent | undefined;
+    for (const event of events.slice(this.#history.length)) {
+      if (isApplication(event)) {
+        if (outcome !== undefined) {
+          throw new Error(`history records ${outcome.event_type} before the ${event.event_type} this run had already applied`);
+        }
+        return;
+      }
+      if (WAKE_EVENTS.has(event.event_type) && !writtenByTask(event)) {
+        outcome ??= event;
+      }
+    }
   }
 
   #ingest(events: readonly HistoryEvent[]): void {
@@ -6183,6 +6260,16 @@ export class WorkflowRun {
   }
 }
 
+/** Options for {@link replay}. */
+export interface ReplayOptions extends WorkflowRunOptions {
+  /**
+   * The run's logical turns, `workflow_task_turns` of its history export, for
+   * a run whose workers declare staged patches. They place an outcome that
+   * was recorded while a workflow task ran after what that task applied.
+   */
+  turns?: readonly WorkflowTaskTurn[];
+}
+
 /**
  * Replays a complete history offline and disposes the run.
  *
@@ -6194,14 +6281,14 @@ export class WorkflowRun {
 export async function replay(
   definition: WorkflowDefinition<readonly never[], unknown>,
   history: readonly HistoryEvent[],
-  options: WorkflowRunOptions = {},
+  options: ReplayOptions = {},
 ): Promise<ActivationResult> {
   const run = new WorkflowRun(definition, options);
   try {
     if (options.stagedPatchIds !== undefined) {
       refuseUndeclaredPatches(history, new Set(options.stagedPatchIds));
     }
-    return await run.activate(history);
+    return await run.activate(history, undefined, undefined, options.turns === undefined ? undefined : { turns: options.turns, readOnly: true });
   } finally {
     run.dispose();
   }

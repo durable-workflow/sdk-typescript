@@ -222,6 +222,43 @@ describe('a declared staged patch', () => {
     }
   });
 
+  test("an outcome recorded while a signal's task ran comes after what that task decided", async () => {
+    const both = defineWorkflow('test.staged-lease', async (ctx) => {
+      const order: string[] = [];
+      let release!: () => void;
+      const poked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      ctx.setSignalHandler(poke, () => release());
+      const side = poked.then(async () => {
+        order.push(`patched:${await ctx.patched('change')}`);
+      });
+      await ctx.activity(work, 'slow');
+      order.push('activity');
+      await ctx.activity(work, 'last');
+      await side;
+      return order;
+    }, { signals: [poke] });
+    for (const cold of [false, true]) {
+      const run = new Turns(both);
+      await run.task({});
+      const claim = run.history.signal('test.poke');
+      // The activity completes while the signal's task is leased.
+      assert.equal(marker(await run.task({ change: 'active' }, { claim, during: () => run.history.complete(1, 'done') })), 1);
+      const types = run.history.events.map((event) => event.event_type);
+      assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('SignalApplied'));
+      await run.task({ change: 'inactive' }, { cold });
+      run.history.complete(3, 'done');
+      const last = await run.task({}, { cold });
+      assert.deepEqual((last as { result?: unknown }).result, ['patched:true', 'activity'], `cold: ${cold}`);
+      // An exported history replays with the turns of its export.
+      const replayed = await replay(both as unknown as Definition, run.history.events, { ...staged(), turns: run.turns });
+      assert.deepEqual((replayed as { result?: unknown }).result, ['patched:true', 'activity']);
+      assert.deepEqual(replayed.steps, []);
+      run.dispose();
+    }
+  });
+
   test('getVersion() on the id is refused, before or after patched()', async () => {
     const orders = [
       defineWorkflow('test.staged-mixed', async (ctx) => [await ctx.patched('change'), await ctx.getVersion('change', -1, 1)]),
@@ -378,7 +415,8 @@ test('randomized rollouts: warm runs, cold replays and reads agree on every deci
       for (const result of [last, read]) {
         assert.ok(result.outcome === 'open' || result.outcome === 'completed', `seed ${seed}: ${JSON.stringify(result)}`);
       }
-      assert.deepEqual(read.steps, [], `seed ${seed}: a read decides nothing`);
+      // A read can run ahead into an outcome no turn has handled, but it decides no patch.
+      assert.equal(marker(read), undefined, `seed ${seed}`);
     }
     assert.equal(last?.outcome, 'completed', `seed ${seed}`);
     const decisions = (last as { result: Record<string, boolean> }).result;

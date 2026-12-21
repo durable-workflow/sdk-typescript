@@ -395,6 +395,54 @@ describe('Sticky execution claims, suffix merge and miss refetch', () => {
   });
 });
 
+describe('An outcome recorded while a signal task was leased', () => {
+  test('replays cold instead of continuing the warm run, which saw the signal first', async () => {
+    const flagged = defineWorkflow(
+      'sticky.flagged',
+      async (ctx) => {
+        let flag = 'unset';
+        ctx.setSignalHandler(ping, (value) => {
+          flag = value;
+        });
+        await ctx.activity(step, 'first');
+        return ctx.activity(step, flag);
+      },
+      { signals: [ping] },
+    );
+    const server = new FakeServer();
+    withSuffixClusterInfo(server, true);
+    const task = (id: string, after: number, events: HistoryEvent[], fields: Record<string, unknown> = {}): Record<string, unknown> =>
+      rawWorkflowTask({
+        task_id: id,
+        workflow_id: 'wf-flagged',
+        run_id: 'run-flagged',
+        workflow_type: 'sticky.flagged',
+        arguments: encodeArguments([]),
+        sticky_replay_mode: after === 0 ? 'cold_replay' : 'sticky_hit_expected',
+        history_after_sequence: after,
+        history_last_sequence: after + events.length,
+        history_events: events,
+        ...fields,
+      });
+    const received: HistoryEvent = { sequence: 3, id: 'ev-3', event_type: 'SignalReceived', payload: { signal_id: 's-1', signal_name: 'sticky.ping', signal_wait_id: 'signal-command:s-1', arguments: encodeArguments(['set']) } };
+    const applied: HistoryEvent = { sequence: 5, id: 'ev-5', event_type: 'SignalApplied', payload: { signal_id: 's-1', signal_name: 'sticky.ping', signal_wait_id: 'signal-command:s-1', arguments: encodeArguments(['set']) } };
+    server.workflowTasks.push(task('wt-1', 0, [started(1, [])]));
+    await running(createWorker(server, { workflows: [flagged] }), async () => {
+      await server.until('/wt-1/complete');
+      server.workflowTasks.push(task('wt-2', 1, [activityScheduled(2, 1, 'first'), received], { resume_source_kind: 'workflow_signal', workflow_signal_id: 's-1' }));
+      server.wake();
+      // The signal's task sends no command, so it waits for history.
+      await server.until('/wt-2/fail');
+      server.workflowTasks.push(task('wt-3', 3, [activityCompleted(4, 1, 'ok:first'), applied]));
+      server.wake();
+      const [completion] = await server.until('/wt-3/complete');
+      const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(command?.['type'], 'schedule_activity');
+      assert.deepEqual(command?.['arguments'], encodeArguments(['unset']));
+    });
+  });
+});
+
 describe('Sticky histories that cannot be replayed', () => {
   function suffixClaim(run: string, events: HistoryEvent[]): Record<string, unknown> {
     return rawWorkflowTask({
