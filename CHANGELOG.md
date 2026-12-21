@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Sticky execution and history suffixes:** workers that run workflows with
+  `stickyCacheSize > 0` now declare `sticky_execution` (and
+  `sticky_history_suffix` when the Server advertises version 1), send
+  `sticky_cache` claims on open completions (configured with
+  `stickyCacheTtlSeconds`, 1 to 3600, default 300), merge sticky history
+  suffixes onto cached runs, refetch full history from sequence 1 on a
+  suffix miss or `forced_cold_replay`, and compare cached histories under the
+  late `SignalReceived.payload.workflow_sequence` rule.
+
 ## 0.3.0 - 2026-12-21
 
 - **Retiring a patch:** `ctx.deprecatePatch(changeId)` replaces

@@ -12,12 +12,14 @@ import type { WorkflowRun } from './engine.ts';
 export class RunCache {
   readonly #capacity: number;
   readonly #runs = new Map<string, WorkflowRun>();
+  readonly #onEvict: ((runId: string) => void) | undefined;
 
-  constructor(capacity: number) {
+  constructor(capacity: number, onEvict?: (runId: string) => void) {
     if (!Number.isSafeInteger(capacity) || capacity < 0) {
       throw new TypeError('RunCache capacity is a non-negative integer');
     }
     this.#capacity = capacity;
+    this.#onEvict = onEvict;
   }
 
   /** The number of warm runs held. */
@@ -48,6 +50,7 @@ export class RunCache {
       const [oldest, evicted] = this.#runs.entries().next().value as [string, WorkflowRun];
       this.#runs.delete(oldest);
       evicted.dispose();
+      this.#onEvict?.(oldest);
     }
   }
 
