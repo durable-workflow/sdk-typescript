@@ -470,6 +470,124 @@ describe('Workflow tasks', () => {
   });
 });
 
+describe('Versioning and time control', () => {
+  const continuing = defineWorkflow('test.continuing', async (ctx) => ctx.continueAsNew([], { targetBuild: 'promoted' }));
+  const budgeted = defineWorkflow('test.budgeted', async (ctx) => ctx.historyBudget());
+  const child = defineWorkflow('test.cleanup-child', async () => 'child');
+  const parent = defineWorkflow('test.cleanup-parent', async (ctx) => ctx.child(child, { executionTimeoutSeconds: 60, timeoutCleanupSeconds: 5 }));
+
+  test('a worker that runs workflows declares timeout cleanup and continue-as-new target builds; an activity worker does not', async () => {
+    const server = new FakeServer();
+    await running(worker(server), async () => {
+      const [registration] = await server.until('/worker/register');
+      assert.ok((registration?.body['capabilities'] as string[]).includes('timeout_cleanup'));
+      const manifest = registration?.body['capability_manifest'] as Record<string, unknown>;
+      assert.deepEqual(manifest['timeout_cleanup'], { supported: true, minimum_protocol_version: '1.20', version: 1 });
+      assert.deepEqual(manifest['continue_as_new_target_build'], { supported: true, minimum_protocol_version: '1.21' });
+      assert.equal(registration?.protocol, '1.20');
+    });
+    const activities = new FakeServer();
+    await running(worker(activities, { workflows: [] }), async () => {
+      const [registration] = await activities.until('/worker/register');
+      assert.ok(!(registration?.body['capabilities'] as string[]).includes('timeout_cleanup'));
+      const manifest = registration?.body['capability_manifest'] as Record<string, unknown>;
+      assert.equal(manifest['timeout_cleanup'], undefined);
+      assert.equal(manifest['continue_as_new_target_build'], undefined);
+    });
+  });
+
+  test('a negotiated target build completes at protocol 1.21; a missing promoted build fails the task with its reason', async () => {
+    const server = new FakeServer();
+    server.registrationAnswer = { protocol_version: '1.21' };
+    server.registrationCapabilities = { continue_as_new_target_build: true };
+    server.handlers.set('/complete', () => ({ status: 409, body: { reason: 'promoted_build_unavailable', retryable: true, message: 'no promoted build' } }));
+    server.workflowTasks.push(workflowTask({ run: 'r-target', type: 'test.continuing', events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { workflows: [continuing], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      assert.equal(completion?.protocol, '1.21');
+      assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>)[0], { type: 'continue_as_new', arguments: toEnvelope([]), target_build: 'promoted' });
+      const [failure] = await server.until('/fail');
+      assert.equal(failure?.protocol, '1.21');
+      assert.deepEqual(failure?.body['failure'], {
+        type: 'PromotedBuildUnavailable',
+        message: 'The promoted build is unavailable for the successor workflow.',
+        reason: 'promoted_build_unavailable',
+      });
+      // Polls keep the worker's own protocol version.
+      assert.ok(server.calls('/poll').every((poll) => poll.protocol === '1.20'));
+    });
+  });
+
+  test('without the negotiated protocol, a continuation with a target build is refused before anything is sent', async () => {
+    const server = new FakeServer();
+    server.registrationCapabilities = { continue_as_new_target_build: true };
+    server.workflowTasks.push(workflowTask({ run: 'r-target-refused', type: 'test.continuing', events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { workflows: [continuing], activities: [] }), async () => {
+      const [failure] = await server.until('/fail');
+      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
+      assert.equal(server.calls('/complete').length, 0);
+    });
+  });
+
+  test("the history budget reads the task's figures", async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'r-budget',
+        type: 'test.budgeted',
+        events: [['WorkflowStarted', {}]],
+        extra: {
+          total_history_events: 120,
+          history_size_bytes: 4096,
+          history_fan_out: 3,
+          continue_as_new_recommended: false,
+          history_budget_pressure: 'approaching',
+          history_budget_pressure_dimensions: ['event_count'],
+        },
+      }),
+    );
+    await running(worker(server, { workflows: [budgeted], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [recorded] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(recorded?.['type'], 'record_side_effect');
+      assert.deepEqual(fromEnvelope(recorded?.['result']), {
+        type: 'durable-workflow.history-budget',
+        event_count: 120,
+        size_bytes: 4096,
+        fan_out: 3,
+        continue_as_new_recommended: false,
+        pressure: 'approaching',
+        pressure_dimensions: ['event_count'],
+      });
+    });
+  });
+
+  test("a child's cleanup allowance is sent when the Server advertises timeout cleanup version 1", async () => {
+    for (const [advertised, expected] of [
+      [{ supported: true, version: 1 }, 'start_child_workflow'],
+      [{ supported: true, version: 2 }, null],
+      [undefined, null],
+    ] as const) {
+      const server = new FakeServer();
+      if (advertised !== undefined) {
+        server.capabilities = { ...server.capabilities, timeout_cleanup: advertised };
+      }
+      server.workflowTasks.push(workflowTask({ run: 'r-child', type: 'test.cleanup-parent', events: [['WorkflowStarted', {}]] }));
+      await running(worker(server, { workflows: [parent, child], activities: [] }), async () => {
+        if (expected === null) {
+          const [failure] = await server.until('/fail');
+          assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
+          return;
+        }
+        const [completion] = await server.until('/complete');
+        const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+        assert.equal(command?.['type'], expected);
+        assert.equal(command?.['timeout_cleanup_seconds'], 5);
+      });
+    }
+  });
+});
+
 describe('Capabilities digest', () => {
   test('learns the capabilities at registration, then polls with their digest and reads them in full', async () => {
     const server = new FakeServer();

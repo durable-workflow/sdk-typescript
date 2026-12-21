@@ -173,8 +173,18 @@ Workflow code can also:
   fails with a `SagaCompensationFailed` that keeps both failures;
 - record a non-deterministic value once with `ctx.sideEffect(fn)`;
 - branch on code changes with `ctx.patched(changeId)` or
-  `ctx.getVersion(changeId, min, max)`;
-- start a fresh run with `ctx.continueAsNew(args)`;
+  `ctx.getVersion(changeId, min, max)`, and keep a patch's change point
+  with `ctx.deprecatePatch(changeId)` after its legacy branch is deleted;
+- start a fresh run with `ctx.continueAsNew(args)`, on the task queue's
+  promoted build with `{ targetBuild: 'promoted' }`;
+- read the Server's history budget with `ctx.historyBudget()`, recorded
+  once so replay decides the same way, and continue as new when
+  `continueAsNewRecommended` is set;
+- read the schedule fire that started the run with `ctx.scheduleOrigin()`;
+- clean up before a timeout: a run started with `timeoutCleanupSeconds`
+  (and `executionTimeoutSeconds` or `runTimeoutSeconds`) receives a
+  `CancelledError` with `cancellationCause: 'timeout'` at its work deadline,
+  and may run compensations before the run closes as timed out;
 - signal another workflow with
   `ctx.signalExternalWorkflow(workflowId, signal, ...args)`, which resolves
   with the recorded outcome (`delivered`, `target_not_found`,
@@ -295,7 +305,7 @@ Server. Start one with SQLite and point the suite at it:
 ```bash
 docker run -d --rm --name dw-server -p 127.0.0.1:8080:8080 \
   -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token \
-  ghcr.io/durable-workflow/server:3.68.0
+  ghcr.io/durable-workflow/server:3.71.0
 DW_SERVER_URL=http://127.0.0.1:8080 DW_SERVER_TOKEN=dev-token npm run test:integration
 ```
 

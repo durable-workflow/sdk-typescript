@@ -83,6 +83,32 @@ export class History {
     return this.add('CooperativeCancellationRequested', { workflow_command_id: this.runCancellation, reason });
   }
 
+  /** Whether the run is in timeout cleanup, so Native closes it as timed out. */
+  timeoutCleanup = false;
+
+  /**
+   * The run's work deadline passes: Native records the start of its timeout
+   * cleanup and the engine's cooperative cancellation request, cause
+   * `timeout`, at the root of its own lineage.
+   */
+  requestTimeoutCleanup(): this {
+    this.runCancellation = 'timeout-request-1';
+    this.timeoutCleanup = true;
+    this.add('WorkflowTimeoutCleanupStarted', { timeout_kind: 'execution', allowance_seconds: 30 });
+    return this.add('CooperativeCancellationRequested', {
+      workflow_command_id: this.runCancellation,
+      reason: 'Workflow work deadline passed; timeout cleanup requested.',
+      cancellation: {
+        schema: 'durable-workflow.cancellation-context/v1',
+        request_id: this.runCancellation,
+        root_request_id: this.runCancellation,
+        parent_request_id: null,
+        source: 'system',
+        cause: 'timeout',
+      },
+    });
+  }
+
   /** Native propagates a cancellation request to a scope (from the run, or an ancestor's delivery). */
   propagateScopeRequest(scopeId: string, parent: string): this {
     const requestId = `scope-request-${this.#scopeRequests.size + 1}`;
@@ -470,13 +496,28 @@ export class History {
           });
           break;
         case 'continue_as_new':
-          this.add('WorkflowContinuedAsNew', { sequence, continued_to_run_id: 'run-2', closed_reason: 'continued' });
+          this.add('WorkflowContinuedAsNew', {
+            sequence,
+            continued_to_run_id: 'run-2',
+            closed_reason: 'continued',
+            ...(command['target_build'] === undefined ? {} : { build_transition: { resolution: command['target_build'] } }),
+          });
           break;
         case 'complete_workflow':
-          this.add('WorkflowCompleted', { output: command['result'] });
+          if (this.timeoutCleanup) {
+            this.add('WorkflowTimedOut', { timeout_cleanup: { outcome: 'completed', timeout_kind: 'execution' } });
+          } else {
+            this.add('WorkflowCompleted', { output: command['result'] });
+          }
           break;
         case 'fail_workflow':
-          this.add('WorkflowFailed', { message: command['message'] });
+          if (this.timeoutCleanup) {
+            // Only the escaped interruption marker means the cleanup completed.
+            const marker = (command['failure'] as Record<string, unknown> | undefined)?.['interruption'];
+            this.add('WorkflowTimedOut', { timeout_cleanup: { outcome: marker === 'timeout_cleanup' ? 'completed' : 'failed', timeout_kind: 'execution' } });
+          } else {
+            this.add('WorkflowFailed', { message: command['message'] });
+          }
           break;
         default:
           throw new Error(`the test Server does not record ${command.type}`);

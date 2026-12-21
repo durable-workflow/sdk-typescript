@@ -181,6 +181,40 @@ export interface ServerCapabilities {
   signal_external_workflow?: boolean;
   /** Whether the Server retries a failed child run under the `retry_policy` of `start_child_workflow` (`capabilities.child_workflow_retry_policy` of the cluster info). */
   child_workflow_retry_policy?: boolean;
+  /**
+   * Whether this worker's registration negotiated
+   * `continue_as_new_target_build` (protocol 1.21), so `continue_as_new` may
+   * carry a `target_build`.
+   */
+  continue_as_new_target_build?: boolean;
+  /**
+   * Whether the Server advertises deadline-triggered timeout cleanup
+   * (`timeout_cleanup` version 1), so a child start may reserve
+   * `timeout_cleanup_seconds`.
+   */
+  timeout_cleanup?: boolean;
+}
+
+/**
+ * The history budget figures a workflow task carries, as Native sends them.
+ * Each one is optional; a missing or malformed figure falls back as
+ * {@link WorkflowTaskRoutes.historyBudget} describes.
+ */
+export interface HistoryBudgetFigures {
+  /** The run's history event count when the task began. */
+  total_history_events?: unknown;
+  /** The last history sequence the task carries. */
+  last_history_sequence?: unknown;
+  /** The Server's measure of the history's size in bytes. */
+  history_size_bytes?: unknown;
+  /** The activities, children and other work the run opened. */
+  history_fan_out?: unknown;
+  /** Whether the history reached a continue-as-new threshold. */
+  continue_as_new_recommended?: unknown;
+  /** `ok`, `approaching` or `continue_as_new_recommended`. */
+  history_budget_pressure?: unknown;
+  /** The measures behind the pressure: `event_count`, `size_bytes`, `fan_out`. */
+  history_budget_pressure_dimensions?: unknown;
 }
 
 /** A local activity's retry policy, as `record_local_activity` carries it. */
@@ -309,6 +343,13 @@ export interface WorkflowTaskRoutes {
    * pending and nothing runs.
    */
   runLocalActivity?(request: LocalActivityRequest): Promise<LocalActivityReport>;
+  /**
+   * The history budget figures of the task being processed, which
+   * `ctx.historyBudget()` records. Without them (offline replay, a Server
+   * that sends none), the reading counts the history the run received and
+   * leaves the other figures `null`.
+   */
+  historyBudget?(): HistoryBudgetFigures;
   /** Commits the commands authored before a scope opens. Needed only when a task authors steps before a scope. */
   checkpoint?(request: {
     checkpoint_id: string;
@@ -389,7 +430,23 @@ export function isRecordEvent(event: HistoryEvent): boolean {
     const cleanup = event.payload['cancellation_cleanup'];
     return cleanup !== null && cleanup !== undefined;
   }
+  if (event.event_type === 'WorkflowTimedOut') {
+    // During timeout cleanup Native closes the run as timed out for the
+    // workflow's own terminal command, and records that command's outcome.
+    return timeoutCleanupOutcome(event) !== null;
+  }
   return RECORD_EVENTS.has(event.event_type);
+}
+
+/**
+ * The cleanup outcome a `WorkflowTimedOut` records for the workflow's own
+ * terminal command during timeout cleanup (`completed` or `failed`), or
+ * `null` when the Server timed the run out itself.
+ */
+export function timeoutCleanupOutcome(event: HistoryEvent): 'completed' | 'failed' | null {
+  const cleanup = event.payload['timeout_cleanup'];
+  const outcome = cleanup !== null && typeof cleanup === 'object' ? (cleanup as Record<string, unknown>)['outcome'] : undefined;
+  return outcome === 'completed' || outcome === 'failed' ? outcome : null;
 }
 
 /** Commands that create no workflow task. A completion must carry a blocking or terminal command with them. */
@@ -456,6 +513,9 @@ export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   'SignalRejected',
   'MessageCursorAdvanced',
   'ChildRunStarted',
+  // Timeout cleanup records its start before the engine-owned cooperative
+  // cancellation request, which is what the workflow observes.
+  'WorkflowTimeoutCleanupStarted',
 ]);
 
 /** Events Native may record before `WorkflowStarted`. */

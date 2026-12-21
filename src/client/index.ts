@@ -32,6 +32,7 @@ export {
   type SignalOptions,
   type SignalReceipt,
   type StartWorkflowOptions,
+  TimeoutCleanupNotSupportedError,
   type UpdateOptions,
   WorkflowClosedError,
   WorkflowContinuedAsNewError,

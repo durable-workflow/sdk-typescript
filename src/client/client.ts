@@ -9,7 +9,7 @@
 
 import { randomUUID } from '../random.ts';
 import { ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
-import { HttpTransport, segment, ServerError, TransportError, type TransportOptions } from '../transport/http.ts';
+import { HttpTransport, type RequestOptions, segment, ServerError, TransportError, type TransportOptions } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding } from '../transport/payload.ts';
 import {
   createdSchedule,
@@ -61,6 +61,18 @@ export interface StartWorkflowOptions<Args extends readonly unknown[]> {
   executionTimeoutSeconds?: number;
   /** Caps each run, in seconds. */
   runTimeoutSeconds?: number;
+  /**
+   * Reserves the last part of the execution or run timeout, in whole
+   * seconds (1 to 86,400), for the workflow's own timeout cleanup. At the
+   * work deadline the workflow code receives a `CancelledError` with
+   * `cancellationCause: 'timeout'` and may clean up, for example run
+   * compensations, until the hard deadline; the run then closes as timed
+   * out either way. Needs `executionTimeoutSeconds` or `runTimeoutSeconds`,
+   * each longer than the allowance, and a live worker on the task queue that
+   * advertises timeout cleanup (TypeScript workers that run workflows do),
+   * or the start is refused with {@link TimeoutCleanupNotSupportedError}.
+   */
+  timeoutCleanupSeconds?: number;
   /**
    * What to do when the workflow id has an open run. The Server's default
    * for `start` is `fail`: the start is refused with a `ServerError` whose
@@ -133,6 +145,40 @@ export interface WorkflowDescription {
   readonly taskQueue: string | null;
   /** The Server's whole describe answer. */
   readonly raw: Record<string, unknown>;
+}
+
+/**
+ * A start, or a signal-with-start, that reserved timeout cleanup time was
+ * refused because no live worker on the task queue advertises timeout
+ * cleanup (HTTP 422 `timeout_cleanup_not_supported`). Nothing was started,
+ * so the same call can be sent again once such a worker runs.
+ */
+export class TimeoutCleanupNotSupportedError extends ServerError {
+  /** The task queue without such a worker, from the Server's answer or else the one the start named. */
+  readonly taskQueue: string;
+
+  constructor(error: ServerError, taskQueue: string) {
+    super(error.operation, error.status, error.reason, text(error.body?.['message']) ?? `no live worker on task queue ${taskQueue} advertises timeout cleanup`, error.body, error.retryAfterSeconds);
+    this.name = 'TimeoutCleanupNotSupportedError';
+    this.taskQueue = text(error.body?.['task_queue']) ?? taskQueue;
+  }
+}
+
+/** Native's refusal of a start that reserves timeout cleanup time no worker can take. */
+const TIMEOUT_CLEANUP_NOT_SUPPORTED = 'timeout_cleanup_not_supported';
+/** The longest timeout cleanup allowance Native admits. */
+const MAX_TIMEOUT_CLEANUP_SECONDS = 86_400;
+
+/** Sends a start request, raising Native's timeout cleanup refusal as its own error. */
+async function sendStart(transport: HttpTransport, operation: string, path: string, request: RequestOptions, taskQueue: string): Promise<Record<string, unknown>> {
+  try {
+    return await transport.request<Record<string, unknown>>(operation, path, request);
+  } catch (error) {
+    if (error instanceof ServerError && error.status === 422 && error.reason === TIMEOUT_CLEANUP_NOT_SUPPORTED) {
+      throw new TimeoutCleanupNotSupportedError(error, taskQueue);
+    }
+    throw error;
+  }
 }
 
 /** A workflow failed. `failureType` is the recorded exception type. */
@@ -418,6 +464,17 @@ function startFields(workflow: { readonly name: string } | string, options: Star
   if (options.runTimeoutSeconds !== undefined) {
     body['run_timeout_seconds'] = options.runTimeoutSeconds;
   }
+  const cleanup = options.timeoutCleanupSeconds;
+  if (cleanup !== undefined) {
+    if (!Number.isSafeInteger(cleanup) || cleanup < 1 || cleanup > MAX_TIMEOUT_CLEANUP_SECONDS) {
+      throw new TypeError(`start option timeoutCleanupSeconds is a whole number of seconds from 1 to ${MAX_TIMEOUT_CLEANUP_SECONDS}`);
+    }
+    const timeouts = [options.executionTimeoutSeconds, options.runTimeoutSeconds].filter((value): value is number => value !== undefined);
+    if (timeouts.length === 0 || timeouts.some((timeout) => cleanup >= timeout)) {
+      throw new TypeError('start option timeoutCleanupSeconds needs executionTimeoutSeconds or runTimeoutSeconds, each longer than the allowance');
+    }
+    body['timeout_cleanup_seconds'] = cleanup;
+  }
   if (options.duplicatePolicy !== undefined) {
     body['duplicate_policy'] = options.duplicatePolicy;
   }
@@ -515,7 +572,7 @@ export class Client {
     if (options.signal !== undefined) {
       request.signal = options.signal;
     }
-    const answer = await this.transport.request<Record<string, unknown>>('start workflow', '/workflows', request);
+    const answer = await sendStart(this.transport, 'start workflow', '/workflows', request, options.taskQueue);
     const runId = text(answer['run_id']);
     if (runId === null || answer['workflow_id'] !== options.workflowId) {
       throw new ServerError('start workflow', 200, 'invalid_start_receipt', 'the start answer names another workflow or no run', answer, null);
@@ -556,11 +613,7 @@ export class Client {
     if (options.signal !== undefined) {
       request.signal = options.signal;
     }
-    const answer = await this.transport.request<Record<string, unknown>>(
-      'signal with start',
-      `/workflows/${segment(options.workflowId)}/signal-with-start/${segment(name)}`,
-      request,
-    );
+    const answer = await sendStart(this.transport, 'signal with start', `/workflows/${segment(options.workflowId)}/signal-with-start/${segment(name)}`, request, options.taskQueue);
     const runId = text(answer['run_id']);
     if (runId === null || answer['workflow_id'] !== options.workflowId) {
       throw new ServerError('signal with start', 200, 'invalid_signal_with_start_receipt', 'the answer names another workflow or no run', answer, null);

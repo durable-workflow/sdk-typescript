@@ -157,21 +157,24 @@ without those capabilities.
 - the `capability_manifest` that protocol 1.18+ requires: `local_activities`
   supported with `minimum_protocol_version: 1.18` when the worker runs any
   workflow type (and unsupported otherwise), `worker_sessions` and
-  `sticky_execution` declared unsupported, and
+  `sticky_execution` declared unsupported,
   `parallel_group_policies` version 1 with `propagate`, `cancel_remaining`
   and `settle` (Native refuses a policy-carrying group from a worker that
-  does not declare it);
+  does not declare it), and, when the worker runs any workflow type,
+  `timeout_cleanup` (`version: 1`, `minimum_protocol_version: 1.20`) and
+  `continue_as_new_target_build` (`minimum_protocol_version: 1.21`);
 - the flat capabilities `lease_registration_token`,
   `parallel_group_policies`, `query_tasks`, `workflow_updates`,
   `condition_wait_update_settlement`, `cooperative_cancellation`,
   `activity_cancellation_acknowledgement`, `memo_upserts` and
   `typed_search_attributes`, plus `update_validation_tasks`
   when a workflow type declares an update validator, `local_activities`
-  when the worker runs a workflow type (Native refuses a registration whose
-  flat capability and manifest entry disagree), and
-  `activity_heartbeat_resume` when the worker runs activities and the
-  cluster info advertises it as `{ supported: true, version: 1 }` (see
-  [Heartbeat resume](#heartbeat-resume));
+  and `timeout_cleanup` when the worker runs a workflow type (Native refuses
+  a registration whose flat capability and manifest entry disagree, and
+  admits a start that reserves timeout cleanup only when a live worker on
+  its queue declares it), and `activity_heartbeat_resume` when the worker
+  runs activities and the cluster info advertises it as
+  `{ supported: true, version: 1 }` (see [Heartbeat resume](#heartbeat-resume));
 - `workflow_definition_fingerprints`: `revision:v1:<revision>` for each
   workflow type defined with a `revision`, the fingerprint a Go worker
   registers for the same revision. Native records the fingerprint the live
@@ -193,6 +196,20 @@ without those capabilities.
   each query and update with one optional variadic parameter, and the
   validated updates in `update_validators`. Native refuses a signal, query
   or update the worker did not declare.
+
+Native acknowledges the target-build entry only in the registration answer:
+`protocol_version: "1.21"` and `server_capabilities.continue_as_new_target_build`.
+The worker then lets workflow code send `target_build`, and sends a
+completion that carries one, and the task failure for its refusal, at
+protocol 1.21; every other request stays at 1.20. When the queue has no
+promoted build, Native refuses the completion with
+`409 promoted_build_unavailable` and records the refusal, which the run's
+observation reports as `continue_as_new_refusal`; the worker fails the task
+with `type: PromotedBuildUnavailable` and `reason:
+promoted_build_unavailable`, as the Go SDK does, so the task is retried
+later. Because that registration answer adds a capability, it is not the
+Server's current capabilities, so Native sends it in full without a digest
+tag, and the worker learns the digest from its next answer.
 
 Every lease request (polls, completions, failures, heartbeats, history pages)
 carries the returned `registration_token`. The fleet heartbeat runs every
@@ -526,6 +543,13 @@ their work here:
   activity, a group, a selection handle and a signal wait, held and released
   deliveries, member admission, and the run's cooperative cancellation, warm
   and cold, each followed by a cold replay of the recorded history.
+- `test/workflow/versioning-time-control.test.ts`: `deprecatePatch` against
+  markers `patched()` recorded and the reverse, `scheduleOrigin`, history
+  budget readings (task figures, fallbacks, frozen results, replay without
+  figures, and a recorded side effect that is not a reading), continue-as-new
+  target builds with and without the capability, timeout cleanup (the
+  marker only on the delivered error, a wrapped or copied error, a return
+  during cleanup, a cancellation request) and a child's cleanup allowance.
 - `test/workflow/validators.test.ts`: update validators declared on the
   definition, approving and rejecting against replayed state, and the
   faults (an async validator, a durable call).
@@ -560,7 +584,10 @@ their work here:
   (`test/worker/fake-server.ts`): registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,
   nondeterminism, decode failures, heartbeat cancellation, update
-  validation tasks and the shutdown grace period.
+  validation tasks, the shutdown grace period, the timeout cleanup and
+  target-build declarations, protocol 1.21 on a target-build completion and
+  its `promoted_build_unavailable` task failure, the history budget figures
+  a task carries, and a child's cleanup allowance by advertised version.
 - `test/integration/*.integration.ts`: the same worker against a real Native
   Server, run with `npm run test:integration` when `DW_SERVER_URL` is set.
   They cover activities, groups, races, timers, failures, shutdown, the
@@ -574,8 +601,11 @@ their work here:
   a retry with backoff, a non-retryable failure, a timeout and heartbeats,
   on a warm worker and on one that replays every task cold, without running
   a recorded local activity again), update validators (an approval
-  and a rejection against replayed state), and the async-ordering corpus scenarios,
+  and a rejection against replayed state), patch deprecation, schedule
+  origin and history budget readings, continue-as-new on the inherited
+  build and the promoted-build refusal, timeout cleanup (completed for a
+  run, failed for a child, and the refused start), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
-  3.68.0 (SQLite, pinned by digest) as a service container on every pull
+  3.71.0 (SQLite, pinned by digest) as a service container on every pull
   request and push to `main`.

@@ -9,6 +9,8 @@ export interface Received {
   body: Record<string, unknown>;
   /** The X-Durable-Workflow-Server-Capabilities-Digest header the request sent, if any. */
   digest: string | undefined;
+  /** The worker protocol version the request sent, if any. */
+  protocol: string | undefined;
 }
 
 type Handler = (body: Record<string, unknown>, path: string) => { status: number; body: unknown } | undefined;
@@ -32,13 +34,18 @@ export class FakeServer {
    * it, or tagged with a `digest` member when it sent another value.
    */
   digests = false;
+  /** Extra fields of the registration answer, such as a negotiated `protocol_version`. */
+  registrationAnswer: Record<string, unknown> = {};
+  /** Capabilities only the registration answer carries, such as `continue_as_new_target_build`. */
+  registrationCapabilities: Record<string, unknown> = {};
   #waiters: Array<() => void> = [];
 
   readonly fetch = async (url: string, init: RequestInit): Promise<Response> => {
     const path = new URL(url).pathname.replace(/^\/api/, '');
     const body = typeof init.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
     const digest = (init.headers as Record<string, string> | undefined)?.['X-Durable-Workflow-Server-Capabilities-Digest'];
-    this.received.push({ path, body, digest });
+    const protocol = (init.headers as Record<string, string> | undefined)?.['X-Durable-Workflow-Protocol-Version'];
+    this.received.push({ path, body, digest, protocol });
     const custom = [...this.handlers.entries()].find(([pattern]) => path.endsWith(pattern));
     const answer = custom?.[1](body, path);
     if (answer !== undefined) {
@@ -48,7 +55,10 @@ export class FakeServer {
       return this.#json({ renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString(), task_status: 'leased' });
     }
     if (path === '/worker/register') {
-      return this.#json({ worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: this.capabilities }, digest);
+      return this.#json(
+        { worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: { ...this.capabilities, ...this.registrationCapabilities }, ...this.registrationAnswer },
+        digest,
+      );
     }
     if (path === '/worker/workflow-tasks/poll' || path === '/worker/activity-tasks/poll' || path === '/worker/update-validation-tasks/poll') {
       const queue = path.includes('workflow') ? this.workflowTasks : path.includes('activity') ? this.activityTasks : this.validationTasks;
@@ -133,8 +143,16 @@ export class FakeServer {
   }
 }
 
-export function workflowTask(fields: { run: string; type: string; events: Array<[string, Record<string, unknown>]>; arguments?: unknown; attempt?: number }): Record<string, unknown> {
+export function workflowTask(fields: {
+  run: string;
+  type: string;
+  events: Array<[string, Record<string, unknown>]>;
+  arguments?: unknown;
+  attempt?: number;
+  extra?: Record<string, unknown>;
+}): Record<string, unknown> {
   return {
+    ...fields.extra,
     task_id: `wt-${fields.run}-${fields.events.length}`,
     workflow_id: `wf-${fields.run}`,
     run_id: fields.run,

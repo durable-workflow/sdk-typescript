@@ -92,8 +92,11 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | `ctx.sideEffect(fn)` | `record_side_effect` with `fn()`'s value. Replay returns the recorded value and does not call `fn`. |
 | `ctx.localActivity(ref, ...args)` | `record_local_activity`, sent after the worker ran the activity's attempts in its own process during the task. Settles with the result, or rejects with an `ActivityFailure`, before workflow code continues. Replay settles it from the recorded `ActivityScheduled` (`execution_mode: local`) and terminal event, and does not run it. See [Local activities](#local-activities). |
 | `ctx.getVersion(changeId, min, max)`, `ctx.patched(changeId)` | `record_version_marker` with `max` at the frontier. Replay uses a recorded marker, and returns `DEFAULT_VERSION` (-1) without a marker when history recorded another step there. `patched(id)` is `getVersion(id, -1, 1) === 1`. |
+| `ctx.deprecatePatch(changeId)` | `getVersion(changeId, -1, 1)` with the result discarded, as in the Go, Python and Rust SDKs. It replaces `patched(changeId)` at the same place once no open run took the legacy branch: a new run records the same marker (version 1), and runs that recorded it still find a matching call. |
+| `ctx.historyBudget()` | `record_side_effect` with `{ type: "durable-workflow.history-budget", event_count, size_bytes, fan_out, continue_as_new_recommended, pressure, pressure_dimensions }`, the value the Go, PHP, Python and Rust SDKs record, read from the workflow task's `total_history_events` (or `last_history_sequence`, or the history the run received), `history_size_bytes`, `history_fan_out`, `continue_as_new_recommended`, `history_budget_pressure` and `history_budget_pressure_dimensions`. Resolves with a frozen `HistoryBudget` (`eventCount`, `sizeBytes`, `fanOut`, `continueAsNewRecommended`, `pressure`, `pressureDimensions`); a missing figure is `null`. Replay returns the recorded reading. A recorded side effect at that position that does not have exactly these fields, with the tag, is nondeterminism. |
+| `ctx.scheduleOrigin()` | No command. The run's first `ScheduleTriggered` event (recorded before `WorkflowStarted`) as `{ scheduleId, occurrenceTime, triggerNumber }`, or `null` when no schedule started the run. `occurrenceTime` is the time the scheduler evaluated, and `null` for a fire recorded without one, such as a manual trigger. |
 | `ctx.signalExternalWorkflow(target, signal, ...args)` | `signal_external_workflow` with `workflow_id`, `run_id` (from `{ workflowId, runId }`, or `null`), `signal_name` and the Avro `arguments`; it takes the next authored sequence. Native delivers the signal in the completion, keyed on the target as `workflow-signal:<run id>:<sequence>`, and records `ExternalSignalRequested` and then `ExternalSignalDelivered` or `ExternalSignalFailed` at that sequence. The promise settles on the next task with an `ExternalSignalResult`: `delivered`, `outcome` (`delivered`, `target_not_found`, `target_closed`, `rejected`), `reason`, `message`, the target ids, `requestId` and `retained`. A failed outcome is a result, not a rejection. Replay settles it from the recorded outcome and sends nothing; a different target, run or signal name at the recorded sequence is nondeterminism. A new signal needs the `signal_external_workflow` capability (`unsupported_capability`). A signal in a cancellation scope, or after the run's cancellation was delivered, is `unsupported_operation`, and as a combinator member `unsupported_group_member`. |
-| `ctx.continueAsNew(args, { workflowType, taskQueue })` | `continue_as_new`, a terminal command. The returned promise never settles. |
+| `ctx.continueAsNew(args, { workflowType, taskQueue, targetBuild })` | `continue_as_new`, a terminal command. The returned promise never settles. `targetBuild` (`inherited` or `promoted`) is sent as `target_build` and needs the `continue_as_new_target_build` capability the worker negotiates at registration (protocol 1.21); a new continuation without it is refused with `unsupported_capability`, and a recorded one replays anywhere. |
 
 Workflow code also reads its run's identity and logs without repeating
 itself on replay:
@@ -408,7 +411,27 @@ awaited call rejects with `CancelledError` (`scopeId` `root`) and
 workflow closes with is recorded as `WorkflowCancelled` with
 `cancellation_cleanup`. If Native releases the task instead (`delivered:
 false`), the result is `outcome: 'released'` and the worker reports nothing.
-`handle.cancel()` is unchanged: Native closes the run at once.
+`handle.cancel()` is unchanged: Native closes the run at once. The error's
+`cancellationCause` is `cancellation`.
+
+**Timeout cleanup.** A run started with `timeoutCleanupSeconds` (or a child
+started with it) reserves the end of its execution or run timeout for
+cleanup. At the work deadline Native records `WorkflowTimeoutCleanupStarted`,
+which the engine reads as information, and then a
+`CooperativeCancellationRequested` whose `cancellation.cause` is `timeout`.
+The engine delivers it like any run cancellation, and the `CancelledError`
+it raises has `cancellationCause: 'timeout'`. When workflow code lets that
+exact error escape, the `fail_workflow` command carries
+`failure: { interruption: "timeout_cleanup" }`, and Native records the cleanup
+as completed; any other failure, including an error that wraps it or a new
+`CancelledError`, is failed cleanup, and returning a value is completed
+cleanup. Native closes the run with `WorkflowTimedOut` and
+`timeout_cleanup.outcome` whatever the workflow sends; replay matches that
+event to the workflow's own terminal command. A `WorkflowTimedOut` without a
+cleanup outcome is the Server's own close, which offline replay stops at,
+as for a termination. A child's `timeoutCleanupSeconds` is sent as
+`timeout_cleanup_seconds` and needs the Server's `timeout_cleanup`
+capability, version 1 (`unsupported_capability` otherwise).
 
 ## Waits as combinator members
 

@@ -52,6 +52,16 @@ describe('HttpTransport', () => {
     assert.equal(controlHeaders['X-Durable-Workflow-Protocol-Version'], undefined);
   });
 
+  test('a worker request may send a later protocol version; a control request never sends one', async () => {
+    const server = fakeFetch(() => json(200, { ok: true }));
+    const transport = new HttpTransport({ endpoint: 'http://server', fetch: server.fetch });
+    await transport.request('complete', '/worker/workflow-tasks/t/complete', { plane: 'worker', body: {}, protocolVersion: '1.21' });
+    await transport.request('describe', '/workflows/x', { plane: 'control', protocolVersion: '1.21' });
+    const [worker, control] = server.calls as [Call, Call];
+    assert.equal((worker.init.headers as Record<string, string>)['X-Durable-Workflow-Protocol-Version'], '1.21');
+    assert.equal((control.init.headers as Record<string, string>)['X-Durable-Workflow-Protocol-Version'], undefined);
+  });
+
   test('calls fetch with no receiver, as Cloudflare Workers requires of its global fetch', async () => {
     // workerd throws "Illegal invocation" when its fetch is called as a
     // method of anything but the global object.
