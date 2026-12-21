@@ -28,7 +28,7 @@ and [`conformance/receipts/0.1.1`](../../conformance/receipts/0.1.1).
 | `parallel-groups` | pass | `fixtures-v1.json`: `test/conformance/parallel-groups.test.ts`. |
 | `payload-protection` | refused | This SDK sends no protected frames and has no protection reader ([payloads.md](payloads.md)). A frame with the ProtectedValue fingerprint `0ba70c3fd6c311ca` is refused with `CodecError` `payload_envelope_unsupported` and never decoded as a plain value: `test/conformance/payload-protection.test.ts`. |
 | `payloads` | pass, and not supported | `go-php-map-echo-v1.json`, `php-rust-empty-collections-v1.json` and `avro-json-value-v1.json`: `test/conformance/payloads.test.ts`; `avro-json-value-v2.json`: `test/codec/avro-json.test.ts`. `payload-decode-recovery-v1.json` runs against Native 3.68.0 with `scripts/conformance/decode_recovery/`: `update_input` and `external_payload` pass, and the three map-payload cases are not supported, because TypeScript binds no payload type; see [below](#payloads-payload-decode-recovery-v1json). |
-| `polyglot` | pass | Cross-SDK workflows on a standalone Server, run in `.github` `conformance/polyglot` with the npm release the tuple pins: all 12 TypeScript directions pass on Native 3.71.0 with Go, PHP, Python and Rust. |
+| `polyglot` | pass | Cross-SDK workflows on a standalone Server, run in `.github` `conformance/polyglot` with the npm release the tuple pins: all 12 TypeScript directions pass on Native 3.72.0 with Go, PHP, Python and Rust. |
 | `replay-clock` | not supported | The vectors read a replay-safe workflow clock (`replayNow()` in PHP, `replay_now()` in Python and Rust) from the `replay_clock` carrier. This SDK exposes no workflow clock and does not read `replay_clock`, so there is nothing to compare. It is not a refusal. |
 
 ## Case by case
@@ -58,8 +58,8 @@ The [shared runner](https://github.com/durable-workflow/.github/tree/main/confor
 runs the `retryable_outer_classification_keeps_inner_stop` case between
 separate producer and receiver workers on a disposable Native 3.69.0. The
 TypeScript adapter, `scripts/conformance/failure_envelope/adapter.ts`, runs
-from the npm registry tarball of 0.2.1, and the receipt records its version,
-its SHA-256 and the `v0.2.1` commit. The other four adapters are Go v1.0.0, PHP 3.52.0, Python 2.44.0 and Rust 5.12.1.
+from the npm registry tarball of 0.3.0, and the receipt records its version,
+its SHA-256 and the `v0.3.0` commit. The other four adapters are Go v1.0.0, PHP 3.52.0, Python 2.44.0 and Rust 5.12.1.
 
 | Direction | Result |
 | --- | --- |
