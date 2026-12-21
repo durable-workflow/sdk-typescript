@@ -246,6 +246,39 @@ function checkSeconds(field: string, value: unknown): void {
   }
 }
 
+function checkBoundedSessionInt(field: string, value: unknown, max: number): void {
+  if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > max)) {
+    throw new TypeError(`workerSession.${field} must be a whole number from 1 to ${max}`);
+  }
+}
+
+function checkOptionalBoolean(field: string, value: unknown): void {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new TypeError(`workerSession.${field} must be a boolean`);
+  }
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  if (left < right) {
+    return -1;
+  }
+  return left > right ? 1 : 0;
+}
+
+function checkSessionRequirements(raw: readonly string[] | undefined): readonly string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new TypeError('workerSession.requirements must be an array of strings');
+  }
+  if (raw.length > MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES) {
+    throw new TypeError(`workerSession.requirements is limited to ${MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES} entries`);
+  }
+  const unique = [...new Set(raw.map((item) => wireName('worker session requirement', item)))].sort(compareCodeUnits);
+  return Object.freeze(unique);
+}
+
 function checkWorkerSessionOptions(
   session: WorkerSessionOptions,
   activityTaskQueue: string | undefined,
@@ -258,43 +291,12 @@ function checkWorkerSessionOptions(
   if (taskQueue !== undefined && activityTaskQueue !== undefined && taskQueue !== activityTaskQueue) {
     throw new TypeError('workerSession.taskQueue must match the activity taskQueue when both are set');
   }
-  let requirements: readonly string[] | undefined;
-  if (session.requirements !== undefined) {
-    if (!Array.isArray(session.requirements)) {
-      throw new TypeError('workerSession.requirements must be an array of strings');
-    }
-    if (session.requirements.length > MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES) {
-      throw new TypeError(`workerSession.requirements is limited to ${MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES} entries`);
-    }
-    const unique = [...new Set(session.requirements.map((item) => wireName('worker session requirement', item)))].sort();
-    requirements = Object.freeze(unique);
-  }
-  if (
-    session.leaseSeconds !== undefined &&
-    (!Number.isSafeInteger(session.leaseSeconds) || session.leaseSeconds < 1 || session.leaseSeconds > MAX_WORKER_SESSION_LEASE_SECONDS)
-  ) {
-    throw new TypeError(`workerSession.leaseSeconds must be a whole number from 1 to ${MAX_WORKER_SESSION_LEASE_SECONDS}`);
-  }
-  if (
-    session.ttlSeconds !== undefined &&
-    (!Number.isSafeInteger(session.ttlSeconds) || session.ttlSeconds < 1 || session.ttlSeconds > MAX_WORKER_SESSION_TTL_SECONDS)
-  ) {
-    throw new TypeError(`workerSession.ttlSeconds must be a whole number from 1 to ${MAX_WORKER_SESSION_TTL_SECONDS}`);
-  }
-  if (
-    session.maxConcurrentActivities !== undefined &&
-    (!Number.isSafeInteger(session.maxConcurrentActivities) ||
-      session.maxConcurrentActivities < 1 ||
-      session.maxConcurrentActivities > MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES)
-  ) {
-    throw new TypeError(`workerSession.maxConcurrentActivities must be a whole number from 1 to ${MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES}`);
-  }
-  if (session.mustExist !== undefined && typeof session.mustExist !== 'boolean') {
-    throw new TypeError('workerSession.mustExist must be a boolean');
-  }
-  if (session.noReacquire !== undefined && typeof session.noReacquire !== 'boolean') {
-    throw new TypeError('workerSession.noReacquire must be a boolean');
-  }
+  const requirements = checkSessionRequirements(session.requirements);
+  checkBoundedSessionInt('leaseSeconds', session.leaseSeconds, MAX_WORKER_SESSION_LEASE_SECONDS);
+  checkBoundedSessionInt('ttlSeconds', session.ttlSeconds, MAX_WORKER_SESSION_TTL_SECONDS);
+  checkBoundedSessionInt('maxConcurrentActivities', session.maxConcurrentActivities, MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES);
+  checkOptionalBoolean('mustExist', session.mustExist);
+  checkOptionalBoolean('noReacquire', session.noReacquire);
   return Object.freeze({
     id,
     ...(taskQueue === undefined ? {} : { taskQueue }),

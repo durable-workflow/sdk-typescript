@@ -108,11 +108,11 @@ async function withWorker(
     runError = error;
   });
   try {
-    await eventually(async () => {
+    await eventually(() => {
       if (runError !== undefined) {
-        throw runError;
+        return Promise.reject(runError);
       }
-      return worker.registration ?? undefined;
+      return Promise.resolve(worker.registration ?? undefined);
     });
     await body(worker);
   } finally {
@@ -124,10 +124,17 @@ async function withWorker(
   }
 }
 
+function requestUrl(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === 'string') {
+    return input;
+  }
+  return input instanceof URL ? input.toString() : input.url;
+}
+
 /** A fetch wrapper that drops DELETE /api/worker/sessions/* and deregister to simulate a crashed holder. */
 function crashyFetch(): typeof fetch {
   return (input, init) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const url = requestUrl(input);
     const method = (init?.method ?? 'GET').toUpperCase();
     if ((method === 'DELETE' && url.includes('/api/worker/sessions/')) || url.includes('/deregister')) {
       return Promise.reject(new Error('simulated worker crash'));
@@ -144,11 +151,11 @@ describe('worker sessions against a real Native Server', { skip }, () => {
     const nonSessionCalls: string[] = [];
     const holderCalls: string[] = [];
 
-    const nonSessionActivity = implementActivity(step, async (_ctx, label) => {
+    const nonSessionActivity = implementActivity(step, (_ctx, label) => {
       nonSessionCalls.push(label);
       return `wrong:${label}`;
     });
-    const holderActivity = implementActivity(step, async (ctx, label) => {
+    const holderActivity = implementActivity(step, (ctx, label) => {
       holderCalls.push(`${ctx.info.workerSessionId}:${label}`);
       return `holder:${label}`;
     });
@@ -208,7 +215,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         taskQueue,
         workerId: `${taskQueue}-w1`,
         workflows: [takeoverWorkflow],
-        activities: [implementActivity(step, async (_ctx, label) => `w1:${label}`)],
+        activities: [implementActivity(step, (_ctx, label) => `w1:${label}`)],
         workerSessions: true,
         fetch: crashyFetch(),
       },
@@ -233,7 +240,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         taskQueue,
         workerId: `${taskQueue}-w2`,
         workflows: [takeoverWorkflow],
-        activities: [implementActivity(step, async (_ctx, label) => `w2:${label}`)],
+        activities: [implementActivity(step, (_ctx, label) => `w2:${label}`)],
         workerSessions: true,
       },
       async () => {
@@ -252,7 +259,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         taskQueue,
         workerId: `${taskQueue}-w3`,
         workflows: [takeoverWorkflow],
-        activities: [implementActivity(step, async (_ctx, label) => `w3:${label}`)],
+        activities: [implementActivity(step, (_ctx, label) => `w3:${label}`)],
         workerSessions: true,
         fetch: crashyFetch(),
       },
@@ -276,7 +283,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         taskQueue,
         workerId: `${taskQueue}-w4`,
         workflows: [takeoverWorkflow],
-        activities: [implementActivity(step, async (_ctx, label) => `w4:${label}`)],
+        activities: [implementActivity(step, (_ctx, label) => `w4:${label}`)],
         workerSessions: true,
       },
       async () => {
@@ -301,11 +308,11 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         workerId: `${taskQueue}-w1`,
         workflows: [closeThenCallWorkflow],
         activities: [
-          implementActivity(closeStep, async (ctx, label) => {
+          implementActivity(closeStep, (ctx, label) => {
             ctx.closeWorkerSession('done_with_session');
             return `closed:${label}`;
           }),
-          implementActivity(step, async (_ctx, label) => `unexpected:${label}`),
+          implementActivity(step, (_ctx, label) => `unexpected:${label}`),
         ],
         workerSessions: true,
       },

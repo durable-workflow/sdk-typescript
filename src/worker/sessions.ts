@@ -17,7 +17,7 @@ export const DEFAULT_MAX_CONCURRENT_WORKER_SESSIONS = 10;
 const DEFAULT_LEASE_SECONDS = 120;
 
 /** Upper bound accepted by Native (`u32::MAX`) for `max_concurrent_worker_sessions`. */
-const MAX_CONCURRENT_WORKER_SESSIONS = 0xffff_ffff;
+const MAX_CONCURRENT_WORKER_SESSIONS = 4_294_967_295;
 
 /** How often the worker checks held sessions for lease renewal. */
 export const WORKER_SESSION_RENEWAL_CHECK_MS = 1_000;
@@ -191,7 +191,7 @@ export class WorkerSessionManager {
    * session entry when this worker owns an active lease for it, else `null`.
    */
   begin(claim: ClaimedWorkerSession | null, workerId: string, nowMs = Date.now()): HeldWorkerSession | null {
-    if (claim === null || claim.status !== 'active' || claim.leaseOwner !== workerId) {
+    if (claim?.status !== 'active' || claim.leaseOwner !== workerId) {
       return null;
     }
     let held = this.#held.get(claim.sessionId);

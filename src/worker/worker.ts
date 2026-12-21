@@ -2747,6 +2747,17 @@ export class Worker {
     return { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: this.#token() };
   }
 
+  #stopActivityForReason(controller: AbortController, heldSession: HeldWorkerSession | null, reason: string, fallbackMessage: string): void {
+    if (SESSION_LOST_REASONS.has(reason)) {
+      if (heldSession !== null) {
+        this.#sessions?.drop(heldSession);
+      }
+      this.#stopActivity(controller, 'session_lost', `the activity worker session was lost (${reason})`);
+      return;
+    }
+    this.#stopActivity(controller, 'lease_lost', fallbackMessage);
+  }
+
   async #heartbeatActivity(
     task: ActivityTask,
     controller: AbortController,
@@ -2774,31 +2785,21 @@ export class Worker {
       });
     } catch (error) {
       if (error instanceof ServerError && error.status === 409) {
-        if (SESSION_LOST_REASONS.has(error.reason)) {
-          if (heldSession !== null) {
-            this.#sessions?.drop(heldSession);
-          }
-          this.#stopActivity(controller, 'session_lost', `the activity worker session was lost (${error.reason})`);
-          return;
-        }
-        this.#stopActivity(controller, 'lease_lost', `the Server refused the heartbeat (${error.reason})`);
+        this.#stopActivityForReason(controller, heldSession, error.reason, `the Server refused the heartbeat (${error.reason})`);
         return;
       }
       throw error;
     }
     if (answer['cancel_requested'] === true) {
       this.#stopActivity(controller, 'cancelled', 'the activity was cancelled');
-    } else if (answer['can_continue'] === false) {
-      const reason = String(answer['reason'] ?? 'unknown');
-      if (SESSION_LOST_REASONS.has(reason)) {
-        if (heldSession !== null) {
-          this.#sessions?.drop(heldSession);
-        }
-        this.#stopActivity(controller, 'session_lost', `the activity worker session was lost (${reason})`);
-        return;
-      }
-      this.#stopActivity(controller, 'lease_lost', `the attempt can no longer continue (${reason})`);
-    } else if (heldSession !== null) {
+      return;
+    }
+    if (answer['can_continue'] === false) {
+      const reason = typeof answer['reason'] === 'string' ? answer['reason'] : 'unknown';
+      this.#stopActivityForReason(controller, heldSession, reason, `the attempt can no longer continue (${reason})`);
+      return;
+    }
+    if (heldSession !== null) {
       // Activity heartbeats also renew the session lease on the Server.
       heldSession.renewedAtMs = Date.now();
     }
