@@ -62,6 +62,10 @@ jobs:
         run: test/consumers/pack.sh
       - name: Check that no Edge entry reaches a Node.js built-in (tarball)
         run: node scripts/check-edge-imports.ts test/consumers/.pack/package
+      - name: Check that running activities are never started again, on a real Server
+        env:
+          RA_CONTAINER_PREFIX: sdk-typescript-running-activity-${{ github.run_id }}-${{ github.run_attempt }}
+        run: bash scripts/conformance/running_activity/run.sh test/consumers/.pack/durable-workflow-sdk.tgz
       - name: Resolve the candidate and its predecessor
         id: candidate
         env:

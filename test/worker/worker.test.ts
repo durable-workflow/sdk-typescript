@@ -134,20 +134,104 @@ describe('Worker registration and lifecycle', () => {
     });
   });
 
-  test('re-registers when a poll reports a stale registration', async () => {
+  test('names its process in the registration and in every heartbeat', async () => {
     const server = new FakeServer();
-    let stale = true;
-    server.handlers.set('/worker/activity-tasks/poll', () => {
-      if (stale) {
-        stale = false;
-        return { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } };
-      }
-      return undefined;
+    await running(worker(server), async () => {
+      const [registration] = await server.until('/worker/register');
+      const [first, second] = await server.until('/worker/heartbeat', 2, 5000);
+      const identity = registration?.body['process_metrics'] as Record<string, unknown>;
+      assert.equal(identity['process_id'], process.pid);
+      const startedAt = identity['process_started_at'] as string;
+      assert.equal(new Date(startedAt).toISOString(), startedAt);
+      assert.ok(Math.abs(Date.parse(startedAt) - performance.timeOrigin) < 1);
+      assert.deepEqual(first?.body['process_metrics'], identity);
+      assert.deepEqual(second?.body['process_metrics'], identity);
     });
+  });
+
+  /** Answers `count` activity polls as stale. */
+  function stalePolls(server: FakeServer, count: number): void {
+    let left = count;
+    server.handlers.set('/worker/activity-tasks/poll', () =>
+      left-- > 0 ? { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } } : undefined,
+    );
+  }
+
+  test('keeps its registration when the Server accepts a heartbeat after a stale poll', async () => {
+    const server = new FakeServer();
+    stalePolls(server, 1);
+    await running(worker(server, { workflows: [] }), async () => {
+      await server.until('/worker/activity-tasks/poll', 3);
+      const [heartbeat] = server.calls('/worker/heartbeat');
+      assert.equal(heartbeat?.body['registration_token'], server.token);
+    });
+    assert.equal(server.calls('/worker/register').length, 1);
+  });
+
+  for (const [status, reason] of [
+    [409, 'lease_credential_mismatch'],
+    [409, 'worker_registration_superseded'],
+    [404, 'worker_not_registered'],
+  ] as const) {
+    test(`registers again when the heartbeat after a stale poll is refused as ${reason}`, async () => {
+      const server = new FakeServer();
+      stalePolls(server, 1);
+      let refused = false;
+      server.handlers.set('/worker/heartbeat', () => {
+        if (refused) {
+          return undefined;
+        }
+        refused = true;
+        return { status, body: { reason } };
+      });
+      await running(worker(server, { workflows: [] }), async () => {
+        await server.until('/worker/register', 2);
+        await server.until('/worker/activity-tasks/poll', 3);
+      });
+      assert.equal(server.calls('/worker/register').length, 2);
+    });
+  }
+
+  test('keeps its registration while the heartbeat after a stale poll cannot reach the Server', async () => {
+    const server = new FakeServer();
+    stalePolls(server, 2);
+    let failures = 0;
+    server.handlers.set('/worker/heartbeat', () => (failures++ === 0 ? { status: 503, body: { reason: 'unavailable' } } : undefined));
+    await running(worker(server, { workflows: [] }), async () => {
+      await server.until('/worker/activity-tasks/poll', 4);
+    });
+    assert.ok(failures >= 2);
+    assert.equal(server.calls('/worker/register').length, 1);
+  });
+
+  test('registers again when polls stay stale although every heartbeat is accepted', async () => {
+    const server = new FakeServer();
+    stalePolls(server, 11);
     await running(worker(server, { workflows: [] }), async () => {
       await server.until('/worker/register', 2);
+      await server.until('/worker/activity-tasks/poll', 13);
     });
-    assert.ok(server.calls('/worker/register').length >= 2);
+    assert.equal(server.calls('/worker/register').length, 2);
+  });
+
+  test("a 404 that is not the Server's leaves the registration alone; an unknown worker registers again", async () => {
+    const server = new FakeServer();
+    const answers: Array<{ status: number; body: unknown }> = [
+      { status: 404, body: { message: 'no such host' } },
+      { status: 404, body: { reason: 'worker_not_registered' } },
+    ];
+    let registrationsAfterProxy = 0;
+    server.handlers.set('/worker/heartbeat', () => {
+      if (answers.length === 1) {
+        registrationsAfterProxy = server.calls('/worker/register').length;
+      }
+      return answers.shift();
+    });
+    await running(worker(server), async () => {
+      await server.until('/worker/register', 2, 5000);
+    });
+    assert.equal(registrationsAfterProxy, 1);
+    assert.equal(server.calls('/worker/register').length, 2);
   });
 
   test('rejects a worker with nothing to run, and duplicate names', () => {

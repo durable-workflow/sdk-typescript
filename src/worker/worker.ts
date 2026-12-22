@@ -405,6 +405,23 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * This process, as every registration and worker heartbeat names it: the
+ * same for the life of the process, and another after a restart, even where
+ * every process has ID 1. Without it the Server compares a held poll with
+ * the registration's heartbeat time, so the worker's own heartbeat ends the
+ * poll as stale.
+ */
+const PROCESS_METRICS = processMetrics(globalThis);
+
+function processMetrics(host: { process?: { pid?: unknown }; performance?: { timeOrigin?: number } }): Readonly<Record<string, unknown>> {
+  const pid = host.process?.pid;
+  return Object.freeze({
+    process_started_at: new Date(host.performance?.timeOrigin ?? Date.now()).toISOString(),
+    ...(Number.isSafeInteger(pid) ? { process_id: pid } : {}),
+  });
+}
+
 function backoff(attempt: number): number {
   const base = Math.min(MAX_BACKOFF_MS, 250 * 2 ** Math.min(attempt, 10));
   // Jitter only spreads retries out; it identifies nothing and need not be unpredictable.
@@ -640,6 +657,12 @@ function stopReason(controller: AbortController): ActivityStopped | undefined {
   const reason: unknown = controller.signal.aborted ? controller.signal.reason : undefined;
   return reason instanceof ActivityStopped ? reason : undefined;
 }
+
+/**
+ * Heartbeat refusals that mean the Server no longer has this registration.
+ * Any other 404, such as a proxy's while the Server is down, does not.
+ */
+const REGISTRATION_LOST = new Set(['stale_worker_registration', 'lease_credential_mismatch', 'worker_not_registered']);
 
 /** Refusals that mean this workflow task claim is no longer the current one. */
 const CLAIM_LOST = new Set(['workflow_task_attempt_mismatch', 'lease_owner_mismatch', 'lease_expired', 'stale_worker_registration', 'run_closed', 'task_not_found']);
@@ -932,6 +955,12 @@ function servesTurns(entry: unknown): boolean {
   return block?.['supported'] === true && block['minimum_protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
 }
 
+/**
+ * Stale answers in a row, each after a heartbeat the Server accepted, that
+ * make the worker register again after all, so it cannot stay without work.
+ */
+const MAX_CONFIRMED_STALE_POLLS = 10;
+
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
 export class Worker {
   /** The worker id (the `workerId` option, or a random `ts-` id). */
@@ -966,6 +995,10 @@ export class Worker {
   /** Whether the last registration negotiated `worker_sessions`. */
   #workerSessionsNegotiated = false;
   #registering: Promise<Registration> | null = null;
+  /** The heartbeat that checks a registration a poll called stale. */
+  #confirming: Promise<void> | null = null;
+  /** Stale answers since a poll was last held or given a task. */
+  #confirmedStalePolls = 0;
   /** The top-level `capabilities` of the cluster info read at the last registration. */
   #clusterCapabilities: Record<string, unknown> = {};
   /** Whether the last registration declared `activity_heartbeat_resume`. */
@@ -1308,6 +1341,7 @@ export class Worker {
       task_queue: this.taskQueue,
       runtime: 'typescript',
       sdk_version: SDK_IDENTITY,
+      process_metrics: PROCESS_METRICS,
       supported_workflow_types: [...this.#workflows.keys()],
       supported_activity_types: [...this.#activities.keys()],
       capabilities: [
@@ -1418,6 +1452,43 @@ export class Worker {
     return this.#registration.registrationToken;
   }
 
+  /**
+   * Whether a poll was answered `stale_worker_registration`, once that is
+   * dealt with. The Server also answers that when it only missed heartbeats,
+   * in an outage or while this process was blocked. Registering again would
+   * put the activities this worker is running back in the queue, so the
+   * worker sends a heartbeat first: the Server accepts it, and holds polls
+   * again, as long as the registration token is still the current one.
+   */
+  async #staleRegistration(answer: Record<string, unknown>, signal: AbortSignal, token: string): Promise<boolean> {
+    if (answer['poll_status'] !== 'stale_worker_registration') {
+      this.#confirmedStalePolls = 0;
+      return false;
+    }
+    if (this.#registration?.registrationToken === token) {
+      this.#confirming ??= this.#confirmRegistration(signal, token).finally(() => {
+        this.#confirming = null;
+      });
+      await this.#confirming;
+    }
+    return true;
+  }
+
+  async #confirmRegistration(signal: AbortSignal, token: string): Promise<void> {
+    if (++this.#confirmedStalePolls <= MAX_CONFIRMED_STALE_POLLS) {
+      try {
+        await this.#sendHeartbeat(signal, token);
+        return;
+      } catch (error) {
+        if (signal.aborted || retryable(error)) {
+          throw error;
+        }
+      }
+    }
+    this.#confirmedStalePolls = 0;
+    await this.#reregister(signal, token);
+  }
+
   async #reregister(signal: AbortSignal, stale: string): Promise<void> {
     if (this.#registration?.registrationToken !== stale) {
       return;
@@ -1460,25 +1531,12 @@ export class Worker {
       }
       const token = this.#registration.registrationToken;
       try {
-        const heartbeatBody: Record<string, unknown> = {
-          worker_id: this.workerId,
-          registration_token: token,
-          task_queues: [this.taskQueue],
-          active_slots: this.#activeWorkflowTasks + this.#activeActivityTasks,
-        };
-        if (this.#sessions !== null) {
-          heartbeatBody['available_worker_session_slots'] = this.#sessions.availableSlots();
-        }
-        await this.#transport.request('worker heartbeat', '/worker/heartbeat', {
-          plane: 'worker',
-          body: heartbeatBody,
-          signal,
-        });
+        await this.#sendHeartbeat(signal, token);
       } catch (error) {
         if (signal.aborted) {
           return;
         }
-        if (error instanceof ServerError && (error.reason === 'stale_worker_registration' || error.reason === 'lease_credential_mismatch' || error.status === 404)) {
+        if (error instanceof ServerError && REGISTRATION_LOST.has(error.reason)) {
           await this.#reregister(signal, token).catch((cause: unknown) => {
             this.#logger.error?.('worker registration failed', { error: String(cause) });
           });
@@ -1487,6 +1545,20 @@ export class Worker {
         }
       }
     }
+  }
+
+  async #sendHeartbeat(signal: AbortSignal, token: string): Promise<void> {
+    const body: Record<string, unknown> = {
+      worker_id: this.workerId,
+      registration_token: token,
+      process_metrics: PROCESS_METRICS,
+      task_queues: [this.taskQueue],
+      active_slots: this.#activeWorkflowTasks + this.#activeActivityTasks,
+    };
+    if (this.#sessions !== null) {
+      body['available_worker_session_slots'] = this.#sessions.availableSlots();
+    }
+    await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal });
   }
 
   async #sessionRenewalLoop(signal: AbortSignal): Promise<void> {
@@ -1689,8 +1761,7 @@ export class Worker {
       ...this.#workflowProtocol(),
     });
     this.#observeCapabilities(answer);
-    if (answer['poll_status'] === 'stale_worker_registration') {
-      await this.#reregister(signal, token);
+    if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
     const task = answer['task'];
@@ -1711,8 +1782,7 @@ export class Worker {
       body,
       signal,
     });
-    if (answer['poll_status'] === 'stale_worker_registration') {
-      await this.#reregister(signal, token);
+    if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
     const task = answer['task'];
@@ -1730,8 +1800,7 @@ export class Worker {
       body,
       signal,
     });
-    if (answer['poll_status'] === 'stale_worker_registration') {
-      await this.#reregister(signal, token);
+    if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
     const task = answer['task'];
@@ -1800,8 +1869,7 @@ export class Worker {
       body,
       signal,
     });
-    if (answer['poll_status'] === 'stale_worker_registration') {
-      await this.#reregister(signal, token);
+    if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
     const task = answer['task'];
