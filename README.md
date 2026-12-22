@@ -93,11 +93,10 @@ only the task it came from fails:
 - **Workflow code:** the workflow task fails. The Server offers it again with a
   growing delay, so the run goes on once a fixed version of the code is
   deployed.
-- **Activity code:** the attempt fails while its function runs, and the
-  activity's retry policy decides what follows. The activity may therefore run
-  again, as it did when the process ended. Work that goes on after the function
-  has returned is no longer part of the attempt, and Node.js handles its
-  rejections.
+- **Activity code:** if its function is still running, the attempt fails, and
+  the activity's retry policy decides what follows. The activity may therefore
+  run again, as it did when the process ended. A rejection that comes after the
+  function has settled goes to Node.js.
 
 ```ts
 void notify(order);                                       // a rejection fails the task or attempt
