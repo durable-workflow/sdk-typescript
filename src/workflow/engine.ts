@@ -196,6 +196,10 @@ interface ScopeState {
   shieldedByBody: boolean;
   /** Its place in the order in which this run opened scopes and began shields. */
   openedAt: number;
+  /** Whether the request for its cancellation is among the steps so far. `cancel()` sets `requested` before the steps called earlier are sent. */
+  requestSent: boolean;
+  /** Whether the task that Native offered for delivering its cancellation went to opening another scope. */
+  taskUsed: boolean;
   readonly controller: AbortController;
   readonly ops: Set<OpState>;
   readonly combinators: Set<CombinatorState>;
@@ -1311,9 +1315,10 @@ class RunCore {
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
   #resettle = false;
-  /** How many saga compensation passes are running; while any is, the run's cancellation is not delivered. */
   /** The shields that are running, each by its place in the order of scopes and shields. */
   readonly #shields = new Set<number>();
+  /** Steps that start with a scope which can't open in this task, because it requests another scope's cancellation first, or because it is a query's replay. */
+  #heldSlots: Slot[] = [];
   #opened = 0;
   #closed = false;
   #disposed = false;
@@ -1464,8 +1469,16 @@ class RunCore {
       this.#cursor = this.#startIndex + 1;
       this.#start();
       await this.#settleTurn();
+    } else if (this.#heldSlots.length > 0) {
+      // Before anything that history gained since: a replay opens the scope at this point too.
+      this.#slots = [...this.#heldSlots, ...this.#slots];
+      this.#heldSlots = [];
+      await this.#settleTurn();
     }
     for (;;) {
+      if (this.#heldSlots.length > 0) {
+        break;
+      }
       if (this.#unreadObserved) {
         await this.#checkUnread();
       }
@@ -2590,6 +2603,8 @@ class RunCore {
       shieldParent,
       shieldedByBody: false,
       openedAt: ++this.#opened,
+      requestSent: false,
+      taskUsed: false,
       controller: new AbortController(),
       ops: new Set(),
       combinators: new Set(),
@@ -3882,8 +3897,9 @@ class RunCore {
   #checkScopeOpenings(): void {
     let closer: string | null = null;
     for (const entry of this.#outbox) {
-      if (entry.activation === this.#activation && entry.checkpointed !== true && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type)) {
-        closer = entry.step.command.type;
+      const type = entry.activation === this.#activation && entry.checkpointed !== true && entry.step.kind === 'command' ? entry.step.command.type : null;
+      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type)) {
+        closer = type;
       }
     }
     for (const slot of this.#slots) {
@@ -3892,7 +3908,7 @@ class RunCore {
         continue;
       }
       const type = slotCommandType(slot);
-      if (type !== null && (NOT_CHECKPOINTABLE.has(type) || type === 'a signal or condition wait')) {
+      if (type !== null && type !== 'request_scope_cancellation' && (NOT_CHECKPOINTABLE.has(type) || type === 'a signal or condition wait')) {
         closer = type;
       }
     }
@@ -3904,7 +3920,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}. Open the scope before it, or after an await`,
+          `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}. Open the scope before it, or after waiting for an activity or a timer`,
           'cancellation_scopes',
         ),
       );
@@ -3921,8 +3937,12 @@ class RunCore {
     }
     const slots = this.#slots;
     this.#slots = [];
-    for (const slot of slots) {
+    for (const [index, slot] of slots.entries()) {
       if (slot.type === 'scope') {
+        if (this.#opensInNextTask() || this.#cannotOpen()) {
+          this.#heldSlots = slots.slice(index);
+          return;
+        }
         await this.#commitScope(slot.scope);
         continue;
       }
@@ -4612,6 +4632,9 @@ class RunCore {
   }
 
   async #commitScope(scope: ScopeState): Promise<void> {
+    for (const other of this.#scopes) {
+      other.taskUsed ||= other.requestSent && !other.delivered;
+    }
     const sequence = this.#allocate();
     scope.seq = sequence;
     const parent = scope.parent as ScopeState;
@@ -4661,16 +4684,8 @@ class RunCore {
    * committed some of them already: history records those, and the Server
    * refuses them a second time.
    */
-  async #checkpoint(routes: WorkflowTaskRoutes): Promise<void> {
-    const recorded = this.#recordedThrough();
-    const prefix = this.#outbox.filter(
-      (entry) =>
-        entry.activation === this.#activation &&
-        entry.auto !== true &&
-        entry.checkpointed !== true &&
-        entry.step.kind === 'command' &&
-        (entry.sequence === null || entry.sequence > recorded),
-    );
+  async #checkpoint(routes: WorkflowTaskRoutes, entries: readonly OutboxEntry[] = this.#outbox): Promise<void> {
+    const prefix = this.#unrecordedCommands().filter((entry) => entries.includes(entry));
     if (prefix.length === 0) {
       return;
     }
@@ -4699,6 +4714,63 @@ class RunCore {
     });
   }
 
+  /** This task's commands that neither history nor a checkpoint has yet. */
+  #unrecordedCommands(): OutboxEntry[] {
+    const recorded = this.#recordedThrough();
+    return this.#outbox.filter(
+      (entry) =>
+        entry.activation === this.#activation &&
+        entry.auto !== true &&
+        entry.checkpointed !== true &&
+        entry.step.kind === 'command' &&
+        (entry.sequence === null || entry.sequence > recorded),
+    );
+  }
+
+  /**
+   * Whether a scope has to wait for the next task: this one requests the
+   * cancellation of another scope, which a checkpoint cannot carry. The task
+   * ends with the request, and Native then creates the next one, unless that
+   * scope's cancellation was requested before (server#2100).
+   */
+  #opensInNextTask(): boolean {
+    const request = this.#unrecordedCommands().find((entry) => entry.step.kind === 'command' && entry.step.command.type === 'request_scope_cancellation');
+    if (request === undefined) {
+      return false;
+    }
+    const scopeId = (request.step as Extract<Step, { kind: 'command' }>).command['scope_id'];
+    if (this.#history.some((event) => event.event_type === 'CancellationScopeRequested' && event.payload['scope_id'] === scopeId)) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_operation',
+          `a cancellation scope was opened right after scope.cancel() on a scope whose cancellation was already requested, which leaves the run without a next task on Native. Open the scope before scope.cancel(), or after waiting for an activity or a timer`,
+          'cancellation_scopes',
+        ),
+      );
+    }
+    return true;
+  }
+
+  /**
+   * Whether this is a replay without routes, such as a query's, and history
+   * doesn't have the scope that comes next: either history ends before it, or
+   * it records another step there.
+   */
+  #cannotOpen(): boolean {
+    if (this.#routes !== undefined) {
+      return false;
+    }
+    const sequence = this.#peekSequence();
+    if (this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence) !== undefined) {
+      return false;
+    }
+    const recorded = this.#nextRecord();
+    if (recorded !== undefined) {
+      this.#nondeterministic(`the workflow opened a cancellation scope at sequence ${sequence}, where history records ${recorded.event_type}`, sequence, recorded.event_type);
+    }
+    return true;
+  }
+
   /** The highest sequence of a step that history records, or 0. */
   #recordedThrough(): number {
     let last = 0;
@@ -4712,6 +4784,7 @@ class RunCore {
   }
 
   #commitRequest(scope: ScopeState): void {
+    scope.requestSent = true;
     const sequence = this.#allocate();
     const command: Command = { type: 'request_scope_cancellation', scope_id: scope.id };
     if (scope.reason !== null) {
@@ -4930,10 +5003,12 @@ class RunCore {
   /**
    * Whether a cancellation is to be delivered before the steps of this task.
    * Native refuses most steps of a run that is being cancelled, in the root as
-   * in a scope, so neither waits until they are sent.
+   * in a scope, so neither waits until they are sent. It also offers the task
+   * for a scope's delivery only once, so if that task opened a scope, the
+   * delivery can't wait for another one.
    */
   #cancellationAhead(): boolean {
-    return this.#runCancellationWaits() || (this.#runRequest !== null && this.#scopes.some((scope) => this.#scopePending(scope)));
+    return this.#runCancellationWaits() || this.#scopes.some((scope) => (this.#runRequest !== null || scope.taskUsed) && this.#scopePending(scope));
   }
 
   /** Where the run's cancellation interrupts the workflow. */
@@ -5009,7 +5084,10 @@ class RunCore {
       if (this.#claimApplied || this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
         return 'none';
       }
-      return waiting.before > 0 ? this.#holdFrom(waiting.at) : this.#deliverScope(scope, waiting.boundary, null, true);
+      if (waiting.before > 0) {
+        return scope.taskUsed && this.#runRequest === null ? this.#deliverAfterCheckpoint(scope, waiting) : this.#holdFrom(waiting.at);
+      }
+      return this.#deliverScope(scope, waiting.boundary, null, true);
     }
     const waiting = this.#runCancellationWaits() ? this.#runBoundary() : null;
     if (waiting === null) {
@@ -5031,6 +5109,24 @@ class RunCore {
       return 'none';
     }
     return this.#deliverRun(boundary, null, true);
+  }
+
+  /** Sends the steps before the wait by themselves and delivers in this task, because Native won't offer another one. */
+  async #deliverAfterCheckpoint(scope: ScopeState, { boundary, at }: UnsentBoundary): Promise<Delivery> {
+    const before = this.#outbox.slice(0, at);
+    const closer = before.find((entry) => !isSent(entry) && entry.auto !== true && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
+    if (closer !== undefined) {
+      const { type } = (closer.step as Extract<Step, { kind: 'command' }>).command;
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_operation',
+          `${type} was called after scope.cancel() and before the next await in that scope, in the workflow task that also opened another scope. Call it before scope.cancel(), or after waiting for an activity or a timer`,
+          'cancellation_scopes',
+        ),
+      );
+    }
+    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, before);
+    return await this.#deliverScope(scope, boundary, null, true);
   }
 
   /** Keeps the steps from `at` on for the next task, which delivers in their place. */
