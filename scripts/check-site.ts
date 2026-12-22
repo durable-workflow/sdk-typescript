@@ -15,6 +15,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { fillSnippets, versionAssets } from './build-site.ts';
 import { compareCodeUnits, confineToRepo } from './repo.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -93,10 +94,10 @@ export function pageProblems(html: string, where: string): string[] {
   if (footer !== null) problems.push(...sdkLinkProblems(footer, `${where} footer`));
   if ((html.match(/class="dw-site-header"/g) ?? []).length !== 1) problems.push(`${where}: needs exactly one shared header`);
   if ((html.match(/class="dw-site-footer"/g) ?? []).length !== 1) problems.push(`${where}: needs exactly one shared footer`);
-  if ((html.match(/<script type="module" src="\/analytics\/analytics\.js"><\/script>/g) ?? []).length !== 1) {
+  if ((html.match(/<script type="module" src="\/analytics\/analytics\.js(?:\?v=[0-9a-f]{10})?"><\/script>/g) ?? []).length !== 1) {
     problems.push(`${where}: must load one module analytics runtime`);
   }
-  if (!html.includes('href="/assets/layout.css"')) problems.push(`${where}: must load the shared stylesheet`);
+  if (!/href="\/assets\/layout\.css(\?v=[0-9a-f]{10})?"/.test(html)) problems.push(`${where}: must load the shared stylesheet`);
   if (!html.includes('id="main-content"')) problems.push(`${where}: needs the skip link target #main-content`);
   if ((html.match(/<h1[\s>]/g) ?? []).length !== 1) problems.push(`${where}: needs exactly one h1`);
   return problems;
@@ -148,6 +149,7 @@ export function checkSite(out: string, root: string = ROOT): string[] {
   }
 
   const landing = readFileSync(landingPath, 'utf8');
+  if (versionAssets(landing, out) !== landing) problems.push('index.html: the addresses of the stylesheet and the scripts must carry the hash of their file');
   if (!landing.includes('href="/api/"')) problems.push('index.html: must link to the API reference');
   for (const module of MODULES) {
     if (!landing.includes(`href="${module.path}"`)) problems.push(`index.html: must link to ${module.name} at ${module.path}`);
@@ -158,12 +160,10 @@ export function checkSite(out: string, root: string = ROOT): string[] {
       problems.push(`${module.path}: the page title must name ${module.name}`);
     }
   }
-  if (landing.includes('<!-- dw:snippet')) problems.push('index.html: a quickstart snippet was not filled');
+  if (/<!-- dw:(snippet|version)/.test(landing)) problems.push('index.html: a quickstart snippet or the version was not filled');
   const snippets = join(root, 'site', 'snippets');
   for (const name of readdirSync(snippets).filter((file) => file.endsWith('.ts'))) {
-    const escaped = readFileSync(join(snippets, name), 'utf8').trimEnd()
-      .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    if (!landing.includes(escaped)) problems.push(`index.html: must show site/snippets/${name}`);
+    if (!landing.includes(fillSnippets(`<!-- dw:snippet ${name} -->`, snippets))) problems.push(`index.html: must show site/snippets/${name}`);
   }
   if (!landing.includes('npm install @durable-workflow/sdk')) problems.push('index.html: must show the npm install command');
 

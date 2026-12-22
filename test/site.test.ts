@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import vm from 'node:vm';
 
-import { applyChrome, buildSite, configureAnalytics, fillSnippets, loadChrome, pageKind } from '../scripts/build-site.ts';
+import { applyChrome, buildSite, configureAnalytics, fillSnippets, loadChrome, pageKind, snippetText } from '../scripts/build-site.ts';
 import { checkSite, MODULES, pageProblems, regionOf, sdkLinkProblems, statusWording } from '../scripts/check-site.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -93,9 +93,20 @@ describe('applying the chrome', () => {
 describe('the landing page snippets', () => {
   test('are the type-checked files in site/snippets, HTML-escaped', () => {
     const filled = fillSnippets('<pre><code><!-- dw:snippet workflows.ts --></code></pre>', join(site, 'snippets'));
-    assert.ok(filled.includes("defineWorkflow('orders.fulfil'"));
-    assert.ok(filled.includes('defineActivity&lt;[orderId: string, amount: number], string&gt;'));
+    assert.ok(filled.includes('defineActivity&lt;[id: string], string&gt;'));
+    assert.ok(filled.includes('<span class="dw-comment">// 30 seconds or three days:</span>'));
+    assert.ok(!filled.includes('homepage:'));
     assert.throws(() => fillSnippets('<!-- dw:snippet missing.ts -->', join(site, 'snippets')), /missing snippet missing\.ts/);
+  });
+
+  test('the example beside the headline is 12 to 18 lines that fit a phone', () => {
+    const source = readFileSync(join(site, 'snippets', 'workflows.ts'), 'utf8');
+    const example = snippetText(source, true).split('\n');
+    assert.ok(example.length >= 12 && example.length <= 18, `${example.length} lines`);
+    assert.ok(Math.max(...example.map((line) => line.length)) <= 45);
+    assert.equal(example[0], 'export const order = defineWorkflow(');
+    assert.equal(snippetText('// homepage:start\na\n// homepage:end\nb\n// homepage:start\nc\n// homepage:end\n', true), 'a\n\nc');
+    assert.throws(() => snippetText('// homepage:start\na\n', true), /come in pairs/);
   });
 
   test('each file in site/snippets is shown on the landing page', () => {
@@ -126,6 +137,9 @@ describe('building and checking a site', () => {
     fakeReference(out);
     assert.equal(buildSite(out, { site }), MODULES.length + 3);
     assert.deepEqual(checkSite(out, root), []);
+    // A changed stylesheet has a new address, so no browser shows a new page with old styles.
+    writeFileSync(join(out, 'assets', 'layout.css'), 'body {}');
+    assert.match(checkSite(out, root).join('\n'), /index\.html: the addresses of the stylesheet/);
   });
 
   test('the check reports broken local links and missing chrome', () => {

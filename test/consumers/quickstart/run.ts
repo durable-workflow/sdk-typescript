@@ -1,7 +1,8 @@
 // Follows the README's "Quickstart" section literally: every command runs as it
 // is written there, every file has the content shown there, and the output has
-// the lines shown there. Then, in the same project, it runs the worker and the
-// client of the landing page (site/snippets) in two terminals.
+// the lines shown there. Then, in the same project, it does what the landing
+// page says with its files (site/snippets): it places an order, stops the worker
+// while the order waits, starts it again and checks that it charged only once.
 //
 //   test/consumers/pack.sh
 //   node test/consumers/quickstart/run.ts [node image] [README]
@@ -82,25 +83,54 @@ function expect(output: string, pattern: RegExp): void {
   }
 }
 
-/** Starts the worker in one terminal and the client in another, then stops the worker as Ctrl+C does. */
-async function twoTerminals(workerCommand: string, clientCommand: string): Promise<void> {
-  const worker = spawn('docker', terminal(`echo $$ > /tmp/worker\nexec env ${workerCommand}`)); // NOSONAR: a CI script uses the docker of its machine
+/** Starts a worker in a terminal of its own. */
+function startWorker(command: string): { stop: () => Promise<void>; prints: (line: string) => Promise<void>; output: () => string } {
+  const worker = spawn('docker', terminal(`echo $$ > /tmp/worker\nexec ${command}`)); // NOSONAR: a CI script uses the docker of its machine
   let printed = '';
-  worker.stdout.on('data', (data) => (printed += data));
-  worker.stderr.on('data', (data) => (printed += data));
-  const ended = new Promise<number | null>((resolve) => worker.once('exit', resolve));
-  try {
-    expect(await run('docker', terminal(clientCommand)), /^receipt-order-\w+-1999$/m);
-  } finally {
-    await run('docker', terminal('kill -INT "$(cat /tmp/worker)"'));
-    const code = await ended;
-    process.stdout.write(printed);
-    if (code !== 0) {
-      process.exitCode = 1;
-      process.stderr.write(`the worker ended with exit code ${code}\n`);
-    }
+  for (const stream of [worker.stdout, worker.stderr]) {
+    stream.on('data', (data) => {
+      printed += data;
+      process.stdout.write(data);
+    });
   }
-  expect(printed, /worker registered/);
+  const ended = new Promise<number | null>((resolve) => worker.once('exit', resolve));
+  return {
+    output: () => printed,
+    prints: async (line) => {
+      for (const end = Date.now() + 60_000; !printed.includes(`${line}\n`); await new Promise((resolve) => setTimeout(resolve, 200))) {
+        if (Date.now() > end) {
+          throw new Error(`the worker didn't print "${line}"`);
+        }
+      }
+    },
+    // As Ctrl+C does.
+    stop: async () => {
+      await run('docker', terminal('kill -INT "$(cat /tmp/worker)"'));
+      const code = await ended;
+      if (code !== 0) {
+        throw new Error(`the worker ended with exit code ${code}`);
+      }
+    },
+  };
+}
+
+/** Does what the landing page says: stops the worker while the order waits, and starts it again. */
+async function placeAnOrder(workerCommand: string, clientCommand: string): Promise<void> {
+  const first = startWorker(workerCommand);
+  const placed = run('docker', terminal(clientCommand));
+  placed.catch(() => undefined); // awaited below
+  await first.prints('Charging for order 1001');
+  await first.stop();
+  const second = startWorker(workerCommand);
+  try {
+    expect(await placed, /^Order 1001 is shipped: tracking-1001$/m);
+    await second.prints('Shipping order 1001');
+  } finally {
+    await second.stop();
+  }
+  if (second.output().includes('Charging')) {
+    throw new Error('the order was charged a second time');
+  }
 }
 
 const tarball = readFileSync(join(HERE, '../.pack/durable-workflow-sdk.tgz'));
@@ -167,7 +197,7 @@ try {
   for (const file of ['workflows.ts', 'worker.ts', 'client.ts']) {
     await run('docker', ['exec', '-i', PROJECT, 'bash', '-c', `cat > "$(cat /tmp/cwd)/${file}"`], readFileSync(join(HERE, '../../../site/snippets', file), 'utf8'));
   }
-  await twoTerminals('DW_WORKER_TOKEN=dev-token node worker.ts', 'DW_OPERATOR_TOKEN=dev-token node client.ts');
+  await placeAnOrder('node worker.ts', 'node client.ts 1001');
   console.log("\nThe landing page's worker and client work as written.");
 } finally {
   if (cleanUp !== null) {
