@@ -33,13 +33,24 @@ interface Block {
 function blocks(readme: string): Block[] {
   const start = readme.indexOf('\n## Quickstart\n');
   const section = readme.slice(start, readme.indexOf('\n## ', start + 1));
-  return [...section.matchAll(/([^\n]*(?:\n[^\n]+)*)\n+```(\w+)\n([\s\S]*?)```/g)].map(([, before = '', language = '', text = '']) => {
-    const file = language === 'bash' ? null : (before.match(/`([\w.]+\.(?:ts|json))`/)?.[1] ?? null);
+  const found: Block[] = [];
+  // Prose and code blocks take turns between the fences.
+  let before = '';
+  section.split('\n```').forEach((part, index) => {
+    if (index % 2 === 0) {
+      before = part.trimEnd().split('\n\n').at(-1) ?? '';
+      return;
+    }
+    const end = part.indexOf('\n');
+    const language = part.slice(0, end);
+    const file = language === 'bash' ? null : (/`([\w.]+\.(?:ts|json))`/.exec(before)?.[1] ?? null);
+    const text = `${part.slice(end + 1)}\n`;
     if (language !== 'bash' && file === null) {
       throw new Error(`the README names no file for this block:\n${text}`);
     }
-    return { language, text, file };
+    found.push({ language, text, file });
   });
+  return found;
 }
 
 /** Runs a command and returns its output. The registry answers meanwhile, so this doesn't block. */
@@ -71,7 +82,7 @@ function expect(output: string, pattern: RegExp): void {
 
 /** Starts the worker in one terminal and the client in another, then stops the worker as Ctrl+C does. */
 async function twoTerminals(workerCommand: string, clientCommand: string): Promise<void> {
-  const worker = spawn('docker', terminal(`echo $$ > /tmp/worker\nexec env ${workerCommand}`));
+  const worker = spawn('docker', terminal(`echo $$ > /tmp/worker\nexec env ${workerCommand}`)); // NOSONAR: a CI script uses the docker of its machine
   let printed = '';
   worker.stdout.on('data', (data) => (printed += data));
   worker.stderr.on('data', (data) => (printed += data));

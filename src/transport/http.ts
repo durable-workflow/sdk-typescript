@@ -559,6 +559,18 @@ function unreadBody(operation: string, status: number, ok: boolean, signal: Abor
   return failedRequest(operation, signal, error);
 }
 
+/** The Server's message, with what to do about the refusals that a first program runs into. */
+function refusalMessage(status: number, reason: string, body: Record<string, unknown> | null, withoutToken: boolean): string {
+  const message = typeof body?.['message'] === 'string' ? body['message'] : '';
+  if (status === 401 && withoutToken) {
+    return `${message} The request had no token: set the \`token\` option.`.trim();
+  }
+  if (message === '' && reason === 'instance_already_started') {
+    return `a workflow was already started with the ID ${String(body?.['workflow_id'])}; an ID can be used once, so choose another workflowId`;
+  }
+  return message;
+}
+
 /** The Server's refusal body as a {@link ServerError}. */
 function refusal(operation: string, status: number, bytes: Uint8Array, withoutToken: boolean): ServerError {
   const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
@@ -576,12 +588,7 @@ function refusal(operation: string, status: number, bytes: Uint8Array, withoutTo
     : typeof body?.['code'] === 'string' && body['code'] !== ''
       ? body['code']
       : 'request_refused';
-  let message = typeof body?.['message'] === 'string' ? body['message'] : '';
-  if (status === 401 && withoutToken) {
-    message = `${message} The request had no token: set the \`token\` option.`.trim();
-  } else if (message === '' && reason === 'instance_already_started') {
-    message = `a workflow was already started with the ID ${String(body?.['workflow_id'])}; an ID can be used once, so choose another workflowId`;
-  }
+  const message = refusalMessage(status, reason, body, withoutToken);
   const retry = body?.['retry_after_seconds'];
   return new ServerError(operation, status, reason, message, body, typeof retry === 'number' && Number.isFinite(retry) && retry > 0 ? retry : null);
 }
