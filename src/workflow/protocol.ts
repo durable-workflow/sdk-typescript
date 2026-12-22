@@ -374,12 +374,21 @@ export interface WorkflowTaskRoutes {
     operation_sequence: number | null;
     operation_sequence_span: number;
   }): Promise<DeliveryAnswer> | DeliveryAnswer;
+  /**
+   * The events recorded after the first `known` ones, while this task held
+   * its claim. The engine reads them after it delivered a cancellation beside
+   * other open operations, whose outcomes may have been recorded first.
+   * Without this route it assumes that there were none.
+   */
+  recordedSince?(known: number): Promise<HistoryEvent[]> | HistoryEvent[];
 }
 
 /** How the Server answered a cancellation delivery route. */
 export interface DeliveryAnswer {
   /** False while Native holds the delivery, or when it released the task. */
   delivered: boolean;
+  /** Sequences of the operations the delivery is known to have cancelled. */
+  cancelled?: ReadonlySet<number>;
 }
 
 /** Fields that place a command in an all-group or a selection. */
@@ -431,9 +440,10 @@ export function isRecordEvent(event: HistoryEvent): boolean {
   }
   if (event.event_type === 'WorkflowCancelled') {
     // After a delivered cooperative cancellation Native closes the run as
-    // cancelled for the workflow's own terminal command.
+    // cancelled for the workflow's own terminal command, unless the cleanup
+    // deadline passed first.
     const cleanup = event.payload['cancellation_cleanup'];
-    return cleanup !== null && cleanup !== undefined;
+    return cleanup !== null && typeof cleanup === 'object' && (cleanup as Record<string, unknown>)['outcome'] !== 'deadline_expired';
   }
   if (event.event_type === 'WorkflowTimedOut') {
     // During timeout cleanup Native closes the run as timed out for the
@@ -522,6 +532,45 @@ export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   // cancellation request, which is what the workflow observes.
   'WorkflowTimeoutCleanupStarted',
 ]);
+
+/** What Native records while it closes a run by itself, before the event that closes it. */
+const CLOSING_EVENTS: ReadonlySet<string> = new Set([
+  'CancelRequested',
+  'TerminateRequested',
+  'ActivityCancelled',
+  'TimerCancelled',
+  'SignalWaitCancelled',
+  'ConditionWaitCancelled',
+  'ChildCancellationRequested',
+  'ParentCloseCancellationRequested',
+  'ParentClosePolicyApplied',
+  'ParentClosePolicyFailed',
+]);
+
+/** What Native can record once a run is closed. */
+const CLOSED_EVENTS: ReadonlySet<string> = new Set(['ArchiveRequested', 'WorkflowArchived', 'ParentClosePolicyApplied', 'ParentClosePolicyFailed', 'ActivityOutcomeRejected']);
+
+/**
+ * How many events of `history` the workflow could observe. A run that is
+ * terminated, cancelled at once, timed out or past its cleanup deadline is
+ * closed by the Server. It cancels what is open first, and no workflow code
+ * runs after that.
+ */
+export function observableEvents(history: readonly HistoryEvent[]): number {
+  let end = history.length;
+  while (end > 0 && CLOSED_EVENTS.has((history[end - 1] as HistoryEvent).event_type)) {
+    end--;
+  }
+  const close = history[end - 1];
+  if (close === undefined || isRecordEvent(close) || !['WorkflowTerminated', 'WorkflowCancelled', 'WorkflowTimedOut'].includes(close.event_type)) {
+    return history.length;
+  }
+  end--;
+  while (end > 0 && CLOSING_EVENTS.has((history[end - 1] as HistoryEvent).event_type)) {
+    end--;
+  }
+  return end;
+}
 
 /** Events Native may record before `WorkflowStarted`. */
 export const START_PREFIX_EVENTS: ReadonlySet<string> = new Set(['StartAccepted', 'ScheduleTriggered']);

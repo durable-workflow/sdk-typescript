@@ -19,7 +19,7 @@ import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, ty
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
-import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
+import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError, UnsupportedWorkflowPatchError } from '../workflow/errors.ts';
 import {
   checkStagedPatchIds,
@@ -1100,6 +1100,12 @@ function reregistrationDelay(recovery: number): number {
   }
   const jitter = 0.8 + 0.2 * Math.random(); // NOSONAR: retry jitter, not a security value
   return Math.round(Math.min(MAX_REREGISTRATION_DELAY_MS, 1_000 * 2 ** Math.min(recovery - 2, 6)) * jitter);
+}
+
+/** The sequences of the operations that an accepted scope delivery cancelled, from its receipts. */
+function cancelledOperations(answer: Record<string, unknown>): ReadonlySet<number> {
+  const receipts = ['activity_cancellations', 'timer_cancellations', 'wait_cancellations'].flatMap((field) => (Array.isArray(answer[field]) ? (answer[field] as Record<string, unknown>[]) : []));
+  return new Set(receipts.filter((receipt) => receipt['fenced'] === true || receipt['cancelled'] === true).map((receipt) => receipt['sequence'] as number));
 }
 
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
@@ -2598,7 +2604,7 @@ export class Worker {
       warmRun = loaded.warmRun;
       const history = await this.#payloads.resolve(structuredClone(events));
       await this.#resolvePayloads(task, ['arguments']);
-      activated = await this.#activateRun(definition, task, history, loaded.turns, warmRun);
+      activated = await this.#activateRun(definition, task, events, history, loaded.turns, warmRun);
       warmRun = undefined;
     } catch (error) {
       warmRun?.dispose();
@@ -2628,12 +2634,13 @@ export class Worker {
   async #activateRun(
     definition: WorkflowDefinition<readonly unknown[], unknown>,
     task: WorkflowTask,
+    rawHistory: HistoryEvent[],
     history: HistoryEvent[],
     turns: WorkflowTurns | undefined,
     warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
     const claim = taskClaim(task);
-    const routes = this.#taskRoutes(task);
+    const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
     let run: WorkflowRun | undefined = warmRun;
     try {
       if (run !== undefined) {
@@ -2647,12 +2654,35 @@ export class Worker {
           run.dispose();
         }
       }
-      run = this.#newRun(definition, task);
-      return { run, result: await run.activate(history, claim, routes, turns) };
+      for (;;) {
+        run = this.#newRun(definition, task);
+        try {
+          return { run, result: await run.activate(history, claim, routes, turns) };
+        } catch (error) {
+          // The run delivered a cancellation, which history now records; it replays from there.
+          if (!(error instanceof OutdatedRunError)) {
+            throw error;
+          }
+          run.dispose();
+        }
+      }
     } catch (error) {
       run?.dispose();
       throw error;
     }
+  }
+
+  /**
+   * Reads the events Native recorded since the task's history was read, adds
+   * them to that history, as recorded and with their payloads, and returns
+   * those after the first `known`.
+   */
+  async #recordedSince(task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[], known: number): Promise<HistoryEvent[]> {
+    const added = (await this.#refetchFullHistory(task, [], null)).slice(rawHistory.length);
+    const resolved = await this.#payloads.resolve(structuredClone(added));
+    rawHistory.push(...added);
+    history.push(...resolved);
+    return history.slice(known);
   }
 
   /** Settles an activation that sends no commands: released, refused or nondeterministic. */
@@ -2811,7 +2841,7 @@ export class Worker {
           for (let attempt = 0; ; attempt++) {
             const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', request);
             if (answer['delivered'] === true) {
-              return { delivered: true };
+              return { delivered: true, cancelled: cancelledOperations(answer) };
             }
             if (answer['reason'] !== STOP_PENDING || Date.now() >= deadline) {
               this.#logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason: answer['reason'] });

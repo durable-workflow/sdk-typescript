@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.6 - 2026-12-22
+
+- **A cleanup step no longer runs twice when a group member finishes while the
+  cancellation of its group is delivered.** The workflow saw such a member as
+  cancelled, but history lists its result first. If workflow code looked at that
+  member by itself, for example with `work.then(...)` beside
+  `ctx.all([work, ...])`, the next cold replay took the other path. A cleanup
+  step could run again and another one never, without an error. All earlier
+  versions do this, for a run and for a scope. Now the workflow sees the
+  member's result, and every replay does too
+  ([#120](https://github.com/durable-workflow/sdk-typescript/issues/120)).
+  - **Runs recorded by an earlier version** replay as they do in 0.4.5. History
+    doesn't tell what the workflow saw, so the SDK can't repair them.
+  - **To find them,** look for an outcome of a group member
+    (`ActivityCompleted`, `ActivityFailed`, `TimerFired`) between the
+    cancellation's request and its delivery
+    (`CooperativeCancellationDelivered` or `CancellationScopeDeliveryPrepared`).
+    Only workflows that look at a member by itself are affected. Check by hand
+    whether their cleanup ran as it should.
+  - The worker reads history once more after such a delivery, and only if
+    workflow code looks at a member by itself.
+- **Queries on a run that the Server closed are answered:** a run that was
+  terminated, cancelled with `cancel()` or timed out. They used to fail with
+  `history event TerminateRequested is not supported by this SDK` or a similar
+  message. The answer is the state in which the Server closed the run
+  ([#116](https://github.com/durable-workflow/sdk-typescript/issues/116)).
+
 ## 0.4.5 - 2026-12-22
 
 - **A run that is cancelled before its next step now observes the
