@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.4 - 2026-12-22
+
+- **An activity that ends during an outage no longer loses its result.** The
+  worker sent a result once. If the Server could not be reached at that moment,
+  or answered 503, the result was lost, and the activity failed or ran again
+  when its lease ended, up to 5 minutes later. The worker now sends the result
+  again until the Server answers or the lease ends.
+- **The same for workflow tasks, and for a failure instead of a result.** If
+  only the Server's answer was lost, the outcome is still recorded once.
+- **A task whose poll answer was lost starts at once.** It used to wait until
+  its lease ended: 5 minutes for an activity, 1 minute for a workflow task.
+- **Silent connections:** every request now has a time limit, so a connection
+  that stops answering can't hold the worker for minutes.
+- **Shutdown:** a stopping worker tries to deliver a result for
+  `activityShutdownGraceMs`, or 5 seconds if that is longer, and then gives up.
+- **Logs:** a warning says when a result or completion has to be sent again,
+  and an error says when it was lost.
+- **A group or race in a scope that was already cancelled no longer blocks the
+  run.** `scope.all()` and `scope.race()` now reject with the `CancelledError`,
+  as a single call there does. `scope.allSettled()` reports it for each member
+  that did not start, and `scope.any()` rejects with an `AggregateError`.
+- **Runs already blocked by this** continue after the upgrade once you repair
+  them with `client.handle(workflowId).repair()`. The worker logged
+  `unsupported_group_member` or `group_member_not_ready` for them, then
+  `workflow_nondeterministic`, and the Server's `replay_blocked_runs` health
+  check counts them. Other runs replay as before.
+
 ## 0.4.3 - 2026-12-22
 
 **Check your workflows if you use `ctx.all()` or `ctx.allSettled()` with a
