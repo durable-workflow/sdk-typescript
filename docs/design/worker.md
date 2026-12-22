@@ -305,7 +305,9 @@ SDKs share these rules.
   task again. Otherwise the task would wait until its lease ends.
 - **Time limits:** 10 seconds for a heartbeat, 30 for other requests, and the
   Server's longest wait plus 15 seconds for a poll, so a connection that went
-  silent can't hold the worker.
+  silent can't hold the worker. A worker without `pollTimeoutSeconds` can't
+  learn the Server's `DW_WORKER_POLL_TIMEOUT`, so it allows 75 seconds and then
+  repeats the poll without a warning, in case an operator set a longer wait.
 - **Activity heartbeats** aren't repeated. `context.heartbeat()` rejects, and
   the activity decides what to do, as in the Go and Python SDKs.
 - **Local activities** go on while a lease renewal fails, until 15 seconds

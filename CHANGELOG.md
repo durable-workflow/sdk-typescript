@@ -23,6 +23,9 @@
     workflow and a cancellation scope until the cancellation is delivered. A run
     that needs one of them before its next wait still ends at its cleanup
     deadline ([server#2056](https://github.com/durable-workflow/server/issues/2056)).
+- An idle worker no longer logs `poll failed` every 75 seconds when the
+  Server's `DW_WORKER_POLL_TIMEOUT` is longer than that. This started in 0.4.4.
+  No task was lost.
 - A query on a run whose cancellation isn't delivered yet is answered. It used
   to fail.
 - Replay accepts the history of a run that ended without observing its

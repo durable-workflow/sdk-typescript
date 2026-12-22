@@ -122,7 +122,12 @@ export interface WorkerOptions extends TransportOptions {
   stickyCacheSize?: number;
   /** Sticky affinity TTL reported on completions, in seconds (1 to 3600; default 300). */
   stickyCacheTtlSeconds?: number;
-  /** The long-poll timeout the worker asks for, in seconds. The Server's default when omitted. */
+  /**
+   * How long the Server may hold a poll while it waits for a task, in seconds
+   * (0 to 60). When omitted, the Server decides (`DW_WORKER_POLL_TIMEOUT`, 30
+   * by default). A poll that isn't answered within 15 seconds after this wait,
+   * or within 75 seconds when it's omitted, is sent again.
+   */
   pollTimeoutSeconds?: number;
   /**
    * On shutdown, how long running activities may finish before their signal
@@ -457,7 +462,10 @@ function retryable(error: unknown): boolean {
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 /** How long any other request may take, except a poll. */
 const REQUEST_TIMEOUT_MS = 30_000;
-/** The longest a Server holds a poll, for a worker that leaves the wait to the Server. */
+/**
+ * How long a worker that leaves the wait to the Server expects it to hold a
+ * poll. The Server's default is 30 seconds, and it doesn't report its setting.
+ */
 const MAX_POLL_WAIT_SECONDS = 60;
 /** How much longer than the Server's wait a poll's answer may take. */
 const POLL_ANSWER_MARGIN_MS = 15_000;
@@ -1900,6 +1908,7 @@ export class Worker {
         break;
       }
       let task: T | null;
+      const started = performance.now();
       try {
         task = await poll(stop, identity);
         identity.id = null;
@@ -1910,6 +1919,12 @@ export class Worker {
         }
         if (stop.aborted) {
           break;
+        }
+        if (this.#options.pollTimeoutSeconds === undefined && transient(error) && performance.now() - started >= this.#pollTimeoutMs()) {
+          // The Server chose the wait, and an operator can set it higher than
+          // the time this poll was given. The next one repeats its ID, so it
+          // gets any task the Server leased to this one.
+          continue;
         }
         failures++;
         this.#logger.warn?.(`${kind} poll failed`, { error: String(error) });
