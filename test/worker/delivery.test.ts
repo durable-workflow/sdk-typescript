@@ -392,6 +392,19 @@ describe('A workflow task', () => {
     });
   }
 
+  test('that the Server took back and offers again is neither reported nor logged as an error', async () => {
+    const server = new FakeServer();
+    script(server, '/complete', () => outage(409, { reason: 'task_not_leased', task_status: 'ready', workflow_task_attempt: 1, refused_reason: 'cancellation_requested' }));
+    server.workflowTasks.push(startTask('r1', 'test.order'));
+    const { subject, lines } = worker(server, { workflows: [order] });
+    await running(subject, async () => {
+      await server.until('/complete');
+      await settle();
+    });
+    assert.equal(server.calls('/fail').length, 0);
+    assert.deepEqual(lines, []);
+  });
+
   test('whose completion and report are both refused is logged with the first refusal', async () => {
     const server = new FakeServer();
     script(server, '/complete', () => outage(422, { reason: 'first' }));

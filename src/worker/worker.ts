@@ -2929,6 +2929,12 @@ export class Worker {
       if (error instanceof ServerError && !transient(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
         return;
       }
+      if (error instanceof ServerError && error.reason === 'task_not_leased' && error.body?.['task_status'] === 'ready') {
+        // Server 3.75.0 and later take a task back themselves when a
+        // cancellation overtook it, and offer it again with the request.
+        this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] });
+        return;
+      }
       throw error;
     }
     const runStatus = typeof answer?.['run_status'] === 'string' ? answer['run_status'] : null;
