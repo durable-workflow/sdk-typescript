@@ -229,43 +229,51 @@ time instead, so the worker's own heartbeat ends the poll as stale.
 
 A registration puts the worker's leased activities back in the queue, so a
 worker that registers again while activities run has them started twice. It
-does so only when the Server no longer has its registration: a heartbeat
-refused as `stale_worker_registration`, `lease_credential_mismatch` or
-`worker_not_registered`. Another 404, such as a proxy's, doesn't count. A
-poll that answers `poll_status: stale_worker_registration` may only mean
-missed heartbeats, after an outage or while the process was blocked. The
-worker then sends a heartbeat, keeps its registration if the Server accepts
-it, and registers again if it is refused, or if polls stay stale after ten
-accepted heartbeats. Registering again rotates the token and clears the warm
-run cache.
+registers again only when a heartbeat is refused as
+`worker_registration_superseded`, `lease_credential_mismatch`,
+`stale_worker_registration` or `worker_not_registered`. Another 404, such as
+a proxy's, doesn't count. A poll that answers
+`poll_status: stale_worker_registration` may only mean missed heartbeats,
+after an outage or while the process was blocked. The worker then sends a
+heartbeat, keeps its registration if the Server accepts it, and registers
+again if it is refused, or if polls stay stale after ten accepted heartbeats.
 
-A lost registration follows the PHP SDK's recovery (sdk-php issue 357):
+Before it registers again, the worker takes no new work and lets its running
+activities finish, heartbeat and report under the old registration:
 
-- The worker registers again at once, then waits 1 second before the next
-  recovery, doubling to 60, less up to 20% of jitter. The wait starts over
-  once a heartbeat is accepted a full heartbeat interval after the last
-  recovery.
-- Two warnings name each recovery: one with the attempt and the delay, and
-  one with a 12-character SHA-256 prefix of the old and the new registration
-  token. No log has a token.
-- The activities of a lost registration are stopped: their signal aborts with
-  `lease_lost`, and nothing they return, throw or heartbeat is sent. The
-  Server doesn't take it: registering puts their tasks back in the queue, and
-  removing a registration closes its attempts. A function that ignores its
-  signal keeps running beside the new attempt until it returns. When a
-  refusal doesn't prove the loss, such as a proxy's 404, activities keep
-  running until a new registration succeeds. A worker that keeps its
-  registration lets them finish.
-- A workflow task of a lost registration isn't stopped. The Server refuses
-  its completion, and the task is offered again.
-- A shutdown ends the wait, and the worker doesn't register again.
+- **Superseded.** After an outage of more than 30 seconds, another worker may
+  recover a workflow task this one held, and the Server then marks this
+  registration superseded. Its token stays valid for activities, so their
+  heartbeats still renew the lease and their results are accepted.
+- **Replaced.** When another process has registered the same worker id, the
+  token is no longer valid and the Server refuses the result. The worker logs
+  that the outcome is lost and that the activity may run again.
+
+The worker doesn't wait for an attempt that already stopped with `lease_lost`
+or `session_lost`. Nothing else limits the wait: a long activity keeps the
+worker from other work until it ends, as in the PHP SDK, whose worker runs
+one activity at a time. An activity longer than its five-minute lease has to
+heartbeat, as always. Workflow tasks aren't waited for, because the Server
+refuses their completion and offers them again.
+
+Recoveries follow the PHP SDK's schedule (sdk-php issue 357). The first one
+isn't delayed. The next ones come at least 1 second after the loss is
+noticed, doubling to 60, less up to 20% of jitter. The schedule starts over
+once a heartbeat is accepted a full heartbeat interval after the last
+recovery. Two warnings name each recovery: one with the attempt, the delay
+and the number of running activities, and one with a 12-character SHA-256
+prefix of the old and the new registration token. No log has a token. A
+shutdown ends the wait, and the worker doesn't register again. Registering
+rotates the token and clears the warm run cache.
 
 A worker id belongs to one live process. When two processes use the same one,
 each recovery takes the other's registration away, and the waits keep that
 from becoming a loop. A replaced worker doesn't stop for good, because Server
 3.73.0 can't tell it for certain that another live process took over: its
 token is refused the same way after the Server's database was restored, or
-when the other process registered and then crashed. Registration retries transient failures with jittered backoff.
+when the other process registered and then crashed.
+
+Registration retries transient failures with jittered backoff.
 
 ## Polling and concurrency
 

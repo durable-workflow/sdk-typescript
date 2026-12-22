@@ -2,24 +2,28 @@
 
 ## 0.4.2 - 2026-12-22
 
+- **Activities now survive a longer outage.** After more than 30 seconds
+  without contact, the Server lets another worker take over a workflow task
+  this worker held, and the worker then has to register again. 0.4.1 did that
+  while its activities were still running, so the Server started them a second
+  time and refused the first result. The worker now takes no new work, lets
+  its running activities finish and report, and only then registers. Any
+  worker can be affected if another worker polls the same task queue.
+- **A long activity delays that registration.** Until it ends, the worker
+  takes no other work.
 - **Two live workers on one `workerId`:** they no longer replace each other in
-  a tight loop. Each registration takes the other worker's away, and the
-  worker that lost it registered again at once: about 2,000 registrations in
-  40 seconds, with the running activity started again and again. A worker now
-  registers again at once only the first time, then waits 1 second, doubling
-  to 60, until it has kept its registration for a while. Only workers with a
-  `workerId` you set are affected, for example in a rolling deploy where the
-  new process starts before the old one stops.
+  a tight loop, which made about 2,000 registrations in 40 seconds and started
+  the running activity again and again. A worker now waits before it registers
+  again, for 1 second at first, doubling to 60. Only workers with a `workerId`
+  you set are affected, for example in a rolling deploy where the new process
+  starts before the old one stops.
 - **Use one `workerId` per live process.** Two processes that share one still
   replace each other, only much less often, and each time the running
   activities start again. Leave `workerId` out, or make it unique per process.
-- **Activities of a worker that lost its registration** are now stopped: their
-  signal aborts with `lease_lost`, and their outcome is not sent. The Server
-  already refused it, because it gives those activities out again. A worker
-  that keeps its registration, for example after a short outage, still lets
-  its activities finish.
-- **Logs:** two warnings name each recovery, with the attempt, the delay and a
-  short hash of the old and the new registration token.
+- **Logs:** a worker that has to register again says so, with a short hash of
+  the old and the new registration token. When the Server refuses an activity's
+  result because the worker was replaced, the warning says that the outcome is
+  lost and that the activity may run again.
 
 ## 0.4.1 - 2026-12-22
 

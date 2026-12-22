@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { describe, test } from 'node:test';
 
 import {
+  type ActivityContext,
+  type ActivityImplementation,
   ActivityStopped,
   ApplicationFailure,
   decodeArguments,
@@ -263,7 +265,7 @@ describe('Worker registration and lifecycle', () => {
       assert.ok(second >= 800 && second <= 1000, `second ${second}`);
       assert.ok(lasting ? third === 0 : third >= 1600 && third <= 2000, `third ${third}`);
       assert.ok((registeredAt[2] as number) - (registeredAt[1] as number) >= second - 5);
-      assert.match(lost[1]?.message ?? '', /another live process may use this worker id/);
+      assert.match(lost[1]?.message ?? '', /another live process may use this worker id/i);
 
       const [replaced] = warnings.filter(({ message }) => message === 'worker replaced its lost registration');
       const label = (token: string): string => createHash('sha256').update(token).digest('hex').slice(0, 12);
@@ -285,57 +287,135 @@ describe('Worker registration and lifecycle', () => {
     assert.equal(server.calls('/worker/register').length, 2);
   });
 
-  for (const outcome of ['returns', 'throws'] as const) {
-    test(`stops an activity whose registration was lost, and reports nothing when it ${outcome}`, async () => {
+  /** Refuses the current registration's heartbeats and answers its polls as stale, until the worker registers again. */
+  function loseRegistration(server: FakeServer, status: number, body: Record<string, unknown>): void {
+    const lost = server.token;
+    const isLost = (request: Record<string, unknown>): boolean => request['registration_token'] === lost;
+    server.token = 'b'.repeat(32);
+    server.handlers.set('/worker/heartbeat', (request) => (isLost(request) ? { status, body } : undefined));
+    server.handlers.set('/worker/activity-tasks/poll', (request) =>
+      isLost(request) ? { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } } : undefined,
+    );
+  }
+
+  /** An activity that calls `begin`, then runs until `finish()`. */
+  function heldActivity(begin: () => void): { activity: ActivityImplementation<[string], string>; finish: () => void; context: () => ActivityContext } {
+    let finish = (): void => undefined;
+    let context: ActivityContext | undefined;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const activity = implementActivity(greet, async (ctx, name: string) => {
+      if (name !== 'held') {
+        return 'hello';
+      }
+      context = ctx;
+      begin();
+      await done;
+      return ctx.signal.aborted ? 'aborted' : 'finished';
+    });
+    return { activity, finish, context: () => context as ActivityContext };
+  }
+
+  const held = (): Record<string, unknown> => activityTask({ id: 'held', type: 'test.greet', arguments: encodeArguments(['held']) });
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 150));
+
+  for (const [status, body] of [
+    [409, { reason: 'worker_registration_superseded' }],
+    [409, { reason: 'lease_credential_mismatch' }],
+    [404, { reason: 'worker_not_registered' }],
+    [404, { message: 'no such page' }],
+  ] as const) {
+    test(`a running activity finishes under the old registration before the worker registers again (${status} ${JSON.stringify(body)})`, async () => {
       const server = new FakeServer();
-      let reason: unknown;
-      const activity = implementActivity(greet, async (ctx, name: string) => {
-        if (name !== 'lost') {
-          return 'hello';
-        }
-        server.handlers.set('/worker/heartbeat', () => {
-          server.handlers.delete('/worker/heartbeat');
-          return { status: 409, body: { reason: 'lease_credential_mismatch' } };
-        });
-        await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
-        reason = ctx.signal.reason;
-        await ctx.heartbeat();
-        if (outcome === 'throws') {
-          throw reason;
-        }
-        return 'too late';
+      const old = server.token;
+      const { activity, finish, context } = heldActivity(() => {
+        loseRegistration(server, status, body);
       });
-      server.activityTasks.push(activityTask({ id: 'old', type: 'test.greet', arguments: encodeArguments(['lost']) }));
-      await running(worker(server, { workflows: [], activities: [activity] }), async () => {
-        await server.until('/worker/register', 2, 5000);
+      server.activityTasks.push(held());
+      await running(worker(server, { activities: [activity] }), async () => {
+        await server.until('/worker/heartbeat', 1, 5000);
+        await settle();
+        const polls = server.calls('/poll').length;
         server.activityTasks.push(activityTask({ id: 'new', type: 'test.greet', arguments: encodeArguments(['ada']) }));
+        server.wake();
+        await context().heartbeat({ message: 'still here' });
+        await settle();
+        assert.equal(server.calls('/worker/register').length, 1, 'it does not register while the activity runs');
+        assert.equal(server.calls('/poll').length, polls, 'it takes no new work');
+        finish();
         await server.until('/at-new/complete', 1, 5000);
       });
-      assert.ok(reason instanceof ActivityStopped && reason.reason === 'lease_lost');
-      assert.deepEqual(server.received.filter(({ path }) => path.includes('/activity-tasks/at-old/')), []);
+      const [heartbeat] = server.calls('/at-held/heartbeat');
+      const [complete] = server.calls('/at-held/complete');
+      assert.equal(heartbeat?.body['registration_token'], old);
+      assert.equal(complete?.body['registration_token'], old);
+      assert.equal(fromEnvelope(complete?.body['result']), 'finished');
+      const paths = server.received.map(({ path }) => path);
+      assert.ok(paths.lastIndexOf('/worker/register') > paths.findIndex((path) => path.endsWith('/at-held/complete')));
+      assert.equal(server.calls('/worker/register').length, 2);
+      assert.equal(server.calls('/at-new/complete')[0]?.body['registration_token'], 'b'.repeat(32));
     });
   }
 
-  test('lets an activity finish when the registration may still be held', async () => {
-    const server = new FakeServer();
-    let finish = (): void => undefined;
-    const activity = implementActivity(greet, async (ctx, _name: string) => {
-      // A proxy answers for the Server: nothing says that the registration is gone.
-      server.handlers.set('/worker/heartbeat', () => ({ status: 404, body: { message: 'no such page' } }));
-      server.handlers.set('/worker/register', () => ({ status: 503, body: { reason: 'unavailable' } }));
-      stalePolls(server, 1);
-      await new Promise<void>((resolve) => {
-        finish = resolve;
+  for (const stopping of [false, true]) {
+    test(`says so when the Server refuses the result of an activity whose registration was replaced${stopping ? ', also while it shuts down' : ''}`, async () => {
+      const server = new FakeServer();
+      const { activity, finish } = heldActivity(() => {
+        loseRegistration(server, 409, { reason: 'lease_credential_mismatch' });
       });
-      return ctx.signal.aborted ? 'aborted' : 'finished';
+      server.handlers.set('/at-held/complete', () => ({ status: 409, body: { reason: 'stale_attempt' } }));
+      server.activityTasks.push(held());
+      const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
+      const logger = { warn: (message: string, fields: Record<string, unknown> = {}) => void warnings.push({ message, fields }) };
+      await running(worker(server, { workflows: [], activities: [activity], logger }), async (stop) => {
+        await server.until('/worker/heartbeat', 1, 5000);
+        await settle();
+        const stopped = stopping ? stop() : undefined;
+        finish();
+        await (stopped ?? server.until('/worker/register', 2, 5000));
+      });
+      const refused = warnings.find(({ message }) => message.startsWith('activity complete was refused'));
+      assert.match(refused?.message ?? '', /registration was replaced.*outcome is lost.*may run the activity again/);
+      assert.deepEqual(refused?.fields, { taskId: 'at-held', activityType: 'test.greet', reason: 'stale_attempt' });
     });
-    server.activityTasks.push(activityTask({ id: 'kept', type: 'test.greet', arguments: encodeArguments(['ada']) }));
+  }
+
+  test('does not wait for an activity whose lease the Server already took away', async () => {
+    const server = new FakeServer();
+    const { activity, finish, context } = heldActivity(() => {
+      loseRegistration(server, 409, { reason: 'lease_credential_mismatch' });
+    });
+    server.handlers.set('/at-held/heartbeat', () => ({ status: 409, body: { reason: 'lease_credential_mismatch' } }));
+    server.activityTasks.push(held());
     await running(worker(server, { workflows: [], activities: [activity] }), async () => {
+      await server.until('/worker/heartbeat', 1, 5000);
+      await settle();
+      assert.equal(server.calls('/worker/register').length, 1);
+      await context().heartbeat();
       await server.until('/worker/register', 2, 5000);
       finish();
-      const [complete] = await server.until('/at-kept/complete', 1, 5000);
-      assert.equal(fromEnvelope(complete?.body['result']), 'finished');
     });
+    const reason: unknown = context().signal.reason;
+    assert.ok(reason instanceof ActivityStopped && reason.reason === 'lease_lost');
+  });
+
+  test('a shutdown while an activity finishes under the old registration does not register again', async () => {
+    const server = new FakeServer();
+    const { activity, finish } = heldActivity(() => {
+      loseRegistration(server, 409, { reason: 'worker_registration_superseded' });
+    });
+    server.activityTasks.push(held());
+    await running(worker(server, { workflows: [], activities: [activity] }), async (stop) => {
+      await server.until('/worker/heartbeat', 1, 5000);
+      await settle();
+      const stopped = stop();
+      await settle();
+      finish();
+      await stopped;
+    });
+    assert.equal(server.calls('/at-held/complete').length, 1);
+    assert.equal(server.calls('/worker/register').length, 1);
   });
 
   test("a 404 that is not the Server's leaves the registration alone; an unknown worker registers again", async () => {
