@@ -19,6 +19,7 @@
 // runtime's placeholder; `--require-analytics-token` makes a missing or
 // malformed token an error, for the deployed build.
 
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -159,6 +160,18 @@ export function configureAnalytics(out: string, token: string | undefined, requi
   return true;
 }
 
+/**
+ * Adds `?v=` and the start of the file's hash to each address of the site's own
+ * stylesheets and scripts. Browsers and the CDN keep those files for hours, so
+ * without it a new page would be shown with the old styles.
+ */
+export function versionAssets(text: string, out: string): string {
+  return text.replaceAll(/(["'])(\/(?:assets|analytics)\/[\w.-]+\.(?:css|js))(?:\?v=[0-9a-f]+)?\1/g, (_match, quote: string, path: string) => {
+    const hash = createHash('sha256').update(readFileSync(join(out, path))).digest('hex').slice(0, 10);
+    return `${quote}${path}?v=${hash}${quote}`;
+  });
+}
+
 /** Copies the landing page and assets next to the API reference and applies the chrome. */
 export function buildSite(out: string, options: { site?: string; token?: string | undefined; requireToken?: boolean } = {}): number {
   const site = options.site ?? SITE;
@@ -172,13 +185,17 @@ export function buildSite(out: string, options: { site?: string; token?: string 
   }
   configureAnalytics(out, options.token, options.requireToken ?? false);
 
+  // First the stylesheet's own import, because it's part of the stylesheet's hash.
+  const stylesheet = join(out, 'assets', 'layout.css');
+  writeFileSync(stylesheet, versionAssets(readFileSync(stylesheet, 'utf8'), out));
+
   const chrome = loadChrome(site);
   const pages = htmlFiles(out);
   // Render everything before writing anything, so a bad page leaves the site untouched.
   const rendered = pages.map((path) => {
     if (lstatSync(path).isSymbolicLink()) throw new Error(`${path}: the site must hold regular files only`);
     try {
-      return applyChrome(readFileSync(path, 'utf8'), chrome);
+      return versionAssets(applyChrome(readFileSync(path, 'utf8'), chrome), out);
     } catch (error) {
       throw new Error(`${relative(out, path)}: ${(error as Error).message}`);
     }

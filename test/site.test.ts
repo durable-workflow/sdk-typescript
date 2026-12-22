@@ -137,6 +137,9 @@ describe('building and checking a site', () => {
     fakeReference(out);
     assert.equal(buildSite(out, { site }), MODULES.length + 3);
     assert.deepEqual(checkSite(out, root), []);
+    // A changed stylesheet has a new address, so no browser shows a new page with old styles.
+    writeFileSync(join(out, 'assets', 'layout.css'), 'body {}');
+    assert.match(checkSite(out, root).join('\n'), /index\.html: the addresses of the stylesheet/);
   });
 
   test('the check reports broken local links and missing chrome', () => {

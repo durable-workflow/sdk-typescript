@@ -15,7 +15,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { fillSnippets } from './build-site.ts';
+import { fillSnippets, versionAssets } from './build-site.ts';
 import { compareCodeUnits, confineToRepo } from './repo.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -94,10 +94,10 @@ export function pageProblems(html: string, where: string): string[] {
   if (footer !== null) problems.push(...sdkLinkProblems(footer, `${where} footer`));
   if ((html.match(/class="dw-site-header"/g) ?? []).length !== 1) problems.push(`${where}: needs exactly one shared header`);
   if ((html.match(/class="dw-site-footer"/g) ?? []).length !== 1) problems.push(`${where}: needs exactly one shared footer`);
-  if ((html.match(/<script type="module" src="\/analytics\/analytics\.js"><\/script>/g) ?? []).length !== 1) {
+  if ((html.match(/<script type="module" src="\/analytics\/analytics\.js(?:\?v=[0-9a-f]{10})?"><\/script>/g) ?? []).length !== 1) {
     problems.push(`${where}: must load one module analytics runtime`);
   }
-  if (!html.includes('href="/assets/layout.css"')) problems.push(`${where}: must load the shared stylesheet`);
+  if (!/href="\/assets\/layout\.css(\?v=[0-9a-f]{10})?"/.test(html)) problems.push(`${where}: must load the shared stylesheet`);
   if (!html.includes('id="main-content"')) problems.push(`${where}: needs the skip link target #main-content`);
   if ((html.match(/<h1[\s>]/g) ?? []).length !== 1) problems.push(`${where}: needs exactly one h1`);
   return problems;
@@ -149,6 +149,7 @@ export function checkSite(out: string, root: string = ROOT): string[] {
   }
 
   const landing = readFileSync(landingPath, 'utf8');
+  if (versionAssets(landing, out) !== landing) problems.push('index.html: the addresses of the stylesheet and the scripts must carry the hash of their file');
   if (!landing.includes('href="/api/"')) problems.push('index.html: must link to the API reference');
   for (const module of MODULES) {
     if (!landing.includes(`href="${module.path}"`)) problems.push(`index.html: must link to ${module.name} at ${module.path}`);
