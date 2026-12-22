@@ -134,8 +134,8 @@ export interface WorkerOptions extends TransportOptions {
    *
    * Rejections from other code go to Node.js, and so does one that comes after
    * its activity attempt has ended. An `unhandledRejection` listener of the
-   * application is called in every case. `'task'` needs Node.js, and has no
-   * effect if the process sets `--unhandled-rejections`.
+   * application is called in every case. `'task'` works in Node.js, Deno and
+   * Bun, and has no effect if the process sets `--unhandled-rejections`.
    */
   unhandledRejections?: 'task' | 'process';
   /** Warm workflow runs kept between tasks (default 100; 0 always replays cold). */
