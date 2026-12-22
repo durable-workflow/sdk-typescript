@@ -12,6 +12,33 @@
   - **Adding a shield to a running workflow:** a run whose cancellation was
     already delivered inside the code you now shield can't be replayed with the
     new code. Use `ctx.patched()` if such runs can be open during the upgrade.
+- **A run is no longer cancelled without its cleanup when the work it waits for
+  ends first.** If no worker was free when a run was cancelled, the activity,
+  timer or child could end before the workflow heard of the cancellation. The
+  workflow then went on with the result, and the next step was cancelled. If
+  there was no next step, the workflow finished as if nothing had happened: no
+  `CancelledError`, no cleanup, and the run closed as cancelled. Now the workflow
+  gets the `CancelledError` at the wait, as in the Python and Rust SDKs
+  ([#145](https://github.com/durable-workflow/sdk-typescript/issues/145)).
+  - **Are you affected?** If you cancel runs with `requestCancellation()` or use
+    `timeoutCleanupSeconds`, and the last thing a workflow waits for can end
+    while its workers are busy or down. @145@
+  - **What changes for your code:** a result that arrives after the request is
+    no longer returned to the workflow. It is in the run's history.
+  - A `ctx.all()` or `ctx.race()` with a child or a condition still returns its
+    result, and the next step is cancelled
+    ([server#2049](https://github.com/durable-workflow/server/issues/2049)).
+- **A cancelled run no longer waits forever for an activity that didn't notice.**
+  With `cancellationPolicy: 'wait_cancellation_completed'`, the Server tells the
+  workflow about the cancellation once the activity has stopped. If the activity
+  sent no heartbeat after the cancellation and just finished, the worker never
+  reported that, and the run stayed open until its cleanup deadline or for good.
+  Now it does, and it repeats the report if the network fails
+  ([#144](https://github.com/durable-workflow/sdk-typescript/issues/144)).
+  - **Are you affected?** Only with that policy. @144@
+- **When you upgrade,** existing runs continue. Replace all workers of a task
+  queue: 0.4.4 and earlier can't replay a run that 0.5.0 cancelled at such a
+  wait. 0.4.5 and later can.
 
 ## 0.4.9 - 2026-12-22
 

@@ -503,6 +503,21 @@ false`), the result is `outcome: 'released'` and the worker reports nothing.
 `handle.cancel()` is unchanged: Native closes the run at once. The error's
 `cancellationCause` is `cancellation`.
 
+**Work that ends between the request and the delivery.** No worker may be free
+when the run is cancelled, and the activity, timer, child or signal that the
+workflow waits for can arrive before one is. History then lists the outcome after
+the request, and the engine still delivers at that wait, as Python and Rust do
+and as a scope does. The workflow might have no later step where it could see the
+cancellation: SDK 0.4.9 and earlier took the outcome, and such a run closed
+without its cleanup (https://github.com/durable-workflow/sdk-typescript/issues/145).
+The outcome counts, and the next step sees the cancellation, in these cases:
+
+- The outcome came before the request.
+- History has a later step, so an earlier task went on from the outcome.
+- The wait is a group or selection that holds a child or a condition. Native
+  refuses the delivery there (https://github.com/durable-workflow/server/issues/2049).
+- The step started after a scope had seen its cancellation, so it's a cleanup.
+
 **A cancellation that arrives before the next step.** The request can be
 recorded before the run's first task, or between two steps. The step the
 workflow then waits on isn't sent, because Native refuses most steps until the

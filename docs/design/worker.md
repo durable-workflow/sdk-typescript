@@ -616,7 +616,8 @@ implementation. The function receives an `ActivityContext`:
   cancellation scope, is cancelled); `can_continue: false` or a 409 aborts it
   with `session_lost` (when the refusal reason indicates session loss) or
   `lease_lost`. An activity sees a cancellation only at a heartbeat, so a
-  `wait_cancellation_completed` activity must heartbeat.
+  `wait_cancellation_completed` activity should heartbeat. If it doesn't, the
+  workflow sees the cancellation when the function has ended by itself.
 - `lastHeartbeatCheckpoint()`: the last heartbeat details an earlier
   attempt recorded, for a retry to resume from; see
   [Heartbeat resume](#heartbeat-resume).
@@ -640,7 +641,12 @@ Outcomes:
   `callback_state: unknown`, posts `acknowledge-cancellation` with the
   receipt's `request_id`, which releases a delivery held for the stop;
 - a 409 on `complete` or `fail` (a cancelled run, a stale attempt) is logged
-  and dropped.
+  and dropped. The activity may have been cancelled before the function could
+  notice, so the worker then reads `/status` and acknowledges the stop in the
+  same way. SDK 0.4.9 and earlier didn't, and the run waited for good
+  (https://github.com/durable-workflow/sdk-typescript/issues/144). Both requests
+  are sent again after a network failure, for a minute or until the lease ends,
+  whichever is later: Native accepts the acknowledgement after the lease too.
 
 ### Heartbeat resume
 

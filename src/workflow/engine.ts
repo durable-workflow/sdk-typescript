@@ -5080,8 +5080,39 @@ class RunCore {
     if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#outbox.length > 0 || !isOutsideOutcome(event)) {
       return null;
     }
-    const held = this.#heldRunBoundary(this.#cursor + 1);
-    return held !== null && this.#ends(held, event) ? this.#deliverRun(held, null) : null;
+    const boundary = this.#heldRunBoundary(this.#cursor + 1) ?? this.#overtakenRunBoundary();
+    return boundary !== null && this.#ends(boundary, event) ? this.#deliverRun(boundary, null) : null;
+  }
+
+  /**
+   * The wait that still has to see the run's cancellation although its outcome
+   * is next in history: the request came first, and no task has gone on from
+   * the outcome. If the workflow took the outcome and had no further step, it
+   * would never learn of the cancellation.
+   *
+   * Native refuses the delivery at a group or selection that holds a child or
+   * a condition (durable-workflow/server#2049). There the workflow takes the
+   * outcome, and its next step sees the cancellation.
+   *
+   * The same goes for a step that started after a scope had seen its
+   * cancellation: that is a cleanup, in a shield or started by SDK 0.4.4 or
+   * earlier, and what it achieved counts.
+   */
+  #overtakenRunBoundary(): Boundary | null {
+    if (!this.#runCancellationWaits() || this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later))) {
+      return null;
+    }
+    const boundary = this.#boundary(this.rootScope, false);
+    const deliverable = boundary?.combinator == null || boundaryOps(boundary).every((op) => op.kind === 'activity' || op.kind === 'timer');
+    if (boundary === null || !deliverable) {
+      return null;
+    }
+    const before = this.#history.slice(0, this.#cursor);
+    const requested = before.findLastIndex(({ event_type: type }) => type === 'CooperativeCancellationRequested');
+    const scopeSaw = before.findIndex(({ event_type: type }, index) => index > requested && type === 'CancellationScopeDelivered');
+    const sequences = boundaryOps(boundary).map((op) => op.seq);
+    const cleansUp = scopeSaw !== -1 && before.slice(scopeSaw + 1).some((event) => this.#isRecord(event) && sequences.includes(event.payload['sequence'] as number));
+    return cleansUp ? null : boundary;
   }
 
   /**
