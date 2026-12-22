@@ -2288,7 +2288,7 @@ class RunCore {
     }
     if (this.#completion !== null) {
       throw this.#poison(
-        new WorkflowShapeError('operation_after_completion', 'a durable call was made after the workflow returned'),
+        new WorkflowShapeError('operation_after_completion', 'a durable call was made after the workflow returned or continued as new; write `return ctx.continueAsNew(…)`, and await every durable call'),
       );
     }
   }
@@ -7633,22 +7633,74 @@ export interface ReplayOptions extends WorkflowRunOptions {
   turns?: readonly WorkflowTaskTurn[];
 }
 
-/** `options` with the `input` and `startedAt` they lack, if the history has them: a client's start records both. */
-function withRecordedStart(history: readonly HistoryEvent[], options: ReplayOptions): ReplayOptions {
-  const command = history.find((event) => event.event_type === 'WorkflowStarted')?.payload['command'];
-  const { type, payload, accepted_at: startedAt } = (command ?? {}) as Record<string, unknown>;
-  if (type !== 'start') {
-    return options;
+/**
+ * A run's history export: the parsed JSON file that
+ * `dw workflow:history-export` writes, or the answer of the Server's
+ * `history/export` route. {@link replay} reads only these fields.
+ */
+export interface HistoryExport {
+  /** The run's events, whose type is in `type`. */
+  history_events: readonly unknown[];
+  /** False for an export that lacks events. */
+  history_complete?: boolean;
+  /** The run: `started_at` is when it started. */
+  workflow?: unknown;
+  /** The run's input, in `arguments`. */
+  payloads?: unknown;
+  /** The run's logical turns, in an export with `schema_version=3`. */
+  workflow_task_turns?: unknown;
+}
+
+/** The parts of a recorded run that a replay needs. */
+interface RecordedRun {
+  events: readonly HistoryEvent[];
+  /** The recorded input, undecoded; undefined when the history doesn't say. */
+  input?: unknown;
+  /** The run started, and nothing says with which input: a parent, a schedule or the run before started it. */
+  inputUnknown?: boolean;
+  startedAt?: unknown;
+  turns?: unknown;
+}
+
+const record = (value: unknown): Record<string, unknown> => (value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {});
+
+function recordedRun(history: readonly HistoryEvent[] | HistoryExport): RecordedRun {
+  if ('history_events' in history) {
+    if (history.history_complete === false) {
+      throw new TypeError('replay() needs a whole history, and this export says that it is not complete');
+    }
+    const recorded = record(record(history.payloads)['arguments']);
+    return {
+      events: history.history_events.map((event) => ({ ...record(event), event_type: record(event)['event_type'] ?? record(event)['type'] }) as unknown as HistoryEvent),
+      startedAt: record(history.workflow)['started_at'],
+      turns: history.workflow_task_turns,
+      ...(typeof recorded['data'] === 'string' ? { input: { codec: record(history.payloads)['codec'], blob: recorded['data'] } } : {}),
+    };
   }
+  const started = history.find((event) => event.event_type === 'WorkflowStarted');
+  if (started === undefined) {
+    return { events: history };
+  }
+  // A client's start records the input and the time.
+  const { type, payload, accepted_at: startedAt } = record(started.payload['command']);
+  return type === 'start' ? { events: history, startedAt, input: payload ?? null } : { events: history, input: started.payload['arguments'], inputUnknown: started.payload['arguments'] === undefined };
+}
+
+/** `options` with what they lack and the history has. */
+function withRecorded(run: RecordedRun, options: ReplayOptions): ReplayOptions {
   const complete = { ...options };
-  if (options.startedAt === undefined && typeof startedAt === 'string') {
-    complete.startedAt = startedAt;
+  if (options.startedAt === undefined && typeof run.startedAt === 'string') {
+    complete.startedAt = run.startedAt;
   }
-  if (options.input === undefined && payload !== null && payload !== undefined) {
+  if (options.turns === undefined && Array.isArray(run.turns)) {
+    complete.turns = run.turns as readonly WorkflowTaskTurn[];
+  }
+  if (options.input === undefined && run.input !== undefined) {
     try {
-      complete.input = decodeArguments(payload);
+      const decoded = run.input === null ? [] : options.decodePayload === undefined ? decodeArguments(run.input) : options.decodePayload(run.input);
+      complete.input = Array.isArray(decoded) ? decoded : [decoded];
     } catch (error) {
-      // It may be stored outside the history.
+      // It may be encrypted, or stored outside the history.
       throw new TypeError('replay() cannot read the input that the history records; pass it as the option `input`', { cause: error });
     }
   }
@@ -7662,11 +7714,21 @@ function withRecordedStart(history: readonly HistoryEvent[], options: ReplayOpti
  * const { outcome, nondeterminism } = await replay(fulfil, await handle.history());
  * ```
  *
+ * It also takes an export of the run, as `dw workflow:history-export` writes it:
+ *
+ * ```ts
+ * await replay(fulfil, JSON.parse(await readFile('replay/order-7.json', 'utf8')));
+ * ```
+ *
  * The outcome is `completed`, `failed` or `open` when the code still fits the
- * history, and `nondeterminism` when it doesn't. `input` and `startedAt` come
- * from the history if a client started the run. Give them for a child, a
- * scheduled run or a run that continued another one. Recorded Avro payloads
- * are decoded; `decodePayload` replaces that.
+ * history, and `nondeterminism` when it doesn't. The input and the start time
+ * come from the export, or from the events if a client started the run. The
+ * events of a child, a scheduled run or a run that continued another one lack
+ * both. So replay the export of such a run, or give `input` and `startedAt`.
+ *
+ * Recorded payloads are decoded. Give `decodePayload` only if your payloads
+ * are encrypted. A payload that can't be decoded rejects with an error that
+ * says so.
  *
  * With `options.stagedPatchIds`, a staged patch follows its recorded
  * decision, or the old branch where history records none, and a recorded
@@ -7675,19 +7737,25 @@ function withRecordedStart(history: readonly HistoryEvent[], options: ReplayOpti
  */
 export async function replay(
   definition: WorkflowDefinition<readonly never[], unknown>,
-  history: readonly HistoryEvent[],
+  history: readonly HistoryEvent[] | HistoryExport,
   options: ReplayOptions = {},
 ): Promise<ActivationResult> {
+  const recorded = recordedRun(history);
+  if (recorded.inputUnknown === true && options.input === undefined && definition.run.length > 1) {
+    // Without it, the code would run with other arguments, and look changed.
+    throw new TypeError("these events don't record the run's input, because no client started the run; pass it as the option `input`, or replay the run's export");
+  }
+  const { turns, ...complete } = withRecorded(recorded, options);
   const run = new WorkflowRun(definition, {
     // A history written by hand may hold plain values. An external or foreign payload is refused, not passed on as it is.
     decodePayload: (payload) => (typeof (payload as Record<string, unknown> | null)?.['codec'] === 'string' ? fromEnvelope(payload) : payload),
-    ...withRecordedStart(history, options),
+    ...complete,
   });
   try {
     if (options.stagedPatchIds !== undefined) {
-      refuseUndeclaredPatches(history, new Set(options.stagedPatchIds));
+      refuseUndeclaredPatches(recorded.events, new Set(options.stagedPatchIds));
     }
-    return await run.activate(history, undefined, undefined, options.turns === undefined ? undefined : { turns: options.turns, readOnly: true });
+    return await run.activate(recorded.events, undefined, undefined, turns === undefined ? undefined : { turns, readOnly: true });
   } finally {
     run.dispose();
   }

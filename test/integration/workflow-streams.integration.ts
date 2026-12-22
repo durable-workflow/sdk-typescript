@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, implementActivity, ServerError, type WorkflowStreamItem } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, implementActivity, ServerError, WorkflowFailedError, WorkflowStreamFailedError, type WorkflowStreamItem } from '../../src/index.ts';
 import { client, eventTypes, history, skip, unique, withWorker } from './support.ts';
 
 const step = defineActivity<[number], number>('it.streams.step');
@@ -56,6 +56,25 @@ const busy = defineWorkflow('it.streams.busy', async (ctx) => {
   await ctx.sleep(1);
   ctx.appendWorkflowStream('progress', [{ payload: 'halfway' }]);
   await long;
+});
+
+const rounds = defineWorkflow('it.streams.rounds', async (ctx, round: number) => {
+  ctx.appendWorkflowStream('log', Array.from({ length: 150 }, (_, index) => ({ payload: [round, index] })));
+  await ctx.sleep(1);
+  if (round < 3) {
+    return ctx.continueAsNew([round + 1]);
+  }
+  return ctx.closeWorkflowStream('log');
+});
+
+const unfinished = defineWorkflow('it.streams.unfinished', async (ctx, how: string) => {
+  ctx.appendWorkflowStream('log', [{ payload: how }]);
+  await ctx.sleep(1);
+  if (how === 'fail') {
+    ctx.failWorkflowStream('log', 'overloaded');
+  } else if (how === 'throw') {
+    throw new Error('crash');
+  }
 });
 
 describe('workflow streams', { skip }, () => {
@@ -183,6 +202,21 @@ describe('workflow streams', { skip }, () => {
       assert.equal(await handle.result({ timeoutMs: 40_000 }), 'done');
       assert.ok(lost > 1);
       assert.deepEqual((await collect(handle.workflowStream('progress').items())).map((item) => item.offset), [0, 1, 2, 3]);
+    });
+  });
+
+  test('a reader follows every run of a continued workflow, and learns how an incomplete stream ended', { timeout: 60_000 }, async () => {
+    const taskQueue = unique('streams');
+    await withWorker({ taskQueue, workflows: [rounds, unfinished] }, async () => {
+      const handle = await client().start(rounds, { workflowId: taskQueue, taskQueue, args: [1] });
+      const items = await collect(handle.workflowStream('log').items());
+      assert.deepEqual(items.map(({ payload }) => payload), [1, 2, 3].flatMap((round) => Array.from({ length: 150 }, (_, index) => [round, index])));
+      assert.equal(new Set(items.map(({ runId }) => runId)).size, 3);
+      for (const [how, expected] of [['fail', WorkflowStreamFailedError], ['throw', WorkflowFailedError], ['return', null]] as const) {
+        const run = await client().start(unfinished, { workflowId: `${taskQueue}-${how}`, taskQueue, args: [how] });
+        const reading = collect(run.workflowStream('log').items());
+        await (expected === null ? reading : assert.rejects(reading, expected));
+      }
     });
   });
 

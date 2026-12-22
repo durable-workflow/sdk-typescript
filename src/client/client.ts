@@ -1064,9 +1064,30 @@ export class WorkflowHandle<Result = unknown> {
     }
     let next: string | null = null;
     while (description.closedReason === 'continued' && options.followContinueAsNew !== false && next === null) {
-      next = await this.#continuedRun(description, 500, options, patience);
+      next = await this.#runAfter(description.runNumber ?? 0, options, patience);
+      if (next === null) {
+        await wait(500, options.signal);
+      }
     }
     return { next, error: null };
+  }
+
+  /** The first run after run `number`: the one it continued as, not the current one, which may be many runs on. */
+  async #runAfter(number: number, options: ResultOptions, patience: Patience): Promise<string | null> {
+    let found: { number: number; runId: string | null } | null = null;
+    // Newest first, because a reader is seldom many runs behind.
+    for (let token: string | null = ''; token !== null && found?.number !== number + 1; ) {
+      const path = `/workflows/${segment(this.workflowId)}/runs?order=desc&page_size=100${token === '' ? '' : `&next_page_token=${encodeURIComponent(token)}`}`;
+      const page: Record<string, unknown> = await patience.ask(() => this.#read('list workflow runs', path, options.signal));
+      const later = (Array.isArray(page['runs']) ? (page['runs'] as Record<string, unknown>[]) : []).filter((run) => Number(run['run_number']) > number);
+      for (const run of later) {
+        if (found === null || Number(run['run_number']) < found.number) {
+          found = { number: Number(run['run_number']), runId: text(run['run_id']) };
+        }
+      }
+      token = later.length === 0 ? null : text(page['next_page_token']);
+    }
+    return found?.runId ?? null;
   }
 
   /** The error for a run that closed other than completed: failed, timed out, cancelled or terminated. */

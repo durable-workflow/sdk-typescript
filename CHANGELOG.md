@@ -33,10 +33,12 @@
 - **A fetched history has its times.** The events of `handle.history()` came without
   `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
   `handle.describe()` now returns `startedAt`, which `replay()` takes for `ctx.now()`.
-- **`replay(workflow, await handle.history())` works as it is.** It took the recorded
-  results undecoded, so unchanged code was reported as nondeterministic unless you gave
-  `decodePayload`. It now decodes them, and takes `input` and `startedAt` from the history
-  of a run that a client started.
+- **`replay()` no longer reports unchanged code as nondeterministic.** That happened with a
+  history from a Server unless you gave `decodePayload`, because the workflow got the
+  recorded results undecoded. `replay(workflow, await handle.history())` now decodes them
+  and takes the input from the history, and `replay()` also takes the file that
+  `dw workflow:history-export` writes. Give `decodePayload` only for encrypted payloads. A
+  payload that can't be decoded is an error that says so.
 - **Forgotten arguments no longer compile.** `client.start(workflow, { … })` without the
   `args` that the workflow requires is a type error now, as are `signalWithStart` and
   `ctx.child`. So is an activity or a handler whose result lacks a field of the declared

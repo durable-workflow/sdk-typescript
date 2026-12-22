@@ -93,8 +93,10 @@ describe('workflow streams in the client', () => {
 
   test('items() goes on in the run that a run continued as, unless told not to', async () => {
     const page = (payloads: string[]) => ({ stream: open, items: payloads.map((payload, index) => item(index, payload)), next_offset: payloads.length, terminal: false });
-    const continued = { run_id: 'r', is_terminal: true, status: 'completed', closed_reason: 'continued' };
-    const answers = [page(['a']), page([]), continued, { run_id: 'r2', is_terminal: false, status: 'running' }, page([]), missing.clone(), { run_id: 'r2', is_terminal: false }, { stream: { ...open, status: 'closed' }, items: [item(0, 'b')], next_offset: 1, terminal: true }];
+    const continued = { run_id: 'r', is_terminal: true, status: 'completed', closed_reason: 'continued', run_number: 1 };
+    // Two more runs exist by the time the first one was read.
+    const runs = [{ runs: [{ run_id: 'r3', run_number: 3 }], next_page_token: 't=' }, { runs: [{ run_id: 'r2', run_number: 2 }, { run_id: 'r', run_number: 1 }], next_page_token: null }];
+    const answers = [page(['a']), page([]), continued, ...runs, page([]), missing.clone(), { run_id: 'r2', is_terminal: false }, { stream: { ...open, status: 'closed' }, items: [item(0, 'b')], next_offset: 1, terminal: true }];
     const { client, calls } = answering(...answers);
     const seen: unknown[] = [];
     const stream = client.handle('w', 'r').workflowStream('log');
@@ -103,6 +105,7 @@ describe('workflow streams in the client', () => {
     }
     assert.deepEqual(seen, [['r', 0, 'a'], ['r2', 0, 'b']]);
     assert.match(calls.at(-1)?.url.pathname ?? '', /runs\/r2\/streams/);
+    assert.deepEqual(calls.filter((call) => call.url.pathname.endsWith('/runs')).map((call) => call.url.searchParams.get('next_page_token')), [null, 't=']);
     const only: unknown[] = [];
     for await (const { payload } of answering(page(['a']), page([]), continued, page([])).client.handle('w', 'r').workflowStream('log').items({ followContinueAsNew: false })) {
       only.push(payload);
