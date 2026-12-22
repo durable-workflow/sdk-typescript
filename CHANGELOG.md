@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.3 - 2026-12-22
+
+- **A shielded step in a scope that is already cancelled now runs.** Before, a
+  call such as `ctx.cancellationShield(() => scope.activity(refund, orderId))`
+  in the `catch` of the cancelled scope ended with the scope's cancellation, and
+  the refund was never made. Now it runs outside the cancelled scope. Calls
+  through `ctx` and the compensations of `ctx.saga()` ran before and don't change
+  ([.github#916](https://github.com/durable-workflow/.github/issues/916)).
+- A workflow that catches a scope's cancellation and goes on in that scope in an
+  endless loop no longer blocks the worker. After 2,000 calls that ended at once,
+  the workflow task fails with `cancelled_scope_loop`.
+- **When you upgrade:** finish or terminate open runs that use cancellation
+  scopes first. A run in which such a shielded call ended without running can
+  fail with `nondeterminism` on the new version, or make the call twice if the
+  workflow also made it after the scope. Other runs replay as before. Replace all
+  workers of a task queue together.
+
 ## 0.5.2 - 2026-12-22
 
 - **You can open a cancellation scope right after `scope.cancel()`.** Before, the

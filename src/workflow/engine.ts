@@ -75,6 +75,8 @@ import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProbl
 import { newSaga, type Saga } from './saga.ts';
 
 const MAX_GROUP_SIZE = 1000;
+/** How many calls in a row may end at once in a cancelled scope. A whole group fits twice. */
+const MAX_NOT_STARTED_STEPS = 2 * MAX_GROUP_SIZE;
 /** The runtime-reserved signal Native delivers message stream messages and cursor checkpoints as. */
 export const MESSAGE_STREAM_SIGNAL = '__durable_workflow_message_stream';
 const MESSAGE_STREAM_SCHEMA = 'durable-workflow.v2.message-stream.message';
@@ -1317,6 +1319,8 @@ class RunCore {
   #resettle = false;
   /** The shields that are running, each by its place in the order of scopes and shields. */
   readonly #shields = new Set<number>();
+  /** How many calls in a row ended at once because their scope was already cancelled. */
+  #notStartedSteps = 0;
   /** Steps that start with a scope which can't open in this task, because it requests another scope's cancellation first, or because it is a query's replay. */
   #heldSlots: Slot[] = [];
   #opened = 0;
@@ -1375,6 +1379,28 @@ class RunCore {
     } finally {
       this.#shields.delete(shield);
     }
+  }
+
+  /**
+   * Where a step made in `scope` belongs: under a shield that began in a
+   * cancelled scope, the nearest scope around that isn't cancelled, or the run.
+   */
+  #target(scope: ScopeState): ScopeState {
+    for (let target: ScopeState | null = scope; target !== null; ) {
+      let cancelled: ScopeState | null = target;
+      while (cancelled !== null && !cancelled.delivered) {
+        cancelled = cancelled.shieldParent ? null : cancelled.parent;
+      }
+      if (cancelled === null) {
+        return target;
+      }
+      const from = cancelled.openedAt;
+      if (![...this.#shields].some((shield) => shield > from)) {
+        return scope;
+      }
+      target = cancelled.parent;
+    }
+    return scope;
   }
 
   /** Disposed, refused or nondeterministic: workflow code's durable calls become inert. */
@@ -2126,6 +2152,21 @@ class RunCore {
     return false;
   }
 
+  /**
+   * Refuses a loop that goes on in a cancelled scope: each step there ends at
+   * once, so the task would never end. A run that got past it replays as recorded.
+   */
+  #countNotStarted(scope: ScopeState): void {
+    if (++this.#notStartedSteps > MAX_NOT_STARTED_STEPS && this.#nextRecord() === undefined) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'cancelled_scope_loop',
+          `the workflow made more than ${MAX_NOT_STARTED_STEPS} calls in cancellation scope ${String(scope.id)} after its cancellation arrived, and each one ended at once. Leave the scope when it is cancelled, or make the call in ctx.cancellationShield()`,
+        ),
+      );
+    }
+  }
+
   createOp(
     scope: ScopeState,
     member: { combinator: CombinatorState; member: MemberState } | null,
@@ -2136,7 +2177,9 @@ class RunCore {
   ): DurablePromise<unknown> {
     this.#assertCanSchedule();
     const promise = existing ?? this.#track(new DurablePromise<unknown>());
+    scope = member === null ? this.#target(scope) : scope;
     if (this.#delivered(scope)) {
+      this.#countNotStarted(scope);
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       this.#notStarted.add(promise);
       if (member !== null) {
@@ -2205,6 +2248,7 @@ class RunCore {
 
   createGroup(scope: ScopeState, members: readonly unknown[], policy: GroupPolicy): DurablePromise<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     if (!Array.isArray(members)) {
       throw new TypeError('ctx.all() and ctx.allSettled() take an array of members');
     }
@@ -2245,6 +2289,7 @@ class RunCore {
 
   createSelection(scope: ScopeState, members: SelectionMembers, mode: SelectionMode): SelectionHandle<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     const entries: Array<readonly [string, unknown]> = Array.isArray(members)
       ? (members as ReadonlyArray<readonly [string, unknown]>).slice()
       : Object.entries(members as Record<string, unknown>);
@@ -2568,7 +2613,9 @@ class RunCore {
       );
     }
     const handle = this.#track(new DurablePromise<T>());
+    parent = this.#target(parent);
     if (this.#delivered(parent)) {
+      this.#countNotStarted(parent);
       settle(handle as DurablePromise<unknown>, false, new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason));
       return handle;
     }
@@ -3028,6 +3075,7 @@ class RunCore {
   /** Sends `signal_external_workflow` when the workflow next goes quiet; the promise settles at the recorded outcome. */
   createExternalSignal(scope: ScopeState, workflowId: string, runId: string | null, signalName: string, args: readonly unknown[]): DurablePromise<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     const label = `signal ${signalName} to workflow ${workflowId}${runId === null ? '' : ` run ${runId}`}`;
     if (!scope.root) {
       throw this.#poison(
@@ -3057,6 +3105,7 @@ class RunCore {
 
   createLocalActivity(scope: ScopeState, activityType: string, args: readonly unknown[], options: Readonly<ActivityOptions> | undefined): DurablePromise<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     const label = `local activity ${activityType}`;
     if (!scope.root) {
       throw this.#poison(
@@ -3074,6 +3123,7 @@ class RunCore {
     const promise = this.#track(new DurablePromise<unknown>());
     this.#localPromises.add(promise);
     if (this.#delivered(scope)) {
+      this.#countNotStarted(scope);
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       return promise;
     }
@@ -3340,6 +3390,7 @@ class RunCore {
    * task after the highest step that is not an update reply.
    */
   #allocate(update = false): number {
+    this.#notStartedSteps = 0;
     let sequence: number;
     const recorded = update ? undefined : this.#nextRecord();
     const at = recorded?.payload['sequence'];
@@ -6794,9 +6845,13 @@ export class WorkflowContext {
    *
    * The run's cancellation arrives at the first wait after `body`, if it
    * hasn't yet. A scope opened while `body` runs isn't cancelled with the run
-   * the scope around the shield either; its own `cancel()` works as always. The
-   * cancellation of a scope around the shield isn't held back. The Server's
-   * cleanup deadline stays as it is.
+   * or the scope around the shield either; its own `cancel()` works as always.
+   *
+   * In a scope that is already cancelled, the calls of `body` go to the nearest
+   * scope around it that isn't, or to the run, also when they are made through
+   * the cancelled scope's context. While `body` runs, a new cancellation of a
+   * scope around the shield isn't held back. The Server's cleanup deadline
+   * stays as it is.
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
   cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {

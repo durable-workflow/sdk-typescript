@@ -20,6 +20,8 @@ export type RefusalKind =
   | 'group_member_already_started'
   /** A combinator member belongs to another cancellation scope. */
   | 'group_member_scope_mismatch'
+  /** Workflow code goes on and on in a cancelled scope, where every call ends at once. */
+  | 'cancelled_scope_loop'
   /** Workflow code waited on two durable operations at once outside an SDK combinator. */
   | 'ungrouped_concurrent_await'
   /** A durable call was made while no workflow task was being processed. */
