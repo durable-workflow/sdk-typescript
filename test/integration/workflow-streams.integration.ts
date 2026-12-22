@@ -51,7 +51,27 @@ const late = defineWorkflow('it.streams.late', async (ctx) => {
   ctx.appendWorkflowStream('late', [{ payload: 1 }]);
 });
 
+const busy = defineWorkflow('it.streams.busy', async (ctx) => {
+  const long = ctx.sleep(600);
+  await ctx.sleep(1);
+  ctx.appendWorkflowStream('progress', [{ payload: 'halfway' }]);
+  await long;
+});
+
 describe('workflow streams', { skip }, () => {
+  test('an item arrives while the workflow goes on waiting for something it started before', { timeout: 60_000 }, async () => {
+    const taskQueue = unique('streams');
+    await withWorker({ taskQueue, workflows: [busy] }, async () => {
+      const handle = await client().start(busy, { workflowId: taskQueue, taskQueue });
+      for await (const item of handle.workflowStream('progress').items()) {
+        assert.equal(item.payload, 'halfway');
+        break;
+      }
+      assert.equal((await handle.describe()).status, 'waiting');
+      await handle.terminate('seen');
+    });
+  });
+
   for (const stickyCacheSize of [100, 0]) {
     test(`each item is written once and read in order, with a cache of ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
       const taskQueue = unique('streams');

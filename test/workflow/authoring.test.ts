@@ -455,10 +455,10 @@ describe('replay checks', () => {
 
   test('a recorded race replays without the capabilities of the Server', async () => {
     const flow = defineWorkflow('test.recorded-race', async (ctx) => {
-      const { key } = await ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) });
+      const { key } = await ctx.race({ met: ctx.condition('met', () => false, { timeout: 2 }), tick: ctx.sleep(5) });
       return key;
     });
-    const { history } = await drive(flow, [(h) => h.fire(2).resolve(2)]);
+    const { history } = await drive(flow, [(h) => h.conditionTimeout(1).resolve(1)]);
     assert.equal((await replay(flow, history.events)).outcome, 'completed');
   });
 
