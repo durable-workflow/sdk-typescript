@@ -237,7 +237,16 @@ missed heartbeats, after an outage or while the process was blocked. The
 worker then sends a heartbeat, keeps its registration if the Server accepts
 it, and registers again if it is refused, or if polls stay stale after ten
 accepted heartbeats. Registering again rotates the token and clears the warm
-run cache. Registration retries transient failures with jittered backoff.
+run cache.
+
+A worker id belongs to one live process. When two processes use the same one,
+each registration takes the other's away, so a worker waits before it
+registers again: up to 1 second at first, then twice as long each time, up to
+30 seconds, with jitter. The wait starts over once a registration has lasted
+a minute. A replaced worker doesn't stop, because Server 3.73.0 can't tell it
+for certain that another live process took over: its token is refused the same
+way after the Server's database was restored, or when the other process
+registered and then crashed. Registration retries transient failures with jittered backoff.
 
 ## Polling and concurrency
 

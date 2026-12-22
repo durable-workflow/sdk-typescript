@@ -3,19 +3,27 @@
 //
 //   DW_ENDPOINT=... DW_AUTH_TOKEN=... node driver.ts heartbeats
 //   DW_ENDPOINT=... DW_AUTH_TOKEN=... node driver.ts outage RUNNING_FILE
+//   DW_ENDPOINT=... DW_AUTH_TOKEN=... node driver.ts shared-worker-id
 //
 // `heartbeats` runs one activity that spans several heartbeats and, on a
 // second worker, a row of short ones, so that some of them are running when
 // a heartbeat is sent. `outage` creates RUNNING_FILE once its activity runs;
 // the caller then stops the Server and starts it again.
 //
-// Every activity must start once, no report may be refused, and every
-// workflow must complete. Prints one JSON line per case and exits with 1
+// `shared-worker-id` starts two worker processes with one id and stops the
+// older one 20 seconds later, as a rolling deploy with a fixed id does. The
+// two may register at most 14 times, and the workflow must complete.
+//
+// In the other cases every activity must start once, no report may be
+// refused, and every workflow must complete. Prints one JSON line per case and exits with 1
 // when one fails. Only a real Server shows this: it puts a worker's running
 // activities back in the queue when the worker registers again.
 
+import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { Client, defineActivity, defineWorkflow, implementActivity, Worker } from '@durable-workflow/sdk';
 
@@ -86,15 +94,72 @@ async function runCase(name: string, count: number, seconds: number, limitSecond
   return passed;
 }
 
-const [mode, runningFile] = process.argv.slice(2);
+/** One of the processes of `shared-worker-id`: prints a line per registration until SIGTERM. */
+async function runSharedWorker(id: string): Promise<void> {
+  const worker = new Worker({
+    ...connection,
+    taskQueue: id,
+    workerId: id,
+    workflows: [sequence],
+    activities: [
+      implementActivity(work, async (_context, index, duration) => {
+        await sleep(duration * 1000);
+        return index;
+      }),
+    ],
+    logger: { info: (message) => void (message === 'worker registered' && console.log(message)) },
+  });
+  process.once('SIGTERM', () => {
+    worker.shutdown();
+  });
+  await worker.run();
+}
+
+async function sharedWorkerId(): Promise<boolean> {
+  const id = `shared-worker-id-${randomUUID()}`;
+  let registrations = 0;
+  const startWorker = async (): Promise<ChildProcess> => {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', id], { stdio: ['ignore', 'pipe', 'inherit'] });
+    child.stdout.on('data', (chunk: Buffer) => {
+      registrations += chunk.toString().split('\n').length - 1;
+    });
+    await once(child.stdout, 'data');
+    return child;
+  };
+  const stop = async (child: ChildProcess): Promise<void> => {
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    await exited;
+  };
+  const older = await startWorker();
+  const newer = await startWorker();
+  const handle = await new Client(connection).start(sequence, { workflowId: id, taskQueue: id, args: [1, 6] });
+  await sleep(20_000);
+  await stop(older);
+  let description = await handle.describe();
+  for (const deadline = Date.now() + 60_000; !description.isTerminal && Date.now() < deadline; description = await handle.describe()) {
+    await sleep(500);
+  }
+  await stop(newer);
+  const passed = description.status === 'completed' && registrations <= 14;
+  console.log(JSON.stringify({ case: 'shared-worker-id', result: passed ? 'pass' : 'fail', sdk: installedIdentity().version, status: description.status, registrations }));
+  return passed;
+}
+
+const [mode, argument] = process.argv.slice(2);
 let results: boolean[];
 if (mode === 'heartbeats') {
   // The Server asks for a heartbeat every 10 seconds.
   results = await Promise.all([runCase('spans-heartbeats', 1, 35, 60), runCase('short-at-heartbeat', 10, 2.5, 60)]);
-} else if (mode === 'outage' && runningFile !== undefined) {
-  results = [await runCase('server-outage', 1, 70, 120, () => writeFileSync(runningFile, ''))];
+} else if (mode === 'outage' && argument !== undefined) {
+  results = [await runCase('server-outage', 1, 70, 120, () => writeFileSync(argument, ''))];
+} else if (mode === 'shared-worker-id') {
+  results = [await sharedWorkerId()];
+} else if (mode === 'worker' && argument !== undefined) {
+  await runSharedWorker(argument);
+  results = [];
 } else {
-  console.error('usage: node driver.ts heartbeats | outage RUNNING_FILE');
+  console.error('usage: node driver.ts heartbeats | outage RUNNING_FILE | shared-worker-id');
   process.exit(2);
 }
 process.exit(results.every(Boolean) ? 0 : 1);
