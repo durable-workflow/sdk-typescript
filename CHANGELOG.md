@@ -10,8 +10,12 @@
   workflow or activity, its IDs and the stack
   ([#125](https://github.com/durable-workflow/sdk-typescript/issues/125)).
   - Rejections in the rest of the process still go to Node.js.
+  - A rejection from a workflow run that the worker no longer keeps is logged
+    as an error and nothing else happens.
+  - It costs CPU time: on Node.js 22 about 0.14 ms for each short workflow
+    task, on 24 and 26 about 0.03 ms. The README has the measurements.
   - `unhandledRejections: 'process'` in the worker's options restores what
-    earlier versions did.
+    earlier versions did, and removes the cost.
 
 ## 0.4.6 - 2026-12-22
 

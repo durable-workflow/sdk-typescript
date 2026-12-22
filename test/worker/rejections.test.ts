@@ -134,6 +134,24 @@ describe('unhandled rejections in workflow code', () => {
     assert.equal(calls, 2);
   });
 
+  test('are logged with the run and the stack once the worker has dropped the run', async () => {
+    const flow = defineWorkflow('test.dropped', async () => {
+      // Native work that goes on after the run has completed.
+      void new Promise((resolve) => setTimeout(resolve, 30)).then(() => leave('long after'));
+      return 'done';
+    });
+    const server = new FakeServer();
+    server.workflowTasks.push(workflowTask({ run: 'one', type: 'test.dropped', arguments: encodeArguments([]), events: started }));
+    const from = Date.now();
+    const errors = await serve(server, { workflows: [flow], stickyCacheSize: 0 }, () => sent(server, '/complete').length === 1 && Date.now() - from > 150);
+    assert.equal(sent(server, '/fail').length, 0);
+    assert.equal(errors.length, 1);
+    const fields = errors[0]?.[1] ?? {};
+    assert.equal(fields['workflowId'], 'wf-one');
+    assert.equal(fields['runId'], 'one');
+    assert.match(String(fields['error']), /Error: long after\n\s+at leave /);
+  });
+
   test('fail a query, and not the worker', async () => {
     const state = defineQuery<[], string>('state');
     const flow = defineWorkflow(

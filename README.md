@@ -124,6 +124,16 @@ worker's handling off. So does the Node.js option `--unhandled-rejections`. An
 error thrown in a `setTimeout` or event callback isn't a rejection, and still
 ends the process.
 
+This costs a little CPU time, most of it on Node.js 22. Measured there for each
+workflow task, as medians:
+
+- **Without a network or activities, on a short history:** 0.89 ms instead of
+  0.75 ms. On Node.js 24 and 26 the difference is about 0.03 ms.
+- **With a real Server and three activities per workflow:** 8.3 ms instead of
+  7.8 ms, but single measurements scatter by more than that.
+
+`unhandledRejections: 'process'` removes this cost too.
+
 ## Worker sessions
 
 A worker session keeps a series of activities on one worker, for steps that
