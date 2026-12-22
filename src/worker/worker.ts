@@ -3503,9 +3503,16 @@ export class Worker {
             timeoutMs: REQUEST_TIMEOUT_MS,
           });
         } catch (error) {
-          // The Server recorded an earlier copy whose answer was lost.
-          if (!(repeated && error instanceof ServerError && error.status === 409 && alreadyRecorded(error, task, action))) {
+          if (!(repeated && error instanceof ServerError && error.status === 409)) {
             throw error;
+          }
+          // The Server recorded an earlier copy whose answer was lost.
+          if (!alreadyRecorded(error, task, action)) {
+            if (action !== 'fail' || error.reason !== 'stale_attempt' || error.body?.['attempt_status'] !== undefined) {
+              throw error;
+            }
+            // Native does not say how the attempt ended when it refuses a failure.
+            this.#logger.info?.('the attempt was already closed when its failure was sent again; the first copy was probably recorded', named);
           }
         }
       });

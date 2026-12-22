@@ -162,6 +162,22 @@ describe('An activity outcome', () => {
     );
   });
 
+  test('that is a failure and is refused when repeated is taken as recorded, as Native does not say how the attempt ended', async () => {
+    const server = new FakeServer();
+    const refusal = { task_id: 'at-x', activity_attempt_id: 'aa-x', outcome: 'failed', recorded: false, reason: 'stale_attempt' };
+    script(server, '/at-x/fail', lost, () => ({ status: 409, body: refusal }));
+    server.activityTasks.push(task());
+    const { subject, lines } = worker(server, { activities: [implementActivity(charge, async () => Promise.reject(new Error('declined')))] });
+    await running(subject, async () => {
+      await server.until('/at-x/fail', 2);
+      await settle();
+    });
+    assert.deepEqual(
+      lines.filter(({ level }) => level !== 'info').map(({ message }) => message),
+      ['could not fail activity task; trying again while the claim lasts'],
+    );
+  });
+
   test('that the Server closed another way is reported as refused', async () => {
     for (const steps of [[lost, () => ({ status: 409, body: { ...recorded, attempt_status: 'expired' } })], [() => ({ status: 409, body: recorded })]]) {
       const server = new FakeServer();
