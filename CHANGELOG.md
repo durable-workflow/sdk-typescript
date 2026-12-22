@@ -4,19 +4,19 @@
 
 - **Cancelling a run no longer loses its cleanup when one of its workflow tasks
   is running.** The same goes for a run that reaches its work deadline with
-  `timeoutCleanupSeconds`. If such a task ended in a wait for a signal or a condition, a
-  child workflow, a group or a `ctx.race()`, the Server refused its completion,
-  as it should: the cancellation has to be delivered first. But the worker only
-  logged the refusal and kept the task until its lease ended, 60 seconds later.
-  If the run had less time than that for its cleanup, it was closed and no
-  cleanup step ran. All earlier versions do this. Now the worker reports
-  the task as failed, and the cleanup starts within seconds
+  `timeoutCleanupSeconds`. If such a task ended in a wait for a signal or a
+  condition, a child workflow, a group or a `ctx.race()`, the Server refused its
+  completion, as it should: the cancellation has to be delivered first. But the
+  worker only logged the refusal and kept the task until its lease ended, 60
+  seconds later. If the run had less time than that for its cleanup, it was
+  closed and no cleanup step ran. All earlier versions do this. Now the worker
+  reports the task as failed, and the cleanup starts within seconds
   ([#134](https://github.com/durable-workflow/sdk-typescript/issues/134)).
   - **Are you affected?** You are if a run can get 60 seconds or less for its
     cleanup: `cleanupTimeoutSeconds` on `requestCancellation()`, where the
     Server's default is 600, or `timeoutCleanupSeconds` on a start or a child.
     With 0.4.5 to 0.4.7 and a longer time, the cleanup ran, but up to 60 seconds
-    late. With 0.4.4, a longer time doesn't help.
+    late. With 0.4.4 and earlier, a longer time doesn't help.
   - **If you can't upgrade yet,** use 0.4.5 or later and set both times well
     above 60, for example to 300.
   - **To find runs that lost their cleanup,** look for closed runs with a
