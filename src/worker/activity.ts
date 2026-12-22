@@ -113,6 +113,32 @@ export class ActivityHeartbeatCheckpoint {
   }
 }
 
+/** An activity attempt whose outcome the Server didn't get. */
+export interface LostActivityOutcome {
+  readonly activityType: string;
+  readonly workflowId: string | null;
+  readonly runId: string | null;
+  readonly attempt: number;
+}
+
+/**
+ * The worker stopped while the Server didn't answer, and couldn't report how
+ * these activities ended. `worker.run()` rejects with it, so that the process
+ * ends with an error. The Server counts the attempts as lost, and runs an
+ * activity again if its retry policy allows another attempt.
+ */
+export class ActivityOutcomesLostError extends Error {
+  /** The attempts, in the order the worker gave them up. */
+  readonly activities: readonly LostActivityOutcome[];
+
+  constructor(activities: readonly LostActivityOutcome[], options?: ErrorOptions) {
+    const names = activities.map(({ activityType, workflowId, attempt }) => `${activityType} (attempt ${attempt}${workflowId === null ? '' : `, workflow ${workflowId}`})`);
+    super(`the worker stopped before the Server took the outcome of ${names.join(', ')}`, options);
+    this.name = 'ActivityOutcomesLostError';
+    this.activities = Object.freeze([...activities]);
+  }
+}
+
 /**
  * Thrown by {@link ActivityContext.lastHeartbeatCheckpoint} when the attempt
  * carries no checkpoint information at all: the Server does not advertise

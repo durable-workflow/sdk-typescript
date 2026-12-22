@@ -17,6 +17,7 @@ import {
   type Step,
   type WorkflowContext,
   type WorkflowDefinition,
+  replay,
   WorkflowRun,
   type WorkflowRunOptions,
 } from '../../src/index.ts';
@@ -450,6 +451,15 @@ describe('replay checks', () => {
         assert.deepEqual(last.outcome === 'completed' ? last.result : last, { winner: winner === 1 ? 'work' : 'tick', x: 'X' });
       }
     }
+  });
+
+  test('a recorded race replays without the capabilities of the Server', async () => {
+    const flow = defineWorkflow('test.recorded-race', async (ctx) => {
+      const { key } = await ctx.race({ met: ctx.condition('met', () => false, { timeout: 2 }), tick: ctx.sleep(5) });
+      return key;
+    });
+    const { history } = await drive(flow, [(h) => h.conditionTimeout(1).resolve(1)]);
+    assert.equal((await replay(flow, history.events)).outcome, 'completed');
   });
 
   test('a loser that is still open needs its recorded cancellation', async () => {

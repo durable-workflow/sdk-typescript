@@ -63,9 +63,11 @@ import {
   ActivityHeartbeatResumeUnavailable,
   type ActivityImplementation,
   type ActivityInfo,
+  ActivityOutcomesLostError,
   ActivityStopped,
   type ActivityStopReason,
   type HeartbeatOptions,
+  type LostActivityOutcome,
   NoWorkerSessionError,
 } from './activity.ts';
 import {
@@ -366,6 +368,15 @@ interface ActivityTask {
   retry_policy?: { max_attempts?: number | null; backoff_seconds?: number[] | null; non_retryable_error_types?: string[] | null } | null;
 }
 
+/** What follows an attempt whose outcome got lost. */
+function afterLoss(task: ActivityTask): string {
+  const attempts = task.retry_policy?.max_attempts;
+  if (typeof attempts !== 'number') {
+    return 'the Server runs the activity again if its retry policy allows another attempt';
+  }
+  return task.attempt_number < attempts ? `the Server runs the activity again, as attempt ${task.attempt_number + 1} of ${attempts}` : `the activity fails: this was its last attempt of ${attempts}`;
+}
+
 /** What follows a failed attempt under the activity's retry policy, in words, or null when the claim carries none. */
 function afterFailure(task: ActivityTask, failure: FailureReport): string | null {
   const attempts = task.retry_policy?.max_attempts;
@@ -533,6 +544,8 @@ const STOP_CONFIRM_MS = 5_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
 /** The least time a stopping worker keeps trying to deliver a report. */
 const MIN_REPORT_DRAIN_MS = 5_000;
+/** How long one request about a claimed task may take while the worker stops. */
+const STOPPING_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
 /** Reasons that name an outage rather than a refusal of the request. */
 const OUTAGE_REASONS: ReadonlySet<string> = new Set(['request_refused', 'server_error', 'storage_unavailable', 'backend_unavailable']);
@@ -1283,9 +1296,15 @@ export class Worker {
   #clusterCapabilities: Record<string, unknown> = {};
   /** Whether the last registration declared `activity_heartbeat_resume`. */
   #heartbeatResume = false;
+  /** The attempts that have an outcome. */
+  readonly #reported = new WeakSet<ActivityTask>();
+  /** When the shutdown grace period of a stopping worker is over. */
+  #stopEnds = 0;
+  /** What a stopping worker couldn't report, with the last failure. */
+  #lost: { outcome: LostActivityOutcome; error: unknown }[] = [];
   #running = false;
   #stop: AbortController | null = null;
-  #activityControllers = new Set<AbortController>();
+  #activityControllers = new Map<AbortController, ActivityTask>();
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #localControllers = new Set<AbortController>();
   #localStopping = false;
@@ -1366,6 +1385,8 @@ export class Worker {
    * Registers, polls until the signal aborts, then drains: in-flight
    * workflow tasks finish, running activities get the grace period and then
    * an aborted signal, and the worker deregisters. Resolves when it is done.
+   * Rejects with an {@link ActivityOutcomesLostError} when the Server didn't
+   * take the outcome of a finished activity before the worker had to stop.
    */
   async run(options: WorkerRunOptions = {}): Promise<void> {
     if (this.#running) {
@@ -1375,6 +1396,10 @@ export class Worker {
     this.#localStopping = false;
     const stop = new AbortController();
     this.#stop = stop;
+    this.#lost = [];
+    stop.signal.addEventListener('abort', () => {
+      this.#stopEnds = performance.now() + (this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS);
+    }, { once: true });
     const external = options.signal;
     const onAbort = (): void => {
       stop.abort();
@@ -1474,6 +1499,9 @@ export class Worker {
       await renewals;
       if (refused !== null || failures.length > 0) {
         throw refused ?? failures[0];
+      }
+      if (this.#lost.length > 0) {
+        throw new ActivityOutcomesLostError(this.#lost.map(({ outcome }) => outcome), { cause: this.#lost.at(-1)?.error });
       }
     } finally {
       this.#refusals = null;
@@ -1864,7 +1892,7 @@ export class Worker {
       const reason = stopReason(controller)?.reason;
       return reason === 'lease_lost' || reason === 'session_lost';
     };
-    while (!signal.aborted && ![...this.#activityControllers].every(settled)) {
+    while (!signal.aborted && ![...this.#activityControllers.keys()].every(settled)) {
       await sleep(50, signal);
     }
   }
@@ -2177,8 +2205,9 @@ export class Worker {
 
   /**
    * Sends one request about a claimed task, and sends it again after a
-   * transient failure until `ends`. A worker that is stopping gives up after
-   * the shutdown grace period, so an unreachable Server cannot hold it.
+   * transient failure until `ends`. A worker that is stopping gives up when
+   * the shutdown grace period is over, but tries for 5 seconds at least, and
+   * gives one request at most 10 seconds.
    * `send` gets the signal to pass on and whether this is a repeat. Throws
    * the last failure.
    */
@@ -2191,14 +2220,22 @@ export class Worker {
   ): Promise<T> {
     const over = new AbortController();
     const stop = this.#stop?.signal;
+    const began = performance.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = new AbortController();
+    let attemptTimer: ReturnType<typeof setTimeout> | undefined;
+    const limitAttempt = (): void => {
+      const current = attempt;
+      attemptTimer = setTimeout(() => current.abort(), STOPPING_REQUEST_TIMEOUT_MS);
+    };
     const onStop = (): void => {
       timer ??= setTimeout(
         () => {
           over.abort();
         },
-        Math.max(MIN_REPORT_DRAIN_MS, this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS),
+        Math.max(began + MIN_REPORT_DRAIN_MS, this.#stopEnds) - performance.now(),
       );
+      limitAttempt();
     };
     if (stop?.aborted === true) {
       onStop();
@@ -2209,11 +2246,12 @@ export class Worker {
     try {
       for (let failures = 0; ; ) {
         try {
-          return await send(over.signal, failures > 0);
-        } catch (error) {
+          return await send(AbortSignal.any([over.signal, attempt.signal]), failures > 0);
+        } catch (failure) {
           if (over.signal.aborted) {
-            throw last ?? error;
+            throw last ?? failure;
           }
+          const error = attempt.signal.aborted ? new TransportError(operation, 'request_failed', `no answer within ${STOPPING_REQUEST_TIMEOUT_MS / 1000} s while the worker stops`) : failure;
           if (!repeatable(error)) {
             throw error;
           }
@@ -2230,10 +2268,16 @@ export class Worker {
           if (over.signal.aborted) {
             throw error;
           }
+          clearTimeout(attemptTimer);
+          attempt = new AbortController();
+          if (stop?.aborted === true) {
+            limitAttempt();
+          }
         }
       }
     } finally {
       clearTimeout(timer);
+      clearTimeout(attemptTimer);
       stop?.removeEventListener('abort', onStop);
     }
   }
@@ -3504,7 +3548,15 @@ export class Worker {
         await sleep(Math.min(50, deadline - Date.now()));
       }
     }
-    for (const controller of this.#activityControllers) {
+    for (const [controller, task] of this.#activityControllers) {
+      if (!controller.signal.aborted && !this.#reported.has(task)) {
+        this.#logger.warn?.('an activity still runs at the end of the shutdown time; its signal is aborted', {
+          activityType: task.activity_type,
+          workflowId: task.workflow_id,
+          runId: task.run_id,
+          attempt: task.attempt_number,
+        });
+      }
       controller.abort(new ActivityStopped('worker_shutdown', 'the worker is shutting down'));
     }
   }
@@ -3512,7 +3564,7 @@ export class Worker {
   async #handleActivityTask(task: ActivityTask): Promise<void> {
     this.#activeActivityTasks++;
     const controller = new AbortController();
-    this.#activityControllers.add(controller);
+    this.#activityControllers.set(controller, task);
     try {
       await this.#runActivity(task, controller);
     } finally {
@@ -3895,6 +3947,7 @@ export class Worker {
 
   /** Reports an attempt's outcome, repeating the report until the Server answers it or the lease ends. */
   async #reportActivity(task: ActivityTask, action: 'complete' | 'fail', fields: Record<string, unknown>): Promise<void> {
+    this.#reported.add(task);
     const operation = `${action} activity task`;
     const named = { taskId: task.task_id, activityType: task.activity_type };
     const body = { ...this.#activityFence(task), ...fields };
@@ -3939,10 +3992,19 @@ export class Worker {
         return;
       }
       if (undelivered(error)) {
-        this.#logger.error?.(`activity ${action} could not be delivered while the claim lasted, so its outcome is lost and the Server may run the activity again`, {
+        const { activity_type: activityType, attempt_number: attempt } = task;
+        const stopping = this.#stop?.signal.aborted === true;
+        this.#logger.error?.(`activity ${action} could not be delivered ${stopping ? 'before the worker stopped' : 'while the claim lasted'}, so its outcome is lost`, {
           ...named,
+          workflowId: task.workflow_id,
+          runId: task.run_id,
+          attempt,
+          next: afterLoss(task),
           error: String(error),
         });
+        if (stopping) {
+          this.#lost.push({ outcome: { activityType, workflowId: task.workflow_id ?? null, runId: task.run_id ?? null, attempt }, error });
+        }
         return;
       }
       throw error;
