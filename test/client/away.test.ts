@@ -80,3 +80,23 @@ describe('waiting for a result while the Server is away', () => {
     await assert.rejects(subject.handle('w', 'r').result({ signal: stop.signal }), /enough/);
   });
 });
+
+test('waiting for an accepted update goes on while the Server is away, and a refused read ends it', async (t) => {
+  const open = { workflow_id: 'w', update_id: 'u', status: 'accepted', update_status: 'accepted' };
+  const settled = { ...open, status: 'completed', update_status: 'completed', result_envelope: toEnvelope(3) };
+  const raised = client(t, [answer(202, open), lost, answer(503), answer(200, open), answer(502), answer(200, settled)]);
+  assert.equal(await raised.client.handle('w', 'r').update('raise', [1]), 3);
+  assert.equal(raised.reads(), 6);
+  assert.equal(raised.lines.length, 4);
+});
+
+for (const [name, steps, count] of [
+  ['a request that gets no answer', [lost], 1],
+  ['a refused read', [answer(202, { workflow_id: 'w', update_id: 'u', status: 'accepted' }), answer(401)], 2],
+] as const) {
+  test(`${name} ends an update at once`, async (t) => {
+    const { client: subject, reads } = client(t, [...steps]);
+    await assert.rejects(subject.handle('w', 'r').update('raise', [1]));
+    assert.equal(reads(), count);
+  });
+}

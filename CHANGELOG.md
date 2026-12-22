@@ -33,6 +33,9 @@
 - **A fetched history has its times.** The events of `handle.history()` came without
   `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
   `handle.describe()` now returns `startedAt`, which `replay()` takes for `ctx.now()`.
+- **Waiting for an update survives a Server that is away.** Once the Server had accepted
+  an update, one failed read still ended `handle.update()` with an error. It now waits
+  on for up to 5 minutes, as `handle.result()` does.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
   a schedule, such as its triggers and changes, also after it was deleted.
   `historyPage()` returns one page.

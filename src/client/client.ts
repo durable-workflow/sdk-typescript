@@ -1165,7 +1165,10 @@ export class WorkflowHandle<Result = unknown> {
   /**
    * Sends an update and waits for its outcome. The handler's result is
    * returned; a failed handler or a rejected update throws
-   * `WorkflowUpdateFailedError`.
+   * `WorkflowUpdateFailedError`. Once the Server has accepted the update, the
+   * wait goes on while the Server is away, for up to 5 minutes. A request that
+   * gets no answer before that ends with its error: send it again with the
+   * same `requestId`, and it counts once.
    */
   async update<Args extends readonly unknown[], R>(
     update: Name<UpdateReference<Args, R>>,
@@ -1183,6 +1186,7 @@ export class WorkflowHandle<Result = unknown> {
       throw this.#updateError(error);
     }
     const updateId = text(answer['update_id']);
+    const patience = new Patience(this.client.logger, this.workflowId, false, (ms) => wait(ms, options.signal));
     for (;;) {
       const outcome = await this.#updateOutcome(answer);
       if (outcome.done) {
@@ -1191,21 +1195,22 @@ export class WorkflowHandle<Result = unknown> {
       if (updateId === null) {
         throw new WorkflowUpdateFailedError(this.workflowId, null, 'the Server accepted the update without an update id', null);
       }
-      answer = await this.#readUpdate(updateId, options.signal);
+      answer = await this.#readUpdate(updateId, options.signal, patience);
     }
   }
 
   /** Reads an update's outcome, waiting on the Server for up to UPDATE_WAIT_SECONDS. */
-  async #readUpdate(updateId: string, signal: AbortSignal | undefined): Promise<Record<string, unknown>> {
-    const read: { plane: 'control'; query: Record<string, string | number>; signal?: AbortSignal } = {
+  async #readUpdate(updateId: string, signal: AbortSignal | undefined, patience: Patience): Promise<Record<string, unknown>> {
+    const read: { plane: 'control'; query: Record<string, string | number>; timeoutMs: number; signal?: AbortSignal } = {
       plane: 'control',
+      timeoutMs: RESULT_READ_TIMEOUT_MS + UPDATE_WAIT_SECONDS * 1_000,
       query: { wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS },
     };
     if (signal !== undefined) {
       read.signal = signal;
     }
     try {
-      return await this.client.transport.request('read workflow update', `/workflows/${segment(this.workflowId)}/updates/${segment(updateId)}`, read);
+      return await patience.ask(() => this.client.transport.request<Record<string, unknown>>('read workflow update', `/workflows/${segment(this.workflowId)}/updates/${segment(updateId)}`, read));
     } catch (error) {
       throw this.#updateError(error);
     }
