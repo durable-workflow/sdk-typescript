@@ -719,7 +719,9 @@ through the prepared routes. History like that is refused with
   (`unsupported_capability`).
 - **A scope opened after a local activity in the same task**
   (`unsupported_operation`), because a scope-prefix checkpoint cannot carry
-  `record_local_activity`.
+  `record_local_activity`, and Native creates no next task in which the scope
+  could open
+  ([server#2101](https://github.com/durable-workflow/server/issues/2101)).
 
 **Where this differs from Go and Rust:**
 
@@ -842,6 +844,20 @@ and parallel compensation are not offered.
   or condition wait, a local activity or a terminal command in the same task,
   because Native cannot checkpoint those commands; it is refused with
   `unsupported_operation`.
+- **A scope opened after `scope.cancel()` in the same task** opens in the next
+  one. A checkpoint can't carry `request_scope_cancellation` either, but Native
+  creates another task after it. The task ends with the request, and the steps
+  from the new scope on are held.
+  - If that scope is inside the cancelled one, its first wait is where the
+    cancellation arrives. Native offers only one task for this delivery, so the
+    task that opens the scope also delivers: it sends the steps before the wait
+    as a checkpoint, and the wait itself is never sent.
+  - If the cancellation had already been requested, for example with the run's,
+    Native creates no other task
+    ([server#2100](https://github.com/durable-workflow/server/issues/2100)), and
+    the scope is refused with `unsupported_operation`.
+  - A replay without routes, such as a query's, stops before a scope that
+    history doesn't have yet.
 - **Grouped children in a scope** are refused, because Native refuses them.
 - **The concurrent-await check is conservative.** A side-effect `.then` on one
   durable promise while awaiting another also counts as waiting on two, and

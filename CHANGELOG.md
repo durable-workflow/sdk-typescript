@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.2 - 2026-12-22
+
+- **You can open a cancellation scope right after `scope.cancel()`.** Before, the
+  workflow task failed with `unsupported_operation` and the run stopped there,
+  unless the code waited for something in between
+  ([#152](https://github.com/durable-workflow/sdk-typescript/issues/152)).
+  Two cases are still refused, because the Server has no way to continue them:
+  - right after an awaited `ctx.localActivity()`
+    ([server#2101](https://github.com/durable-workflow/server/issues/2101)). The
+    run stops there until the code changes, and every new attempt runs the local
+    activity again. Put an activity or a timer between the two, for example
+    `await ctx.sleep(1)`. The error message now says so.
+  - if the cancellation of the first scope was already requested, for example
+    because the whole run is being cancelled
+    ([server#2100](https://github.com/durable-workflow/server/issues/2100)).
+- **A query no longer fails while the workflow is about to open a cancellation
+  scope.** It could fail with `opening a cancellation scope needs workflow-task
+  routes`. `replay()` threw the same error for changed code that opens a scope
+  where history records another step; it now reports `nondeterminism`
+  ([#153](https://github.com/durable-workflow/sdk-typescript/issues/153)).
+- **Queries and updates with a validator work while a cancelled scope waits for
+  its work to stop.** With the policy `wait_cancellation_completed`, they failed
+  with `delivering a scope cancellation needs workflow-task routes` until the
+  activity or child had stopped, and the update was refused.
+- A lost connection while the worker opens a scope or saves the steps before it
+  now costs 10 seconds, not 30. The cleanup of a cancelled scope has 30 seconds
+  by default, so the longer wait could use up all of it.
+- **When you upgrade,** a run that was stopped by the first error continues with
+  its next workflow task. Replace all workers of a task queue: an older worker
+  can't continue a run that opened a scope this way.
+
 ## 0.5.1 - 2026-12-22
 
 - **`ctx.cancellationShield()` also protects a scope that you open inside it.**

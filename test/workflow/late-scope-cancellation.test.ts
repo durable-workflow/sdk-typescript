@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
+import { capabilities, stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -128,8 +128,8 @@ describe('A step that finishes between the request and the delivery of its scope
 describe('A refused task that has opened a scope', () => {
   const refused = defineWorkflow('test.refused', async (ctx) => {
     await ctx.cancellationScope(async (scope) => {
-      scope.cancel('stop');
       await scope.sideEffect(() => 1);
+      void ctx.signalExternalWorkflow('other', stop);
       await scope.cancellationScope(async (inner) => inner.activity(step));
     });
   });
@@ -138,7 +138,7 @@ describe('A refused task that has opened a scope', () => {
     const opened: unknown[] = [];
     const attempt = async (history: History['events']) => {
       const routes = stubRoutes();
-      const run = new WorkflowRun(refused, options({ routes: { ...routes, openScope: (request) => (opened.push(request.sequence), routes.openScope(request)) } }));
+      const run = new WorkflowRun(refused, options({ capabilities: { ...capabilities(), signal_external_workflow: true }, routes: { ...routes, openScope: (request) => (opened.push(request.sequence), routes.openScope(request)) } }));
       try {
         return await run.activate(history);
       } finally {
@@ -147,7 +147,7 @@ describe('A refused task that has opened a scope', () => {
     };
     const history = new History();
     const first = await attempt(history.events);
-    assert.equal(first.outcome, 'refused', JSON.stringify(first));
+    assert.ok(first.outcome === 'refused' && /opened after signal_external_workflow/.test(first.refusal.message), JSON.stringify(first));
     assert.deepEqual(opened, [1]);
 
     history.record([{ kind: 'route', route: 'cancellation-scopes/open', sequence: 1, scope_id: 'scope-1', parent_scope_id: 'root', shield_parent: false }]);

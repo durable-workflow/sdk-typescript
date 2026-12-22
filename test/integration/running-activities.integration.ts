@@ -62,7 +62,9 @@ async function sharedWorkerId(overlapMs: number): Promise<void> {
     info: (message: string): void => void (registrations += message === 'worker registered' ? 1 : 0),
     warn: (message: string): void => void warnings.push(message),
   };
+  let starts = 0;
   const activity = implementActivity(work, async (_context, index, duration) => {
+    starts++;
     await new Promise((resolve) => setTimeout(resolve, duration * 1000));
     return index;
   });
@@ -88,10 +90,10 @@ async function sharedWorkerId(overlapMs: number): Promise<void> {
     });
   });
   assert.ok(registrations <= 14, `${registrations} registrations`);
-  assert.ok(
-    warnings.some((message) => message.startsWith("activity complete was refused: this worker's registration was replaced")),
-    'the replaced worker says that its result was refused',
-  );
+  // Server 3.75.0 and later take the replaced worker's result. Before, the
+  // Server refused it, the worker says so, and the activity starts again.
+  const refused = warnings.some((message) => message.startsWith("activity complete was refused: this worker's registration was replaced"));
+  assert.ok(refused ? starts > 1 : starts === 1, `${starts} starts, ${warnings.join('; ')}`);
 }
 
 /**

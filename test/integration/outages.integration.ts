@@ -30,6 +30,30 @@ const scoped = defineWorkflow(
   { signals: [stop] },
 );
 
+/** The same, but the signal comes while a condition waits, and the cancelled scope then opens another in it. */
+const nested = defineWorkflow(
+  'outage.nested',
+  async (ctx): Promise<unknown[]> => {
+    const before = ctx.activity(work, 0);
+    let inScope: unknown = 'finished';
+    try {
+      await ctx.cancellationScope(async (scope) => {
+        let stopped = false;
+        ctx.setSignalHandler(stop, () => {
+          stopped = true;
+          scope.cancel('stop');
+        });
+        await scope.condition('stopped', () => stopped);
+        await scope.cancellationScope((inner) => inner.sleep(600));
+      });
+    } catch (error) {
+      inScope = (error as Error).name;
+    }
+    return [await before, inScope, await ctx.activity(work, 0)];
+  },
+  { signals: [stop] },
+);
+
 const work = defineActivity<[number], string>('outage.work');
 const single = defineWorkflow('outage.single', async (ctx, ms: number): Promise<string> => ctx.activity(work, ms));
 const failing = defineWorkflow('outage.failing', async (ctx): Promise<string> => ctx.activity(work, -1).catch((error: unknown) => (error as Error).name));
@@ -164,10 +188,10 @@ describe('outages against a real Native Server', { skip }, () => {
     });
   }
 
-  const cut = (path: RegExp, attempts: number, after: 'before' | 'recorded' | 'silent') => {
-    let hits = 0;
+  const cut = (path: RegExp, attempts: number, after: 'before' | 'recorded' | 'silent', skipped = 0) => {
+    let hits = -skipped;
     const fetchFor: Fetch = async (url, init) => {
-      if (!path.test(String(url)) || ++hits > attempts) {
+      if (!path.test(String(url)) || ++hits > attempts || hits < 1) {
         return fetch(url, init);
       }
       if (after !== 'before') {
@@ -186,22 +210,24 @@ describe('outages against a real Native Server', { skip }, () => {
     return { fetchFor, hits: () => hits };
   };
 
-  for (const [name, path, attempts, after] of [
+  for (const [name, path, attempts, after, workflow = scoped, skipped = 0] of [
     ['the answer to a checkpoint before a scope is lost', /cancellation-scopes\/checkpoint$/, 1, 'recorded'],
     ['opening a scope fails', /cancellation-scopes\/open$/, 2, 'before'],
     ['the answer to opening a scope is lost', /cancellation-scopes\/open$/, 1, 'recorded'],
     ["the answer to a scope's delivery never comes", /cancellation-scopes\/prepare$/, 1, 'silent'],
-  ] as const) {
+    ["the answer to opening a scope in a cancelled scope never comes", /cancellation-scopes\/open$/, 1, 'silent', nested, 1],
+  ] as [string, RegExp, number, 'before' | 'recorded' | 'silent', typeof scoped?, number?][]) {
     test(`a run goes on when ${name}`, async () => {
       const queue = unique('outage-scope');
-      const fault = cut(path, attempts, after);
+      const fault = cut(path, attempts, after, skipped);
       const activity = implementActivity(work, async (_context, _ms) => 'done');
-      await withWorker({ taskQueue: queue, workflows: [scoped], activities: [activity], pollTimeoutSeconds: 5, logger: {}, fetch: fault.fetchFor }, async () => {
+      await withWorker({ taskQueue: queue, workflows: [workflow], activities: [activity], pollTimeoutSeconds: 5, logger: {}, fetch: fault.fetchFor }, async () => {
         await registered(queue);
-        const runId = await start(queue, scoped.name, queue, []);
+        const runId = await start(queue, workflow.name, queue, []);
+        const opened = workflow === scoped ? 'TimerScheduled' : 'ConditionWaitOpened';
         const types = async (): Promise<string[]> => (await history(queue, runId)).map((event) => event.event_type);
         const until = Date.now() + 60_000;
-        while (!(await types()).includes('TimerScheduled')) {
+        while (!(await types()).includes(opened)) {
           assert.ok(Date.now() < until, `the scope was not opened: ${(await types()).join(' ')}`);
           await new Promise((resolve) => setTimeout(resolve, 200));
         }
@@ -211,7 +237,7 @@ describe('outages against a real Native Server', { skip }, () => {
         assert.deepEqual(await client().handle(queue).result(), ['done', 'CancelledError', 'done']);
         const recorded = await types();
         assert.equal(count(recorded, 'ActivityScheduled'), 2);
-        assert.equal(count(recorded, 'CancellationScopeOpened'), 1);
+        assert.equal(count(recorded, 'CancellationScopeOpened'), 1 + skipped);
         assert.ok(fault.hits() >= attempts, `${fault.hits()} requests`);
       });
     });
