@@ -285,6 +285,40 @@ describe('An activity outcome', () => {
   });
 });
 
+describe('A poll that waited longer than the lease lasts', () => {
+  for (const kind of ['workflow', 'activity'] as const) {
+    test(`leaves the whole lease for repeating a lost ${kind} completion`, async () => {
+      const server = new FakeServer();
+      const leased: Record<string, unknown> = kind === 'workflow' ? startTask('r1', 'test.order') : task();
+      const poll = `/worker/${kind}-tasks/poll`;
+      let offered = false;
+      server.handlers.set(poll, () => {
+        if (offered) {
+          return undefined;
+        }
+        offered = true;
+        return { status: 200, body: { task: { ...leased, lease_expires_at: inMs(1_000) }, server_time: inMs(0) } };
+      });
+      script(server, `/${String(leased['task_id'])}/complete`, lost, lost);
+      const { subject, lines } = worker(server, {
+        workflows: [order],
+        // The Server has nothing to hand out for longer than the lease lasts.
+        fetch: async (input, init) => {
+          if (String(input).endsWith(poll) && !offered) {
+            await settle(1_200);
+          }
+          return server.fetch(input, init);
+        },
+      });
+      await running(subject, async () => {
+        await server.until(`/${String(leased['task_id'])}/complete`, 3);
+        await settle();
+      });
+      assert.deepEqual(lines.map(({ level }) => level), ['warn']);
+    });
+  }
+});
+
 describe('A workflow task', () => {
   test('sends the same completion again, and takes `already_completed` for an answer', async () => {
     const server = new FakeServer();
