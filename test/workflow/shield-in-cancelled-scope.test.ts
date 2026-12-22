@@ -274,6 +274,22 @@ describe('A shielded step in a scope that is already cancelled', () => {
     });
   });
 
+  test('a loop that goes on in the cancelled scope is refused, and one that ends is not', async () => {
+    const loop = (rounds: number) =>
+      cancelledScope(async (scope) => {
+        for (let round = 0; round < rounds; round++) {
+          await scope.activity(work, 'again').catch(() => undefined);
+        }
+      });
+    const endless = await drive(loop(Infinity), byScope, options({ routes: stubRoutes() })).catch((error: unknown) => String(error));
+    const run = new WorkflowRun(loop(Infinity), options({ routes: stubRoutes() }));
+    const recorded = (await drive(loop(10), byScope)).history;
+    const refused = await run.activate(recorded.events.slice(0, recorded.events.findIndex((event) => event.event_type === 'CancellationScopeDelivered') + 1));
+    run.dispose();
+    assert.equal(refused.outcome === 'refused' ? refused.refusal.kind : JSON.stringify([refused, endless]), 'cancelled_scope_loop');
+    assert.deepEqual(last((await drive(loop(1500), byScope)).results), ['shielded step ran', 'scope cancelled scope']);
+  });
+
   test('a task that is lost after the marker sends the marker and the step again, once each', async () => {
     const definition = cancelledScope((scope, ctx) => ctx.cancellationShield(() => scope.activity(refundStep, 'order')));
     const { history } = await drive(definition, [...byScope, (h) => h.complete(Number(scheduled(h, 'refund')[0]?.['sequence']), 'refunded')]);

@@ -75,6 +75,8 @@ import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProbl
 import { newSaga, type Saga } from './saga.ts';
 
 const MAX_GROUP_SIZE = 1000;
+/** How many calls in a row may end at once in a cancelled scope. A whole group fits twice. */
+const MAX_NOT_STARTED_STEPS = 2 * MAX_GROUP_SIZE;
 /** The runtime-reserved signal Native delivers message stream messages and cursor checkpoints as. */
 export const MESSAGE_STREAM_SIGNAL = '__durable_workflow_message_stream';
 const MESSAGE_STREAM_SCHEMA = 'durable-workflow.v2.message-stream.message';
@@ -1324,6 +1326,8 @@ class RunCore {
   #resettle = false;
   /** The shields that are running, by their place in the order of scopes and shields. */
   readonly #shields = new Map<number, Shield>();
+  /** How many calls in a row ended at once because their scope was already cancelled. */
+  #notStartedSteps = 0;
   /** Steps that start with a scope which can't open in this task, because it requests another scope's cancellation first, or because it is a query's replay. */
   #heldSlots: Slot[] = [];
   #opened = 0;
@@ -2192,6 +2196,21 @@ class RunCore {
     return false;
   }
 
+  /**
+   * Refuses a loop that goes on in a cancelled scope: each step there ends at
+   * once, so the task would never end. A run that got past it replays as recorded.
+   */
+  #countNotStarted(scope: ScopeState): void {
+    if (++this.#notStartedSteps > MAX_NOT_STARTED_STEPS && this.#nextRecord() === undefined) {
+      throw this.#poison(
+        new WorkflowShapeError(
+          'cancelled_scope_loop',
+          `the workflow made more than ${MAX_NOT_STARTED_STEPS} calls in cancellation scope ${String(scope.id)} after its cancellation arrived, and each one ended at once. Leave the scope when it is cancelled, or make the call in ctx.cancellationShield()`,
+        ),
+      );
+    }
+  }
+
   createOp(
     scope: ScopeState,
     member: { combinator: CombinatorState; member: MemberState } | null,
@@ -2204,6 +2223,7 @@ class RunCore {
     const promise = existing ?? this.#track(new DurablePromise<unknown>());
     scope = member === null ? this.#target(scope) : scope;
     if (this.#delivered(scope)) {
+      this.#countNotStarted(scope);
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       this.#notStarted.add(promise);
       if (member !== null) {
@@ -2639,6 +2659,7 @@ class RunCore {
     const handle = this.#track(new DurablePromise<T>());
     parent = this.#target(parent);
     if (this.#delivered(parent)) {
+      this.#countNotStarted(parent);
       settle(handle as DurablePromise<unknown>, false, new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason));
       return handle;
     }
@@ -3146,6 +3167,7 @@ class RunCore {
     const promise = this.#track(new DurablePromise<unknown>());
     this.#localPromises.add(promise);
     if (this.#delivered(scope)) {
+      this.#countNotStarted(scope);
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       return promise;
     }
@@ -3412,6 +3434,7 @@ class RunCore {
    * task after the highest step that is not an update reply.
    */
   #allocate(update = false): number {
+    this.#notStartedSteps = 0;
     let sequence: number;
     const recorded = update ? undefined : this.#nextRecord();
     const at = recorded?.payload['sequence'];
@@ -6886,9 +6909,13 @@ export class WorkflowContext {
    *
    * The run's cancellation arrives at the first wait after `body`, if it
    * hasn't yet. A scope opened while `body` runs isn't cancelled with the run
-   * the scope around the shield either; its own `cancel()` works as always. The
-   * cancellation of a scope around the shield isn't held back. The Server's
-   * cleanup deadline stays as it is.
+   * or the scope around the shield either; its own `cancel()` works as always.
+   *
+   * In a scope that is already cancelled, the calls of `body` go to the nearest
+   * scope around it that isn't, or to the run, also when they are made through
+   * the cancelled scope's context. While `body` runs, a new cancellation of a
+   * scope around the shield isn't held back. The Server's cleanup deadline
+   * stays as it is.
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
   cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {

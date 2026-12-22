@@ -350,7 +350,8 @@ try {
 ```
 
 The shield is safe everywhere: use it for every cleanup, with or without a
-scope. It also covers a scope that you open inside it. A `ctx.saga()`
+scope. It also covers a scope that you open inside it. In a scope that is
+already cancelled, its calls run outside that scope. A `ctx.saga()`
 compensates under one, so it needs none of its own. The Server still ends the
 cleanup at its deadline.
 

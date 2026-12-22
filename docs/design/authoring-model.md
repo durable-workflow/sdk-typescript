@@ -218,6 +218,7 @@ The refusal kinds are:
 - `group_member_extra_call`
 - `group_member_already_started`
 - `group_member_scope_mismatch`
+- `cancelled_scope_loop`
 - `ungrouped_concurrent_await`
 - `operation_outside_activation`
 - `operation_after_completion`
@@ -815,6 +816,22 @@ no Server scope is opened for it, so it needs no `cancellation_scopes`
 capability, records nothing and replays the same way. Adding or removing a shield can
 still change where a cancellation is delivered, so it changes the replay of
 runs whose cancellation was already delivered at that point.
+
+**A shield in a scope that is already cancelled.** Native admits no step there,
+and a call without a shield ends at once with the scope's cancellation. A call
+in a shield that began in the cancelled scope goes to the nearest scope around
+it that isn't cancelled, or to the run. Before the shield's first such call, the
+engine records a side effect with the value
+`{ "type": "durable-workflow.cancellation-shield" }`. SDK 0.5.2 and earlier
+ended the call with the cancellation and sent nothing, so where history has
+another step instead of this marker, or the end of the run, the shield's calls
+end that way again. Comparing the call itself with the next step isn't enough:
+an older run may have made the same call after the scope, and replay would take
+the one for the other. A workflow that makes no such call records no marker.
+
+A loop that catches the cancellation and goes on in the scope would never give
+the task back. After 2,000 calls in a row that ended at once, the engine refuses
+the next one as `cancelled_scope_loop`.
 
 A saga compensates under a shield. Compensations are made in the root scope,
 outside any cancellation scope the saga was created in, so cancelling that
