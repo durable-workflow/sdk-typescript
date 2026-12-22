@@ -2,6 +2,24 @@
 
 ## 0.4.4 - 2026-12-22
 
+**Check for runs that you tried to cancel and that are still open.** In
+0.1.1 to 0.4.3, a run or a scope couldn't be cancelled at a `ctx.condition()`
+wait once a signal had arrived that left the condition false. That includes the
+signal whose handler cancels the scope.
+
+- **How to recognize such a run:** it's still `waiting` after the
+  cancellation, and the worker logs `workflow task failed` for it with
+  `cancellation_delivery_not_eligible`.
+- **If you cancelled the whole run,** it's cancelled by itself after the
+  upgrade.
+- **If a scope was cancelled,** the upgrade helps only within the scope's
+  cleanup time, 30 seconds by default. After that, the Server refuses the
+  cancellation for good, and the log shows
+  `cancellation_scope_authority_expired`. Terminate the run with
+  `client.handle(workflowId).terminate()` and start it again.
+
+Other fixes:
+
 - **An activity that ends during an outage no longer loses its result.** The
   worker sent a result once. If the Server could not be reached at that moment,
   or answered 503, the result was lost, and the activity failed or ran again
@@ -21,9 +39,9 @@
   run.** `scope.all()` and `scope.race()` now reject with the `CancelledError`,
   as a single call there does. `scope.allSettled()` reports it for each member
   that did not start, and `scope.any()` rejects with an `AggregateError`.
-- **Runs already blocked by this** continue after the upgrade once you repair
-  them with `client.handle(workflowId).repair()`. The worker logged
-  `unsupported_group_member` or `group_member_not_ready` for them, then
+- **Runs already blocked by such a group or race** continue after the upgrade
+  once you repair them with `client.handle(workflowId).repair()`. The worker
+  logged `unsupported_group_member` or `group_member_not_ready` for them, then
   `workflow_nondeterministic`, and the Server's `replay_blocked_runs` health
   check counts them. Other runs replay as before.
 

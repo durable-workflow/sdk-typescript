@@ -394,6 +394,11 @@ has nothing else to send:
 | an all-group | `parallel` | `sequence` of the first leaf, `sequence_span` the leaf count |
 | a race or `any` selection, resolved or not | `selection_handle` | `sequence` the next authored sequence (the handle consumes it), `operation_sequence` and `operation_sequence_span` the members |
 
+A condition wait that a signal woke in vain is open again at a later sequence,
+and the cancellation is delivered at that latest opening. Replay also accepts a
+recorded delivery that names an earlier one. A condition that already held
+recorded nothing, so a later wait's delivery never belongs to it.
+
 The worker calls `prepare` then `deliver`. On delivery the engine rejects the
 boundary and every unsettled call in the scope and its unshielded descendants
 with `CancelledError` (`scopeId`, `reason`) and aborts `scope.signal`.

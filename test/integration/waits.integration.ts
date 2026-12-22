@@ -14,7 +14,9 @@ import {
   type HistoryEvent,
   implementActivity,
   replay,
+  type ScopeContext,
   type ServerCapabilities,
+  type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
 import { client, control, eventually, registered, skip, unique, withWorker } from './support.ts';
@@ -22,9 +24,17 @@ import { client, control, eventually, registered, skip, unique, withWorker } fro
 const first = defineSignal<[string]>('it.waits.first');
 const second = defineSignal<[string]>('it.waits.second');
 const poke = defineSignal<[]>('it.waits.poke');
-const signals = { signals: [first, second, poke] };
+const other = defineSignal<[]>('it.waits.other');
+const signals = { signals: [first, second, poke, other] };
 const echo = defineActivity<[string], string>('it.waits.echo');
-const activities = [implementActivity(echo, async (_context, text) => `echo:${text}`)];
+const endless = defineActivity<[], string>('it.waits.endless');
+const activities = [
+  implementActivity(echo, async (_context, text) => `echo:${text}`),
+  implementActivity(endless, async (context) => {
+    await new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true }));
+    throw new Error('stopped');
+  }),
+];
 
 const child = defineWorkflow('it.waits.child', async (ctx, ms: number) => {
   await ctx.sleep(ms);
@@ -187,6 +197,50 @@ const afterCancellation = defineWorkflow(
   signals,
 );
 
+type Waiting = ScopeContext | WorkflowContext;
+
+/** The waits a cancellation interrupts, each after a condition that already holds. */
+const interrupted: Record<string, (context: Waiting) => PromiseLike<unknown>> = {
+  timer: (context) => context.sleep(600),
+  activity: (context) => context.activity(endless),
+  child: (context) => context.child(child, { args: [600] }),
+  signal: (context) => context.waitForSignal(first),
+  condition: (context) => context.condition('open', () => false),
+  'timed condition': (context) => context.condition('open', () => false, { timeout: 600 }),
+};
+
+async function afterHeld(context: Waiting, kind: string): Promise<string> {
+  await context.condition('held', () => true);
+  return Promise.resolve((interrupted[kind] as (context: Waiting) => PromiseLike<unknown>)(context)).then(
+    () => 'finished',
+    (error: unknown) => (error as Error).name,
+  );
+}
+
+const scopeAfterHeld = defineWorkflow(
+  'it.waits.scope-after-held',
+  async (ctx, kind: string) => {
+    const inScope = await ctx.cancellationScope(async (scope) => {
+      ctx.setSignalHandler(other, () => undefined);
+      ctx.setSignalHandler(poke, () => scope.cancel('poked'));
+      return afterHeld(scope, kind);
+    });
+    return { inScope, after: await ctx.activity(echo, 'after') };
+  },
+  signals,
+);
+
+const runAfterHeld = defineWorkflow(
+  'it.waits.run-after-held',
+  async (ctx, kind: string) => {
+    ctx.setSignalHandler(other, () => undefined);
+    const ended = await afterHeld(ctx, kind);
+    await ctx.activity(echo, ended);
+    return ended;
+  },
+  signals,
+);
+
 let serverCapabilities: ServerCapabilities | undefined;
 
 async function capabilities(): Promise<ServerCapabilities> {
@@ -197,8 +251,8 @@ async function capabilities(): Promise<ServerCapabilities> {
   return serverCapabilities;
 }
 
-async function replayRecorded(definition: WorkflowDefinition<readonly unknown[], unknown>, events: readonly HistoryEvent[]): Promise<void> {
-  const result = await replay(definition, events, { capabilities: await capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
+async function replayRecorded(definition: WorkflowDefinition<readonly unknown[], unknown>, events: readonly HistoryEvent[], args: readonly unknown[] = []): Promise<void> {
+  const result = await replay(definition, events, { input: args, capabilities: await capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
   assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
   assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
   assert.deepEqual(result.steps, [], 'replaying the recorded history sends nothing new');
@@ -345,5 +399,42 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     });
     assert.deepEqual(result, { inScope: ['CancelledError', 'CancelledError', 'CancelledError', 'CancelledError', 'CancelledError', 'AggregateError'], after: 'echo:after' });
     assert.equal(events.filter((event) => event.event_type === 'ActivityScheduled').length, 1);
+  });
+
+  test('a run or a scope is cancelled at a wait that follows a condition that already held', async () => {
+    const taskQueue = unique('ts-it-waits');
+    await withWorker({ taskQueue, workflows: [scopeAfterHeld, runAfterHeld, child], activities }, async () => {
+      await registered(taskQueue);
+      const cases = Object.keys(interrupted).flatMap((kind) => [false, true].map((woken) => ({ kind, woken })));
+      await Promise.all(
+        cases.map(async ({ kind, woken }) => {
+          const name = `${kind}${woken ? ' after another signal' : ''}`;
+          const scoped = await client().start(scopeAfterHeld, { workflowId: unique('waits'), taskQueue, args: [kind] });
+          const whole = await client().start(runAfterHeld, { workflowId: unique('waits'), taskQueue, args: [kind] });
+          const type = { timer: 'TimerScheduled', activity: 'ActivityStarted', child: 'ChildRunStarted', signal: 'SignalWaitOpened' }[kind] ?? 'ConditionWaitOpened';
+          for (const handle of [scoped, whole]) {
+            await opened(handle, type, 1);
+            if (woken) {
+              // It wakes an open condition, which still doesn't hold.
+              await handle.signal(other);
+              await opened(handle, 'SignalApplied', 1);
+              if (type === 'ConditionWaitOpened') {
+                await opened(handle, type, 2);
+              }
+            }
+          }
+          await scoped.signal(poke);
+          await whole.requestCancellation('stop');
+          assert.deepEqual(await scoped.result({ signal: AbortSignal.timeout(60_000) }), { inScope: 'CancelledError', after: 'echo:after' }, name);
+          await eventually(async () => ((await count(whole, 'WorkflowCancelled')) + (await count(whole, 'WorkflowCompleted')) > 0 ? true : undefined), 60_000);
+          const events = (await whole.history()) as unknown as HistoryEvent[];
+          const at = events.findIndex((event) => event.event_type === 'CooperativeCancellationDelivered');
+          const waited = events.slice(0, Math.max(at, 0)).filter((event) => event.event_type === type);
+          assert.equal(events[at]?.payload['sequence'], waited.at(-1)?.payload['sequence'] ?? 'delivered', name);
+          await replayRecorded(runAfterHeld as never, events, [kind]);
+          await replayRecorded(scopeAfterHeld as never, (await scoped.history()) as unknown as HistoryEvent[], [kind]);
+        }),
+      );
+    });
   });
 });
