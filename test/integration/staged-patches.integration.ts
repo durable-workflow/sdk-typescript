@@ -74,6 +74,17 @@ function markers(history: readonly HistoryEvent[]): unknown[] {
     .map(({ payload }) => [payload['change_id'], payload['version'], payload['min_supported'], payload['max_supported'], payload['staged_workflow_patch']]);
 }
 
+/** {@link stagedCheckout} before its patch: the code an old worker runs during the rollout. */
+const oldCheckout = defineWorkflow(
+  stagedCheckout.name,
+  async (ctx) => {
+    const step = await ctx.activity(checkoutStep, 'old');
+    const [by] = await ctx.waitForSignal(confirmCheckout);
+    return { step, by, patched: false, again: false };
+  },
+  { signals: [confirmCheckout] },
+);
+
 const step = implementActivity(checkoutStep, async (_ctx, branch: string) => `${branch} checkout`);
 
 describe('staged patches against a real Native Server', { skip }, () => {
@@ -83,8 +94,8 @@ describe('staged patches against a real Native Server', { skip }, () => {
         return;
       }
       const taskQueue = unique('ts-it-staged');
-      const old: Omit<WorkerOptions, 'endpoint' | 'token'> = { taskQueue, workflows: [stagedCheckout], activities: [step], stickyCacheSize, supportedPatchIds: [] };
-      const current = { ...old, supportedPatchIds: [CHECKOUT_PATCH] };
+      const old: Omit<WorkerOptions, 'endpoint' | 'token'> = { taskQueue, workflows: [oldCheckout], activities: [step], stickyCacheSize, supportedPatchIds: [] };
+      const current = { ...old, workflows: [stagedCheckout], supportedPatchIds: [CHECKOUT_PATCH] };
       const start = async (): Promise<WorkflowHandle<unknown>> => {
         const handle = await client().start(stagedCheckout, { workflowId: unique('staged'), taskQueue, args: [] });
         await eventually(async () => ((await events(handle)).some((event) => event.event_type === 'SignalWaitOpened') ? true : undefined));
@@ -96,7 +107,7 @@ describe('staged patches against a real Native Server', { skip }, () => {
       let active!: WorkflowHandle<unknown>;
       await withWorker(current, async () => {
         // An old worker is live, so new runs keep the old branch and record nothing.
-        await withWorker({ ...old, workflows: [stagedCheckout] }, async () => {
+        await withWorker(old, async () => {
           await eventually(async () => {
             const answer = await control().request<Record<string, unknown>>('describe task queue', `/task-queues/${segment(taskQueue)}`, { plane: 'control' });
             return Array.isArray(answer['pollers']) && answer['pollers'].length === 2 ? true : undefined;
