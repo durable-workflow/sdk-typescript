@@ -1356,10 +1356,10 @@ class RunCore {
    * runs, a pending run cancellation is not delivered at the root awaits it
    * makes, as the Go, PHP, Python and Rust SDKs shield saga compensation.
    */
-  async shielded(body: () => Promise<void>): Promise<void> {
+  async shielded<T>(body: () => PromiseLike<T> | T): Promise<T> {
     this.#shields++;
     try {
-      await body();
+      return await body();
     } finally {
       this.#shields--;
     }
@@ -6626,6 +6626,36 @@ export class WorkflowContext {
   saga(): Saga {
     const run = core(this);
     return newSaga(new WorkflowContext(run, run.rootScope), (body) => run.shielded(body));
+  }
+
+  /**
+   * Runs `body` with the run's cancellation held back, so that a cleanup can
+   * finish, and resolves with its result. Use it to clean up around a
+   * cancellation scope: when the run is cancelled while the workflow waits in
+   * the scope, the wait receives the scope's cancellation, and the first call
+   * after the scope would receive the run's own.
+   *
+   * ```ts
+   * try {
+   *   await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
+   * } catch (error) {
+   *   if (error instanceof CancelledError) {
+   *     await ctx.cancellationShield(() => ctx.activity(releaseStock, orderId));
+   *   }
+   *   throw error;
+   * }
+   * ```
+   *
+   * The run's cancellation arrives at the first wait after `body`, if it
+   * hasn't yet. A scope's cancellation isn't held back: open the scope with
+   * `shieldParent` for that. The Server's cleanup deadline stays as it is.
+   * Shields can be nested, and `ctx.saga()` compensates under one.
+   */
+  cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {
+    if (typeof body !== 'function') {
+      throw new TypeError('ctx.cancellationShield(body) takes a function');
+    }
+    return core(this).shielded(body);
   }
 
   /** Aborts when a cancellation of this context's scope is delivered. */

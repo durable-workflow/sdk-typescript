@@ -1,0 +1,139 @@
+// `ctx.cancellationShield()` holds the run's cancellation back while a cleanup
+// or another part of the workflow that must finish runs.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import { CancelledError, defineActivity, defineWorkflow, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { stubRoutes } from '../corpus/harness.ts';
+import { drive, History, options } from './support.ts';
+
+const work = defineActivity<[string], string>('test.work');
+const isCancelled = (error: unknown): string => (error instanceof CancelledError ? `cancelled ${error.scopeId === 'root' ? 'root' : 'scope'}` : String(error));
+
+const activities = (history: History): unknown[] => history.events.filter((event) => event.event_type === 'ActivityScheduled').map((event) => event.payload['sequence']);
+const deliveredAt = (history: History): unknown[] => history.events.filter((event) => event.event_type === 'CooperativeCancellationDelivered').map((event) => event.payload['sequence']);
+
+/** The run's request, which reaches the scope too if one is open. */
+function cancelRun(history: History): void {
+  history.requestRunCancellation('stop');
+  for (const event of history.events.filter(({ event_type }) => event_type === 'CancellationScopeOpened')) {
+    history.propagateScopeRequest(String(event.payload['scope_id']), 'root');
+  }
+}
+
+/** Drives `body` to its result and checks that every task's history replays. */
+async function outcome(body: (ctx: WorkflowContext) => Promise<unknown>, turns: Array<(history: History) => void>, mode: 'warm' | 'cold'): Promise<{ result: unknown; history: History }> {
+  const definition = defineWorkflow('test.shield', body);
+  const { results, history } = await drive(definition, turns, undefined, mode);
+  const last = results.at(-1);
+  assert.equal(last?.outcome, 'completed', JSON.stringify(last));
+  const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
+  const replayed = await run.activate(history.events);
+  run.dispose();
+  assert.ok(replayed.outcome === 'completed' || replayed.outcome === 'open', JSON.stringify(replayed));
+  return { result: last?.outcome === 'completed' ? last.result : undefined, history };
+}
+
+describe('ctx.cancellationShield()', () => {
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`lets a cleanup after a cancelled scope run whole, ${mode}`, async () => {
+      const { result, history } = await outcome(
+        async (ctx) => {
+          try {
+            return await ctx.cancellationScope((scope) => scope.sleep(600));
+          } catch (error) {
+            return await ctx.cancellationShield(async () => [isCancelled(error), await ctx.activity(work, '1'), await ctx.activity(work, '2')]);
+          }
+        },
+        [cancelRun, (h) => h.complete(3, 'one'), (h) => h.complete(4, 'two')],
+        mode,
+      );
+      assert.deepEqual(result, ['cancelled scope', 'one', 'two']);
+      assert.deepEqual(activities(history), [3, 4]);
+      assert.deepEqual(deliveredAt(history), []);
+    });
+
+    test(`delivers the cancellation at the first wait after it, ${mode}`, async () => {
+      const { result, history } = await outcome(
+        async (ctx) => {
+          const kept = await ctx.cancellationShield(async () => [await ctx.activity(work, '1'), await ctx.activity(work, '2')]);
+          return [...kept, await ctx.activity(work, '3').catch(isCancelled), await ctx.activity(work, '4')];
+        },
+        [cancelRun, (h) => h.complete(1, 'one'), (h) => h.complete(2, 'two'), (h) => h.complete(4, 'four')],
+        mode,
+      );
+      assert.deepEqual(result, ['one', 'two', 'cancelled root', 'four']);
+      assert.deepEqual(activities(history), [1, 2, 4]);
+      assert.deepEqual(deliveredAt(history), [3]);
+    });
+
+    test(`holds it back until the outer shield ends, also from a step started before, ${mode}`, async () => {
+      const { result, history } = await outcome(
+        async (ctx) => {
+          const started = ctx.sleep(600);
+          const kept = await ctx.cancellationShield(async () => {
+            const inner = await ctx.cancellationShield(() => ctx.activity(work, 'inner'));
+            return [inner, await ctx.activity(work, 'outer')];
+          });
+          return [...kept, await started.catch(isCancelled)];
+        },
+        [cancelRun, (h) => h.complete(2, 'one'), (h) => h.complete(3, 'two')],
+        mode,
+      );
+      assert.deepEqual(result, ['one', 'two', 'cancelled root']);
+      assert.deepEqual(deliveredAt(history), [1]);
+    });
+  }
+
+  test('passes on the result or the error of a function, and ends either way', async () => {
+    const { result, history } = await outcome(
+      async (ctx) => {
+        const broke = await ctx.cancellationShield(() => Promise.reject(new Error('broke'))).catch((error: Error) => error.message);
+        const threw = await ctx
+          .cancellationShield((): string => {
+            throw new Error('threw');
+          })
+          .catch((error: Error) => error.message);
+        return [broke, threw, await ctx.cancellationShield(() => 7), await ctx.sleep(600).catch(isCancelled)];
+      },
+      [cancelRun],
+      'cold',
+    );
+    assert.deepEqual(result, ['broke', 'threw', 7, 'cancelled root']);
+    assert.deepEqual(deliveredAt(history), [1]);
+  });
+
+  test('added where a cancellation was already delivered is nondeterminism', async () => {
+    const flow = (shielded: boolean) =>
+      defineWorkflow('test.shield', async (ctx) => {
+        try {
+          return await ctx.cancellationScope((scope) => scope.sleep(600));
+        } catch {
+          const cleanUp = () => ctx.activity(work, 'clean').catch(() => ctx.activity(work, 'again'));
+          return await (shielded ? ctx.cancellationShield(cleanUp) : cleanUp());
+        }
+      });
+    const { history } = await drive(flow(false), [cancelRun], undefined, 'cold');
+    assert.deepEqual(deliveredAt(history), [3]);
+    const run = new WorkflowRun(flow(true), options({ routes: stubRoutes() }));
+    const replayed = await run.activate(history.events);
+    run.dispose();
+    assert.equal(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
+  });
+
+  test('takes only a function', async () => {
+    const { result } = await outcome(
+      async (ctx) => {
+        try {
+          return await ctx.cancellationShield(ctx.sleep(1) as never);
+        } catch (error) {
+          return (error as Error).message;
+        }
+      },
+      [],
+      'cold',
+    );
+    assert.equal(result, 'ctx.cancellationShield(body) takes a function');
+  });
+});

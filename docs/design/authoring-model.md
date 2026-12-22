@@ -141,6 +141,7 @@ is explicit, as in Go.
 | `ctx.any({ a, b })` | Selection that settles on the first success. When every member fails it rejects with an `AggregateError` in member order. |
 | `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition and a losing signal wait need no cancellation; an open losing child or child group throws a `TypeError`, because Native cancels only activity and timer losers. |
 | `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason)` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
+| `ctx.cancellationShield(body)` | Nothing. It holds back `deliver-cancellation`; see [Sagas](#sagas). |
 | `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). |
 | `ctx.child(workflow, { cancellationPolicy })` | `cancellation_policy` on `start_child_workflow`: what a scope cancellation does to the child. |
 
@@ -526,8 +527,8 @@ code doesn't run.
 on to every unshielded scope, so there are two deliveries: the scope's, and the
 run's at the next root step. Both happen in one task, because Native may not
 offer another. The workflow sees two `CancelledError`s, first with the scope's
-`scopeId` and then with `root`, as in the Go and PHP SDKs. Saga compensations
-hold the run's delivery back, so they see only the first. In SDK 0.4.5 to 0.4.7
+`scopeId` and then with `root`, as in the other SDKs. A cancellation shield and
+saga compensations hold the run's delivery back, so they see only the first. In SDK 0.4.5 to 0.4.7
 the second delivery never came, and in all versions up to 0.4.7 the first never
 came if the scope's wait was refused
 (https://github.com/durable-workflow/sdk-typescript/issues/136).
@@ -779,16 +780,21 @@ const result = await ctx.saga().run(async (saga) => {
   or the `SagaCompensationFailed`. A refused shape (`WorkflowShapeError`)
   passes through without compensating.
 
-**The cancellation shield.** Compensations are made in the root scope,
+**The cancellation shield.** While the body of `ctx.cancellationShield()`
+runs, the run's own cooperative cancellation is not delivered at its awaits.
+It is delivered at the first await after the body, if the workflow makes
+one. A scope's cancellation is not held back; `shieldParent` is for that.
+The shield is local to the engine, as in the PHP, Python and Rust SDKs: no
+Server scope is opened, so it needs no `cancellation_scopes` capability,
+records nothing and replays the same way. Adding or removing a shield can
+still change where a cancellation is delivered, so it changes the replay of
+runs whose cancellation was already delivered at that point.
+
+A saga compensates under a shield. Compensations are made in the root scope,
 outside any cancellation scope the saga was created in, so cancelling that
-scope does not reach them. While a saga compensates, the run's own
-cooperative cancellation is not delivered at its awaits: a run cancelled at
-a forward step still compensates, its calls being cleanup that Native
-accepts until the cleanup deadline, and a cancellation requested while the
-saga compensates is delivered at the next await after the compensations,
-if the workflow makes one. The shield is local to the engine, as in the
-PHP, Python and Rust SDKs: no Server scope is opened, so it needs no
-`cancellation_scopes` capability and replays the same way. Compensations
+scope does not reach them. A run cancelled at a forward step still
+compensates, its calls being cleanup that Native accepts until the cleanup
+deadline. Compensations
 run in sequence; the Go SDK's option to continue past a failed compensation
 and parallel compensation are not offered.
 

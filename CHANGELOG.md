@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 - 2026-12-22
+
+- **`ctx.cancellationShield(body)`** holds the run's cancellation back while
+  `body` runs, so that a cleanup can finish. A run that is cancelled while it
+  waits in a cancellation scope sees two cancellations, and the second one used
+  to interrupt a plain cleanup before it started. The README shows it under
+  "Clean up after a cancellation". The PHP, Python and Rust SDKs have the same
+  shield.
+  - Existing code and existing runs behave as before.
+  - **Adding a shield to a running workflow:** a run whose cancellation was
+    already delivered inside the code you now shield can't be replayed with the
+    new code. Use `ctx.patched()` if such runs can be open during the upgrade.
+
 ## 0.4.9 - 2026-12-22
 
 - **A cleanup is no longer lost after a wait for work that has to stop first.**
