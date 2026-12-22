@@ -1,0 +1,1 @@
+{"type":"workflow_history_shape_mismatch","history_sequence":6,"recorded":"schedule_activity","replayed":"start_timer","message":"the workflow scheduled a 1-second timer at sequence 2, where history records ActivityScheduled","live":true}
