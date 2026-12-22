@@ -2,21 +2,23 @@
 
 ## 0.4.4 - 2026-12-22
 
-**Check for runs that you tried to cancel and that are still open.** In
-0.1.1 to 0.4.3, a run or a scope couldn't be cancelled at a `ctx.condition()`
-wait once a signal had arrived that left the condition false. That includes the
-signal whose handler cancels the scope.
+**Check the runs that you cancelled.** In 0.1.1 to 0.4.3, a run or a scope
+couldn't be cancelled at a `ctx.condition()` wait once a signal had arrived that
+left the condition false. That includes the signal whose handler cancels the
+scope. The worker logs `workflow task failed` for such a run, with
+`cancellation_delivery_not_eligible`.
 
-- **How to recognize such a run:** it's still `waiting` after the
-  cancellation, and the worker logs `workflow task failed` for it with
-  `cancellation_delivery_not_eligible`.
-- **If you cancelled the whole run,** it's cancelled by itself after the
-  upgrade.
-- **If a scope was cancelled,** the upgrade helps only within the scope's
-  cleanup time, 30 seconds by default. After that, the Server refuses the
-  cancellation for good, and the log shows
+- **If a scope was cancelled,** the run stays open. The upgrade helps only
+  within the scope's cleanup time, 30 seconds by default. After that, the Server
+  refuses the cancellation for good, and the log shows
   `cancellation_scope_authority_expired`. Terminate the run with
   `client.handle(workflowId).terminate()` and start it again.
+- **If you cancelled the whole run,** the upgrade helps within the run's cleanup
+  time, 10 minutes by default. After that, the Server has closed the run as
+  `cancelled`, but the workflow never saw the cancellation, so its `catch` and
+  `finally` blocks and its compensations didn't run. The `WorkflowCancelled`
+  event of such a run has the `cancellation_cleanup` outcome `deadline_expired`.
+  Do that cleanup by hand where it matters.
 
 Other fixes:
 
