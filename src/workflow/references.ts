@@ -377,10 +377,10 @@ export function defineActivity<Args extends readonly unknown[] = readonly unknow
 }
 
 /** Asks for `args` in a call's options when the callee takes arguments that can't be left out. */
-export type RequiredArgs<Args extends readonly unknown[]> = [] extends Args ? unknown : { args: Args };
+export type RequiredArgs<Args extends readonly unknown[]> = [] extends Args ? unknown : { /** The arguments. */ args: Args };
 
 /** A call's options: they can be left out when the callee needs no arguments. */
-export type CallOptions<Options, Args extends readonly unknown[]> = [] extends Args ? [options?: Options & { args?: Args }] : [options: Options & { args: Args }];
+export type CallOptions<Options, Args extends readonly unknown[]> = [] extends Args ? [options?: Options & { /** The arguments. */ args?: Args }] : [options: Options & { /** The arguments. */ args: Args }];
 
 /** A service operation that a namespace publishes, from {@link defineServiceOperation}. */
 export interface ServiceOperationReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {

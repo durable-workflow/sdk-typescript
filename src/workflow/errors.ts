@@ -240,7 +240,9 @@ export class ChildWorkflowFailure extends Error {
 export class ServiceOperationFailure extends Error {
   /** The endpoint, service and operation as the workflow named them. */
   readonly endpoint: string;
+  /** The service's name. */
   readonly service: string;
+  /** The operation's name. */
   readonly operation: string;
   /** The target namespace the workflow named, or null for its own. */
   readonly namespace: string | null;

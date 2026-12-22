@@ -698,8 +698,11 @@ export interface ServiceOperationOptions {
   taskQueue?: string;
   /** Start options of the workflow the operation starts. The operation's own values come first. */
   businessKey?: string;
+  /** Labels of the workflow the operation starts. */
   labels?: Readonly<Record<string, string>>;
+  /** The memo of the workflow the operation starts. */
   memo?: Readonly<Record<string, unknown>>;
+  /** Search attributes of the workflow the operation starts. */
   searchAttributes?: Readonly<Record<string, unknown>>;
   /** What to do when the workflow the operation starts is running already: fail the call (`fail`, the default), or wait for that run (`use-existing`). */
   duplicatePolicy?: 'fail' | 'use-existing';
@@ -713,6 +716,7 @@ export interface ServiceCall {
   readonly status: string;
   /** The workflow the call started or addressed, if any. */
   readonly linkedWorkflowId: string | null;
+  /** That workflow's run. */
   readonly linkedRunId: string | null;
 }
 
