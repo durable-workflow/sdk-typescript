@@ -1,13 +1,5 @@
 # Changelog
 
-## 0.5.6 - 2026-12-22
-
-- **Waiting for a result survives a Server that is away for a while.** One read that got
-  no answer, or a 502, 503 or 504, ended `handle.result()` with an error although the
-  run went on. The client now warns once and asks again until the `timeoutMs` you gave
-  is over, or without one for 5 minutes. The error then says how long the Server was
-  away.
-
 ## 0.5.5 - 2026-12-22
 
 - **The first example survives a worker that dies.** Its activity had no
@@ -17,6 +9,11 @@
   `ctx.heartbeat()` without an answer (a lost connection, a timeout, a 5xx) threw in the
   activity, and with the default single attempt that failed the workflow. The heartbeat
   is now lost with a warning, and the activity goes on until its lease ends.
+- **Waiting for a result survives a Server that is away for a while.** One read that got
+  no answer, or a 502, 503 or 504, ended `handle.result()` with an error although the
+  run went on. The client now warns once and asks again until the `timeoutMs` you gave
+  is over, or without one for 5 minutes. The error then says how long the Server was
+  away.
 - **A cancelled run keeps its cleanup through a longer outage.** With
   `wait_cancellation_completed`, the run waits until the worker confirms that the
   activity has stopped. The worker repeated that only while its claim lasted (a minute
