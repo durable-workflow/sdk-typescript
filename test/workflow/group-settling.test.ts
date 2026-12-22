@@ -17,6 +17,7 @@ import {
   fromEnvelope,
   type HistoryEvent,
   replay,
+  type ScopeContext,
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
@@ -208,6 +209,48 @@ describe('cancelling a group with a condition that already holds', () => {
       const last = results[3] as ActivationResult;
       assert.deepEqual(last.outcome === 'completed' ? last.result : null, { inScope: 'cancelled', cleanup: 'cleaned' });
       await replaysTheSame(definition, history);
+    });
+  }
+});
+
+describe('a group or selection in a scope that was already cancelled', () => {
+  const inCancelledScope = (body: (scope: ScopeContext) => PromiseLike<unknown>) =>
+    workflow(async (ctx) => {
+      const inScope = await ctx.cancellationScope(async (scope) => {
+        ctx.setSignalHandler(poke, () => scope.cancel('stop'));
+        await scope.sleep(60).catch(() => undefined);
+        return await Promise.resolve(body(scope)).then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error: (error as Error).name, errors: error instanceof AggregateError ? error.errors.map((entry: Error) => entry.name) : undefined }),
+        );
+      });
+      return { inScope: JSON.parse(JSON.stringify(inScope)) as unknown, cleanup: await ctx.activity(step) };
+    });
+  const cancelled = { error: 'CancelledError' };
+  const names = (settled: readonly PromiseSettledResult<unknown>[]) => settled.map((entry) => (entry.status === 'fulfilled' ? entry.value : (entry.reason as Error).name));
+  const cases: Record<string, [(scope: ScopeContext) => PromiseLike<unknown>, unknown]> = {
+    'ctx.all()': [(scope) => scope.all([scope.activity(step), scope.sleep(5)]), cancelled],
+    'ctx.all() after a condition that holds': [(scope) => scope.all([scope.condition('held', () => true), scope.activity(step)]), cancelled],
+    'ctx.all() of member branches': [(scope) => scope.all([(m) => m.activity(step), (m) => m.sleep(5)]), cancelled],
+    'ctx.allSettled()': [
+      (scope) => scope.allSettled([scope.activity(step), scope.condition('held', () => true), (m) => m.sleep(5), scope.condition('waits', () => false)]).then(names),
+      { value: ['CancelledError', true, 'CancelledError', 'CancelledError'] },
+    ],
+    'ctx.race()': [(scope) => scope.race({ work: scope.activity(step), timer: scope.sleep(5) }), cancelled],
+    'ctx.race() of member branches': [(scope) => scope.race({ work: (m) => m.activity(step), timer: (m) => m.sleep(5) }), cancelled],
+    'ctx.any()': [(scope) => scope.any({ work: scope.activity(step), timer: scope.sleep(5) }), { error: 'AggregateError', errors: ['CancelledError', 'CancelledError'] }],
+    'ctx.any() with a condition that holds': [(scope) => scope.any({ timer: scope.sleep(5), held: scope.condition('held', () => true) }).then((won) => won.key), { value: 'held' }],
+  };
+  for (const [name, [body, expected]] of Object.entries(cases)) {
+    test(`${name} settles with the cancellation and sends nothing`, async () => {
+      const definition = inCancelledScope(body);
+      for (const mode of ['warm', 'cold'] as const) {
+        const { results, history } = await drive(definition, [(h) => h.signal('test.poke'), () => undefined, (h) => h.complete(4, 'cleaned')], undefined, mode);
+        const last = results[3] as ActivationResult;
+        assert.deepEqual(last.outcome === 'completed' ? last.result : last, { inScope: expected, cleanup: 'cleaned' });
+        assert.deepEqual(results[2]?.steps.map((entry) => (entry.kind === 'command' ? entry.command.type : 'route')), ['route', 'schedule_activity']);
+        await replaysTheSame(definition, history);
+      }
     });
   }
 });
