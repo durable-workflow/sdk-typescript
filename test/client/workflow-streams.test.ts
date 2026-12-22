@@ -45,6 +45,14 @@ describe('workflow streams in the client', () => {
     assert.deepEqual(calls.map((call) => call.url.searchParams.get('from')), ['3', '4', '4']);
   });
 
+  test('an item stored by reference names it and has no payload', async () => {
+    const byField = { offset: 0, payload: null, payload_reference: 's3://bucket/a' };
+    const inEnvelope = { offset: 1, payload: { codec: 'avro', external_storage: { uri: 's3://bucket/b' } }, payload_reference: null };
+    const { client } = answering({ stream: open, items: [byField, inEnvelope, item(2, 'x')], next_offset: 3, terminal: false });
+    const { items } = await client.handle('w', 'r').workflowStream('log').read();
+    assert.deepEqual(items.map(({ payload, payloadReference }) => [payload, payloadReference]), [[null, 's3://bucket/a'], [null, 's3://bucket/b'], ['x', null]]);
+  });
+
   test('append sends keys and the limit, and an end sends its reason', async () => {
     const { calls, client } = answering({ stream: open, accepted_offsets: [0, 1], accepted: 1, deduped: 1 }, { stream: { ...open, status: 'errored', error_reason: 'gone' } });
     const stream = client.handle('w', 'r').workflowStream('log');
