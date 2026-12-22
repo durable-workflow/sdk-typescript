@@ -95,7 +95,13 @@ export interface WorkerLogger {
 export interface WorkerOptions extends TransportOptions {
   /** The task queue this worker polls. */
   taskQueue: string;
-  /** A stable worker id; a random one by default. */
+  /**
+   * The worker's id on the Server; a random one by default. An id belongs to
+   * one live process: a second one that registers with it replaces the first,
+   * and the Server gives the first one's running tasks out again. In a
+   * rolling deploy, where the new process starts before the old one stops,
+   * leave it out or use an id that is unique per process.
+   */
   workerId?: string;
   /** A build id sent as `build_id` on registration and polls. */
   buildId?: string;
@@ -422,8 +428,8 @@ function processMetrics(host: { process?: { pid?: unknown }; performance?: { tim
   });
 }
 
-function backoff(attempt: number): number {
-  const base = Math.min(MAX_BACKOFF_MS, 250 * 2 ** Math.min(attempt, 10));
+function backoff(attempt: number, firstMs = 250): number {
+  const base = Math.min(MAX_BACKOFF_MS, firstMs * 2 ** Math.min(attempt, 10));
   // Jitter only spreads retries out; it identifies nothing and need not be unpredictable.
   return base / 2 + Math.random() * (base / 2); // NOSONAR: retry jitter, not a security value
 }
@@ -961,6 +967,15 @@ function servesTurns(entry: unknown): boolean {
  */
 const MAX_CONFIRMED_STALE_POLLS = 10;
 
+/** The longest first wait before a worker registers again. Later waits double, up to `MAX_BACKOFF_MS`. */
+const REREGISTRATION_DELAY_MS = 1_000;
+/**
+ * How long a registration must have lasted for the next loss to start again
+ * from the first wait. Two workers on one id each hold the registration only
+ * while the other waits, so it is longer than any wait.
+ */
+const LASTING_REGISTRATION_MS = 2 * MAX_BACKOFF_MS;
+
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
 export class Worker {
   /** The worker id (the `workerId` option, or a random `ts-` id). */
@@ -995,6 +1010,10 @@ export class Worker {
   /** Whether the last registration negotiated `worker_sessions`. */
   #workerSessionsNegotiated = false;
   #registering: Promise<Registration> | null = null;
+  #reregistering: Promise<void> | null = null;
+  /** Registrations lost in a row, none of which lasted. */
+  #lostRegistrations = 0;
+  #registeredAt = 0;
   /** The heartbeat that checks a registration a poll called stale. */
   #confirming: Promise<void> | null = null;
   /** Stale answers since a poll was last held or given a task. */
@@ -1263,6 +1282,7 @@ export class Worker {
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
       serverCapabilities: regServerCaps,
     });
+    this.#registeredAt = performance.now();
     this.#clusterCapabilities = cluster;
     this.#heartbeatResume = heartbeatResume;
     this.#stickyHistorySuffix = stickyHistorySuffix;
@@ -1489,15 +1509,41 @@ export class Worker {
     await this.#reregister(signal, token);
   }
 
+  /**
+   * Registers again once the Server no longer has the registration `stale`,
+   * after a wait that grows while registrations keep getting lost. Another
+   * live process with the same worker id loses its registration to this one
+   * and registers again in turn, so without the wait the two would replace
+   * each other as fast as the Server answers.
+   */
   async #reregister(signal: AbortSignal, stale: string): Promise<void> {
     if (this.#registration?.registrationToken !== stale) {
       return;
     }
-    this.#logger.warn?.('worker registration went stale; registering again', { workerId: this.workerId });
+    this.#reregistering ??= this.#registerAfterWait(signal).finally(() => {
+      this.#reregistering = null;
+    });
+    await this.#reregistering;
+  }
+
+  async #registerAfterWait(signal: AbortSignal): Promise<void> {
+    if (performance.now() - this.#registeredAt >= LASTING_REGISTRATION_MS) {
+      this.#lostRegistrations = 0;
+    }
+    const delayMs = Math.round(backoff(this.#lostRegistrations++, REREGISTRATION_DELAY_MS));
+    this.#logger.warn?.(
+      this.#lostRegistrations === 1
+        ? 'worker registration was lost; registering again after a wait'
+        : 'worker registration was lost again; another live process may use this worker id',
+      { workerId: this.workerId, delayMs },
+    );
     this.#cache.clear();
     this.#sticky.clear();
     this.#sessions?.clear();
-    await this.#register(signal);
+    await sleep(delayMs, signal);
+    if (!signal.aborted) {
+      await this.#register(signal);
+    }
   }
 
   async #deregister(): Promise<void> {

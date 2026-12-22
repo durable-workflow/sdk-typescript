@@ -214,6 +214,55 @@ describe('Worker registration and lifecycle', () => {
     assert.equal(server.calls('/worker/register').length, 2);
   });
 
+  test('waits longer each time it loses its registration, and starts over after one that lasted', async (t) => {
+    const server = new FakeServer();
+    const registered: number[] = [];
+    server.handlers.set('/worker/register', () => {
+      registered.push(Date.now());
+      server.token = String(registered.length).repeat(32);
+      return undefined;
+    });
+    const now = performance.now.bind(performance);
+    let ahead = 0;
+    t.mock.method(performance, 'now', () => now() + ahead);
+    server.handlers.set('/worker/heartbeat', () => {
+      // The third registration lasts a minute before it is lost.
+      ahead = registered.length < 3 ? 0 : 60_000;
+      return registered.length < 4 ? { status: 409, body: { reason: 'lease_credential_mismatch' } } : undefined;
+    });
+    server.handlers.set('/worker/activity-tasks/poll', () =>
+      registered.length < 4 ? { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } } : undefined,
+    );
+    const warnings: Array<{ message: string; delayMs: unknown }> = [];
+    const logger = { warn: (message: string, fields?: Record<string, unknown>) => void warnings.push({ message, delayMs: fields?.['delayMs'] }) };
+    await running(worker(server, { workflows: [], logger }), async () => {
+      await server.until('/worker/register', 4, 6000);
+    });
+    const waits = warnings.filter(({ message }) => message.includes('registration was lost')).map(({ delayMs }) => delayMs as number);
+    assert.equal(waits.length, 3);
+    const [first, second, third] = waits as [number, number, number];
+    assert.ok(first >= 500 && first <= 1000, `first ${first}`);
+    assert.ok(second >= 1000 && second <= 2000, `second ${second}`);
+    assert.ok(third >= 500 && third <= 1000, `third ${third}`);
+    assert.ok((registered[1] as number) - (registered[0] as number) >= first - 5);
+    assert.ok((registered[2] as number) - (registered[1] as number) >= second - 5);
+    assert.match(warnings.find(({ delayMs }) => delayMs === second)?.message ?? '', /another live process may use this worker id/);
+  });
+
+  test('a worker told to stop while it waits to register again does not register', async () => {
+    const server = new FakeServer();
+    stalePolls(server, 100);
+    server.handlers.set('/worker/heartbeat', () => ({ status: 409, body: { reason: 'lease_credential_mismatch' } }));
+    await running(worker(server, { workflows: [] }), async (stop) => {
+      await server.until('/worker/heartbeat');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const before = Date.now();
+      await stop();
+      assert.ok(Date.now() - before < 300);
+    });
+    assert.equal(server.calls('/worker/register').length, 1);
+  });
+
   test("a 404 that is not the Server's leaves the registration alone; an unknown worker registers again", async () => {
     const server = new FakeServer();
     const answers: Array<{ status: number; body: unknown }> = [
