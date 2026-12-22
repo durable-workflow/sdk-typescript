@@ -7,6 +7,7 @@
 // are fetched and verified before they are decoded, and large inputs are
 // stored by reference when `externalPayloads` turns offloading on.
 
+import { CONSOLE_LOGGER, type Logger } from '../logger.ts';
 import { randomUUID } from '../random.ts';
 import { ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
 import { HttpTransport, type RequestOptions, segment, ServerError, TransportError, type TransportOptions } from '../transport/http.ts';
@@ -21,6 +22,7 @@ import {
   type SchedulePage,
   scheduleListQuery,
 } from './schedules.ts';
+import { MAX_TIMER_MS, WaitWatch } from './wait-watch.ts';
 import { type WorkflowListOptions, type WorkflowPage, workflowListQuery, workflowPage, type WorkflowSummary } from './workflows.ts';
 import {
   type WorkerSessionDescription,
@@ -63,6 +65,12 @@ export interface ClientOptions extends TransportOptions {
    * keyed command.
    */
   externalPayloads?: ExternalPayloadOptions;
+  /**
+   * Where the client says that a run waits for a worker that isn't there. By
+   * default it goes to the console, on standard error; `logger: {}` turns that
+   * off.
+   */
+  logger?: Logger;
 }
 
 /**
@@ -257,6 +265,28 @@ export class WorkflowClosedError extends Error {
   }
 }
 
+/**
+ * The run was still open when the `timeoutMs` of {@link WorkflowHandle.result}
+ * was over. The run goes on, and `result` can be called again.
+ */
+export class ResultTimeoutError extends Error {
+  /** The workflow id. */
+  readonly workflowId: string;
+  /** The time that is over, in milliseconds. */
+  readonly timeoutMs: number;
+  /** Why no worker can take the run's next task, for example a mistyped task queue; null when nothing of that kind was seen. */
+  readonly waitingFor: string | null;
+
+  constructor(workflowId: string, timeoutMs: number, waitingFor: string | null) {
+    const message = `workflow "${workflowId}" was still open after ${timeoutMs / 1000} seconds`;
+    super(waitingFor === null ? message : `${message}: ${waitingFor}`);
+    this.name = 'ResultTimeoutError';
+    this.workflowId = workflowId;
+    this.timeoutMs = timeoutMs;
+    this.waitingFor = waitingFor;
+  }
+}
+
 /** The run continued as new, and `result({ followContinueAsNew: false })` does not follow it. */
 export class WorkflowContinuedAsNewError extends Error {
   /** The workflow id. */
@@ -312,7 +342,13 @@ export class WorkflowQueryFailedError extends Error {
 export interface ResultOptions {
   /** Aborts the wait. */
   signal?: AbortSignal;
-  /** How often to read the run while it is open (default 250 ms). */
+  /**
+   * How long to wait for the run to close, in milliseconds (default: without
+   * end). Then `result` throws a {@link ResultTimeoutError}, which says so if
+   * no worker can take the run's next task. The run goes on.
+   */
+  timeoutMs?: number;
+  /** The longest pause between two reads of the open run (default 500 ms). The first pauses are shorter, from 50 ms. */
   pollIntervalMs?: number;
   /** Follow a continue-as-new chain to the final run (default true). */
   followContinueAsNew?: boolean;
@@ -597,8 +633,11 @@ export class Client {
   readonly transport: HttpTransport;
   readonly #longs: LongDecoding;
   readonly #payloads: ExternalPayloads;
+  /** Where the client reports what the application should know. */
+  readonly logger: Logger;
 
   constructor(options: ClientOptions) {
+    this.logger = options.logger ?? CONSOLE_LOGGER;
     this.transport = new HttpTransport(options);
     this.#longs = options.longs ?? 'number';
     this.#payloads = new ExternalPayloads(this.transport, options.externalPayloads ?? {});
@@ -924,14 +963,38 @@ export class WorkflowHandle<Result = unknown> {
    * final run unless `followContinueAsNew` is false.
    */
   async result(options: ResultOptions = {}): Promise<Result> {
-    const interval = options.pollIntervalMs ?? 250;
+    const { timeoutMs, signal } = options;
+    if (timeoutMs !== undefined && !(timeoutMs > 0 && timeoutMs <= MAX_TIMER_MS)) {
+      throw new TypeError(`timeoutMs must be a number of milliseconds above 0 and up to ${MAX_TIMER_MS}`);
+    }
+    const watch = new WaitWatch(this.client, this.workflowId, this.runId, timeoutMs);
+    if (timeoutMs === undefined) {
+      return this.#closedResult(options).finally(() => watch.stop());
+    }
+    const expired = new AbortController();
+    const timer = setTimeout(() => expired.abort(), timeoutMs);
+    try {
+      return await this.#closedResult({ ...options, signal: signal === undefined ? expired.signal : AbortSignal.any([signal, expired.signal]) });
+    } catch (error) {
+      const stopped = error === expired.signal.reason || (error instanceof TransportError && error.code === 'aborted');
+      throw stopped && expired.signal.aborted && signal?.aborted !== true ? new ResultTimeoutError(this.workflowId, timeoutMs, watch.seen) : error;
+    } finally {
+      clearTimeout(timer);
+      watch.stop();
+    }
+  }
+
+  async #closedResult(options: ResultOptions): Promise<Result> {
+    const interval = options.pollIntervalMs ?? 500;
+    let pause = Math.min(50, interval);
     let runId = this.runId;
     for (;;) {
       const path = runId === null ? `/workflows/${segment(this.workflowId)}` : `/workflows/${segment(this.workflowId)}/runs/${segment(runId)}`;
       const answer = await this.#request('read workflow result', path, undefined, options.signal);
       const description = describeAnswer(answer);
       if (!description.isTerminal) {
-        await wait(interval, options.signal);
+        await wait(pause, options.signal);
+        pause = Math.min(pause * 1.5, interval);
         continue;
       }
       if (description.status === 'completed' && description.closedReason === 'continued') {

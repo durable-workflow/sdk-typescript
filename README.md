@@ -115,7 +115,7 @@ try {
     args: ['TypeScript'],
   });
 
-  const result = await handle.result({ signal: AbortSignal.timeout(30_000) });
+  const result = await handle.result({ timeoutMs: 30_000 });
   const execution = await handle.describe();
 
   console.log(`workflow_id=${execution.workflowId}`);
@@ -254,7 +254,7 @@ docker volume rm durable-workflow-quickstart
 | `HTTP 401 (unauthorized)` | Set the token the Server was started with. |
 | `request_failed: fetch failed (...)` | The Server isn't running at `endpoint`. |
 | `HTTP 409 (instance_already_started)` | Start each workflow with a new `workflowId`. |
-| The client waits, and the worker prints nothing | Give both the same `taskQueue`. |
+| `workflow "..." waits: no worker ...` | The names in the message don't match: the `taskQueue`, or the workflow's or activity's name. |
 | The client waits, and the worker prints `workflow task failed` | Fix what the message names and restart the worker. The run goes on by itself. |
 
 ## Running a worker
@@ -377,6 +377,19 @@ import { Client } from '@durable-workflow/sdk/client';
 const client = new Client({ endpoint: 'http://localhost:8080', token: process.env.DW_OPERATOR_TOKEN });
 const handle = await client.start(fulfil, { workflowId: 'order-42', taskQueue: 'orders', args: ['order-42', 1999] });
 console.log(await handle.result()); // { orderId: 'order-42', receipt: 'receipt-order-42-1999' }
+```
+
+`result()` waits until the run closes. With `timeoutMs` it throws a
+`ResultTimeoutError` after that time, and the run goes on. When no worker can take
+the run's next task, the client says so after 5 and after 30 seconds, for example
+`no worker on the task queue "orders" runs the workflow type "orders.fulfill" yet; its workers run "orders.fulfil"`.
+It prints that on standard error, or to the client's `logger`.
+
+A workflow runs activities at the same time with `ctx.all`. `Promise.all` isn't
+allowed for them, and the worker's error says so:
+
+```ts
+const [stock, rate] = await ctx.all([ctx.activity(reserve, orderId), ctx.activity(quote, orderId)]);
 ```
 
 A `WorkflowHandle` also sends signals, queries and updates, describes,
