@@ -42,13 +42,14 @@ integrity:
 ```sh
 DW_ENDPOINT=http://127.0.0.1:8080 DW_AUTH_TOKEN="$TOKEN" \
   bash scripts/conformance/worker_lifecycle/run-lifecycle.sh \
-  typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" npm:0.4.6
+  typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" npm:0.4.7
 ```
 
-[`conformance/receipts/0.4.6/worker-lifecycle.json`](../../../conformance/receipts/0.4.6/worker-lifecycle.json)
-is that receipt for 0.4.6 on Native 3.68.0, from the
-[Worker lifecycle run](https://github.com/durable-workflow/sdk-typescript/actions/runs/51003496306)
-dispatched with release 0.4.6: all seven cells pass. The earlier receipts are
+[`conformance/receipts/0.4.7/worker-lifecycle.json`](../../../conformance/receipts/0.4.7/worker-lifecycle.json)
+is that receipt for 0.4.7 on Native 3.68.0, from the
+[Worker lifecycle run](https://github.com/durable-workflow/sdk-typescript/actions/runs/51015002580)
+dispatched with release 0.4.7: all seven cells pass. The earlier receipts are
+[`conformance/receipts/0.4.6/worker-lifecycle.json`](../../../conformance/receipts/0.4.6/worker-lifecycle.json),
 [`conformance/receipts/0.4.5/worker-lifecycle.json`](../../../conformance/receipts/0.4.5/worker-lifecycle.json),
 [`conformance/receipts/0.4.4/worker-lifecycle.json`](../../../conformance/receipts/0.4.4/worker-lifecycle.json),
 [`conformance/receipts/0.4.3/worker-lifecycle.json`](../../../conformance/receipts/0.4.3/worker-lifecycle.json),
