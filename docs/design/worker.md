@@ -239,14 +239,33 @@ it, and registers again if it is refused, or if polls stay stale after ten
 accepted heartbeats. Registering again rotates the token and clears the warm
 run cache.
 
+A lost registration follows the PHP SDK's recovery (sdk-php issue 357):
+
+- The worker registers again at once, then waits 1 second before the next
+  recovery, doubling to 60, less up to 20% of jitter. The wait starts over
+  once a heartbeat is accepted a full heartbeat interval after the last
+  recovery.
+- Two warnings name each recovery: one with the attempt and the delay, and
+  one with a 12-character SHA-256 prefix of the old and the new registration
+  token. No log has a token.
+- The activities of a lost registration are stopped: their signal aborts with
+  `lease_lost`, and nothing they return, throw or heartbeat is sent. The
+  Server doesn't take it: registering puts their tasks back in the queue, and
+  removing a registration closes its attempts. A function that ignores its
+  signal keeps running beside the new attempt until it returns. When a
+  refusal doesn't prove the loss, such as a proxy's 404, activities keep
+  running until a new registration succeeds. A worker that keeps its
+  registration lets them finish.
+- A workflow task of a lost registration isn't stopped. The Server refuses
+  its completion, and the task is offered again.
+- A shutdown ends the wait, and the worker doesn't register again.
+
 A worker id belongs to one live process. When two processes use the same one,
-each registration takes the other's away, so a worker waits before it
-registers again: up to 1 second at first, then twice as long each time, up to
-30 seconds, with jitter. The wait starts over once a registration has lasted
-a minute. A replaced worker doesn't stop, because Server 3.73.0 can't tell it
-for certain that another live process took over: its token is refused the same
-way after the Server's database was restored, or when the other process
-registered and then crashed. Registration retries transient failures with jittered backoff.
+each recovery takes the other's registration away, and the waits keep that
+from becoming a loop. A replaced worker doesn't stop for good, because Server
+3.73.0 can't tell it for certain that another live process took over: its
+token is refused the same way after the Server's database was restored, or
+when the other process registered and then crashed. Registration retries transient failures with jittered backoff.
 
 ## Polling and concurrency
 
