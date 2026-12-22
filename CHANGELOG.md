@@ -21,11 +21,20 @@
   run.** `scope.all()` and `scope.race()` now reject with the `CancelledError`,
   as a single call there does. `scope.allSettled()` reports it for each member
   that did not start, and `scope.any()` rejects with an `AggregateError`.
-- **Runs already blocked by this** continue after the upgrade once you repair
+- **Runs already blocked by such a group or race** continue after the upgrade once you repair
   them with `client.handle(workflowId).repair()`. The worker logged
   `unsupported_group_member` or `group_member_not_ready` for them, then
   `workflow_nondeterministic`, and the Server's `replay_blocked_runs` health
   check counts them. Other runs replay as before.
+- **A run or scope can be cancelled at a `ctx.condition()` wait again after a
+  signal that didn't satisfy it.** Its workflow tasks failed with
+  `cancellation_delivery_not_eligible`, and the run stayed open.
+- **Runs already stuck by this** continue by themselves after the upgrade if
+  the whole run was cancelled. If a scope was cancelled, the Server accepts the
+  cancellation only within the scope's cleanup time, 30 seconds by default.
+  After that, the tasks fail with `cancellation_scope_authority_expired`:
+  terminate the run with `client.handle(workflowId).terminate()` and start it
+  again.
 
 ## 0.4.3 - 2026-12-22
 

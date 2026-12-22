@@ -4638,8 +4638,13 @@ class RunCore {
    * descendants). Workflow code waits on at most one durable thing at a time
    * outside combinators, so there is at most one candidate; the lowest
    * sequence wins if a side-effect `.then` adds another.
+   *
+   * A condition wait that opened again is awaited at its latest opening.
+   * `recorded` is the sequence of a delivery in history, which may name an
+   * earlier opening: SDK 0.4.3 and earlier always chose the first one, and
+   * Native accepted it if the wait closed after the request.
    */
-  #boundary(scope: ScopeState, descend: boolean): Boundary | null {
+  #boundary(scope: ScopeState, descend: boolean, recorded: unknown = null): Boundary | null {
     let best: Boundary | null = null;
     let order = Number.POSITIVE_INFINITY;
     const consider = (at: number, boundary: Boundary): void => {
@@ -4650,7 +4655,8 @@ class RunCore {
     };
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        const boundary = opBoundary(op);
+        const closed = op.condition !== null && op.condition.current !== op;
+        const boundary = closed && op.seq !== recorded ? null : opBoundary(op);
         if (boundary !== null) {
           consider(op.seq as number, boundary);
         }
@@ -4778,7 +4784,7 @@ class RunCore {
   /** Replays a recorded scope delivery, which must find the scope's pending cancellation waiting. */
   #deliverRecordedScope(event: HistoryEvent): 'none' | Promise<'none' | 'delivered' | 'waiting'> {
     const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
-    const boundary = scope === undefined ? null : this.#boundary(scope, true);
+    const boundary = scope === undefined ? null : this.#boundary(scope, true, event.payload['sequence']);
     if (scope === undefined || boundary === null || !this.#scopePending(scope)) {
       this.#nondeterministic(
         `history delivers the cancellation of scope ${String(event.payload['scope_id'])} at sequence ${String(event.payload['sequence'])}, where this workflow has no pending cancellation waiting there`,
@@ -4792,7 +4798,7 @@ class RunCore {
 
   /** Replays a recorded run delivery, which must find the run's pending cancellation waiting. */
   #deliverRecordedRun(event: HistoryEvent): 'none' | Promise<'none' | 'delivered' | 'released'> {
-    const boundary = this.#runRequest === null || this.#runRequest.delivered || this.#shields > 0 ? null : this.#boundary(this.rootScope, false);
+    const boundary = this.#runRequest === null || this.#runRequest.delivered || this.#shields > 0 ? null : this.#boundary(this.rootScope, false, event.payload['sequence']);
     if (boundary === null) {
       this.#nondeterministic(
         `history delivers the run's cancellation at sequence ${String(event.payload['sequence'])}, where this workflow has no pending run cancellation waiting there`,
