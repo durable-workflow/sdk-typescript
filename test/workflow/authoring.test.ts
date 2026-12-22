@@ -416,6 +416,57 @@ describe('replay checks', () => {
     const last = warm.results.at(-1) as ActivationResult;
     assert.deepEqual(last.outcome === 'completed' ? last.result : null, { winner: 'tick', x: 'X', y: 'Y' });
   });
+
+  test('cancelLosers() leaves no trace when the loser ended while the task ran', async () => {
+    const definition = workflow(async (ctx) => {
+      const s = await ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) });
+      await s.cancelLosers();
+      const x = await ctx.activity(b);
+      await ctx.sleep(1);
+      return { winner: s.key, x };
+    });
+    const during: Array<[2 | 1, (history: History) => unknown, (history: History) => unknown]> = [
+      [1, (history) => history.complete(1, 'done').resolve(1), (history) => history.fire(2)],
+      [2, (history) => history.fire(2).resolve(2), (history) => history.complete(1, 'late')],
+      [2, (history) => history.fire(2).resolve(2), (history) => history.fail(1, 'late')],
+    ];
+    for (const mode of ['warm', 'cold'] as const) {
+      for (const [winner, won, meanwhile] of during) {
+        const { results, history } = await drive(
+          definition,
+          [
+            (h) => {
+              won(h);
+              h.meanwhile = meanwhile;
+            },
+            (h) => h.complete(3, 'X'),
+            (h) => h.fire(4),
+          ],
+          options(),
+          mode,
+        );
+        assert.ok(!history.events.some((event) => event.event_type === 'SelectionOperationCancelled'));
+        const last = results.at(-1) as ActivationResult;
+        assert.deepEqual(last.outcome === 'completed' ? last.result : last, { winner: winner === 1 ? 'work' : 'tick', x: 'X' });
+      }
+    }
+  });
+
+  test('a loser that is still open needs its recorded cancellation', async () => {
+    const script = [(history: History) => history.complete(1, 'done').resolve(1), (history: History) => history.complete(3, 'X')];
+    const race = (cancel: boolean) =>
+      workflow(async (ctx) => {
+        const s = await ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) });
+        if (cancel) {
+          await s.cancelLosers();
+        }
+        return ctx.activity(b);
+      });
+    const { history } = await drive(race(false), script);
+    const replayed = new WorkflowRun(race(true), options());
+    assert.equal((await replayed.activate(history.events)).outcome, 'nondeterminism');
+    replayed.dispose();
+  });
 });
 
 describe('outcomes', () => {

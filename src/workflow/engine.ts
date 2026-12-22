@@ -338,6 +338,8 @@ interface OutboxEntry {
   readonly sequence: number | null;
   readonly match: (event: HistoryEvent) => string | null;
   readonly onAck?: (event: HistoryEvent) => void;
+  /** Whether history shows that the Server had nothing to record for the step, which is then dropped. */
+  readonly unrecorded?: () => boolean;
 }
 
 type Waitable = { readonly promise: DurablePromise<unknown>; readonly label: string };
@@ -974,6 +976,9 @@ const OUTSIDE_OUTCOMES: ReadonlySet<string> = new Set([
   'SelectionResolved',
 ]);
 
+/** What ends an activity or a timer. */
+const OPERATION_OUTCOMES: ReadonlySet<string> = new Set(['ActivityCompleted', 'ActivityFailed', 'ActivityTimedOut', 'ActivityCancelled', 'TimerFired', 'TimerCancelled']);
+
 const FULFILLING_OUTCOMES: ReadonlySet<string> = new Set(['ActivityCompleted', 'TimerFired', 'ChildRunCompleted']);
 
 function isOutsideOutcome(event: HistoryEvent): boolean {
@@ -1463,7 +1468,7 @@ class RunCore {
     this.#halt = null;
     this.#live = null;
     // Replies an earlier task sent are confirmed by events that are not matched.
-    this.#outbox = this.#outbox.filter((entry) => entry.auto !== true);
+    this.#outbox = this.#outbox.filter((entry) => entry.auto !== true && entry.unrecorded?.() !== true);
     this.#active = true;
     try {
       await this.#runTask();
@@ -4872,14 +4877,25 @@ class RunCore {
       operation_kind: op.kind,
       operation_identity: op.identity,
     };
-    this.#push({ kind: 'command', sequence: null, command }, null, (event) =>
+    const receipt = (event: HistoryEvent): boolean =>
       event.event_type === 'SelectionOperationCancelled' &&
       event.payload['selection_group_id'] === combinator.id &&
       event.payload['member_key'] === member.key &&
       event.payload['member_index'] === member.index &&
-      event.payload['operation_identity'] === op.identity
-        ? null
-        : `the workflow cancelled selection member ${String(member.key)}, where history records ${event.event_type}`,
+      event.payload['operation_identity'] === op.identity;
+    // The Server records nothing for a loser that ended before the command
+    // arrived: history then has the loser's own outcome and no receipt.
+    const unrecorded = (): boolean =>
+      this.#history.some((event) => OPERATION_OUTCOMES.has(event.event_type) && event.payload['sequence'] === op.seq) && !this.#history.some(receipt);
+    if (unrecorded()) {
+      return;
+    }
+    this.#push(
+      { kind: 'command', sequence: null, command },
+      null,
+      (event) => (receipt(event) ? null : `the workflow cancelled selection member ${String(member.key)}, where history records ${event.event_type}`),
+      undefined,
+      unrecorded,
     );
   }
 
@@ -4888,12 +4904,16 @@ class RunCore {
     sequence: number | null,
     match: (event: HistoryEvent) => string | null,
     onAck?: (event: HistoryEvent) => void,
+    unrecorded?: () => boolean,
   ): void {
-    const entry: OutboxEntry =
-      onAck === undefined
-        ? { step, sequence, activation: this.#activation, match }
-        : { step, sequence, activation: this.#activation, match, onAck };
-    this.#outbox.push(entry);
+    this.#outbox.push({
+      step,
+      sequence,
+      activation: this.#activation,
+      match,
+      ...(onAck === undefined ? {} : { onAck }),
+      ...(unrecorded === undefined ? {} : { unrecorded }),
+    });
   }
 
   /** A reply the Server confirms with events replay does not match: an update outcome or a condition resolution. */

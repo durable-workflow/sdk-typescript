@@ -122,8 +122,11 @@ def confirm(case_dir):
             "the live reader and the offline export do not share the reordered checkpoint history")
     offline = read_json(case_dir / "offline-report.json")
     live_report = read_json(case_dir / "live-report.json")
-    fields = ("type", "history_sequence", "recorded", "replayed", "message")
-    require(all(offline[field] == live_report[field] for field in fields),
+    fields = ("type", "history_sequence", "recorded", "replayed")
+    # From 0.5.5 on, a worker's message goes on with what to do about the divergence.
+    message = live_report["message"]
+    require(all(offline[field] == live_report[field] for field in fields)
+            and (message == offline["message"] or message.startswith(offline["message"] + ". ")),
             "the live reader and the offline replayer report different divergences")
 
 

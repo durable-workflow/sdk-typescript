@@ -71,6 +71,8 @@ export function decodeTestEnvelopes(payload: unknown): unknown {
 const EPOCH = Date.parse('2026-01-01T00:00:00Z');
 
 export class History {
+  /** What happens on the Server while the next task runs, before its steps are recorded. */
+  meanwhile?: (history: History) => unknown;
   readonly events: HistoryEvent[] = [
     { sequence: 1, id: 'event-1', event_type: 'WorkflowStarted', payload: {}, recorded_at: new Date(EPOCH).toISOString() },
   ];
@@ -321,6 +323,8 @@ export class History {
 
   /** Records the steps one task sent, as Native would. */
   record(steps: readonly Step[]): this {
+    this.meanwhile?.(this);
+    delete this.meanwhile;
     const applications = this.#applications;
     this.#applications = [];
     for (const apply of applications) {
@@ -413,9 +417,14 @@ export class History {
           });
           break;
         }
-        case 'cancel_selection_operation':
-          this.add('SelectionOperationCancelled', { ...command });
+        case 'cancel_selection_operation': {
+          // The Server records nothing for a loser that has already ended.
+          const loser = command['member_base_sequence'];
+          if (!this.events.some((event) => /^(Activity(Completed|Failed|TimedOut|Cancelled)|Timer(Fired|Cancelled))$/.test(event.event_type) && event.payload['sequence'] === loser)) {
+            this.add('SelectionOperationCancelled', { ...command });
+          }
           break;
+        }
         case 'open_signal_wait': {
           let waitId = `wait-${String(sequence)}`;
           const buffered = this.#received.find(
