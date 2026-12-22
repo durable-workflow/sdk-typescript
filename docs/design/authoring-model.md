@@ -258,6 +258,32 @@ It also covers the targeted cases: an activity nobody awaits fails, a race
 handle nobody awaits rejects, a branch throws while its sibling is open, a
 native-promise member is refused, and a run is disposed mid-await.
 
+Native promises that the code itself leaves behind are another matter: an
+`async` function nobody awaits, or one awaited only after a later step. Node.js
+ends the process for them, and the next worker that gets the task would end too.
+`src/worker/rejections.ts` ties each to its run or attempt:
+
+- **Whose it is.** The worker runs workflow and activity code in an
+  `AsyncLocalStorage` context, and Node.js reports a rejection in the context
+  of its promise. Workflow code keeps its owner for good. An attempt gives it
+  up one turn after its function has settled.
+- **What fails.** The workflow task fails with the type `UnhandledRejection`,
+  and the kept run is dropped, so the next attempt replays from the start. A
+  query or an update validation fails alone. An activity attempt fails with the
+  error itself.
+- **All others.** A listener switches off what Node.js does by default. So the
+  worker's listener collects the rejections that aren't its own and rejects
+  them once more in a turn of their own, while the listener is off. Node.js
+  then treats them as it would without a worker: the same message, exit code
+  and events. The listener is back before any other code runs. If the
+  application listens for them itself, nothing is rejected again.
+- **One listener for each process,** counted by its workers, also across copies
+  of this package. A worker that stops doesn't change it for the others.
+
+`test/worker/rejections.test.ts` sends random bursts from two workers and from
+outside while a third starts and stops, and counts that each arrives once where
+it belongs.
+
 ## Lifetime and GC
 
 A `WorkflowRun` holds its workflow's closures only through state it owns:

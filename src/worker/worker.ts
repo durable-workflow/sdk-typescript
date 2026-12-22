@@ -13,6 +13,7 @@
 import { CodecError } from '../codec/errors.ts';
 import { phpTrim } from '../php-trim.ts';
 import { randomUUID } from '../random.ts';
+import { openRejectionScope, RejectionOwner, type RejectionScope } from './rejections.ts';
 import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
 import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
@@ -118,6 +119,25 @@ export interface WorkerOptions extends TransportOptions {
   maxConcurrentWorkflowTasks?: number;
   /** Activity attempts run at once (default 8). */
   maxConcurrentActivityTasks?: number;
+  /**
+   * What happens when workflow or activity code leaves behind a promise that
+   * rejects and that nothing handles.
+   *
+   * - `'task'` (default): the workflow task or the activity attempt whose code
+   *   did it fails, and the worker goes on. The Server repeats the workflow
+   *   task, and the activity's retry policy decides about the attempt.
+   * - `'process'`: Node.js decides. By default it ends the process.
+   *
+   * The worker logs each one with its stack. If one comes from workflow code
+   * whose task has ended, the run's next task on this worker fails; if the
+   * worker no longer keeps the run, it is only logged.
+   *
+   * Rejections from other code go to Node.js, and so does one that comes after
+   * its activity attempt has ended. An `unhandledRejection` listener of the
+   * application is called in every case. `'task'` works in Node.js, Deno and
+   * Bun, and has no effect if the process sets `--unhandled-rejections`.
+   */
+  unhandledRejections?: 'task' | 'process';
   /** Warm workflow runs kept between tasks (default 100; 0 always replays cold). */
   stickyCacheSize?: number;
   /** Sticky affinity TTL reported on completions, in seconds (1 to 3600; default 300). */
@@ -882,6 +902,38 @@ type LocalAttempt =
   | { kind: 'failed'; failure: FailureReport; heartbeats: LocalActivityHeartbeatReport[] }
   | { kind: 'timed_out'; timeoutKind: string; heartbeats: LocalActivityHeartbeatReport[] };
 
+/** Workflow code left a rejected promise behind that nothing handles. */
+class UnhandledWorkflowRejection extends Error {
+  readonly reason: unknown;
+
+  constructor(reason: unknown) {
+    super(`workflow code left a promise that rejected and that nothing handles: ${describeReason(reason)}`);
+    this.name = 'UnhandledWorkflowRejection';
+    this.reason = reason;
+  }
+}
+
+/** Resolves in a later turn, after Node.js has reported the rejections of this one. */
+function macrotask(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
+/** An error's name and message, or the value as text. Never throws. */
+function describeReason(reason: unknown): string {
+  try {
+    return String(reason);
+  } catch {
+    return 'a value that has no text form';
+  }
+}
+
+/** The stack of a rejection's reason for the log, or its text. */
+function reasonStack(reason: unknown): string {
+  return reason instanceof Error && typeof reason.stack === 'string' ? reason.stack : describeReason(reason);
+}
+
 /** The heartbeats a running local attempt has recorded, and whether it may still record them. */
 interface LocalBeats {
   active: boolean;
@@ -915,10 +967,10 @@ function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: nu
 type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
 
 /** Runs the activity on a later microtask and resolves with how it settled. Never rejects. */
-function settleActivity(implementation: ActivityImplementation<readonly unknown[], unknown>, context: ActivityContext, args: unknown[]): Promise<Settled> {
+function settleActivity(run: () => unknown): Promise<Settled> {
   return new Promise<Settled>((resolve) => {
     Promise.resolve()
-      .then(() => implementation.run(context, ...args))
+      .then(run)
       .then(
         (value) => {
           resolve({ ok: true, value });
@@ -1166,6 +1218,10 @@ export class Worker {
   #localStopping = false;
   /** Event types already logged as passed over. */
   readonly #passedOver = new Set<string>();
+  /** Takes the rejections that workflow and activity code leaves behind, while the worker runs. */
+  #rejections: RejectionScope | null = null;
+  /** The owner of the promises that each run's workflow code creates, and the first one it left behind. */
+  readonly #runOwners = new WeakMap<WorkflowRun, { owner: RejectionOwner; left: UnhandledWorkflowRejection | null }>();
   #activeWorkflowTasks = 0;
   #activeActivityTasks = 0;
   /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
@@ -1249,6 +1305,8 @@ export class Worker {
     } else {
       external?.addEventListener('abort', onAbort, { once: true });
     }
+    const rejections = this.#options.unhandledRejections === 'process' ? null : openRejectionScope();
+    this.#rejections = rejections;
     try {
       await this.#register(stop.signal);
       if (stop.signal.aborted) {
@@ -1327,6 +1385,8 @@ export class Worker {
       this.#sticky.clear();
       await this.#closeAllHeldSessions();
       await this.#deregister();
+      rejections?.close();
+      this.#rejections = null;
       this.#running = false;
       this.#stop = null;
     }
@@ -2146,14 +2206,19 @@ export class Worker {
         ...replayIdentity(task),
         ...this.#patchOptions(),
       });
-      const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], undefined, undefined, this.#readOnlyTurns(task));
+      const replaying = run;
+      const workflow = { workflowType: task.workflow_type, ...replayIdentity(task) };
+      const replayed = await this.#inRun(replaying, workflow, () =>
+        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], undefined, undefined, this.#readOnlyTurns(task)),
+      );
       if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
         const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
         await fail('query_rejected', `the run could not be replayed for the query: ${message}`);
         return;
       }
       this.#reportPassedOver(run);
-      const answer = run.query(task.query_name, decodeArguments(task.query_arguments, { longs }));
+      const queryArguments = decodeArguments(task.query_arguments, { longs });
+      const answer = await this.#inRun(replaying, workflow, () => replaying.query(task.query_name, queryArguments), true);
       if (!answer.found) {
         await fail('rejected_unknown_query', `the workflow set no handler for query ${task.query_name}`);
         return;
@@ -2216,7 +2281,14 @@ export class Worker {
         ...replayIdentity(task),
         ...this.#patchOptions(),
       });
-      await this.#reportValidation(task, await validationOutcome(task, run, name, longs, this.#readOnlyTurns(task)));
+      const replaying = run;
+      const outcome = await this.#inRun(
+        replaying,
+        { workflowType: task.workflow_type, ...replayIdentity(task) },
+        () => validationOutcome(task, replaying, name, longs, this.#readOnlyTurns(task)),
+        true,
+      );
+      await this.#reportValidation(task, outcome);
     } catch (error) {
       if (error instanceof UnsupportedWorkflowPatchError) {
         await this.#reportValidation(task, unsupportedPatch(error));
@@ -2631,6 +2703,39 @@ export class Worker {
     await this.#completeWorkflowTask(task, run, result, events);
   }
 
+  /**
+   * Runs `body`, which runs workflow code of `run`, and throws if that code
+   * left a rejected promise behind. Node.js reports it once the microtask
+   * queue is empty. An activation ends later than that; `turn` waits for it
+   * after code that runs at once, such as a query handler.
+   */
+  async #inRun<T>(run: WorkflowRun, workflow: { workflowType: string; workflowId?: string; runId?: string }, body: () => T | Promise<T>, turn = false): Promise<T> {
+    if (this.#rejections === null) {
+      return await body();
+    }
+    let state = this.#runOwners.get(run);
+    if (state === undefined) {
+      const created: { owner: RejectionOwner; left: UnhandledWorkflowRejection | null } = {
+        left: null,
+        owner: new RejectionOwner((reason) => {
+          created.left ??= new UnhandledWorkflowRejection(reason);
+          this.#logger.error?.('workflow code left a promise that rejected and that nothing handles', { ...workflow, error: reasonStack(reason) });
+        }),
+      };
+      state = created;
+      this.#runOwners.set(run, state);
+    }
+    const { owner } = state;
+    const value = await this.#rejections.run(owner, body);
+    if (turn) {
+      await macrotask();
+    }
+    if (state.left !== null) {
+      throw state.left;
+    }
+    return value;
+  }
+
   /** Logs once per type that replay passed over an event this SDK doesn't know. */
   #reportPassedOver(run: WorkflowRun): void {
     for (const type of run.passedOver) {
@@ -2658,12 +2763,14 @@ export class Worker {
     const claim = taskClaim(task);
     const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
     let run: WorkflowRun | undefined = warmRun;
+    const workflow = { workflowType: task.workflow_type, workflowId: task.workflow_id, runId: task.run_id };
+    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, claim, routes, turns));
     try {
       if (run !== undefined) {
         try {
-          return { run, result: await run.activate(history, claim, routes, turns) };
+          return { run, result: await activate(run) };
         } catch (error) {
-          if (claimLost(error) || error instanceof UnsupportedWorkflowPatchError) {
+          if (claimLost(error) || error instanceof UnsupportedWorkflowPatchError || error instanceof UnhandledWorkflowRejection) {
             throw error;
           }
           this.#logger.debug?.('warm run could not take the task; replaying cold', { runId: task.run_id, error: String(error) });
@@ -2673,7 +2780,7 @@ export class Worker {
       for (;;) {
         run = this.#newRun(definition, task);
         try {
-          return { run, result: await run.activate(history, claim, routes, turns) };
+          return { run, result: await activate(run) };
         } catch (error) {
           // The run delivered a cancellation, which history now records; it replays from there.
           if (!(error instanceof OutdatedRunError)) {
@@ -3082,7 +3189,7 @@ export class Worker {
       close();
       throw error;
     }
-    const settled = settleActivity(implementation, context, args);
+    const settled = settleActivity(() => this.#runAttempt(implementation, context, args, controller));
     const attemptDeadline = request.start_to_close_timeout === undefined ? null : started + request.start_to_close_timeout * 1000;
     try {
       for (;;) {
@@ -3151,6 +3258,9 @@ export class Worker {
     if (error instanceof UnsupportedWorkflowPatchError) {
       // Native releases the task to a worker that declares the patch.
       return { type: 'worker_incompatibility', message: UNSUPPORTED_PATCH_MESSAGE, reason: UNSUPPORTED_PATCH, patch: error };
+    }
+    if (error instanceof UnhandledWorkflowRejection) {
+      return { type: 'UnhandledRejection', message: error.message };
     }
     if (error instanceof HistoryPayloadError) {
       return {
@@ -3347,7 +3457,7 @@ export class Worker {
     });
     let value: unknown;
     try {
-      value = await implementation.run(context, ...args);
+      value = await this.#runAttempt(implementation, context, args, controller);
     } catch (error) {
       await finishSession();
       await this.#reportActivityError(task, controller, error);
@@ -3397,6 +3507,43 @@ export class Worker {
       return;
     }
     await this.#failActivity(task, failureReport(error, 'TypeScriptActivityFailure'));
+  }
+
+  /**
+   * Runs the function of an activity attempt. If it leaves a rejected promise
+   * behind while it runs, the attempt fails with that error and its signal
+   * aborts. Later rejections of the function are only logged until it settles.
+   */
+  async #runAttempt(implementation: ActivityImplementation<readonly unknown[], unknown>, context: ActivityContext, args: readonly unknown[], controller: AbortController): Promise<unknown> {
+    const rejections = this.#rejections;
+    if (rejections === null) {
+      return await implementation.run(context, ...args);
+    }
+    return await new Promise((resolve, reject) => {
+      const { activityType, activityAttemptId, workflowId, runId } = context.info;
+      const owner = new RejectionOwner((reason) => {
+        this.#logger.error?.('activity code left a promise that rejected and that nothing handles; the attempt fails', {
+          activityType,
+          activityAttemptId,
+          workflowId,
+          runId,
+          error: reasonStack(reason),
+        });
+        reject(reason);
+        // The failure is reported first: an aborted signal also means that a claim was lost.
+        void macrotask().then(() => controller.abort(reason));
+      });
+      // What the function left behind in its last turn still belongs to it.
+      const settle = async (report: () => void): Promise<void> => {
+        await macrotask();
+        owner.active = false;
+        report();
+      };
+      rejections.run(owner, async () => await implementation.run(context, ...args)).then(
+        (value) => settle(() => resolve(value)),
+        (error: unknown) => settle(() => reject(error)),
+      );
+    });
   }
 
   /** Completes the activity task with its encoded result, stored by reference when it is large. */

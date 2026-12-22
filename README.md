@@ -85,17 +85,53 @@ by default), and the Server then sends it only the new events. Another
 worker, or the same one after a restart, replays the whole history to the
 same result. `stickyCacheSize: 0` turns this off.
 
-**Wait for every promise your code creates, or add a `catch`.** Node.js ends the
-process when a promise rejects and nothing handles it, and also when a
-`setTimeout` callback throws. If that happens in workflow or activity code, the
-worker stops with all its other work. In a workflow it happens again: the Server
-offers the task to the next worker, which stops too.
+**Wait for every promise your code creates, or add a `catch`.** By default
+Node.js ends the process when a promise rejects and nothing handles it. The
+worker prevents that for the code it runs. It logs the error with its stack, and
+only the task it came from fails:
+
+- **Workflow code:** the workflow task fails. The Server offers it again with a
+  growing delay, so the run goes on once a fixed version of the code is
+  deployed.
+- **Activity code:** if its function is still running, the attempt fails, and
+  the activity's retry policy decides what follows. The activity may therefore
+  run again, as it did when the process ended. A rejection that comes after the
+  function has settled goes to Node.js.
 
 ```ts
-void notify(order);                                       // a rejection stops the worker
+void notify(order);                                       // a rejection fails the task or attempt
 await notify(order);                                      // a rejection fails the workflow or activity
 notify(order).catch((error) => log.warn('notify', error)); // a rejection is logged
 ```
+
+This also happens if you wait for something else first. Here nothing handles
+`p` during the sleep:
+
+```ts
+const p = work(ctx);     // an async function that throws
+await ctx.sleep(1);
+await p;                 // too late
+```
+
+Start the function after the sleep, or give the promise a `catch` at once. A
+promise that a `ctx` method returns, such as `ctx.activity()`, needs neither.
+
+Rejections in the rest of your process go to Node.js as before. If your
+application listens for `unhandledRejection`, Node.js calls that listener for
+all of them, the worker's too. `unhandledRejections: 'process'` turns the
+worker's handling off. So does the Node.js option `--unhandled-rejections`. An
+error thrown in a `setTimeout` or event callback isn't a rejection, and still
+ends the process.
+
+This costs a little CPU time, most of it on Node.js 22. Measured there for each
+workflow task, as medians:
+
+- **Without a network or activities, on a short history:** 0.89 ms instead of
+  0.75 ms. On Node.js 24 and 26 the difference is about 0.03 ms.
+- **With a real Server and three activities per workflow:** 8.3 ms instead of
+  7.8 ms, but single measurements scatter by more than that.
+
+`unhandledRejections: 'process'` removes this cost too.
 
 ## Worker sessions
 
