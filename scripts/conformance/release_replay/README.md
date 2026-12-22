@@ -15,7 +15,7 @@ later, from a checkout that has both releases' `vVERSION` tags. Use a new
 output directory:
 
 ```sh
-bash scripts/conformance/release_replay/run.sh ./replay-0.5.3 0.5.3 0.5.2
+bash scripts/conformance/release_replay/run.sh ./replay-0.5.4 0.5.4 0.5.3
 ```
 
 The third argument is the predecessor, the closest lower release with a
@@ -93,7 +93,7 @@ predecessor in the set.
 
 ```sh
 test/consumers/pack.sh
-bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.5.3 0.5.3 0.5.2
+bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.5.4 0.5.4 0.5.3
 ```
 
 `--candidate` runs the same release comparison on a tarball packed from this

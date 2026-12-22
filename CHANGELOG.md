@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.4 - 2026-12-22
+
+- **A client that waits for a run says when no worker can take its next task.** A
+  mistyped workflow type, activity type or task queue looked like a slow run
+  before. After 5 seconds, and once more after 30, the client warns, for example:
+  `workflow "order-42" waits: no worker on the task queue "hello" runs the workflow type "greter" yet; its workers run "greeter"`.
+  The new `logger` option of `Client` sends that elsewhere, and `logger: {}` turns
+  it off ([.github#921](https://github.com/durable-workflow/.github/issues/921)).
+- **`handle.result({ timeoutMs })`** stops waiting after that time with a
+  `ResultTimeoutError`, whose message has the same text. The run goes on.
+- **`handle.result()` returns sooner after a short run.** It reads the run after
+  50 ms and then less often, up to every 500 ms. Before, it read every 250 ms. A
+  workflow with two activities of 20 ms now takes 0.06 seconds for the caller, not
+  0.26. `pollIntervalMs` is now the longest pause.
+
 ## 0.5.3 - 2026-12-22
 
 - **A shielded step in a scope that is already cancelled now runs.** Before, a

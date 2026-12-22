@@ -21,6 +21,7 @@ export {
   type MessageAppendReceipt,
   type DuplicatePolicy,
   type ResultOptions,
+  ResultTimeoutError,
   type CancellationRequestOptions,
   type CancellationRequestReceipt,
   type ClosedRunPolicy,
@@ -90,3 +91,4 @@ export {
   type ExternalPayloadOptions,
   type ExternalPayloadReference,
 } from '../transport/external-payload.ts';
+export type { Logger } from '../logger.ts';

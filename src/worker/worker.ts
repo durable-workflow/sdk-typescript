@@ -79,19 +79,11 @@ import {
   WorkerSessionManager,
   type WorkerSessionsOptions,
 } from './sessions.ts';
+import { CONSOLE_LOGGER, type Logger } from '../logger.ts';
 import { TokenRefusals, tokenRefused } from './token-refusals.ts';
 
-/** A structured logger for worker events. Every method is optional; `console` fits. */
-export interface WorkerLogger {
-  /** Routine detail, such as a warm run falling back to cold replay. */
-  debug?(message: string, fields?: Record<string, unknown>): void;
-  /** Lifecycle events, such as registration. */
-  info?(message: string, fields?: Record<string, unknown>): void;
-  /** Recoverable problems, such as a failed workflow task or a retried request. */
-  warn?(message: string, fields?: Record<string, unknown>): void;
-  /** Failures the worker cannot recover from on its own. */
-  error?(message: string, fields?: Record<string, unknown>): void;
-}
+/** The worker's logger. Every method is optional; `console` fits. */
+export type WorkerLogger = Logger;
 
 /** Options for {@link Worker}: the transport options plus what the worker runs and how. */
 export interface WorkerOptions extends TransportOptions {
@@ -420,26 +412,6 @@ function heartbeatResume(task: ActivityTask, namespace: string, taskQueue: strin
 function advertisedVersion(descriptor: unknown, version: number): boolean {
   const block = objectBlock(descriptor);
   return block !== null && block['supported'] === true && block['version'] === version;
-}
-
-/**
- * Prints everything but the routine detail, so that a worker never fails
- * without a word. It all goes to standard error: other programs may read what
- * the application prints on standard output.
- */
-const CONSOLE_LOGGER: WorkerLogger = {
-  info: (message, fields) => print('warn', message, fields),
-  warn: (message, fields) => print('warn', message, fields),
-  error: (message, fields) => print('error', message, fields),
-};
-
-function print(method: 'warn' | 'error', message: string, fields: Record<string, unknown> | undefined): void {
-  const line = `[durable-workflow] ${message}`;
-  if (fields === undefined || Object.keys(fields).length === 0) {
-    console[method](line);
-  } else {
-    console[method](line, fields);
-  }
 }
 
 const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';

@@ -17,6 +17,7 @@ import {
   TransportError,
   WorkflowQueryFailedError,
   WorkflowUpdateFailedError,
+  ResultTimeoutError,
 } from '../../src/index.ts';
 
 type Route = (body: Record<string, unknown>, url: URL) => { status?: number; body: unknown };
@@ -65,6 +66,38 @@ describe('Client', () => {
     assert.equal(start?.body['execution_timeout_seconds'], 3600);
     assert.equal(start?.body['duplicate_policy'], 'fail');
     assert.deepEqual(decodeArguments(start?.body['input']), ['order-42', true]);
+  });
+
+  test('result reads the run soon, then less often', async (t) => {
+    const reads: number[] = [];
+    const open = { body: { workflow_id: 'w', run_id: 'r', status: 'running', is_terminal: false } };
+    const { client } = server({ 'GET /workflows/w': () => { reads.push(Date.now()); return open; } });
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const stop = new AbortController();
+    const waiting = client.handle('w').result({ signal: stop.signal });
+    for (let ms = 0; ms < 3_000; ms += 5) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(5);
+    }
+    const pauses = reads.slice(1).map((at, index) => at - (reads[index] as number));
+    assert.deepEqual([pauses[0], pauses[1], pauses[2]].map((ms) => Math.round((ms as number) / 10) * 10), [50, 80, 120]);
+    assert.equal(Math.max(...pauses), 500);
+    stop.abort(new Error('enough'));
+    await assert.rejects(waiting, /enough/);
+  });
+
+  test('result stops at timeoutMs, and an abort of the caller stays what it is', async () => {
+    const open = { body: { workflow_id: 'w', run_id: 'r', status: 'running', is_terminal: false } };
+    const { client } = server({ 'GET /workflows/w': () => open });
+    await assert.rejects(client.handle('w').result({ timeoutMs: 60 }), (error: unknown) => {
+      assert.ok(error instanceof ResultTimeoutError);
+      assert.equal(error.message, 'workflow "w" was still open after 0.06 seconds');
+      return error.workflowId === 'w' && error.timeoutMs === 60 && error.waitingFor === null;
+    });
+    await assert.rejects(client.handle('w').result({ timeoutMs: 5_000, signal: AbortSignal.timeout(30) }), { name: 'TimeoutError' });
+    for (const timeoutMs of [0, -1, Number.NaN, 2 ** 31]) {
+      await assert.rejects(client.handle('w').result({ timeoutMs }), TypeError);
+    }
   });
 
   test('result polls the run until it closes and decodes the output', async () => {
