@@ -428,8 +428,8 @@ function processMetrics(host: { process?: { pid?: unknown }; performance?: { tim
   });
 }
 
-function backoff(attempt: number, firstMs = 250): number {
-  const base = Math.min(MAX_BACKOFF_MS, firstMs * 2 ** Math.min(attempt, 10));
+function backoff(attempt: number): number {
+  const base = Math.min(MAX_BACKOFF_MS, 250 * 2 ** Math.min(attempt, 10));
   // Jitter only spreads retries out; it identifies nothing and need not be unpredictable.
   return base / 2 + Math.random() * (base / 2); // NOSONAR: retry jitter, not a security value
 }
@@ -670,6 +670,10 @@ function stopReason(controller: AbortController): ActivityStopped | undefined {
  */
 const REGISTRATION_LOST = new Set(['stale_worker_registration', 'lease_credential_mismatch', 'worker_not_registered']);
 
+function registrationLost(error: unknown): boolean {
+  return error instanceof ServerError && REGISTRATION_LOST.has(error.reason);
+}
+
 /** Refusals that mean this workflow task claim is no longer the current one. */
 const CLAIM_LOST = new Set(['workflow_task_attempt_mismatch', 'lease_owner_mismatch', 'lease_expired', 'stale_worker_registration', 'run_closed', 'task_not_found']);
 
@@ -712,9 +716,19 @@ function localBackoff(policy: LocalActivityRequest['retry_policy'], number: numb
  */
 async function localAttemptId(taskId: string, taskAttempt: number, sequence: number, number: number): Promise<string> {
   const source = `${taskId}\u0000${taskAttempt}\u0000${sequence}\u0000${number}`;
+  return (await sha256Hex(source)) ?? source.replaceAll('\u0000', ':').slice(0, 255);
+}
+
+/** Names a registration in logs without exposing its token, as the PHP SDK does. */
+async function registrationLabel(token: string): Promise<string | undefined> {
+  return (await sha256Hex(token))?.slice(0, 12);
+}
+
+/** The SHA-256 of a string in hex, or undefined where the runtime has no Web Crypto digest. */
+async function sha256Hex(source: string): Promise<string | undefined> {
   const subtle = (globalThis as { crypto?: { subtle?: { digest?: (algorithm: string, data: Uint8Array) => Promise<ArrayBuffer> } } }).crypto?.subtle;
   if (typeof subtle?.digest !== 'function') {
-    return source.replaceAll('\u0000', ':').slice(0, 255);
+    return undefined;
   }
   const digest = new Uint8Array(await subtle.digest('SHA-256', new TextEncoder().encode(source)));
   return [...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -967,14 +981,20 @@ function servesTurns(entry: unknown): boolean {
  */
 const MAX_CONFIRMED_STALE_POLLS = 10;
 
-/** The longest first wait before a worker registers again. Later waits double, up to `MAX_BACKOFF_MS`. */
-const REREGISTRATION_DELAY_MS = 1_000;
+const MAX_REREGISTRATION_DELAY_MS = 60_000;
+
 /**
- * How long a registration must have lasted for the next loss to start again
- * from the first wait. Two workers on one id each hold the registration only
- * while the other waits, so it is longer than any wait.
+ * The wait before the nth registration in a row that replaces a lost one:
+ * none, then 1 second doubling to a minute, less up to 20% of jitter. The PHP
+ * SDK has the same schedule.
  */
-const LASTING_REGISTRATION_MS = 2 * MAX_BACKOFF_MS;
+function reregistrationDelay(recovery: number): number {
+  if (recovery === 1) {
+    return 0;
+  }
+  const jitter = 0.8 + 0.2 * Math.random(); // NOSONAR: retry jitter, not a security value
+  return Math.round(Math.min(MAX_REREGISTRATION_DELAY_MS, 1_000 * 2 ** Math.min(recovery - 2, 6)) * jitter);
+}
 
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
 export class Worker {
@@ -1011,9 +1031,9 @@ export class Worker {
   #workerSessionsNegotiated = false;
   #registering: Promise<Registration> | null = null;
   #reregistering: Promise<void> | null = null;
-  /** Registrations lost in a row, none of which lasted. */
-  #lostRegistrations = 0;
-  #registeredAt = 0;
+  /** Lost registrations replaced in a row; a heartbeat accepted a full interval after the last one resets it. */
+  #recoveries = 0;
+  #recoveredAt = 0;
   /** The heartbeat that checks a registration a poll called stale. */
   #confirming: Promise<void> | null = null;
   /** Stale answers since a poll was last held or given a task. */
@@ -1025,6 +1045,8 @@ export class Worker {
   #running = false;
   #stop: AbortController | null = null;
   #activityControllers = new Set<AbortController>();
+  /** Attempts whose registration was lost: whatever they produce is not reported. */
+  readonly #abandonedActivities = new WeakSet<AbortController>();
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #localControllers = new Set<AbortController>();
   #localStopping = false;
@@ -1282,7 +1304,6 @@ export class Worker {
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
       serverCapabilities: regServerCaps,
     });
-    this.#registeredAt = performance.now();
     this.#clusterCapabilities = cluster;
     this.#heartbeatResume = heartbeatResume;
     this.#stickyHistorySuffix = stickyHistorySuffix;
@@ -1503,46 +1524,68 @@ export class Worker {
         if (signal.aborted || retryable(error)) {
           throw error;
         }
+        if (registrationLost(error)) {
+          this.#abandonActivities();
+        }
       }
     }
     this.#confirmedStalePolls = 0;
     await this.#reregister(signal, token);
   }
 
-  /**
-   * Registers again once the Server no longer has the registration `stale`,
-   * after a wait that grows while registrations keep getting lost. Another
-   * live process with the same worker id loses its registration to this one
-   * and registers again in turn, so without the wait the two would replace
-   * each other as fast as the Server answers.
-   */
+  /** Registers again in place of the registration `stale`, unless that already happened. */
   async #reregister(signal: AbortSignal, stale: string): Promise<void> {
     if (this.#registration?.registrationToken !== stale) {
       return;
     }
-    this.#reregistering ??= this.#registerAfterWait(signal).finally(() => {
+    this.#reregistering ??= this.#recoverRegistration(signal, stale).finally(() => {
       this.#reregistering = null;
     });
     await this.#reregistering;
   }
 
-  async #registerAfterWait(signal: AbortSignal): Promise<void> {
-    if (performance.now() - this.#registeredAt >= LASTING_REGISTRATION_MS) {
-      this.#lostRegistrations = 0;
-    }
-    const delayMs = Math.round(backoff(this.#lostRegistrations++, REREGISTRATION_DELAY_MS));
+  /**
+   * Another live process with the same worker id loses its registration to
+   * this one and registers again in turn, so recoveries in a row wait longer
+   * each time: without that, the two would replace each other as fast as the
+   * Server answers. A shutdown ends the wait and always wins.
+   */
+  async #recoverRegistration(signal: AbortSignal, lost: string): Promise<void> {
+    const attempt = ++this.#recoveries;
+    const delayMs = reregistrationDelay(attempt);
     this.#logger.warn?.(
-      this.#lostRegistrations === 1
-        ? 'worker registration was lost; registering again after a wait'
+      attempt === 1
+        ? 'worker registration was lost; registering again'
         : 'worker registration was lost again; another live process may use this worker id',
-      { workerId: this.workerId, delayMs },
+      { workerId: this.workerId, attempt, delayMs },
     );
     this.#cache.clear();
     this.#sticky.clear();
     this.#sessions?.clear();
     await sleep(delayMs, signal);
-    if (!signal.aborted) {
-      await this.#register(signal);
+    if (signal.aborted) {
+      return;
+    }
+    const { registrationToken } = await this.#register(signal);
+    this.#recoveredAt = performance.now();
+    this.#abandonActivities();
+    this.#logger.warn?.('worker replaced its lost registration', {
+      workerId: this.workerId,
+      attempt,
+      previousRegistration: await registrationLabel(lost),
+      registration: await registrationLabel(registrationToken),
+    });
+  }
+
+  /**
+   * Stops the running activities of a lost registration. The Server gives
+   * them out again when the worker id registers, or has already closed them,
+   * so it takes no result, failure or heartbeat from these attempts.
+   */
+  #abandonActivities(): void {
+    for (const controller of this.#activityControllers) {
+      this.#abandonedActivities.add(controller);
+      this.#stopActivity(controller, 'lease_lost', "the worker's registration was lost, so the Server gives the activity out again");
     }
   }
 
@@ -1582,7 +1625,8 @@ export class Worker {
         if (signal.aborted) {
           return;
         }
-        if (error instanceof ServerError && REGISTRATION_LOST.has(error.reason)) {
+        if (registrationLost(error)) {
+          this.#abandonActivities();
           await this.#reregister(signal, token).catch((cause: unknown) => {
             this.#logger.error?.('worker registration failed', { error: String(cause) });
           });
@@ -1605,6 +1649,10 @@ export class Worker {
       body['available_worker_session_slots'] = this.#sessions.availableSlots();
     }
     await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal });
+    const registration = this.#registration;
+    if (registration?.registrationToken === token && performance.now() - this.#recoveredAt >= registration.heartbeatIntervalSeconds * 1000) {
+      this.#recoveries = 0;
+    }
   }
 
   async #sessionRenewalLoop(signal: AbortSignal): Promise<void> {
@@ -3003,11 +3051,25 @@ export class Worker {
       value = await implementation.run(context, ...args);
     } catch (error) {
       await finishSession();
+      if (this.#dropsOutcome(task, controller)) {
+        return;
+      }
       await this.#reportActivityError(task, controller, error);
       return;
     }
     await finishSession();
+    if (this.#dropsOutcome(task, controller)) {
+      return;
+    }
     await this.#completeActivity(task, controller, value);
+  }
+
+  #dropsOutcome(task: ActivityTask, controller: AbortController): boolean {
+    if (!this.#abandonedActivities.has(controller)) {
+      return false;
+    }
+    this.#logger.warn?.("activity outcome dropped: the worker's registration was lost while it ran", { taskId: task.task_id, activityType: task.activity_type });
+    return true;
   }
 
   /** The activity task's decoded arguments, or null once a failure that stops it was reported. */

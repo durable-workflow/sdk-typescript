@@ -56,7 +56,11 @@ export type ActivityStopReason =
   | 'cancelled'
   /** The worker is shutting down. */
   | 'worker_shutdown'
-  /** The Server no longer recognises this attempt's lease (timed out or reassigned). */
+  /**
+   * The Server no longer recognises this attempt's lease: it timed out, was
+   * reassigned, or the worker lost its registration. The outcome is not
+   * reported, and the Server may already have given the activity out again.
+   */
   | 'lease_lost'
   /** This worker no longer holds the activity's worker session (closed, expired or taken over). */
   | 'session_lost'
