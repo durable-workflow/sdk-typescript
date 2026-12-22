@@ -219,3 +219,63 @@ test('every replay reads the same times, from the start of the run on', async ()
   }
   assert.equal(await handle.query(times), '2026-03-01T00:01:11.000Z');
 });
+
+test('a timer that fires while a task runs moves the clock where the first execution saw it', async () => {
+  const run = (reads: string[]): WorkflowRun =>
+    new WorkflowRun(
+      defineWorkflow('test.clock.late', async (ctx) => {
+        const first = ctx.activity(step);
+        const timer = ctx.sleep(5);
+        const read = (): void => void reads.push(ctx.now().toISOString().slice(17, 19));
+        await first;
+        read();
+        await ctx.sideEffect(() => 1);
+        read();
+        await ctx.activity(step);
+        read();
+        await timer;
+        read();
+      }),
+      { capabilities: capabilities() },
+    );
+  const history = (
+    [
+      ['WorkflowStarted', 0, {}],
+      ['ActivityScheduled', 0, { sequence: 1, activity_type: step.name }],
+      ['TimerScheduled', 0, { sequence: 2, delay_seconds: 5 }],
+      ['ActivityCompleted', 3, { sequence: 1, activity_type: step.name, result: null }],
+      // The timer fires while the task runs that the result started, before that task's steps are recorded.
+      ['TimerFired', 5, { sequence: 2, delay_seconds: 5 }],
+      ['SideEffectRecorded', 6, { sequence: 3, result: 1 }],
+      ['ActivityScheduled', 6, { sequence: 4, activity_type: step.name }],
+      ['ActivityCompleted', 8, { sequence: 4, activity_type: step.name, result: null }],
+    ] as const
+  ).map(([event_type, second, payload], index): HistoryEvent => ({ sequence: index + 1, id: `e${index + 1}`, event_type, payload, recorded_at: `2026-01-01T00:00:0${second}Z` }));
+  const [live, cold]: [string[], string[]] = [[], []];
+  const warm = run(live);
+  for (const end of [1, 4, 7, 8]) {
+    await warm.activate(history.slice(0, end));
+  }
+  assert.equal((await run(cold).activate(history)).outcome, 'completed');
+  assert.deepEqual(live, ['03', '03', '08', '08']);
+  assert.deepEqual(cold, live);
+});
+
+test('after a local activity the clock is refused until the next result', async () => {
+  const run = async (sleep: boolean): Promise<unknown> => {
+    const env = new WorkflowTestEnvironment();
+    env.mockActivity(step, () => 'done');
+    const handle = await env.start(
+      defineWorkflow('test.clock.local', async (ctx) => {
+        await ctx.localActivity(step);
+        if (sleep) {
+          await ctx.sleep(60);
+        }
+        return ctx.now().getTime();
+      }),
+    );
+    return handle.result();
+  };
+  assert.equal(typeof (await run(true)), 'number');
+  await assert.rejects(run(false), /no time right after a local activity/);
+});
