@@ -1,0 +1,32 @@
+{
+  "schema": "durable-workflow.typescript-release-candidate.v1",
+  "version": "0.4.2",
+  "predecessor": "0.4.1",
+  "source_commit": "fddc72ab585da37a7bc514fae2ca8a57d408ad8e",
+  "source_tree": "0959ce902c67c3405dce6fef6f06ff4982594985",
+  "tarball": {
+    "sha256": "e0d95c9fda1199deb7420540d5bd0ef9f5ceada2b59c0f790bc89ccad4bf05e1",
+    "integrity": "sha512-eLuz46rqQbp//chrUGqwXV05PtFy4RX6LGhEdSPZ3abDEtwVFRLsqiaU0W9UWhRZ38akO4SxjlivC+TuH8CIBw=="
+  },
+  "run": {
+    "repository": "durable-workflow/sdk-typescript",
+    "workflow": ".github/workflows/release-candidate.yml",
+    "id": 50950961645,
+    "attempt": 1
+  },
+  "runtime": {
+    "kind": "native",
+    "backend": "sqlite",
+    "version": "3.68.0",
+    "image_index": "sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6"
+  },
+  "corpus": {
+    "repository": "durable-workflow/.github",
+    "revision": "1a7507532987703502ef6c28f0dabe055ea6ef70",
+    "predecessor_set": "sets/typescript/durable-workflow-sdk/0.4.1/sqlite",
+    "manifest_sha256": "1394328829c1988a19bfa5b38fa3316aa86644b5b65879045a468c59b727e09b"
+  },
+  "comparison_sha256": "5bf88607fdc143db21d3cb5a2656ffe622ad9ed096f9ab437fa218f7e2f1e89b",
+  "rehearsal": false,
+  "result": "pass"
+}
