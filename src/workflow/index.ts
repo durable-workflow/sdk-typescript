@@ -116,6 +116,7 @@ export {
   type WorkerSessionOptions,
   withActivityOptions,
   type CallOptions,
+  type ArgsOption,
   type RequiredArgs,
 } from './references.ts';
 export { RunCache } from './cache.ts';
