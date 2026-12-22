@@ -5,8 +5,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, implementActivity, type WorkerOptions } from '../../src/index.ts';
-import { client, closed, history, registered, skip, start, unique, withWorker } from './support.ts';
+import { Client, defineActivity, defineSignal, defineWorkflow, implementActivity, type WorkerOptions } from '../../src/index.ts';
+import { client, closed, history, registered, serverToken, serverUrl, skip, start, unique, withWorker } from './support.ts';
 
 type Fetch = NonNullable<WorkerOptions['fetch']>;
 
@@ -292,5 +292,56 @@ describe('outages against a real Native Server', { skip }, () => {
       await assert.rejects(handle.result());
       assert.ok((sent[1] as number) - (sent[0] as number) < 5_000, `sent again after ${(sent[1] as number) - (sent[0] as number)} ms`);
     });
+  });
+
+  test('an activity goes on while its heartbeats get no answer for 10 seconds', { timeout: 60_000 }, async () => {
+    const queue = unique('outage-beat');
+    const refused = new Response(null, { status: 503 });
+    let until = 0;
+    let attempts = 0;
+    let lost = 0;
+    const fetching: Fetch = async (url, init) => {
+      if (Date.now() < until && /\/activity-tasks\/[^/]+\/(heartbeat|status)$/.test(String(url))) {
+        lost++;
+        return refused.clone();
+      }
+      return fetch(url, init);
+    };
+    const beating = implementActivity(work, async (context, duration) => {
+      attempts++;
+      const ends = Date.now() + duration;
+      until = Date.now() + 10_000;
+      while (Date.now() < ends && !context.signal.aborted) {
+        await context.heartbeat();
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+      }
+      return 'done';
+    });
+    await withWorker({ taskQueue: queue, workflows: [single], activities: [beating], logger: {}, fetch: fetching }, async () => {
+      const handle = await client().start(single, { workflowId: queue, taskQueue: queue, args: [20_000] });
+      assert.equal(await handle.result(), 'done');
+    });
+    assert.equal(attempts, 1);
+    assert.ok(lost >= 5, `${lost} heartbeats lost`);
+  });
+
+  test('a client gets its result although the Server was away for 20 seconds', { timeout: 60_000 }, async () => {
+    const queue = unique('outage-result');
+    let until = 0;
+    const lines: string[] = [];
+    const note = (message: string): void => void lines.push(message);
+    const patient = new Client({
+      endpoint: serverUrl as string,
+      token: serverToken,
+      logger: { warn: note, info: note },
+      fetch: async (url, init) => (Date.now() < until ? Promise.reject(new TypeError('fetch failed')) : fetch(url, init)),
+    });
+    await withWorker({ taskQueue: queue, workflows: [single], activities: [implementActivity(work, async () => 'done')] }, async () => {
+      const handle = await patient.start(single, { workflowId: queue, taskQueue: queue, args: [0] });
+      until = Date.now() + 20_000;
+      assert.equal(await handle.result(), 'done');
+      assert.ok(Date.now() >= until);
+    });
+    assert.deepEqual(lines, [`the Server gives no answer; waiting for workflow "${queue}" goes on`, `the Server answers again; waiting for workflow "${queue}" goes on`]);
   });
 });

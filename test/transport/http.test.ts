@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import { inspect } from 'node:util';
 
 import {
   CodecError,
@@ -141,9 +142,17 @@ describe('HttpTransport', () => {
   test('a request that never reached the Server names the cause', async () => {
     const send = (cause: unknown): Promise<unknown> =>
       new HttpTransport({ endpoint: 'http://server', fetch: async () => Promise.reject(new TypeError('fetch failed', { cause })) }).request('poll', '/worker/x', { plane: 'worker', body: {} });
-    await assert.rejects(send(new Error('connect ECONNREFUSED 127.0.0.1:8080')), /fetch failed \(connect ECONNREFUSED 127\.0\.0\.1:8080\)$/);
+    await assert.rejects(send(new Error('connect ECONNREFUSED 127.0.0.1:8080')), /^TransportError: poll: request_failed: no answer from http:\/\/server: fetch failed \(connect ECONNREFUSED 127\.0\.0\.1:8080\)$/);
     await assert.rejects(send(Object.assign(new AggregateError([], ''), { code: 'ECONNREFUSED' })), /fetch failed \(ECONNREFUSED\)$/);
     await assert.rejects(send(undefined), /fetch failed$/);
+  });
+
+  test("a printed refusal leaves out the Server's answer", async () => {
+    const server = fakeFetch(() => json(401, { reason: 'unauthorized', message: 'no', server_capabilities: { many: 'capabilities' } }));
+    const error = await new HttpTransport({ endpoint: 'http://server', token: 'x', fetch: server.fetch }).request('poll', '/worker/x', { plane: 'worker', body: {} }).catch((e: unknown) => e);
+    assert.ok(error instanceof ServerError);
+    assert.doesNotMatch(inspect(error), /many/);
+    assert.deepEqual((error.body as { server_capabilities: unknown }).server_capabilities, { many: 'capabilities' });
   });
 
   test('a refusal without a JSON body still reports its status', async () => {

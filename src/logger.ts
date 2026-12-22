@@ -14,7 +14,8 @@ export interface Logger {
 
 /**
  * Prints everything but the routine detail, so that nothing fails
- * without a word. It all goes to standard error: other programs may read what
+ * without a word. Each record starts with the time, and a stack comes on lines
+ * of its own. It all goes to standard error: other programs may read what
  * the application prints on standard output.
  */
 export const CONSOLE_LOGGER: Logger = {
@@ -23,11 +24,10 @@ export const CONSOLE_LOGGER: Logger = {
   error: (message, fields) => print('error', message, fields),
 };
 
-function print(method: 'warn' | 'error', message: string, fields: Record<string, unknown> | undefined): void {
-  const line = `[durable-workflow] ${message}`;
-  if (fields === undefined || Object.keys(fields).length === 0) {
-    console[method](line);
-  } else {
-    console[method](line, fields);
-  }
+function print(method: 'warn' | 'error', message: string, fields: Record<string, unknown> = {}): void {
+  const line = `${new Date().toISOString()} [durable-workflow] ${message}`;
+  const { stack, ...rest } = fields;
+  const parts: unknown[] = Object.keys(rest).length === 0 ? [line] : [line, rest];
+  // As a field, a stack would be one long quoted string.
+  console[method](...parts, ...(typeof stack === 'string' ? [`\n${stack}`] : []));
 }

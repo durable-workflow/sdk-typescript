@@ -49,25 +49,24 @@ These are the steps of the
 site. You need Docker and Node.js 22.18 or newer.
 
 **1. Start a local Server.** It listens on `localhost:8080`, and its token is
-`dev-token`:
+`dev-token`. The two `WATERLINE` settings turn on its web page and let you sign in
+without HTTPS:
 
 ```bash
-export DW_SERVER_IMAGE=durableworkflow/server:3
-export DW_AUTH_TOKEN=dev-token
-
-docker volume create durable-workflow-quickstart
-
 docker rm -f durable-workflow-server >/dev/null 2>&1 || true
 docker run -d --pull always --name durable-workflow-server \
   -p 127.0.0.1:8080:8080 \
   -v durable-workflow-quickstart:/app/database \
-  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
-  "$DW_SERVER_IMAGE"
+  -e DW_AUTH_TOKEN=dev-token \
+  -e DW_WATERLINE_ENABLED=true \
+  -e DW_WATERLINE_COOKIE_SECURE=false \
+  durableworkflow/server:3
 
 until curl -sf http://localhost:8080/api/ready >/dev/null; do sleep 1; done
-curl -H "Authorization: Bearer $DW_AUTH_TOKEN" \
-  http://localhost:8080/api/cluster/info
+echo "The Server is ready."
 ```
+
+If it isn't ready after a minute, `docker logs durable-workflow-server` says why.
 
 **2. Create a project.** `type=module` makes Node.js read your files as ES modules:
 
@@ -133,7 +132,10 @@ Node.js runs the TypeScript file directly:
 node main.ts
 ```
 
-It prints `status=completed` and `"greeting":"Hello, TypeScript!"`.
+It prints `status=completed` and `"greeting":"Hello, TypeScript!"`. To see the run
+and each of its steps, open
+[http://localhost:8080/waterline/](http://localhost:8080/waterline/) and sign in
+with `dev-token`.
 
 ### A worker and a client of their own
 
@@ -144,7 +146,10 @@ An application usually runs them as separate processes. In the same project,
 import { defineActivity, defineWorkflow } from '@durable-workflow/sdk/workflow';
 
 // Wire names are explicit strings, shared with workers in any language.
-export const charge = defineActivity<[orderId: string, amount: number], string>('orders.charge');
+export const charge = defineActivity<[orderId: string, amount: number], string>('orders.charge', {
+  startToCloseTimeout: 30, // seconds one attempt may take
+  retryPolicy: { maxAttempts: 5, backoffSeconds: [1, 5, 30] }, // without it, there is one attempt
+});
 
 export const fulfil = defineWorkflow('orders.fulfil', async (ctx, orderId: string, amount: number) => {
   const receipt = await ctx.activity(charge, orderId, amount);
@@ -205,7 +210,7 @@ DW_OPERATOR_TOKEN=dev-token node client.ts
 ```
 
 The client prints the receipt after about five seconds. Stop the worker with
-Ctrl+C.
+Ctrl+C. It finishes the activities it is running first.
 
 The SDK doesn't read environment variables itself: the two names above are this
 example's. A Server can have separate tokens for workers and operators; the local
@@ -239,6 +244,9 @@ This prints nothing when the types are right:
 npx tsc
 ```
 
+If your project has a build that writes JavaScript, replace `noEmit` with `outDir`
+and `allowImportingTsExtensions` with `"rewriteRelativeImportExtensions": true`.
+
 To remove the Server and its data:
 
 ```bash
@@ -252,10 +260,12 @@ docker volume rm durable-workflow-quickstart
 | --- | --- |
 | `Cannot use import statement outside a module` | Run `npm pkg set type=module`. |
 | `HTTP 401 (unauthorized)` | Set the token the Server was started with. |
-| `request_failed: fetch failed (...)` | The Server isn't running at `endpoint`. |
+| `no answer from http://...` | The Server isn't running at that address, the `endpoint`. |
 | `HTTP 409 (instance_already_started)` | Start each workflow with a new `workflowId`. |
 | `workflow "..." waits: no worker ...` | The names in the message don't match: the `taskQueue`, or the workflow's or activity's name. |
 | The client waits, and the worker prints `workflow task failed` | Fix what the message names and restart the worker. The run goes on by itself. |
+| `workflow task failed` with `NondeterminismError` | You changed the code of a workflow that has open runs. Keep the old steps for them with [`ctx.patched()`](https://durable-workflow.com/docs/features/versioning/), restart the worker, and call `handle.repair()` or run `dw workflow:repair <workflow id>`. |
+| The worker prints `activity attempt failed` | `next` in the message says whether another attempt follows. The activity's `retryPolicy` sets how many it has. |
 
 ## Running a worker
 
@@ -268,6 +278,9 @@ failure type, a non-retryable flag and details.
 The worker prints what happens to it on standard error: its registration, failed
 workflow tasks, failed activity attempts and requests it repeats. Pass your own
 `logger` to send that elsewhere, or `logger: {}` to print nothing.
+
+**Give each activity a `retryPolicy`.** Without one it has a single attempt, so if
+the worker's process dies during the activity, the activity fails.
 
 When its signal aborts, the worker takes no new work and gives running activities
 25 seconds to finish. Then their `ctx.signal` aborts. An activity that stops for
@@ -384,6 +397,8 @@ console.log(await handle.result()); // { orderId: 'order-42', receipt: 'receipt-
 the run's next task, the client says so after 5 and after 30 seconds, for example
 `no worker on the task queue "orders" runs the workflow type "orders.fulfill" yet; its workers run "orders.fulfil"`.
 It prints that on standard error, or to the client's `logger`.
+A Server that is away for a while doesn't end the wait: the client warns and asks again
+until `timeoutMs` is over, or without one for 5 minutes.
 
 A workflow runs activities at the same time with `ctx.all`. `Promise.all` isn't
 allowed for them, and the worker's error says so:

@@ -22,6 +22,7 @@ import {
   type SchedulePage,
   scheduleListQuery,
 } from './schedules.ts';
+import { Patience, RESULT_READ_TIMEOUT_MS } from './away.ts';
 import { MAX_TIMER_MS, WaitWatch } from './wait-watch.ts';
 import { type WorkflowListOptions, type WorkflowPage, workflowListQuery, workflowPage, type WorkflowSummary } from './workflows.ts';
 import {
@@ -274,7 +275,7 @@ export class ResultTimeoutError extends Error {
   readonly workflowId: string;
   /** The time that is over, in milliseconds. */
   readonly timeoutMs: number;
-  /** Why no worker can take the run's next task, for example a mistyped task queue; null when nothing of that kind was seen. */
+  /** Why no worker can take the run's next task, for example a mistyped task queue, or that the Server is away; null when nothing of that kind was seen. */
   readonly waitingFor: string | null;
 
   constructor(workflowId: string, timeoutMs: number, waitingFor: string | null) {
@@ -961,6 +962,10 @@ export class WorkflowHandle<Result = unknown> {
    * throws `WorkflowFailedError`; a cancelled, terminated or timed-out run
    * throws `WorkflowClosedError`. A continue-as-new chain is followed to its
    * final run unless `followContinueAsNew` is false.
+   *
+   * A Server that is away for a while doesn't end the wait: the client logs a
+   * warning and goes on asking until `timeoutMs` is over, or without a timeout
+   * for 5 minutes. A refusal (401, 403, 404) ends it at once.
    */
   async result(options: ResultOptions = {}): Promise<Result> {
     const { timeoutMs, signal } = options;
@@ -969,28 +974,40 @@ export class WorkflowHandle<Result = unknown> {
     }
     const watch = new WaitWatch(this.client, this.workflowId, this.runId, timeoutMs);
     if (timeoutMs === undefined) {
-      return this.#closedResult(options).finally(() => watch.stop());
+      const patience = new Patience(this.client.logger, this.workflowId, false, (ms) => wait(ms, signal));
+      return this.#closedResult(options, patience).finally(() => watch.stop());
     }
     const expired = new AbortController();
     const timer = setTimeout(() => expired.abort(), timeoutMs);
+    const either = signal === undefined ? expired.signal : AbortSignal.any([signal, expired.signal]);
+    const patience = new Patience(this.client.logger, this.workflowId, true, (ms) => wait(ms, either));
     try {
-      return await this.#closedResult({ ...options, signal: signal === undefined ? expired.signal : AbortSignal.any([signal, expired.signal]) });
+      return await this.#closedResult({ ...options, signal: either }, patience);
     } catch (error) {
       const stopped = error === expired.signal.reason || (error instanceof TransportError && error.code === 'aborted');
-      throw stopped && expired.signal.aborted && signal?.aborted !== true ? new ResultTimeoutError(this.workflowId, timeoutMs, watch.seen) : error;
+      throw stopped && expired.signal.aborted && signal?.aborted !== true ? new ResultTimeoutError(this.workflowId, timeoutMs, patience.seen ?? watch.seen) : error;
     } finally {
       clearTimeout(timer);
       watch.stop();
     }
   }
 
-  async #closedResult(options: ResultOptions): Promise<Result> {
+  /** One read of a wait, which a silent Server doesn't hold up for good. */
+  async #read(operation: string, path: string, signal: AbortSignal | undefined): Promise<Record<string, unknown>> {
+    return await this.client.transport.request<Record<string, unknown>>(operation, path, {
+      plane: 'control',
+      timeoutMs: RESULT_READ_TIMEOUT_MS,
+      ...(signal === undefined ? {} : { signal }),
+    });
+  }
+
+  async #closedResult(options: ResultOptions, patience: Patience): Promise<Result> {
     const interval = options.pollIntervalMs ?? 500;
     let pause = Math.min(50, interval);
     let runId = this.runId;
     for (;;) {
       const path = runId === null ? `/workflows/${segment(this.workflowId)}` : `/workflows/${segment(this.workflowId)}/runs/${segment(runId)}`;
-      const answer = await this.#request('read workflow result', path, undefined, options.signal);
+      const answer = await patience.ask(() => this.#read('read workflow result', path, options.signal));
       const description = describeAnswer(answer);
       if (!description.isTerminal) {
         await wait(pause, options.signal);
@@ -998,11 +1015,11 @@ export class WorkflowHandle<Result = unknown> {
         continue;
       }
       if (description.status === 'completed' && description.closedReason === 'continued') {
-        runId = await this.#continuedRun(description, interval, options);
+        runId = await this.#continuedRun(description, interval, options, patience);
         continue;
       }
       if (description.status === 'completed') {
-        return (await this.client.read(answer['output_envelope'] ?? null)) as Result;
+        return (await patience.ask(() => this.client.read(answer['output_envelope'] ?? null))) as Result;
       }
       throw this.#closedError(description, answer);
     }
@@ -1013,11 +1030,11 @@ export class WorkflowHandle<Result = unknown> {
    * while the current run is still the continued one. Throws when the
    * options do not follow continue-as-new.
    */
-  async #continuedRun(description: WorkflowDescription, interval: number, options: ResultOptions): Promise<string | null> {
+  async #continuedRun(description: WorkflowDescription, interval: number, options: ResultOptions, patience: Patience): Promise<string | null> {
     if (options.followContinueAsNew === false) {
       throw new WorkflowContinuedAsNewError(this.workflowId, description.runId);
     }
-    const current = describeAnswer(await this.#request('describe workflow', `/workflows/${segment(this.workflowId)}`, undefined, options.signal));
+    const current = describeAnswer(await patience.ask(() => this.#read('describe workflow', `/workflows/${segment(this.workflowId)}`, options.signal)));
     const runId = current.runId !== description.runId ? current.runId : null;
     if (runId === null) {
       await wait(interval, options.signal);

@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.5 - 2026-12-22
+
+- **The first example survives a worker that dies.** Its activity had no
+  `retryPolicy`, so it had one attempt, and a killed worker failed the run. The
+  README and the site now set `startToCloseTimeout` and `retryPolicy`.
+- **A short fault of the Server no longer fails a running activity.** One
+  `ctx.heartbeat()` without an answer (a lost connection, a timeout, a 5xx) threw in the
+  activity, and with the default single attempt that failed the workflow. The heartbeat
+  is now lost with a warning, and the activity goes on until its lease ends.
+- **Waiting for a result survives a Server that is away for a while.** One read that got
+  no answer, or a 502, 503 or 504, ended `handle.result()` with an error although the
+  run went on. The client now warns once and asks again until the `timeoutMs` you gave
+  is over, or without one for 5 minutes. The error then says how long the Server was
+  away.
+- **A cancelled run keeps its cleanup through a longer outage.** With
+  `wait_cancellation_completed`, the run waits until the worker confirms that the
+  activity has stopped. The worker repeated that only while its claim lasted (a minute
+  at least), and not after every kind of 5xx. It now does so until the run's cleanup
+  time is over.
+- **A failed activity attempt says what follows.** The worker logs the attempt's
+  number, the error's stack, and `next`, for example `attempt 2 of 5 follows in 1 s`
+  or `no retry: it was the last of 5 attempts`.
+- **The message about changed workflow code names the remedy:** `ctx.patched()`, and
+  then repairing the run. The message about `setTimeout` or `fetch` in a workflow
+  names `ctx.sleep()` and activities.
+- Printing a `ServerError` no longer prints the Server's whole answer, about 600 lines
+  for a refused token. `error.body` still has it.
+- A request that gets no answer names the Server's address. A worker that is stopped
+  while it still waits for the Server ends without an error.
+- A worker that is stopped says how many activities it waits for. The lines it prints
+  start with the time.
+- **An activity may ignore its arguments.** `implementActivity(greet, () => 'hello')`
+  didn't pass type checks when `greet` takes arguments. The same goes for signal,
+  query and update handlers.
+- The README's Server also starts Waterline, its web page.
+
 ## 0.5.4 - 2026-12-22
 
 - **A client that waits for a run says when no worker can take its next task.** A

@@ -14,7 +14,7 @@ const broken = defineWorkflow('test.broken', async (ctx) => Promise.all([ctx.act
 async function printed(t: TestContext, options: Partial<WorkerOptions>): Promise<string[]> {
   const lines: string[] = [];
   for (const level of ['debug', 'log', 'info', 'warn', 'error'] as const) {
-    t.mock.method(console, level, (message: string, fields: unknown) => void lines.push(`${level} ${message} ${JSON.stringify(fields)}`));
+    t.mock.method(console, level, (message: string, ...rest: unknown[]) => void lines.push([level, message, ...rest.map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))].join(' ')));
   }
   const server = new FakeServer();
   server.workflowTasks.push(workflowTask({ run: 'r1', type: 'test.broken', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
@@ -37,9 +37,9 @@ async function printed(t: TestContext, options: Partial<WorkerOptions>): Promise
 
 test('a worker without a logger prints its events on the console', async (t) => {
   const lines = await printed(t, {});
-  assert.equal(lines.filter((line) => line.startsWith('warn [durable-workflow] worker registered')).length, 1);
-  assert.match(lines.join('\n'), /warn \[durable-workflow\] workflow task failed .*ungrouped_concurrent_await.*ctx\.all/);
-  assert.match(lines.join('\n'), /warn \[durable-workflow\] activity attempt failed .*test\.charge.*card declined/);
+  assert.equal(lines.filter((line) => /^warn \d{4}-\d\d-\d\dT[\d:.]+Z \[durable-workflow\] worker registered/.test(line)).length, 1);
+  assert.match(lines.join('\n'), /warn \S+Z \[durable-workflow\] workflow task failed .*ungrouped_concurrent_await.*ctx\.all/);
+  assert.match(lines.join('\n'), /warn \S+Z \[durable-workflow\] activity attempt failed .*test\.charge.*"attempt":1.*card declined[^\\]*\n\s*Error: card declined\n +at /, 'the stack is on lines of its own');
   assert.equal(lines.some((line) => line.startsWith('debug')), false);
   assert.equal(lines.some((line) => /^(info|log)/.test(line)), false, 'standard output belongs to the application');
 });

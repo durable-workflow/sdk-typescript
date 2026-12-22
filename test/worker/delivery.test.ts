@@ -7,6 +7,7 @@ import { describe, test } from 'node:test';
 
 import {
   type ActivityImplementation,
+  ActivityStopped,
   defineActivity,
   defineUpdate,
   defineWorkflow,
@@ -617,4 +618,86 @@ describe('An activity that was cancelled before its worker noticed', () => {
       assert.equal(server.calls('/at-x/acknowledge-cancellation').length, 0);
     }
   });
+});
+
+describe('An activity while the Server gives no answer', () => {
+  const fine = { status: 200, body: { can_continue: true, cancel_requested: false } };
+  /** Beats until its signal aborts or `beats` heartbeats are over. */
+  const beating = (beats: number, seen: { reason?: unknown } = {}): ActivityImplementation<[], string> =>
+    implementActivity(charge, async (ctx) => {
+      for (let beat = 0; beat < beats && !ctx.signal.aborted; beat++) {
+        await ctx.heartbeat();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      seen.reason = ctx.signal.reason;
+      return 'charged';
+    });
+
+  test('goes on through lost heartbeats, and says so once per outage', async () => {
+    const server = new FakeServer();
+    const named = outage(503, { reason: 'some_reason' });
+    script(server, '/at-x/heartbeat', () => fine, lost, () => outage(), () => named, () => outage(429), () => outage(401), () => fine, lost, () => fine);
+    server.activityTasks.push(task());
+    const { subject, lines } = worker(server, { activities: [beating(9)] });
+    await running(subject, async () => {
+      await server.until('/at-x/complete');
+      await settle();
+    });
+    assert.equal(server.calls('/at-x/heartbeat').length, 9);
+    assert.equal(server.calls('/at-x/fail').length, 0);
+    assert.equal(lines.filter((line) => line.message.startsWith('an activity heartbeat got no answer')).length, 2);
+  });
+
+  test('stops once the lease has ended that the Server last confirmed', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', ...Array.from({ length: 1_000 }, () => lost));
+    server.activityTasks.push({ ...task(), lease_expires_at: new Date(Date.now() + 150).toISOString() });
+    const seen: { reason?: unknown } = {};
+    const { subject } = worker(server, { activities: [beating(1_000, seen)] });
+    await running(subject, async () => {
+      while (seen.reason === undefined) {
+        await settle();
+      }
+    });
+    assert.ok(seen.reason instanceof ActivityStopped && seen.reason.reason === 'lease_lost', String(seen.reason));
+  });
+
+  test('a report the Server refuses still fails the heartbeat', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', () => ({ status: 422, body: { reason: 'invalid_heartbeat_progress' } }));
+    server.activityTasks.push(task());
+    await running(worker(server, { activities: [beating(3)] }).subject, async () => {
+      const [failed] = await server.until('/at-x/fail');
+      assert.match(JSON.stringify(failed?.body), /invalid_heartbeat_progress/);
+    });
+  });
+
+  for (const [title, left, confirmations] of [
+    ['is repeated for as long as the cleanup time lasts', 60_000, 4],
+    ['is given up when the cleanup time is over', -60_000, 2],
+  ] as const) {
+    test(`the confirmation that it stopped ${title}`, async (t) => {
+      const real = performance.now.bind(performance);
+      let ahead = 0;
+      const server = new FakeServer();
+      const receipt = { request_id: 'req-1', callback_state: 'unknown', cleanup_deadline_at: new Date(Date.now() + left).toISOString() };
+      script(server, '/at-x/heartbeat', () => ({ status: 200, body: { can_continue: false, cancel_requested: true } }));
+      script(server, '/at-x/status', () => outage(503, { reason: 'some_reason' }), () => ({ status: 200, body: { cancel_requested: true, cancellation_acknowledgement: receipt } }));
+      const refuse = (): Answer => {
+        ahead += 10_000;
+        return outage(503, { reason: 'some_reason' });
+      };
+      script(server, '/at-x/acknowledge-cancellation', () => outage(), refuse, refuse, () => ({ status: 200, body: { acknowledged: true } }));
+      t.mock.method(performance, 'now', () => real() + ahead);
+      server.activityTasks.push(task());
+      const { subject, lines } = worker(server, { activities: [beating(3)] });
+      await running(subject, async () => {
+        await server.until('/at-x/acknowledge-cancellation', confirmations);
+        await settle();
+      });
+      assert.equal(server.calls('/at-x/acknowledge-cancellation').length, confirmations);
+      assert.equal(server.calls('/at-x/status').length, 2);
+      assert.equal(lines.some((line) => line.message === 'could not acknowledge the activity stop'), left < 0);
+    });
+  }
 });

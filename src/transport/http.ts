@@ -123,7 +123,7 @@ export class ServerError extends Error {
   readonly reason: string;
   /** The Server's minimum retry delay in seconds, when it sent one. */
   readonly retryAfterSeconds: number | null;
-  /** The parsed refusal body, when it was JSON. */
+  /** The parsed refusal body, when it was JSON. Printing the error leaves it out. */
   readonly body: Record<string, unknown> | null;
 
   constructor(operation: string, status: number, reason: string, message: string, body: Record<string, unknown> | null, retryAfterSeconds: number | null) {
@@ -132,7 +132,9 @@ export class ServerError extends Error {
     this.operation = operation;
     this.status = status;
     this.reason = reason;
+    // A refusal can carry all of the Server's capabilities: printing the error doesn't print them.
     this.body = body;
+    Object.defineProperty(this, 'body', { value: body, enumerable: false });
     this.retryAfterSeconds = retryAfterSeconds;
   }
 }
@@ -496,7 +498,7 @@ export class HttpTransport {
       const send = this.#fetch;
       response = await send(url, init);
     } catch (error) {
-      throw failedRequest(operation, signal, error);
+      throw failedRequest(operation, signal, error, new URL(url).origin);
     }
     const ok = response.status >= 200 && response.status < 300;
     let bytes: Uint8Array;
@@ -531,11 +533,12 @@ function queryString(query: RequestOptions['query']): string {
 }
 
 /** The error for a request that failed or was aborted before it was answered. */
-function failedRequest(operation: string, signal: AbortSignal | undefined, error: unknown): TransportError {
+function failedRequest(operation: string, signal: AbortSignal | undefined, error: unknown, server?: string): TransportError {
   if (signal?.aborted === true) {
     return new TransportError(operation, 'aborted', 'the request was aborted', error);
   }
-  return new TransportError(operation, 'request_failed', failureMessage(error), error);
+  const message = failureMessage(error);
+  return new TransportError(operation, 'request_failed', server === undefined ? message : `no answer from ${server}: ${message}`, error);
 }
 
 /** The error's message with what caused it: `fetch` only says `fetch failed` when nothing listens at the endpoint. */
