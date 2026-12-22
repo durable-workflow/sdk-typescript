@@ -11,7 +11,7 @@
 - A workflow that catches a scope's cancellation and goes on in that scope in an
   endless loop no longer blocks the worker. After 2,000 calls that ended at once,
   the workflow task fails with `cancelled_scope_loop`.
-- **The worker prints its events on the console by default:** its registration,
+- **The worker prints its events on standard error by default:** its registration,
   failed workflow tasks, failed activity attempts and requests it repeats. Before,
   a worker without a `logger` printed nothing, even when every workflow task
   failed. `logger: {}` turns this off.

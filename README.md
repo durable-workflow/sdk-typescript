@@ -265,7 +265,7 @@ shutdown drains running work before it deregisters. Throw
 `ApplicationFailure` from an activity or workflow to report a portable
 failure type, a non-retryable flag and details.
 
-The worker prints what happens to it on the console: its registration, failed
+The worker prints what happens to it on standard error: its registration, failed
 workflow tasks, failed activity attempts and requests it repeats. Pass your own
 `logger` to send that elsewhere, or `logger: {}` to print nothing.
 

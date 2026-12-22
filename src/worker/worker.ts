@@ -171,7 +171,7 @@ export interface WorkerOptions extends TransportOptions {
   longs?: LongDecoding;
   /**
    * Where worker events are logged. By default, everything but `debug` goes to
-   * the console; `logger: {}` turns that off. Workflow code's
+   * the console, on standard error; `logger: {}` turns that off. Workflow code's
    * `ctx.logger` writes here too, with the run's `workflowId`, `runId` and
    * `workflowType`, and only while the run executes code for the first time.
    */
@@ -420,19 +420,23 @@ function advertisedVersion(descriptor: unknown, version: number): boolean {
   return block !== null && block['supported'] === true && block['version'] === version;
 }
 
-/** Prints everything but the routine detail, so that a worker never fails without a word. */
+/**
+ * Prints everything but the routine detail, so that a worker never fails
+ * without a word. It all goes to standard error: other programs may read what
+ * the application prints on standard output.
+ */
 const CONSOLE_LOGGER: WorkerLogger = {
-  info: (message, fields) => print('info', message, fields),
+  info: (message, fields) => print('warn', message, fields),
   warn: (message, fields) => print('warn', message, fields),
   error: (message, fields) => print('error', message, fields),
 };
 
-function print(level: 'info' | 'warn' | 'error', message: string, fields: Record<string, unknown> | undefined): void {
+function print(method: 'warn' | 'error', message: string, fields: Record<string, unknown> | undefined): void {
   const line = `[durable-workflow] ${message}`;
   if (fields === undefined || Object.keys(fields).length === 0) {
-    console[level](line);
+    console[method](line);
   } else {
-    console[level](line, fields);
+    console[method](line, fields);
   }
 }
 

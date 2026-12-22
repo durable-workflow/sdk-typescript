@@ -13,7 +13,7 @@ const broken = defineWorkflow('test.broken', async (ctx) => Promise.all([ctx.act
 
 async function printed(t: TestContext, options: Partial<WorkerOptions>): Promise<string[]> {
   const lines: string[] = [];
-  for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+  for (const level of ['debug', 'log', 'info', 'warn', 'error'] as const) {
     t.mock.method(console, level, (message: string, fields: unknown) => void lines.push(`${level} ${message} ${JSON.stringify(fields)}`));
   }
   const server = new FakeServer();
@@ -37,10 +37,11 @@ async function printed(t: TestContext, options: Partial<WorkerOptions>): Promise
 
 test('a worker without a logger prints its events on the console', async (t) => {
   const lines = await printed(t, {});
-  assert.equal(lines.filter((line) => line.startsWith('info [durable-workflow] worker registered')).length, 1);
+  assert.equal(lines.filter((line) => line.startsWith('warn [durable-workflow] worker registered')).length, 1);
   assert.match(lines.join('\n'), /warn \[durable-workflow\] workflow task failed .*ungrouped_concurrent_await.*ctx\.all/);
   assert.match(lines.join('\n'), /warn \[durable-workflow\] activity attempt failed .*test\.charge.*card declined/);
   assert.equal(lines.some((line) => line.startsWith('debug')), false);
+  assert.equal(lines.some((line) => /^(info|log)/.test(line)), false, 'standard output belongs to the application');
 });
 
 test('an empty logger prints nothing', async (t) => {
