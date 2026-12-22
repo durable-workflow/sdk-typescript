@@ -1205,6 +1205,8 @@ class RunCore {
   #notStarted = new WeakSet<DurablePromise<unknown>>();
   /** Each all-group by its handle, so a race can take a child group as a member. */
   #groupsByHandle = new WeakMap<DurablePromise<unknown>, CombinatorState>();
+  /** Whether this task leaves the run's cancellation to the next one, after the steps that come before it. */
+  #deliveryHeld = false;
   #conditionOrdinal = 0;
   #versions = new Map<string, { promise: DurablePromise<unknown>; staged: boolean }>();
   /** The staged patches this code supports. */
@@ -1332,6 +1334,7 @@ class RunCore {
     this.#activation++;
     this.#claim = claim ?? null;
     this.#claimApplied = false;
+    this.#deliveryHeld = false;
     this.#atClaim = false;
     this.#routes = routes ?? this.#options.routes;
     this.#halt = null;
@@ -1376,7 +1379,7 @@ class RunCore {
         // The turn that opened the wait ended there; the next one saw it settle.
         this.#turnCursor.enterAfter(this.#cursor);
       }
-      if (step === 'next' && this.#outbox.length === 0) {
+      if (step === 'next' && (this.#outbox.length === 0 || this.#runCancellationWaits())) {
         const recorded = this.#history[this.#cursor];
         step = this.#deliveryStep(await this.#deliverCancellation());
         if (step === 'settle') {
@@ -3172,11 +3175,25 @@ class RunCore {
     }
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
+      if (this.#deliveredAhead(event) && !this.#namesNextStep(event)) {
+        continue;
+      }
       if (this.#isRecord(event) && pending-- === 0) {
         return event;
       }
     }
     return undefined;
+  }
+
+  /** Whether `event` records the run delivery, which this run hasn't replayed yet. No step of the workflow matches it. */
+  #deliveredAhead(event: HistoryEvent): boolean {
+    return event.event_type === 'CooperativeCancellationDelivered' && this.#runRequest?.delivered !== true;
+  }
+
+  /** Whether a recorded run delivery is at the workflow's next step, which was then never sent. */
+  #namesNextStep(event: HistoryEvent): boolean {
+    const { sequence, operation_sequence: operation } = event.payload;
+    return typeof sequence === 'number' && sequence > this.#authored && (operation === undefined || operation === null);
   }
 
   /**
@@ -4609,7 +4626,7 @@ class RunCore {
   #acknowledge(): void {
     while (this.#outbox.length > 0 && this.#cursor < this.#history.length) {
       const event = this.#history[this.#cursor] as HistoryEvent;
-      if (!this.#isRecord(event)) {
+      if (!this.#isRecord(event) || this.#deliveredAhead(event)) {
         return;
       }
       const entry = this.#outbox[0] as OutboxEntry;
@@ -4730,12 +4747,6 @@ class RunCore {
     return scope.accepted && !scope.delivered && scope.requestId !== null && !this.#delivered(scope);
   }
 
-  /**
-   * Delivers a pending cancellation where history records it, or at the
-   * frontier when workflow code waits at a boundary. Runs only while no
-   * step of this task is outstanding, so delivery precedes the task's steps,
-   * as Native records it.
-   */
   /** Whether `event`, a cancellation fence, belongs to the run delivery recorded right after it. */
   #fencedByRunDelivery(event: HistoryEvent): boolean {
     const sequence = event.payload['sequence'];
@@ -4757,6 +4768,39 @@ class RunCore {
     return false;
   }
 
+  /** Whether the run's cancellation is still to be delivered and nothing holds it back. */
+  #runCancellationWaits(): boolean {
+    return this.#runRequest !== null && !this.#runRequest.delivered && this.#shields === 0;
+  }
+
+  /**
+   * Where the run's cancellation interrupts the workflow, and the index in the
+   * outbox of the first step it waits on, or -1 when the Server already has it.
+   * A group or selection that was never sent is one `parallel` boundary.
+   */
+  #runBoundary(recorded: unknown = null): { boundary: Boundary; unsent: number } | null {
+    const boundary = this.#boundary(this.rootScope, false, recorded);
+    if (boundary === null) {
+      return null;
+    }
+    const first = boundary.sequence ?? boundary.operation_sequence;
+    const unsent = this.#outbox.findIndex((entry) => entry.sequence === first && entry.step.kind === 'command' && entry.auto !== true && entry.checkpointed !== true);
+    if (unsent < 0 || boundary.combinator === null) {
+      return { boundary, unsent };
+    }
+    const { span } = boundary.combinator;
+    return {
+      boundary: { ...boundary, call_kind: 'parallel', sequence: first, sequence_span: span, operation_sequence: null, operation_sequence_span: 1 },
+      unsent,
+    };
+  }
+
+  /**
+   * Delivers a pending cancellation where history records it, or at the
+   * frontier when workflow code waits at a boundary. The delivery precedes
+   * the task's steps, as Native records it. A scope's cancellation is
+   * delivered only while no step of this task is outstanding.
+   */
   async #deliverCancellation(): Promise<'none' | 'delivered' | 'waiting' | 'released'> {
     const event = this.#history[this.#cursor];
     if (event !== undefined) {
@@ -4764,15 +4808,55 @@ class RunCore {
     }
     // The frontier. A delivery after the claim was applied would land after
     // it in history, so it waits for the next task.
-    if (this.#claimApplied || this.#completion !== null) {
+    if (this.#completion !== null) {
+      return 'none';
+    }
+    if (this.#outbox.length > 0) {
+      return this.#deliverBeforeSteps();
+    }
+    if (this.#claimApplied) {
       return 'none';
     }
     return this.#deliverPending();
   }
 
+  /**
+   * At the frontier, delivers the run's cancellation while steps of this task
+   * are unsent. Native refuses most steps of a run that has yet to observe
+   * its cancellation, so the step the workflow waits on isn't sent: the
+   * delivery takes its place. Steps before it are sent first, by themselves,
+   * and Native then offers another task for the delivery.
+   */
+  #deliverBeforeSteps(): 'none' | Promise<'none' | 'delivered' | 'released'> {
+    const at = this.#runBoundary();
+    if (at === null || this.#routes === undefined) {
+      return 'none';
+    }
+    const { boundary, unsent } = at;
+    if (unsent < 0) {
+      // A selection handle is awaited after every step already authored.
+      return this.#claimApplied || boundary.sequence === null ? 'none' : this.#deliverRun(boundary, null);
+    }
+    if (unsent === 0 && this.#claimApplied) {
+      return 'none';
+    }
+    if (unsent > 0) {
+      this.#deliveryHeld = true;
+      for (const entry of this.#outbox.slice(unsent)) {
+        entry.activation = this.#activation + 1;
+      }
+      return 'none';
+    }
+    if (boundary.sequence_span > 1 && this.#outbox.length > boundary.sequence_span) {
+      // Native counts an unsent group as one step, which would renumber the steps after it.
+      return 'none';
+    }
+    return this.#deliverRun(boundary, null, true);
+  }
+
   /** Replays the cancellation delivery the event at the cursor records, if it records one. */
   #deliverRecorded(event: HistoryEvent): 'none' | Promise<'none' | 'delivered' | 'waiting' | 'released'> {
-    if (event.event_type === 'CancellationScopeDeliveryPrepared') {
+    if (event.event_type === 'CancellationScopeDeliveryPrepared' && this.#outbox.length === 0) {
       return this.#deliverRecordedScope(event);
     }
     if (event.event_type === 'CooperativeCancellationDelivered') {
@@ -4798,8 +4882,8 @@ class RunCore {
 
   /** Replays a recorded run delivery, which must find the run's pending cancellation waiting. */
   #deliverRecordedRun(event: HistoryEvent): 'none' | Promise<'none' | 'delivered' | 'released'> {
-    const boundary = this.#runRequest === null || this.#runRequest.delivered || this.#shields > 0 ? null : this.#boundary(this.rootScope, false, event.payload['sequence']);
-    if (boundary === null) {
+    const at = this.#runCancellationWaits() ? this.#runBoundary(event.payload['sequence']) : null;
+    if (at === null || at.unsent > 0) {
       this.#nondeterministic(
         `history delivers the run's cancellation at sequence ${String(event.payload['sequence'])}, where this workflow has no pending run cancellation waiting there`,
         typeof event.payload['sequence'] === 'number' ? event.payload['sequence'] : null,
@@ -4807,7 +4891,7 @@ class RunCore {
       );
       return 'none';
     }
-    return this.#deliverRun(boundary, event);
+    return this.#deliverRun(at.boundary, event, at.unsent === 0);
   }
 
   /** At the frontier, delivers the first pending scope cancellation that is waiting, else the run's. */
@@ -4821,7 +4905,7 @@ class RunCore {
         return this.#deliverScope(scope, boundary, null);
       }
     }
-    if (this.#runRequest !== null && !this.#runRequest.delivered && this.#shields === 0) {
+    if (this.#runCancellationWaits()) {
       const boundary = this.#boundary(this.rootScope, false);
       if (boundary !== null) {
         return this.#deliverRun(boundary, null);
@@ -4913,10 +4997,13 @@ class RunCore {
     return 'delivered';
   }
 
-  async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null): Promise<'none' | 'delivered' | 'released'> {
+  /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */
+  async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<'none' | 'delivered' | 'released'> {
     const request = this.#runRequest as { requestId: string; reason: string | null; delivered: boolean; cause: 'cancellation' | 'timeout'; rootTimeout: boolean };
-    this.#admitBoundary(boundary, 'the run');
-    const sequence = boundary.sequence ?? this.#peekSequence();
+    if (!unsent) {
+      this.#admitBoundary(boundary, 'the run');
+    }
+    const sequence = boundary.sequence ?? (recorded === null ? this.#peekSequence() : (recorded.payload['sequence'] as number));
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
       this.#nondeterministic(
         `the workflow would deliver the run's cancellation at a ${boundary.call_kind} await at sequence ${sequence}, where history records a ${String(recorded.payload['call_kind'])} boundary at sequence ${String(recorded.payload['sequence'])}`,
@@ -4943,8 +5030,15 @@ class RunCore {
       }
     }
     if (boundary.sequence === null) {
-      this.#allocate();
+      // A selection-handle boundary takes the next authored sequence.
+      this.#live = recorded === null ? sequence : this.#live;
+      this.#authored = Math.max(this.#authored, sequence);
     }
+    if (unsent) {
+      this.#withdraw(boundary, sequence);
+    }
+    const following = this.#outbox;
+    this.#outbox = [];
     this.#push(
       { kind: 'route', route: 'deliver-cancellation', ...this.#boundaryFields(boundary, sequence) },
       sequence,
@@ -4953,6 +5047,7 @@ class RunCore {
           ? null
           : `the workflow delivered the run's cancellation at sequence ${sequence}, where history records ${event.event_type}`,
     );
+    this.#outbox.push(...following);
     request.delivered = true;
     const reason = new CancelledError(
       request.cause === 'timeout' ? "the workflow run's work deadline passed" : 'the workflow run was cancelled',
@@ -4963,19 +5058,49 @@ class RunCore {
     if (request.rootTimeout) {
       this.#timeoutInterruption = reason;
     }
-    this.#cancelAtBoundary(boundary, reason);
+    this.#cancelAtBoundary(boundary, reason, unsent);
     this.rootScope.controller.abort(reason);
     return 'delivered';
   }
 
+  /** Takes back the steps of a boundary the run's cancellation was delivered at before they were sent. */
+  #withdraw(boundary: Boundary, sequence: number): void {
+    const { combinator } = boundary;
+    const members = combinator?.members.flatMap((member) => member.group?.members ?? [member]);
+    for (const op of members?.map((member) => member.op) ?? [boundary.op]) {
+      if (op !== null && op.seq !== null && this.#ops.get(op.seq) === op) {
+        this.#ops.delete(op.seq);
+      }
+    }
+    if (combinator !== null && combinator.id !== null) {
+      this.#selections.delete(combinator.id);
+    }
+    this.#outbox.splice(0, boundary.sequence_span);
+    if (this.#outbox.length === 0) {
+      // Native counts the delivery as one step, whatever its span.
+      this.#authored = sequence;
+      this.#live = null;
+    }
+  }
+
   /** Cancels what the run's cancellation is delivered at: Native fences only the boundary; other calls keep running. */
-  #cancelAtBoundary(boundary: Boundary, reason: CancelledError): void {
+  #cancelAtBoundary(boundary: Boundary, reason: CancelledError, unsent: boolean): void {
     if (boundary.combinator !== null) {
       boundary.combinator.done = true;
       settle(boundary.combinator.handle, false, reason);
       for (const member of boundary.combinator.members) {
         if (member.op !== null) {
           this.#cancelOp(member.op, reason);
+        }
+        if (unsent && member.group !== null) {
+          // Its children were never started, so nothing else ends the group.
+          member.group.done = true;
+          settle(member.group.handle, false, reason);
+          for (const child of member.group.members) {
+            if (child.op !== null) {
+              this.#cancelOp(child.op, reason);
+            }
+          }
         }
       }
     } else if (boundary.op !== null) {
@@ -5088,6 +5213,8 @@ class RunCore {
     if (
       this.#completion === null &&
       entries.length > 0 &&
+      // Native offers another task for a cancellation the run has yet to observe.
+      !(this.#deliveryHeld && this.#runCancellationWaits()) &&
       // A staged decision belongs to the turn that made it. The workflow
       // still waits for something it opened before, so the run goes on.
       !entries.some((entry) => entry.staged === true) &&
