@@ -326,6 +326,38 @@ Workflow code can also:
   run's identity and drops records while the run replays history, so each
   line appears once rather than on every workflow task.
 
+### Clean up after a cancellation
+
+`handle.requestCancellation()` rejects the call the workflow waits on with a
+`CancelledError`, and the workflow can clean up before the run closes. If that
+call is in a `ctx.cancellationScope()`, two cancellations arrive: first the
+scope's, then the run's own at the next step outside the scope. A plain cleanup
+call after the scope is interrupted by the second one before it starts. There are
+two safe ways:
+
+```ts
+// 1. A saga holds the run's cancellation back while it compensates.
+await ctx.saga().run(async (saga) => {
+  saga.addCompensation(releaseStock, orderId);
+  await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
+});
+
+// 2. Make the first cleanup call again if the run's cancellation interrupts it.
+try {
+  await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
+} catch (error) {
+  if (error instanceof CancelledError) {
+    await ctx.activity(releaseStock, orderId).catch((second: unknown) => {
+      if (second instanceof CancelledError && second.scopeId === 'root') {
+        return ctx.activity(releaseStock, orderId);
+      }
+      throw second;
+    });
+  }
+  throw error;
+}
+```
+
 [docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
 call's protocol form and the shapes the SDK refuses.
 
