@@ -7,9 +7,10 @@
   unless the code waited for something in between
   ([#152](https://github.com/durable-workflow/sdk-typescript/issues/152)).
   Two cases are still refused, because the Server has no way to continue them:
-  - after an awaited `ctx.localActivity()`
+  - right after an awaited `ctx.localActivity()`
     ([server#2101](https://github.com/durable-workflow/server/issues/2101)). The
-    error now says what helps: wait for an activity or a timer first.
+    run stops there until the code changes. Put an activity or a timer between
+    the two, for example `await ctx.sleep(1)`. The error message now says so.
   - if the cancellation of the first scope was already requested, for example
     because the whole run is being cancelled
     ([server#2100](https://github.com/durable-workflow/server/issues/2100)).
