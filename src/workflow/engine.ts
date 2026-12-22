@@ -242,8 +242,10 @@ interface MemberState {
   readonly index: number;
   readonly key: string | null;
   op: OpState | null;
-  /** A condition that already held when the combinator was made; it sends nothing. */
+  /** Settled as it was attached, so it sends nothing: a condition that already held, or a call that was not started. */
   held: boolean;
+  /** A call in a scope that was already cancelled. */
+  notStarted: boolean;
   /** A selection member that is a child all-group. */
   group: CombinatorState | null;
   settled: boolean;
@@ -1199,6 +1201,8 @@ class RunCore {
   #messageWaits = new Set<OpState>();
   /** Conditions that already held when created: they settled at once and sent nothing. */
   #heldConditions = new WeakSet<DurablePromise<unknown>>();
+  /** Calls made in a scope that was already cancelled: rejected at once, never sent. */
+  #notStarted = new WeakSet<DurablePromise<unknown>>();
   /** Each all-group by its handle, so a race can take a child group as a member. */
   #groupsByHandle = new WeakMap<DurablePromise<unknown>, CombinatorState>();
   #conditionOrdinal = 0;
@@ -2015,6 +2019,10 @@ class RunCore {
     const promise = existing ?? this.#track(new DurablePromise<unknown>());
     if (this.#delivered(scope)) {
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
+      this.#notStarted.add(promise);
+      if (member !== null) {
+        this.#memberNotStarted(member.combinator, member.member, promise);
+      }
       return promise;
     }
     if (!scope.root) {
@@ -2172,7 +2180,7 @@ class RunCore {
   }
 
   #attachMember(combinator: CombinatorState, index: number, key: string | null, member: unknown): void {
-    const state: MemberState = { index, key, op: null, held: false, group: null, settled: false, fulfilled: false, value: undefined };
+    const state: MemberState = { index, key, op: null, held: false, notStarted: false, group: null, settled: false, fulfilled: false, value: undefined };
     combinator.members.push(state);
     if (member instanceof DurablePromise) {
       this.#attachPromiseMember(combinator, state, member as DurablePromise<unknown>);
@@ -2228,6 +2236,10 @@ class RunCore {
       this.#memberSettled(combinator, state, true, true);
       return;
     }
+    if (this.#notStarted.has(member)) {
+      this.#memberNotStarted(combinator, state, member);
+      return;
+    }
     if (this.#externalPromises.has(member)) {
       throw this.#poison(
         new WorkflowShapeError(
@@ -2250,6 +2262,13 @@ class RunCore {
         `${combinator.label} member ${index} is not an activity or timer of this run; nested combinators and scopes are not members`,
       ),
     );
+  }
+
+  /** Settles a member whose scope was already cancelled with that cancellation; nothing is sent for it. */
+  #memberNotStarted(combinator: CombinatorState, state: MemberState, member: DurablePromise<unknown>): void {
+    state.held = true;
+    state.notStarted = true;
+    this.#memberSettled(combinator, state, false, inspect(member).value);
   }
 
   /** Refuses an operation that cannot be a member of the combinator. */
@@ -3413,8 +3432,8 @@ class RunCore {
       return;
     }
     // Native has no first-success selection: any() awaits the remaining member.
-    const remaining = combinator.members[1 - combinator.winner] as MemberState;
-    if (!remaining.settled) {
+    const remaining = combinator.members[1 - combinator.winner];
+    if (remaining === undefined || !remaining.settled) {
       return;
     }
     combinator.done = true;
@@ -3824,7 +3843,7 @@ class RunCore {
         );
       }
     }
-    if (combinator.type === 'selection') {
+    if (combinator.type === 'selection' && !combinator.members.some((member) => member.notStarted)) {
       this.#checkPair(combinator);
     }
   }

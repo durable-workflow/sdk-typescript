@@ -168,6 +168,25 @@ const heldThenCancelled = defineWorkflow(
   signals,
 );
 
+/** Groups and selections called in a scope that was already cancelled. */
+const afterCancellation = defineWorkflow(
+  'it.waits.after-cancellation',
+  async (ctx) => {
+    const inScope = await ctx.cancellationScope(async (scope) => {
+      ctx.setSignalHandler(poke, () => scope.cancel('poked'));
+      const name = (error: unknown): string => (error as Error).name;
+      const names = [await scope.sleep(600).then(() => 'slept', name)];
+      names.push(await scope.all([scope.activity(echo, 'x'), scope.sleep(5)]).then(() => 'finished', name));
+      names.push(...(await scope.allSettled([(m) => m.activity(echo, 'x'), scope.sleep(5)])).map((entry) => (entry.status === 'rejected' ? name(entry.reason) : 'finished')));
+      names.push(await scope.race({ work: scope.activity(echo, 'x'), timer: scope.sleep(5) }).then((won) => won.key, name));
+      names.push(await scope.any({ work: scope.activity(echo, 'x'), timer: scope.sleep(5) }).then((won) => won.key, name));
+      return names;
+    });
+    return { inScope, after: await ctx.activity(echo, 'after') };
+  },
+  signals,
+);
+
 let serverCapabilities: ServerCapabilities | undefined;
 
 async function capabilities(): Promise<ServerCapabilities> {
@@ -317,5 +336,14 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     assert.deepEqual(result, { inScope: 'CancelledError', after: 'echo:after' });
     const delivered = events.find((event) => event.event_type === 'CancellationScopeDelivered');
     assert.equal(delivered?.payload['sequence_span'], 2);
+  });
+
+  test('groups and selections in a scope that was already cancelled settle with the cancellation', async () => {
+    const { result, events } = await run(afterCancellation as never, async (handle) => {
+      await opened(handle, 'TimerScheduled', 1);
+      await handle.signal(poke);
+    });
+    assert.deepEqual(result, { inScope: ['CancelledError', 'CancelledError', 'CancelledError', 'CancelledError', 'CancelledError', 'AggregateError'], after: 'echo:after' });
+    assert.equal(events.filter((event) => event.event_type === 'ActivityScheduled').length, 1);
   });
 });

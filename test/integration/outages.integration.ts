@@ -1,0 +1,172 @@
+// Outages and lost answers between a worker and a real Native Server. An
+// activity's result, a workflow task's completion and a polled task must
+// reach the other side once, although a request or its answer was lost.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import { defineActivity, defineWorkflow, implementActivity, type WorkerOptions } from '../../src/index.ts';
+import { client, closed, history, registered, skip, start, unique, withWorker } from './support.ts';
+
+type Fetch = NonNullable<WorkerOptions['fetch']>;
+
+const work = defineActivity<[number], string>('outage.work');
+const single = defineWorkflow('outage.single', async (ctx, ms: number): Promise<string> => ctx.activity(work, ms));
+const failing = defineWorkflow('outage.failing', async (ctx): Promise<string> => ctx.activity(work, -1).catch((error: unknown) => (error as Error).name));
+
+/** Runs one workflow on a worker whose requests go through `fetchFor`, and returns what happened. */
+async function run(
+  fetchFor: (started: () => boolean) => Fetch,
+  { workflow = single, ms = 500, within = 30_000 }: { workflow?: typeof single | typeof failing; ms?: number; within?: number } = {},
+): Promise<{ result: unknown; starts: number; types: string[]; warnings: string[]; ms: number }> {
+  const queue = unique('outage');
+  let starts = 0;
+  const warnings: string[] = [];
+  const note = (message: string): void => void warnings.push(message);
+  const activity = implementActivity(work, async (_context, duration) => {
+    starts++;
+    if (duration < 0) {
+      throw new Error('broke');
+    }
+    await new Promise((resolve) => setTimeout(resolve, duration));
+    return 'done';
+  });
+  return await withWorker(
+    { taskQueue: queue, workflows: [single, failing], activities: [activity], pollTimeoutSeconds: 5, logger: { warn: note, error: note }, fetch: fetchFor(() => starts > 0) },
+    async () => {
+      await registered(queue);
+      const from = Date.now();
+      const runId = await start(queue, workflow.name, queue, workflow === single ? [ms] : []);
+      const description = await closed(queue, within);
+      assert.equal(description['status'], 'completed');
+      const types = (await history(queue, runId)).map((event) => event.event_type);
+      return { result: await client().handle(queue).result(), starts, types, warnings, ms: Date.now() - from };
+    },
+  );
+}
+
+/** Passes the first request whose path matches on to the Server, and loses the answer. */
+function losesFirstAnswer(path: RegExp, body: RegExp = /./): { fetch: Fetch; answers: Array<{ status: number; text: string }> } {
+  const answers: Array<{ status: number; text: string }> = [];
+  return {
+    answers,
+    fetch: async (url, init) => {
+      const answer = await fetch(url, init);
+      if (!path.test(String(url))) {
+        return answer;
+      }
+      const text = await answer.clone().text();
+      if (answers.length === 0 && !body.test(text)) {
+        return answer;
+      }
+      answers.push({ status: answer.status, text });
+      if (answers.length === 1) {
+        throw new TypeError('fetch failed');
+      }
+      return answer;
+    },
+  };
+}
+
+const count = (types: readonly string[], type: string): number => types.filter((entry) => entry === type).length;
+
+describe('outages against a real Native Server', { skip }, () => {
+  for (const [name, fault] of [
+    ['refuses connections', async (): Promise<Response> => Promise.reject(new TypeError('fetch failed'))],
+    ['answers 503', async (): Promise<Response> => new Response('{}', { status: 503, headers: { 'content-type': 'application/json' } })],
+  ] as const) {
+    test(`an activity that ends while the Server ${name} runs once, and its result is recorded`, async () => {
+      let until = 0;
+      const ended = await run(
+        (started) => async (url, init) => {
+          if (started() && until === 0) {
+            until = Date.now() + 8_000;
+          }
+          return Date.now() < until ? fault() : fetch(url, init);
+        },
+        { ms: 1_000 },
+      );
+      assert.equal(ended.result, 'done');
+      assert.equal(ended.starts, 1);
+      assert.equal(count(ended.types, 'ActivityStarted'), 1);
+      assert.equal(count(ended.types, 'ActivityCompleted'), 1);
+      assert.ok(ended.warnings.includes('could not complete activity task; trying again while the claim lasts'), ended.warnings.join('\n'));
+    });
+  }
+
+  test('a result the Server recorded although its answer was lost is recorded once, and is no failure', async () => {
+    const lost = losesFirstAnswer(/\/activity-tasks\/[^/]+\/complete$/);
+    const ended = await run(() => lost.fetch);
+    assert.equal(ended.result, 'done');
+    assert.deepEqual(lost.answers.map((answer) => answer.status), [200, 409]);
+    const [first, repeated] = lost.answers.map((answer) => JSON.parse(answer.text) as Record<string, unknown>);
+    assert.equal(first?.['recorded'], true);
+    assert.equal(repeated?.['recorded'], false);
+    assert.equal(repeated?.['reason'], 'stale_attempt');
+    assert.equal(repeated?.['activity_status'], 'completed');
+    assert.equal(repeated?.['task_id'], first?.['task_id']);
+    assert.equal(repeated?.['activity_attempt_id'], first?.['activity_attempt_id']);
+    assert.equal(ended.starts, 1);
+    assert.equal(count(ended.types, 'ActivityCompleted'), 1);
+    assert.deepEqual(ended.warnings, ['could not complete activity task; trying again while the claim lasts']);
+  });
+
+  test('a failure the Server recorded although its answer was lost is recorded once', async () => {
+    const lost = losesFirstAnswer(/\/activity-tasks\/[^/]+\/fail$/);
+    const ended = await run(() => lost.fetch, { workflow: failing });
+    assert.equal(ended.result, 'ActivityFailure');
+    assert.deepEqual(lost.answers.map((answer) => answer.status), [200, 409]);
+    assert.equal(ended.starts, 1);
+    assert.equal(count(ended.types, 'ActivityFailed'), 1);
+    assert.deepEqual(ended.warnings, [
+      'could not fail activity task; trying again while the claim lasts',
+      'the attempt was already closed when its failure was sent again; the Server does not say whether it recorded the first copy',
+    ]);
+  });
+
+  test('a workflow task completed although its answer was lost schedules its activity once', async () => {
+    const lost = losesFirstAnswer(/\/workflow-tasks\/[^/]+\/complete$/);
+    const ended = await run(() => lost.fetch);
+    assert.equal(ended.result, 'done');
+    assert.equal(lost.answers[1]?.status, 200);
+    assert.match(lost.answers[1]?.text ?? '', /already_completed/);
+    assert.equal(ended.starts, 1);
+    assert.equal(count(ended.types, 'ActivityScheduled'), 1);
+  });
+
+  for (const kind of ['workflow', 'activity'] as const) {
+    test(`${kind === 'activity' ? 'an activity' : 'a workflow'} task whose poll answer was lost starts at once, not when its lease ends`, async () => {
+      const lost = losesFirstAnswer(new RegExp(`/${kind}-tasks/poll$`), /"task":\{/);
+      const ended = await run(() => lost.fetch);
+      assert.equal(ended.result, 'done');
+      assert.equal(ended.starts, 1);
+      assert.ok(ended.ms < 15_000, `${ended.ms} ms`);
+    });
+  }
+
+  test('a worker told to stop while the Server is unreachable gives up within its grace period', async () => {
+    const queue = unique('outage-stop');
+    let started = false;
+    let from = 0;
+    const errors: string[] = [];
+    const activity = implementActivity(work, async (_context, duration) => {
+      started = true;
+      await new Promise((resolve) => setTimeout(resolve, duration));
+      return 'done';
+    });
+    const cut: Fetch = async (url, init) => (started ? Promise.reject(new TypeError('fetch failed')) : fetch(url, init));
+    await withWorker({ taskQueue: queue, workflows: [single], activities: [activity], fetch: cut, logger: { error: (message) => void errors.push(message) } }, async () => {
+      await registered(queue);
+      await start(queue, single.name, queue, [500]);
+      while (!started) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      from = Date.now();
+    });
+    const took = Date.now() - from;
+    assert.ok(took < 12_000, `${took} ms`);
+    assert.ok(errors.some((message) => message.includes('activity')), errors.join('\n'));
+    await client().handle(queue).terminate('test over');
+  });
+});
