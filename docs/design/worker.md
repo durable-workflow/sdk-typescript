@@ -310,6 +310,8 @@ is gone stops it at once.
   again. If the outcome of an activity is lost then, `run()` rejects with an
   `ActivityOutcomesLostError`, as
   [every SDK does](https://github.com/durable-workflow/.github/issues/933).
+  After a loss, closing a session and deregistering get 2 seconds each and not 5,
+  so that the process ends before the platform kills it.
 - **Polls** send a `poll_request_id` and keep it while a poll is repeated. If
   the answer with a task was lost, the Server gives the same poll the same
   task again. Otherwise the task would wait until its lease ends.

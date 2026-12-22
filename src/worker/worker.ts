@@ -546,6 +546,10 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
 const MIN_REPORT_DRAIN_MS = 5_000;
 /** How long one request about a claimed task may take while the worker stops. */
 const STOPPING_REQUEST_TIMEOUT_MS = 10_000;
+/** How long a stopping worker waits for the answer when it closes a session or deregisters. */
+const GOODBYE_TIMEOUT_MS = 5_000;
+/** The same after an outcome got lost: the Server doesn't answer, and the platform soon kills the process. */
+const GOODBYE_AFTER_LOSS_MS = 2_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
 /** Reasons that name an outage rather than a refusal of the request. */
 const OUTAGE_REASONS: ReadonlySet<string> = new Set(['request_refused', 'server_error', 'storage_unavailable', 'backend_unavailable']);
@@ -1906,7 +1910,7 @@ export class Worker {
     const timeout = new AbortController();
     const timer = setTimeout(() => {
       timeout.abort();
-    }, 5_000);
+    }, this.#lost.length > 0 ? GOODBYE_AFTER_LOSS_MS : GOODBYE_TIMEOUT_MS);
     try {
       await this.#transport.request('deregister worker', `/worker/registrations/${segment(this.workerId)}/deregister`, {
         plane: 'worker',
@@ -2048,7 +2052,7 @@ export class Worker {
     const timeout = new AbortController();
     const timer = setTimeout(() => {
       timeout.abort();
-    }, 5_000);
+    }, this.#lost.length > 0 ? GOODBYE_AFTER_LOSS_MS : GOODBYE_TIMEOUT_MS);
     try {
       const answer = await this.#transport.request<Record<string, unknown>>('close worker session', `/worker/sessions/${segment(held.id)}`, {
         plane: 'worker',
