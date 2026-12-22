@@ -482,8 +482,12 @@ function retryable(error: unknown): boolean {
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 /** How long any other request may take, except a poll. */
 const REQUEST_TIMEOUT_MS = 30_000;
-/** A cancelled scope has 30 seconds by default, its delivery included, so a lost answer must leave time for another attempt. */
-const DELIVERY_TIMEOUT_MS = 10_000;
+/**
+ * How long a request may take that a workflow task makes before it completes.
+ * A cancelled scope has 30 seconds by default, and these requests are part of
+ * them, so a lost answer must leave time for another attempt.
+ */
+const TASK_ROUTE_TIMEOUT_MS = 10_000;
 /**
  * How long a worker that leaves the wait to the Server expects it to hold a
  * poll. The Server's default is 30 seconds, and it doesn't report its setting.
@@ -2953,7 +2957,7 @@ export class Worker {
     const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
-        timeoutMs: path === 'heartbeat' ? HEARTBEAT_TIMEOUT_MS : /(prepare|deliver|deliver-cancellation)$/.test(path) ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+        timeoutMs: TASK_ROUTE_TIMEOUT_MS,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
         ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
       });

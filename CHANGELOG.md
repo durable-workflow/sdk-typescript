@@ -19,6 +19,9 @@
   routes`. `replay()` threw the same error for changed code that opens a scope
   where history records another step; it now reports `nondeterminism`
   ([#153](https://github.com/durable-workflow/sdk-typescript/issues/153)).
+- A lost connection while the worker opens a scope or saves the steps before it
+  now costs 10 seconds, not 30. The cleanup of a cancelled scope has 30 seconds
+  by default, so the longer wait could use up all of it.
 - **When you upgrade,** a run that was stopped by the first error continues with
   its next workflow task. Replace all workers of a task queue: an older worker
   can't continue a run that opened a scope this way.
