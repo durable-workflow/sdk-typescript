@@ -350,8 +350,9 @@ try {
 ```
 
 The shield is safe everywhere: use it for every cleanup, with or without a
-scope. A `ctx.saga()` compensates under one, so it needs none of its own. The
-Server still ends the cleanup at its deadline.
+scope. It also covers a scope that you open inside it. A `ctx.saga()`
+compensates under one, so it needs none of its own. The Server still ends the
+cleanup at its deadline.
 
 [docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
 call's protocol form and the shapes the SDK refuses.

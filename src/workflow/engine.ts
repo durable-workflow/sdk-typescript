@@ -191,7 +191,9 @@ type SelectionMode = 'race' | 'any';
 interface ScopeState {
   readonly root: boolean;
   readonly parent: ScopeState | null;
-  readonly shieldParent: boolean;
+  shieldParent: boolean;
+  /** Whether `shieldParent` comes from a cancellation shield around the call, not from its options. */
+  shieldedByBody: boolean;
   readonly controller: AbortController;
   readonly ops: Set<OpState>;
   readonly combinators: Set<CombinatorState>;
@@ -2552,7 +2554,8 @@ class RunCore {
       settle(handle as DurablePromise<unknown>, false, new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason));
       return handle;
     }
-    const scope = this.#newScope(parent, options.shieldParent === true);
+    const scope = this.#newScope(parent, options.shieldParent === true || this.#shields > 0);
+    scope.shieldedByBody = options.shieldParent !== true && this.#shields > 0;
     this.#slots.push({ type: 'scope', scope });
     const context = new ScopeContext(this, scope);
     let result: unknown;
@@ -2577,6 +2580,7 @@ class RunCore {
       root: parent === null,
       parent,
       shieldParent,
+      shieldedByBody: false,
       controller: new AbortController(),
       ops: new Set(),
       combinators: new Set(),
@@ -4606,6 +4610,10 @@ class RunCore {
     const recorded = this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence);
     if (recorded !== undefined) {
       scope.id = String(recorded.payload['scope_id']);
+      if (scope.shieldedByBody) {
+        // 0.5.0 and earlier opened a scope inside a shield like any other.
+        scope.shieldParent = recorded.payload['shield_parent'] === true;
+      }
     } else {
       const routes = this.#routes;
       if (routes === undefined) {
@@ -6678,8 +6686,10 @@ export class WorkflowContext {
    * ```
    *
    * The run's cancellation arrives at the first wait after `body`, if it
-   * hasn't yet. A scope's cancellation isn't held back: open the scope with
-   * `shieldParent` for that. The Server's cleanup deadline stays as it is.
+   * hasn't yet. A scope opened while `body` runs isn't cancelled with the run
+   * or its parent scope either; its own `cancel()` works as always. The
+   * cancellation of a scope around the shield isn't held back. The Server's
+   * cleanup deadline stays as it is.
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
   cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {

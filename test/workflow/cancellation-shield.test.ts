@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineWorkflow, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { CancelledError, defineActivity, defineSignal, defineWorkflow, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
@@ -14,10 +14,12 @@ const isCancelled = (error: unknown): string => (error instanceof CancelledError
 const activities = (history: History): unknown[] => history.events.filter((event) => event.event_type === 'ActivityScheduled').map((event) => event.payload['sequence']);
 const deliveredAt = (history: History): unknown[] => history.events.filter((event) => event.event_type === 'CooperativeCancellationDelivered').map((event) => event.payload['sequence']);
 
-/** The run's request, which reaches the scope too if one is open. */
+const openings = (history: History) => history.events.filter((event) => event.event_type === 'CancellationScopeOpened');
+
+/** The run's request, which reaches every open scope that isn't shielded from it. */
 function cancelRun(history: History): void {
   history.requestRunCancellation('stop');
-  for (const event of history.events.filter(({ event_type }) => event_type === 'CancellationScopeOpened')) {
+  for (const event of openings(history).filter(({ payload }) => payload['shield_parent'] !== true)) {
     history.propagateScopeRequest(String(event.payload['scope_id']), 'root');
   }
 }
@@ -85,6 +87,86 @@ describe('ctx.cancellationShield()', () => {
       assert.deepEqual(deliveredAt(history), [1]);
     });
   }
+
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`holds it back in a scope that is opened inside, ${mode}`, async () => {
+      const { result, history } = await outcome(
+        async (ctx) => {
+          const kept = await ctx.cancellationShield(() =>
+            ctx.cancellationScope((outer) => outer.cancellationScope(async (scope) => [await scope.activity(work, '1'), await scope.activity(work, '2')])),
+          );
+          return [...kept, await ctx.activity(work, '3').catch(isCancelled)];
+        },
+        [cancelRun, (h) => h.complete(3, 'one'), (h) => h.complete(4, 'two')],
+        mode,
+      );
+      assert.deepEqual(result, ['one', 'two', 'cancelled root']);
+      assert.deepEqual(openings(history).map((event) => event.payload['shield_parent']), [true, true]);
+      assert.deepEqual(deliveredAt(history), [5]);
+    });
+
+    test(`a scope inside can still be cancelled by itself, ${mode}`, async () => {
+      const stop = defineSignal<[]>('test.stop');
+      const { result } = await outcome(
+        async (ctx) =>
+          await ctx.cancellationShield(async () => {
+            const waited = await ctx
+              .cancellationScope(async (scope) => {
+                ctx.setSignalHandler(stop, () => {
+                  scope.cancel('enough');
+                });
+                return await scope.sleep(600);
+              })
+              .catch(isCancelled);
+            return [waited, await ctx.activity(work, '1')];
+          }),
+        [
+          (h) => h.signal('test.stop'),
+          () => undefined,
+          (h) => h.complete(Number(activities(h)[0]), 'one'),
+        ],
+        mode,
+      );
+      assert.deepEqual(result, ['cancelled scope', 'one']);
+    });
+  }
+
+  test('a scope opened after the shield is cancelled with the run', async () => {
+    const { result, history } = await outcome(
+      async (ctx) => {
+        await ctx.cancellationShield(() => 7);
+        return await ctx.cancellationScope((scope) => scope.sleep(600)).catch(isCancelled);
+      },
+      [cancelRun],
+      'cold',
+    );
+    assert.equal(result, 'cancelled scope');
+    assert.deepEqual(openings(history).map((event) => event.payload['shield_parent']), [false]);
+  });
+
+  test('follows a history in which 0.5.0 opened the scope like any other', async () => {
+    const flow = (shielded: boolean) =>
+      defineWorkflow('test.shield', async (ctx) => {
+        const body = async () => [await ctx.cancellationScope((scope) => scope.activity(work, '1')).catch(isCancelled), await ctx.sleep(1).catch(isCancelled)];
+        return await (shielded ? ctx.cancellationShield(body) : body());
+      });
+    // 0.5.0 opened it without shield_parent, as a workflow without a shield does.
+    const { history } = await drive(flow(false), [cancelRun], undefined, 'cold');
+    assert.deepEqual(openings(history).map((event) => event.payload['shield_parent']), [false]);
+    const at = (type: string): number => history.events.findIndex((event) => event.event_type === type);
+    for (const [length, delivers] of [
+      [at('CooperativeCancellationRequested'), false],
+      [at('CancellationScopeRequested') + 1, true],
+      [at('CancellationScopeDelivered') + 1, false],
+    ] as const) {
+      assert.ok(length > 0);
+      const run = new WorkflowRun(flow(true), options({ routes: stubRoutes() }));
+      const replayed = await run.activate(history.events.slice(0, length));
+      run.dispose();
+      assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
+      assert.equal(replayed.steps.some((step) => step.kind === 'route' && step.route === 'cancellation-scopes/deliver'), delivers, `${length} events`);
+    }
+  });
 
   test('passes on the result or the error of a function, and ends either way', async () => {
     const { result, history } = await outcome(

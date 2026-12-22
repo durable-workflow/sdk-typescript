@@ -798,10 +798,16 @@ const result = await ctx.saga().run(async (saga) => {
 **The cancellation shield.** While the body of `ctx.cancellationShield()`
 runs, the run's own cooperative cancellation is not delivered at its awaits.
 It is delivered at the first await after the body, if the workflow makes
-one. A scope's cancellation is not held back; `shieldParent` is for that.
-The shield is local to the engine, as in the PHP, Python and Rust SDKs: no
-Server scope is opened, so it needs no `cancellation_scopes` capability,
-records nothing and replays the same way. Adding or removing a shield can
+one. A scope opened while the body runs is opened with `shield_parent`, so
+Native does not pass a request of the run or of the parent scope on to it.
+Its own request is delivered as always. SDK 0.5.0 opened such a scope without
+`shield_parent`; replay follows what history records. Every scope opened
+during that time counts, also one that concurrent code outside the body opens.
+The cancellation of a scope around the shield is not held back
+([#148](https://github.com/durable-workflow/sdk-typescript/issues/148)).
+The shield itself is local to the engine, as in the PHP, Python and Rust SDKs:
+no Server scope is opened for it, so it needs no `cancellation_scopes`
+capability, records nothing and replays the same way. Adding or removing a shield can
 still change where a cancellation is delivered, so it changes the replay of
 runs whose cancellation was already delivered at that point.
 

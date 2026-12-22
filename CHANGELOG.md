@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.1 - 2026-12-22
+
+- **`ctx.cancellationShield()` also protects a scope that you open inside it.**
+  In 0.5.0, a run's cancellation still interrupted a wait in such a scope, for
+  example `ctx.cancellationShield(() => ctx.cancellationScope(…))`. Now the scope
+  finishes, and the run's cancellation arrives at the first step after the
+  shield. `scope.cancel()` works as before. The same rule applies to all
+  Durable Workflow SDKs
+  ([#148](https://github.com/durable-workflow/sdk-typescript/issues/148)).
+  - **If you stay on 0.5.0,** open the scope with `{ shieldParent: true }`.
+  - The cancellation of a scope *around* the shield is still not held back. That
+    needs a change in the Server first
+    ([server#2054](https://github.com/durable-workflow/server/issues/2054)).
+- **When you upgrade,** existing runs continue, and a scope that 0.5.0 or earlier
+  opened inside a shield keeps its behaviour. Replace all workers of a task queue:
+  an older worker can't replay a run in which 0.5.1 opened a scope inside a
+  shield. That includes scopes opened by a compensation of `ctx.saga()`.
+
 ## 0.5.0 - 2026-12-22
 
 - **`ctx.cancellationShield(body)`** holds the run's cancellation back while
