@@ -13,9 +13,11 @@
 export {
   type ActivationResult,
   type ChaosOptions,
+  type HistoryExport,
   type MacrotaskScheduler,
   type NondeterminismReport,
   replay,
+  type ReplayOptions,
   WorkflowRun,
   type WorkflowRunOptions,
 } from '../workflow/engine.ts';
