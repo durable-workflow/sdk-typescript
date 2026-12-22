@@ -309,6 +309,25 @@ export function scheduleDescription(answer: Record<string, unknown>): ScheduleDe
   };
 }
 
+/** @internal A page of the schedule's audit history from the Server's answer. */
+function scheduleHistoryPage(answer: Record<string, unknown>): ScheduleHistoryPage {
+  const events = Array.isArray(answer['events']) ? (answer['events'] as unknown[]) : [];
+  return {
+    events: events.map((entry) => {
+      const event = record(entry);
+      return {
+        sequence: count(event['sequence']),
+        eventType: text(event['event_type']) ?? '',
+        recordedAt: text(event['recorded_at']),
+        workflowId: text(event['workflow_instance_id']),
+        runId: text(event['workflow_run_id']),
+        payload: record(event['payload']),
+      };
+    }),
+    nextCursor: answer['has_more'] === true && typeof answer['next_cursor'] === 'number' ? answer['next_cursor'] : null,
+  };
+}
+
 /** @internal The create request body. */
 export function createScheduleBody(options: ScheduleOptions): Record<string, unknown> {
   if (options === null || typeof options !== 'object') {
@@ -350,6 +369,38 @@ export function scheduleListQuery(options: ScheduleListOptions): Record<string, 
   return query;
 }
 
+/** Which part of a schedule's audit history to read. */
+export interface ScheduleHistoryOptions {
+  /** The most events one page holds, 1 to 500 (default 100). */
+  limit?: number;
+  /** Reads the events after this sequence: the `nextCursor` of the page before. */
+  afterSequence?: number;
+}
+
+/** One entry of a schedule's audit history. */
+export interface ScheduleHistoryEvent {
+  /** The event's position in the schedule's history, from 1. */
+  sequence: number;
+  /** What happened, for example `ScheduleCreated`, `SchedulePaused`, `ScheduleTriggered` or `ScheduleDeleted`. */
+  eventType: string;
+  /** When the Server recorded it (RFC 3339). */
+  recordedAt: string | null;
+  /** The id of the workflow the schedule started, for a fire. */
+  workflowId: string | null;
+  /** The id of the run the schedule started, for a fire. */
+  runId: string | null;
+  /** The details the Server recorded, among them who made the change. */
+  payload: Record<string, unknown>;
+}
+
+/** One page of a schedule's audit history. */
+export interface ScheduleHistoryPage {
+  /** The events, oldest first. */
+  events: ScheduleHistoryEvent[];
+  /** The `afterSequence` of the next page, or `null` on the last one. */
+  nextCursor: number | null;
+}
+
 /** A schedule by id. Get one from {@link Client.createSchedule} or {@link Client.scheduleHandle}. */
 export class ScheduleHandle {
   /** The schedule id. */
@@ -362,8 +413,8 @@ export class ScheduleHandle {
     this.scheduleId = scheduleId(id);
   }
 
-  async #call(operation: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE', suffix: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const request: { plane: 'control'; method: typeof method; body?: unknown } = { plane: 'control', method };
+  async #call(operation: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE', suffix: string, body?: Record<string, unknown>, query: Record<string, number> = {}): Promise<Record<string, unknown>> {
+    const request: { plane: 'control'; method: typeof method; body?: unknown; query: Record<string, number> } = { plane: 'control', method, query };
     if (body !== undefined) {
       request.body = body;
     }
@@ -373,6 +424,35 @@ export class ScheduleHandle {
   /** Describes the schedule. */
   async describe(): Promise<ScheduleDescription> {
     return scheduleDescription(await this.#call('describe schedule', 'GET', ''));
+  }
+
+  /**
+   * Reads one page of the schedule's audit history: its creation, changes,
+   * pauses, fires and skipped fires. The Server keeps it after the schedule
+   * is deleted.
+   */
+  async historyPage(options: ScheduleHistoryOptions = {}): Promise<ScheduleHistoryPage> {
+    const query: Record<string, number> = {};
+    if (options.limit !== undefined) {
+      query['limit'] = wholeSeconds('history limit', options.limit, 1, 500);
+    }
+    if (options.afterSequence !== undefined) {
+      query['after_sequence'] = wholeSeconds('afterSequence', options.afterSequence, 0, Number.MAX_SAFE_INTEGER);
+    }
+    return scheduleHistoryPage(await this.#call('read schedule history', 'GET', '/history', undefined, query));
+  }
+
+  /**
+   * Iterates over the schedule's audit history, oldest event first, reading
+   * further pages as needed. `limit` is the size of a page, not of the whole.
+   */
+  async *history(options: ScheduleHistoryOptions = {}): AsyncGenerator<ScheduleHistoryEvent, void, undefined> {
+    let next: ScheduleHistoryOptions | null = options;
+    while (next !== null) {
+      const page: ScheduleHistoryPage = await this.historyPage(next);
+      yield* page.events;
+      next = page.nextCursor === null ? null : { ...options, afterSequence: page.nextCursor };
+    }
   }
 
   /** Changes the given fields; omitted fields stay as they are. */

@@ -394,6 +394,27 @@ describe('Client signal-with-start, start options and schedules', () => {
     assert.equal(calls.at(-1)?.url.searchParams.get('page_size'), '10');
   });
 
+  test('schedule.history reads every page of the audit history', async () => {
+    const event = (sequence: number, event_type: string, extra: Record<string, unknown> = {}) => ({ sequence, event_type, recorded_at: '2026-01-01T00:00:00+00:00', payload: { n: sequence }, ...extra });
+    const { calls, client } = server({
+      'GET /schedules/s-1/history': [
+        () => ({ body: { events: [event(1, 'ScheduleCreated'), event(2, 'SchedulePaused')], has_more: true, next_cursor: 2 } }),
+        () => ({ body: { events: [event(3, 'ScheduleTriggered', { workflow_instance_id: 'w-1', workflow_run_id: 'r-1' })], has_more: false, next_cursor: null } }),
+      ],
+    });
+    const handle = client.scheduleHandle('s-1');
+    const events = [];
+    for await (const entry of handle.history({ limit: 2 })) {
+      events.push(entry);
+    }
+    assert.deepEqual(events.map((entry) => entry.eventType), ['ScheduleCreated', 'SchedulePaused', 'ScheduleTriggered']);
+    assert.deepEqual(events[2], { sequence: 3, eventType: 'ScheduleTriggered', recordedAt: '2026-01-01T00:00:00+00:00', workflowId: 'w-1', runId: 'r-1', payload: { n: 3 } });
+    assert.deepEqual(calls.map((call) => call.url.search), ['?limit=2', '?limit=2&after_sequence=2']);
+    assert.equal((await handle.historyPage()).nextCursor, null);
+    await assert.rejects(handle.historyPage({ limit: 501 }), TypeError);
+    await assert.rejects(handle.historyPage({ afterSequence: -1 }), TypeError);
+  });
+
   test('schedule inputs are checked before sending', async () => {
     const { calls, client } = server({});
     await assert.rejects(client.createSchedule({ spec: {}, action: { workflow: order } }), /cron expression or an interval/);
