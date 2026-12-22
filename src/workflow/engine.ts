@@ -6564,6 +6564,14 @@ export class WorkflowContext {
    * order. A handler that throws fails the workflow.
    */
   setSignalHandler<Payload extends readonly unknown[]>(
+    signal: SignalReference<Payload>,
+    handler: NoInfer<(...args: Payload) => void | PromiseLike<void>> | undefined,
+  ): void;
+  setSignalHandler<Payload extends readonly unknown[]>(
+    signal: SignalReference<Payload> | string,
+    handler: ((...args: Payload) => void | PromiseLike<void>) | undefined,
+  ): void;
+  setSignalHandler<Payload extends readonly unknown[]>(
     signal: SignalReference<Payload> | string,
     handler: ((...args: Payload) => void | PromiseLike<void>) | undefined,
   ): void {
@@ -6571,6 +6579,14 @@ export class WorkflowContext {
   }
 
   /** Answers a query from the workflow's state. The handler returns its answer synchronously and must not change state. */
+  setQueryHandler<Args extends readonly unknown[], Result>(
+    query: QueryReference<Args, Result>,
+    handler: NoInfer<(...args: Args) => Result> | undefined,
+  ): void;
+  setQueryHandler<Args extends readonly unknown[], Result>(
+    query: QueryReference<Args, Result> | string,
+    handler: ((...args: Args) => Result) | undefined,
+  ): void;
   setQueryHandler<Args extends readonly unknown[], Result>(
     query: QueryReference<Args, Result> | string,
     handler: ((...args: Args) => Result) | undefined,
@@ -6584,6 +6600,16 @@ export class WorkflowContext {
    * durable call: it must settle before the workflow goes quiet. An optional
    * `validator` can reject the update before Native accepts it.
    */
+  setUpdateHandler<Args extends readonly unknown[], Result>(
+    update: UpdateReference<Args, Result>,
+    handler: NoInfer<(...args: Args) => Result | PromiseLike<Result>> | undefined,
+    options?: NoInfer<UpdateHandlerOptions<Args>>,
+  ): void;
+  setUpdateHandler<Args extends readonly unknown[], Result>(
+    update: UpdateReference<Args, Result> | string,
+    handler: ((...args: Args) => Result | PromiseLike<Result>) | undefined,
+    options?: UpdateHandlerOptions<Args>,
+  ): void;
   setUpdateHandler<Args extends readonly unknown[], Result>(
     update: UpdateReference<Args, Result> | string,
     handler: ((...args: Args) => Result | PromiseLike<Result>) | undefined,

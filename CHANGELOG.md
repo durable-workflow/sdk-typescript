@@ -17,6 +17,9 @@
   while it still waits for the Server ends without an error.
 - A worker that is stopped says how many activities it waits for. The lines it prints
   start with the time.
+- **An activity may ignore its arguments.** `implementActivity(greet, () => 'hello')`
+  didn't pass type checks when `greet` takes arguments. The same goes for signal,
+  query and update handlers.
 - The README's Server also starts Waterline, its web page.
 
 ## 0.5.4 - 2026-12-22

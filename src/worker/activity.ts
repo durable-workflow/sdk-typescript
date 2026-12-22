@@ -199,6 +199,15 @@ export interface ActivityImplementation<Args extends readonly unknown[] = readon
  * Pairs an activity reference (or an explicit wire name) with its
  * implementation. The reference's type parameters type the implementation.
  */
+// The reference alone gives the types, so an implementation may leave out arguments it doesn't use.
+export function implementActivity<Args extends readonly unknown[], Result>(
+  reference: ActivityReference<Args, Result>,
+  run: NoInfer<ActivityFunction<Args, Awaited<Result>>>,
+): ActivityImplementation<Args, Awaited<Result>>;
+export function implementActivity<Args extends readonly unknown[], Result>(
+  reference: ActivityReference<Args, Result> | string,
+  run: ActivityFunction<Args, Awaited<Result>>,
+): ActivityImplementation<Args, Awaited<Result>>;
 export function implementActivity<Args extends readonly unknown[], Result>(
   reference: ActivityReference<Args, Result> | string,
   run: ActivityFunction<Args, Awaited<Result>>,
