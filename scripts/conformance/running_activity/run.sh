@@ -2,6 +2,8 @@
 # Checks, on a real Native Server, that a running activity is never started
 # again by its own worker: across the worker's heartbeats, and across a
 # Server outage longer than the Server's 30-second worker staleness window.
+# Also checks that two live workers on one worker id don't replace each other
+# in a loop.
 #
 #   bash scripts/conformance/running_activity/run.sh TARBALL|npm:VERSION
 #
@@ -51,6 +53,7 @@ wait_ready
 
 failed=0
 node "$here/driver.ts" heartbeats || failed=1
+node "$here/driver.ts" shared-worker-id || failed=1
 
 node "$here/driver.ts" outage "$scratch/running" &
 driver=$!
