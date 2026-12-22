@@ -1,0 +1,81 @@
+{
+  "case": "update_input",
+  "boundary": "committed_update_input",
+  "status": "pass",
+  "notes": [
+    "The committed update input is the fixture's long_max payload. TypeScript binds no payload type, so the incompatible worker decodes longs as numbers and refuses long_max as unsafe_integer; the compatible worker decodes longs as bigints.",
+    "history committed through 8 before the faults"
+  ],
+  "binding": {
+    "incompatible": "worker longs: 'number'",
+    "compatible": "worker longs: 'bigint'"
+  },
+  "payload": {
+    "golden_case": "long_max",
+    "blob": "wwHioz3/VYAiNwT+//////////8B",
+    "value_pointer": "/arguments/0"
+  },
+  "workflow_id": "general-ts040-dr-update-input-accfe619",
+  "run_id": "01MADTPZ273R4KJQ4YAPQ1H1NS",
+  "fault_event": "UpdateAccepted",
+  "fault_sequence": 4,
+  "codec_error": {
+    "expected": "unsafe_integer",
+    "fixture": "value_kind_mismatch"
+  },
+  "faults": [
+    {
+      "task_id": "01MADTQ37NNW7F8WXFCC6W6GCM",
+      "polled": {
+        "lease_owner": "general-ts040-dr-update-input-accfe619-incompatible-ee1b3563",
+        "workflow_task_attempt": 1
+      },
+      "lease_owner": "general-ts040-dr-update-input-accfe619-incompatible-ee1b3563",
+      "workflow_task_attempt": 1,
+      "status": 200,
+      "type": "PayloadDecodeFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 4,
+      "message": "workflow history payload could not be decoded: unsafe_integer in UpdateAccepted at history sequence 4",
+      "codec_error": "unsafe_integer",
+      "at_ms": 4479,
+      "consecutive_fault_count": 1,
+      "available_at": "2026-12-22T02:54:02.250000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    },
+    {
+      "task_id": "01MADTQ3CVT80HCYC2DCPAYS3K",
+      "polled": {
+        "lease_owner": "general-ts040-dr-update-input-accfe619-incompatible-ee1b3563",
+        "workflow_task_attempt": 2
+      },
+      "lease_owner": "general-ts040-dr-update-input-accfe619-incompatible-ee1b3563",
+      "workflow_task_attempt": 2,
+      "status": 200,
+      "type": "PayloadDecodeFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 4,
+      "message": "workflow history payload could not be decoded: unsafe_integer in UpdateAccepted at history sequence 4",
+      "codec_error": "unsafe_integer",
+      "at_ms": 5874,
+      "consecutive_fault_count": 2,
+      "available_at": "2026-12-22T02:54:04.658000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    }
+  ],
+  "second_attempt_delay_ms": 1384,
+  "prefix_preserved": true,
+  "final_status": "completed",
+  "settled_work": {
+    "update_accepted_events": 1,
+    "update_completed_events": 1
+  },
+  "expected_settled_work": {
+    "update_accepted_events": 1,
+    "update_completed_events": 1
+  },
+  "result_matches": true,
+  "offline_replay": "pass"
+}
