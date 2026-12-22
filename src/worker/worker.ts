@@ -101,6 +101,11 @@ export interface WorkerOptions extends TransportOptions {
    * and the Server gives the first one's running tasks out again. In a
    * rolling deploy, where the new process starts before the old one stops,
    * leave it out or use an id that is unique per process.
+   *
+   * A worker that loses its registration, to another process or after an
+   * outage of more than 30 seconds, registers again under the same id. It
+   * first lets its running activities finish and takes no new work meanwhile,
+   * so a long activity delays that.
    */
   workerId?: string;
   /** A build id sent as `build_id` on registration and polls. */
@@ -665,10 +670,10 @@ function stopReason(controller: AbortController): ActivityStopped | undefined {
 }
 
 /**
- * Heartbeat refusals that mean the Server no longer has this registration.
- * Any other 404, such as a proxy's while the Server is down, does not.
+ * Heartbeat refusals that mean this worker has to register again. Any other
+ * 404, such as a proxy's while the Server is down, does not.
  */
-const REGISTRATION_LOST = new Set(['stale_worker_registration', 'lease_credential_mismatch', 'worker_not_registered']);
+const REGISTRATION_LOST = new Set(['stale_worker_registration', 'lease_credential_mismatch', 'worker_not_registered', 'worker_registration_superseded']);
 
 function registrationLost(error: unknown): boolean {
   return error instanceof ServerError && REGISTRATION_LOST.has(error.reason);
@@ -1031,6 +1036,8 @@ export class Worker {
   #workerSessionsNegotiated = false;
   #registering: Promise<Registration> | null = null;
   #reregistering: Promise<void> | null = null;
+  /** The token of a registration known to be lost; it stays the current one until the worker has registered again. */
+  #lostToken: string | null = null;
   /** Lost registrations replaced in a row; a heartbeat accepted a full interval after the last one resets it. */
   #recoveries = 0;
   #recoveredAt = 0;
@@ -1045,8 +1052,6 @@ export class Worker {
   #running = false;
   #stop: AbortController | null = null;
   #activityControllers = new Set<AbortController>();
-  /** Attempts whose registration was lost: whatever they produce is not reported. */
-  readonly #abandonedActivities = new WeakSet<AbortController>();
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #localControllers = new Set<AbortController>();
   #localStopping = false;
@@ -1524,9 +1529,6 @@ export class Worker {
         if (signal.aborted || retryable(error)) {
           throw error;
         }
-        if (registrationLost(error)) {
-          this.#abandonActivities();
-        }
       }
     }
     this.#confirmedStalePolls = 0;
@@ -1545,30 +1547,36 @@ export class Worker {
   }
 
   /**
-   * Another live process with the same worker id loses its registration to
-   * this one and registers again in turn, so recoveries in a row wait longer
-   * each time: without that, the two would replace each other as fast as the
-   * Server answers. A shutdown ends the wait and always wins.
+   * Replaces a lost registration. Registering puts every activity leased to
+   * this worker back in the queue, so the running ones finish and report
+   * first, and the poll loops take no new work meanwhile. The Server still
+   * accepts those reports when it only superseded the registration, as it
+   * does after an outage in which another worker recovered a workflow task
+   * of this one. It refuses them when another process registered the id.
+   *
+   * That other process loses its registration to this one and registers again
+   * in turn, so recoveries in a row are spaced further apart each time. A
+   * shutdown ends the wait and always wins.
    */
   async #recoverRegistration(signal: AbortSignal, lost: string): Promise<void> {
+    this.#lostToken = lost;
     const attempt = ++this.#recoveries;
     const delayMs = reregistrationDelay(attempt);
     this.#logger.warn?.(
       attempt === 1
-        ? 'worker registration was lost; registering again'
-        : 'worker registration was lost again; another live process may use this worker id',
-      { workerId: this.workerId, attempt, delayMs },
+        ? 'worker registration was lost; taking no new work until running activities have finished and the worker has registered again'
+        : 'worker registration was lost again; taking no new work until the worker has registered again. Another live process may use this worker id',
+      { workerId: this.workerId, attempt, delayMs, runningActivities: this.#activeActivityTasks },
     );
-    this.#cache.clear();
-    this.#sticky.clear();
-    this.#sessions?.clear();
-    await sleep(delayMs, signal);
+    await Promise.all([sleep(delayMs, signal), this.#activitiesFinished(signal)]);
     if (signal.aborted) {
       return;
     }
+    this.#cache.clear();
+    this.#sticky.clear();
+    this.#sessions?.clear();
     const { registrationToken } = await this.#register(signal);
     this.#recoveredAt = performance.now();
-    this.#abandonActivities();
     this.#logger.warn?.('worker replaced its lost registration', {
       workerId: this.workerId,
       attempt,
@@ -1577,15 +1585,14 @@ export class Worker {
     });
   }
 
-  /**
-   * Stops the running activities of a lost registration. The Server gives
-   * them out again when the worker id registers, or has already closed them,
-   * so it takes no result, failure or heartbeat from these attempts.
-   */
-  #abandonActivities(): void {
-    for (const controller of this.#activityControllers) {
-      this.#abandonedActivities.add(controller);
-      this.#stopActivity(controller, 'lease_lost', "the worker's registration was lost, so the Server gives the activity out again");
+  /** Waits until no activity runs whose outcome the Server may still accept, or `signal` aborts. */
+  async #activitiesFinished(signal: AbortSignal): Promise<void> {
+    const settled = (controller: AbortController): boolean => {
+      const reason = stopReason(controller)?.reason;
+      return reason === 'lease_lost' || reason === 'session_lost';
+    };
+    while (!signal.aborted && ![...this.#activityControllers].every(settled)) {
+      await sleep(50, signal);
     }
   }
 
@@ -1626,7 +1633,6 @@ export class Worker {
           return;
         }
         if (registrationLost(error)) {
-          this.#abandonActivities();
           await this.#reregister(signal, token).catch((cause: unknown) => {
             this.#logger.error?.('worker registration failed', { error: String(cause) });
           });
@@ -1791,6 +1797,8 @@ export class Worker {
     let refusal: { error: unknown } | null = null;
     while (!stop.aborted) {
       await waitForSlot(inflight, slots, stop);
+      // A worker that lost its registration takes no new work until it has another.
+      await this.#reregistering?.catch(() => undefined);
       if (stop.aborted) {
         break;
       }
@@ -3051,25 +3059,11 @@ export class Worker {
       value = await implementation.run(context, ...args);
     } catch (error) {
       await finishSession();
-      if (this.#dropsOutcome(task, controller)) {
-        return;
-      }
       await this.#reportActivityError(task, controller, error);
       return;
     }
     await finishSession();
-    if (this.#dropsOutcome(task, controller)) {
-      return;
-    }
     await this.#completeActivity(task, controller, value);
-  }
-
-  #dropsOutcome(task: ActivityTask, controller: AbortController): boolean {
-    if (!this.#abandonedActivities.has(controller)) {
-      return false;
-    }
-    this.#logger.warn?.("activity outcome dropped: the worker's registration was lost while it ran", { taskId: task.task_id, activityType: task.activity_type });
-    return true;
   }
 
   /** The activity task's decoded arguments, or null once a failure that stops it was reported. */
@@ -3275,7 +3269,13 @@ export class Worker {
     } catch (error) {
       if (error instanceof ServerError && error.status === 409) {
         // The attempt was already closed, cancelled or reassigned.
-        this.#logger.warn?.(`activity ${action} was refused`, { taskId: task.task_id, reason: error.reason });
+        const replaced = this.#registration?.registrationToken === this.#lostToken || REGISTRATION_LOST.has(error.reason);
+        this.#logger.warn?.(
+          replaced
+            ? `activity ${action} was refused: this worker's registration was replaced while the activity ran, so its outcome is lost and the Server may run the activity again`
+            : `activity ${action} was refused`,
+          { taskId: task.task_id, activityType: task.activity_type, reason: error.reason },
+        );
         return;
       }
       throw error;
