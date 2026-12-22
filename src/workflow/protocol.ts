@@ -512,10 +512,12 @@ export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   'ActivityStarted',
   'ActivityHeartbeatRecorded',
   'ActivityRetryScheduled',
-  // A signal-with-start or use-existing start records the returned start on
-  // the open run; a repair replaces the delivering task; a schedule records
-  // the fire that started the run. None authors anything.
+  // A start with the id of this open run is recorded on it, returned with
+  // signal-with-start or use-existing and refused otherwise; a repair
+  // replaces the delivering task; a schedule records the fire that started
+  // the run. None authors anything.
   'StartAccepted',
+  'StartRejected',
   'RepairRequested',
   'ScheduleTriggered',
   // A signal or update is recorded when it arrives and applied when the
@@ -531,10 +533,13 @@ export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   // Timeout cleanup records its start before the engine-owned cooperative
   // cancellation request, which is what the workflow observes.
   'WorkflowTimeoutCleanupStarted',
+  // An audit of an activity outcome that was refused. It comes only with a
+  // run imported from Workflow.
+  'ActivityOutcomeRejected',
 ]);
 
 /** What Native records while it closes a run by itself, before the event that closes it. */
-const CLOSING_EVENTS: ReadonlySet<string> = new Set([
+export const CLOSING_EVENTS: ReadonlySet<string> = new Set([
   'CancelRequested',
   'TerminateRequested',
   'ActivityCancelled',
@@ -547,25 +552,73 @@ const CLOSING_EVENTS: ReadonlySet<string> = new Set([
   'ParentClosePolicyFailed',
 ]);
 
-/** What Native can record once a run is closed. */
-const CLOSED_EVENTS: ReadonlySet<string> = new Set(['ArchiveRequested', 'WorkflowArchived', 'ParentClosePolicyApplied', 'ParentClosePolicyFailed', 'ActivityOutcomeRejected']);
+/**
+ * Events that belong to steps other SDKs can author and this one can't. A run
+ * that holds one was started by another SDK, and replay refuses it.
+ */
+export const FOREIGN_EVENTS: ReadonlySet<string> = new Set([
+  'ChildWorkflowAwaited',
+  'ConditionWaitTimedOut',
+  'FailureHandled',
+  'SdkBehaviorFlagsActivated',
+  'SelectionCandidateReady',
+  'ServiceCallStarted',
+  'ServiceCallCompleted',
+  'ServiceCallFailed',
+  'ServiceCallCancelled',
+  'ServiceOperationScheduled',
+]);
+
+/** The payload keys by which an event names a step, a scope or a wait of the workflow. */
+const STEP_KEYS = [
+  'sequence',
+  'workflow_sequence',
+  'operation_sequence',
+  'turn_sequence',
+  'activity_execution_id',
+  'child_call_id',
+  'condition_wait_id',
+  'scope_id',
+  'selection_group_id',
+  'service_call_id',
+  'signal_wait_id',
+  'timer_id',
+] as const;
 
 /**
- * How many events of `history` the workflow could observe. A run that is
- * terminated, cancelled at once, timed out or past its cleanup deadline is
- * closed by the Server. It cancels what is open first, and no workflow code
- * runs after that.
+ * Whether replay may pass over an event of a type this SDK doesn't handle. An
+ * event that names a step can change what the workflow does, so it can't.
+ * Any other is news from outside, which the workflow has no way to observe.
+ */
+export function passesOver(event: HistoryEvent): boolean {
+  return !FOREIGN_EVENTS.has(event.event_type) && STEP_KEYS.every((key) => (event.payload[key] ?? null) === null);
+}
+
+/** The events that close a run, whoever closed it. */
+export const CLOSE_EVENTS: ReadonlySet<string> = new Set([
+  'WorkflowCompleted',
+  'WorkflowFailed',
+  'WorkflowContinuedAsNew',
+  'WorkflowCancelled',
+  'WorkflowTerminated',
+  'WorkflowTimedOut',
+]);
+
+/**
+ * How many events of `history` the workflow could observe. Nothing after a
+ * run's close is for its code, such as what the parent-close policy did. A run
+ * that is terminated, cancelled at once, timed out or past its cleanup
+ * deadline is closed by the Server, which cancels what is open first.
  */
 export function observableEvents(history: readonly HistoryEvent[]): number {
-  let end = history.length;
-  while (end > 0 && CLOSED_EVENTS.has((history[end - 1] as HistoryEvent).event_type)) {
-    end--;
-  }
-  const close = history[end - 1];
-  if (close === undefined || isRecordEvent(close) || !['WorkflowTerminated', 'WorkflowCancelled', 'WorkflowTimedOut'].includes(close.event_type)) {
+  const close = history.findLastIndex((event) => CLOSE_EVENTS.has(event.event_type));
+  if (close === -1) {
     return history.length;
   }
-  end--;
+  if (isRecordEvent(history[close] as HistoryEvent)) {
+    return close + 1;
+  }
+  let end = close;
   while (end > 0 && CLOSING_EVENTS.has((history[end - 1] as HistoryEvent).event_type)) {
     end--;
   }

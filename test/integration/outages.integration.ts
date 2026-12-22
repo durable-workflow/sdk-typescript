@@ -5,10 +5,30 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineWorkflow, implementActivity, type WorkerOptions } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, implementActivity, type WorkerOptions } from '../../src/index.ts';
 import { client, closed, history, registered, skip, start, unique, withWorker } from './support.ts';
 
 type Fetch = NonNullable<WorkerOptions['fetch']>;
+
+const stop = defineSignal<[]>('outage.stop');
+/** Starts a step and opens a scope in the same task. A signal cancels the scope while it waits. */
+const scoped = defineWorkflow(
+  'outage.scoped',
+  async (ctx): Promise<unknown[]> => {
+    const before = ctx.activity(work, 0);
+    let inScope: unknown = 'finished';
+    try {
+      await ctx.cancellationScope(async (scope) => {
+        ctx.setSignalHandler(stop, () => scope.cancel('stop'));
+        await scope.sleep(600);
+      });
+    } catch (error) {
+      inScope = (error as Error).name;
+    }
+    return [await before, inScope, await ctx.activity(work, 0)];
+  },
+  { signals: [stop] },
+);
 
 const work = defineActivity<[number], string>('outage.work');
 const single = defineWorkflow('outage.single', async (ctx, ms: number): Promise<string> => ctx.activity(work, ms));
@@ -141,6 +161,59 @@ describe('outages against a real Native Server', { skip }, () => {
       assert.equal(ended.result, 'done');
       assert.equal(ended.starts, 1);
       assert.ok(ended.ms < 15_000, `${ended.ms} ms`);
+    });
+  }
+
+  const cut = (path: RegExp, attempts: number, after: 'before' | 'recorded' | 'silent') => {
+    let hits = 0;
+    const fetchFor: Fetch = async (url, init) => {
+      if (!path.test(String(url)) || ++hits > attempts) {
+        return fetch(url, init);
+      }
+      if (after !== 'before') {
+        const { signal: _signal, ...rest } = init;
+        await (await fetch(url, rest)).text();
+      }
+      if (after === 'silent') {
+        const signal = init.signal as AbortSignal;
+        await new Promise((_resolve, reject) => {
+          const abort = (): void => reject(signal.reason as Error);
+          signal.aborted ? abort() : signal.addEventListener('abort', abort, { once: true });
+        });
+      }
+      throw new TypeError('fetch failed');
+    };
+    return { fetchFor, hits: () => hits };
+  };
+
+  for (const [name, path, attempts, after] of [
+    ['the answer to a checkpoint before a scope is lost', /cancellation-scopes\/checkpoint$/, 1, 'recorded'],
+    ['opening a scope fails', /cancellation-scopes\/open$/, 2, 'before'],
+    ['the answer to opening a scope is lost', /cancellation-scopes\/open$/, 1, 'recorded'],
+    ["the answer to a scope's delivery never comes", /cancellation-scopes\/prepare$/, 1, 'silent'],
+  ] as const) {
+    test(`a run goes on when ${name}`, async () => {
+      const queue = unique('outage-scope');
+      const fault = cut(path, attempts, after);
+      const activity = implementActivity(work, async (_context, _ms) => 'done');
+      await withWorker({ taskQueue: queue, workflows: [scoped], activities: [activity], pollTimeoutSeconds: 5, logger: {}, fetch: fault.fetchFor }, async () => {
+        await registered(queue);
+        const runId = await start(queue, scoped.name, queue, []);
+        const types = async (): Promise<string[]> => (await history(queue, runId)).map((event) => event.event_type);
+        const until = Date.now() + 60_000;
+        while (!(await types()).includes('TimerScheduled')) {
+          assert.ok(Date.now() < until, `the scope was not opened: ${(await types()).join(' ')}`);
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        await client().handle(queue).signal(stop);
+        const description = await closed(queue, 60_000);
+        assert.equal(description['status'], 'completed');
+        assert.deepEqual(await client().handle(queue).result(), ['done', 'CancelledError', 'done']);
+        const recorded = await types();
+        assert.equal(count(recorded, 'ActivityScheduled'), 2);
+        assert.equal(count(recorded, 'CancellationScopeOpened'), 1);
+        assert.ok(fault.hits() >= attempts, `${fault.hits()} requests`);
+      });
     });
   }
 

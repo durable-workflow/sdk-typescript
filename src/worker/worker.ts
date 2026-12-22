@@ -13,7 +13,7 @@
 import { CodecError } from '../codec/errors.ts';
 import { phpTrim } from '../php-trim.ts';
 import { randomUUID } from '../random.ts';
-import { SDK_IDENTITY } from '../version.ts';
+import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
 import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
@@ -462,6 +462,8 @@ function retryable(error: unknown): boolean {
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 /** How long any other request may take, except a poll. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/** A cancelled scope has 30 seconds by default, its delivery included, so a lost answer must leave time for another attempt. */
+const DELIVERY_TIMEOUT_MS = 10_000;
 /**
  * How long a worker that leaves the wait to the Server expects it to hold a
  * poll. The Server's default is 30 seconds, and it doesn't report its setting.
@@ -1162,6 +1164,8 @@ export class Worker {
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #localControllers = new Set<AbortController>();
   #localStopping = false;
+  /** Event types already logged as passed over. */
+  readonly #passedOver = new Set<string>();
   #activeWorkflowTasks = 0;
   #activeActivityTasks = 0;
   /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
@@ -2148,6 +2152,7 @@ export class Worker {
         await fail('query_rejected', `the run could not be replayed for the query: ${message}`);
         return;
       }
+      this.#reportPassedOver(run);
       const answer = run.query(task.query_name, decodeArguments(task.query_arguments, { longs }));
       if (!answer.found) {
         await fail('rejected_unknown_query', `the workflow set no handler for query ${task.query_name}`);
@@ -2618,11 +2623,22 @@ export class Worker {
       return;
     }
     const { run, result } = activated;
+    this.#reportPassedOver(run);
     if (result.outcome === 'released' || result.outcome === 'refused' || result.outcome === 'nondeterminism') {
       await this.#settleWithoutCommands(task, run, result, events);
       return;
     }
     await this.#completeWorkflowTask(task, run, result, events);
+  }
+
+  /** Logs once per type that replay passed over an event this SDK doesn't know. */
+  #reportPassedOver(run: WorkflowRun): void {
+    for (const type of run.passedOver) {
+      if (!this.#passedOver.has(type)) {
+        this.#passedOver.add(type);
+        this.#logger.warn?.('replay passed over a history event that this SDK does not know; it names no step of the workflow', { eventType: type, sdkVersion: SDK_VERSION });
+      }
+    }
   }
 
   /**
@@ -2809,7 +2825,7 @@ export class Worker {
     const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
-        timeoutMs: path === 'heartbeat' ? HEARTBEAT_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+        timeoutMs: path === 'heartbeat' ? HEARTBEAT_TIMEOUT_MS : /(prepare|deliver|deliver-cancellation)$/.test(path) ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
         ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
       });

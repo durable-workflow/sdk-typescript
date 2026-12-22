@@ -70,6 +70,20 @@
       "commit": "f0f484a603187f6898be946b3694e9ff6a342815",
       "source": "conformance/lifecycle/worker-lifecycle-v1.json",
       "sha256": "22ccc7cb685e8a329e386f491cb2502c4a99806dedb7b64409a83d3c60b85897"
+    },
+    {
+      "path": "fixtures/history/event-payloads.schema.json",
+      "repository": "durable-workflow/server",
+      "commit": "07495c522884b229312c3cedd815bb7e64136b80",
+      "source": "resources/platform-protocol-specs/history-event-payloads.schema.json",
+      "sha256": "7c0509d5215efd5a9fe18fa41db059aa83d84fed7d80d8184b5c4bab9faed17b"
+    },
+    {
+      "path": "fixtures/history/duplicate-start-refusals.json",
+      "repository": "durable-workflow/sdk-go",
+      "commit": "923b937e4c3ad714eef9a8906da84db810cd9456",
+      "source": "testdata/replay-regressions/duplicate-start-refusals.json",
+      "sha256": "7707b19550ccb2b5db946ce32febdc0586938320b8b2f76d981d8e963e44d3e1"
     }
   ]
 }

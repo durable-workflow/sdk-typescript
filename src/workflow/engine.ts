@@ -19,6 +19,7 @@
 // sent, and replay that would send a step other than the recorded one stops
 // with a nondeterminism error. Either way the task fails, not the run.
 
+import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { ApplicationFailure, classifyFailure } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
@@ -45,6 +46,7 @@ import {
   type LocalActivityReport,
   NON_BLOCKING_COMMANDS,
   observableEvents,
+  passesOver,
   START_PREFIX_EVENTS,
   selectionKind,
   type ServerCapabilities,
@@ -1201,6 +1203,8 @@ function localFailurePayload(fields: Record<string, unknown>): Record<string, un
 
 /** The state of one workflow run as a worker replays it. Not exported from the package. */
 class RunCore {
+  /** Event types this SDK doesn't know, which replay passed over. */
+  readonly passedOver = new Set<string>();
   readonly #options: WorkflowRunOptions;
   readonly #pairs: ReadonlySet<string>;
   readonly #scheduler: MacrotaskScheduler;
@@ -3558,8 +3562,12 @@ class RunCore {
       return;
     }
     if (!WAKE_EVENTS.has(type)) {
+      if (passesOver(event)) {
+        this.passedOver.add(type);
+        return;
+      }
       throw this.#poison(
-        new WorkflowShapeError('unsupported_history_event', `history event ${type} is not supported by this SDK`),
+        new WorkflowShapeError('unsupported_history_event', `history event ${type} is not supported by this SDK (${SDK_VERSION}); a newer version may support it`),
       );
     }
     if (type === 'SelectionResolved') {
@@ -4611,11 +4619,19 @@ class RunCore {
   /**
    * Native opens a scope at the next sequence it has recorded, so the
    * commands this task authored before the scope are committed first. The
-   * completion then leaves them out.
+   * completion then leaves them out. An earlier attempt of the task may have
+   * committed some of them already: history records those, and the Server
+   * refuses them a second time.
    */
   async #checkpoint(routes: WorkflowTaskRoutes): Promise<void> {
+    const recorded = this.#recordedThrough();
     const prefix = this.#outbox.filter(
-      (entry) => entry.activation === this.#activation && entry.auto !== true && entry.checkpointed !== true && entry.step.kind === 'command',
+      (entry) =>
+        entry.activation === this.#activation &&
+        entry.auto !== true &&
+        entry.checkpointed !== true &&
+        entry.step.kind === 'command' &&
+        (entry.sequence === null || entry.sequence > recorded),
     );
     if (prefix.length === 0) {
       return;
@@ -4643,6 +4659,18 @@ class RunCore {
       auto: true,
       match: () => null,
     });
+  }
+
+  /** The highest sequence of a step that history records, or 0. */
+  #recordedThrough(): number {
+    let last = 0;
+    for (const event of this.#history) {
+      const sequence = event.payload['sequence'];
+      if (typeof sequence === 'number' && sequence > last && this.#isRecord(event)) {
+        last = sequence;
+      }
+    }
+    return last;
   }
 
   #commitRequest(scope: ScopeState): void {
@@ -6651,6 +6679,14 @@ export class WorkflowRun {
   /** Whether the run has been disposed. */
   get disposed(): boolean {
     return this.#core.disposed;
+  }
+
+  /**
+   * The types of the events that replay passed over, because this SDK doesn't
+   * know them and they name no step of the workflow.
+   */
+  get passedOver(): ReadonlySet<string> {
+    return this.#core.passedOver;
   }
 
   /** Whether history has recorded the run's completion, failure or continue-as-new. */
