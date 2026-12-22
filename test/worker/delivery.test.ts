@@ -749,6 +749,29 @@ describe('a worker that stops while an activity runs', () => {
     });
   }
 
+  test('ends soon after a loss when the Server takes requests and never answers', { timeout: 20_000 }, async () => {
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: 'a', type: charge.name, arguments: encodeArguments([]) }));
+    const controller = new AbortController();
+    const { subject } = worker(server, {
+      activityShutdownGraceMs: 200,
+      fetch: (url, init) => {
+        if (!/\/(complete|deregister)$/.test(url)) {
+          return server.fetch(url, init);
+        }
+        controller.abort();
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        });
+      },
+      activities: [implementActivity(charge, () => 'charged')],
+    });
+    const began = performance.now();
+    await assert.rejects(subject.run({ signal: controller.signal }), ActivityOutcomesLostError);
+    const seconds = (performance.now() - began) / 1000;
+    assert.ok(seconds >= 6.9 && seconds < 9, `ended after ${seconds} s`);
+  });
+
   test('gives up a request without an answer after 10 seconds, and sends the report again', { timeout: 20_000 }, async () => {
     const server = new FakeServer();
     server.activityTasks.push(activityTask({ id: 'a', type: charge.name, arguments: encodeArguments([]) }));
