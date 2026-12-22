@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.4.6 - 2026-12-22
+
+- **A run no longer stops when somebody starts a workflow with its workflow
+  id.** The Server refuses such a start (`instance_already_started`, the
+  default) and records `StartRejected` in the history of the open run. No
+  earlier version knew that event, so every further workflow task of the run
+  failed. `duplicatePolicy: 'use-existing'` avoids it
+  ([.github#896](https://github.com/durable-workflow/.github/issues/896)).
+  - **Runs that stopped while they waited** go on after the upgrade.
+  - **Runs whose workflow task was running when the start was refused** are
+    blocked as nondeterministic. After the upgrade, call `handle.repair()` for
+    each. `GET /api/workflows/{workflowId}/debug` shows them:
+    `latest_workflow_task_failure` has `replay_blocked: true` and a message
+    that names `StartRejected`.
+  - A test now compares the event types this SDK handles with the Server's
+    list, so a new one fails here first.
+- **Replay passes over an event type it doesn't know, unless the event names a
+  step, a scope or a wait of the workflow.** The worker logs each such type
+  once. It still refuses the others, and the error says that a newer version of
+  the SDK may support them.
+- **A run no longer gets stuck when a request fails while it opens a
+  cancellation scope.** If a step was started in the same workflow task, the
+  worker sent it again with each attempt, and the Server refused it each time.
+  A lost answer or a short outage was enough. Runs that are stuck this way go
+  on after the upgrade
+  ([#124](https://github.com/durable-workflow/sdk-typescript/issues/124)).
+- **A lost answer no longer uses up the time a cancelled scope has.** The
+  worker waits 10 seconds, not 30, for the answer to a request that delivers a
+  cancellation. A scope has 30 seconds by default, and after that the Server
+  refuses its delivery for good.
+- **A cleanup step no longer runs twice when a group member finishes while the
+  cancellation of its group is delivered.** The workflow saw such a member as
+  cancelled, but history lists its result first. If workflow code looked at that
+  member by itself, for example with `work.then(...)` beside
+  `ctx.all([work, ...])`, the next cold replay took the other path. A cleanup
+  step could run again and another one never, without an error. All earlier
+  versions do this, for a run and for a scope. Now the workflow sees the
+  member's result, and every replay does too
+  ([#120](https://github.com/durable-workflow/sdk-typescript/issues/120)).
+  - **Runs recorded by an earlier version** replay as they do in 0.4.5. History
+    doesn't tell what the workflow saw, so the SDK can't repair them.
+  - **To find them,** look for an outcome of a group member
+    (`ActivityCompleted`, `ActivityFailed`, `TimerFired`) between the
+    cancellation's request and its delivery
+    (`CooperativeCancellationDelivered` or `CancellationScopeDeliveryPrepared`).
+    Only workflows that look at a member by itself are affected. Check by hand
+    whether their cleanup ran as it should.
+  - The worker reads history once more after such a delivery, and only if
+    workflow code looks at a member by itself.
+- **Queries on a run that the Server closed are answered:** a run that was
+  terminated, cancelled with `cancel()` or timed out. They used to fail with
+  `history event TerminateRequested is not supported by this SDK` or a similar
+  message. The answer is the state in which the Server closed the run
+  ([#116](https://github.com/durable-workflow/sdk-typescript/issues/116)).
+
 ## 0.4.5 - 2026-12-22
 
 - **A run that is cancelled before its next step now observes the

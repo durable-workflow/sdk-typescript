@@ -13,13 +13,13 @@
 import { CodecError } from '../codec/errors.ts';
 import { phpTrim } from '../php-trim.ts';
 import { randomUUID } from '../random.ts';
-import { SDK_IDENTITY } from '../version.ts';
+import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
 import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
-import { type ActivationResult, WorkflowRun } from '../workflow/engine.ts';
+import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError, UnsupportedWorkflowPatchError } from '../workflow/errors.ts';
 import {
   checkStagedPatchIds,
@@ -462,6 +462,8 @@ function retryable(error: unknown): boolean {
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 /** How long any other request may take, except a poll. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/** A cancelled scope has 30 seconds by default, its delivery included, so a lost answer must leave time for another attempt. */
+const DELIVERY_TIMEOUT_MS = 10_000;
 /**
  * How long a worker that leaves the wait to the Server expects it to hold a
  * poll. The Server's default is 30 seconds, and it doesn't report its setting.
@@ -1102,6 +1104,12 @@ function reregistrationDelay(recovery: number): number {
   return Math.round(Math.min(MAX_REREGISTRATION_DELAY_MS, 1_000 * 2 ** Math.min(recovery - 2, 6)) * jitter);
 }
 
+/** The sequences of the operations that an accepted scope delivery cancelled, from its receipts. */
+function cancelledOperations(answer: Record<string, unknown>): ReadonlySet<number> {
+  const receipts = ['activity_cancellations', 'timer_cancellations', 'wait_cancellations'].flatMap((field) => (Array.isArray(answer[field]) ? (answer[field] as Record<string, unknown>[]) : []));
+  return new Set(receipts.filter((receipt) => receipt['fenced'] === true || receipt['cancelled'] === true).map((receipt) => receipt['sequence'] as number));
+}
+
 /** A worker for one task queue. Call `run()` and abort its signal to stop. */
 export class Worker {
   /** The worker id (the `workerId` option, or a random `ts-` id). */
@@ -1156,6 +1164,8 @@ export class Worker {
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #localControllers = new Set<AbortController>();
   #localStopping = false;
+  /** Event types already logged as passed over. */
+  readonly #passedOver = new Set<string>();
   #activeWorkflowTasks = 0;
   #activeActivityTasks = 0;
   /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
@@ -2142,6 +2152,7 @@ export class Worker {
         await fail('query_rejected', `the run could not be replayed for the query: ${message}`);
         return;
       }
+      this.#reportPassedOver(run);
       const answer = run.query(task.query_name, decodeArguments(task.query_arguments, { longs }));
       if (!answer.found) {
         await fail('rejected_unknown_query', `the workflow set no handler for query ${task.query_name}`);
@@ -2598,7 +2609,7 @@ export class Worker {
       warmRun = loaded.warmRun;
       const history = await this.#payloads.resolve(structuredClone(events));
       await this.#resolvePayloads(task, ['arguments']);
-      activated = await this.#activateRun(definition, task, history, loaded.turns, warmRun);
+      activated = await this.#activateRun(definition, task, events, history, loaded.turns, warmRun);
       warmRun = undefined;
     } catch (error) {
       warmRun?.dispose();
@@ -2612,11 +2623,22 @@ export class Worker {
       return;
     }
     const { run, result } = activated;
+    this.#reportPassedOver(run);
     if (result.outcome === 'released' || result.outcome === 'refused' || result.outcome === 'nondeterminism') {
       await this.#settleWithoutCommands(task, run, result, events);
       return;
     }
     await this.#completeWorkflowTask(task, run, result, events);
+  }
+
+  /** Logs once per type that replay passed over an event this SDK doesn't know. */
+  #reportPassedOver(run: WorkflowRun): void {
+    for (const type of run.passedOver) {
+      if (!this.#passedOver.has(type)) {
+        this.#passedOver.add(type);
+        this.#logger.warn?.('replay passed over a history event that this SDK does not know; it names no step of the workflow', { eventType: type, sdkVersion: SDK_VERSION });
+      }
+    }
   }
 
   /**
@@ -2628,12 +2650,13 @@ export class Worker {
   async #activateRun(
     definition: WorkflowDefinition<readonly unknown[], unknown>,
     task: WorkflowTask,
+    rawHistory: HistoryEvent[],
     history: HistoryEvent[],
     turns: WorkflowTurns | undefined,
     warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
     const claim = taskClaim(task);
-    const routes = this.#taskRoutes(task);
+    const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
     let run: WorkflowRun | undefined = warmRun;
     try {
       if (run !== undefined) {
@@ -2647,12 +2670,35 @@ export class Worker {
           run.dispose();
         }
       }
-      run = this.#newRun(definition, task);
-      return { run, result: await run.activate(history, claim, routes, turns) };
+      for (;;) {
+        run = this.#newRun(definition, task);
+        try {
+          return { run, result: await run.activate(history, claim, routes, turns) };
+        } catch (error) {
+          // The run delivered a cancellation, which history now records; it replays from there.
+          if (!(error instanceof OutdatedRunError)) {
+            throw error;
+          }
+          run.dispose();
+        }
+      }
     } catch (error) {
       run?.dispose();
       throw error;
     }
+  }
+
+  /**
+   * Reads the events Native recorded since the task's history was read, adds
+   * them to that history, as recorded and with their payloads, and returns
+   * those after the first `known`.
+   */
+  async #recordedSince(task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[], known: number): Promise<HistoryEvent[]> {
+    const added = (await this.#refetchFullHistory(task, [], null)).slice(rawHistory.length);
+    const resolved = await this.#payloads.resolve(structuredClone(added));
+    rawHistory.push(...added);
+    history.push(...resolved);
+    return history.slice(known);
   }
 
   /** Settles an activation that sends no commands: released, refused or nondeterministic. */
@@ -2779,7 +2825,7 @@ export class Worker {
     const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
-        timeoutMs: path === 'heartbeat' ? HEARTBEAT_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+        timeoutMs: path === 'heartbeat' ? HEARTBEAT_TIMEOUT_MS : /(prepare|deliver|deliver-cancellation)$/.test(path) ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
         ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
       });
@@ -2811,7 +2857,7 @@ export class Worker {
           for (let attempt = 0; ; attempt++) {
             const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', request);
             if (answer['delivered'] === true) {
-              return { delivered: true };
+              return { delivered: true, cancelled: cancelledOperations(answer) };
             }
             if (answer['reason'] !== STOP_PENDING || Date.now() >= deadline) {
               this.#logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason: answer['reason'] });

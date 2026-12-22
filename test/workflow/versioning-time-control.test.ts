@@ -342,9 +342,10 @@ describe('timeout cleanup', () => {
       { sequence: 2, event_type: 'TimerScheduled', payload: { sequence: 1, delay_seconds: 3600 } },
       { sequence: 3, event_type: 'WorkflowTimedOut', payload: { timeout_kind: 'execution' } },
     ];
-    // As for a termination, offline replay stops at the Server's own close.
+    // As for a termination, the workflow is still waiting where the Server closed the run.
     const result = await replay(escapes as Definition, events, options());
-    assert.equal(result.outcome === 'refused' ? result.refusal.kind : result.outcome, 'unsupported_history_event');
+    assert.equal(result.outcome, 'open');
+    assert.deepEqual(result.steps, []);
   });
 });
 

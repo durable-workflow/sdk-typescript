@@ -26,6 +26,7 @@ let settleInternal: (promise: DurablePromise<unknown>, fulfilled: boolean, value
 let listenInternal: (promise: DurablePromise<unknown>, listener: Listener) => void;
 let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
+let watchInternal: (promise: DurablePromise<unknown>, onObserved: (() => void) | null) => void;
 let abandonInternal: (promise: DurablePromise<unknown>) => void;
 
 /**
@@ -40,6 +41,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
   #reactions: Reaction[] | null = [];
   #listeners: Listener[] | null = [];
   #consumed = false;
+  #onObserved: (() => void) | null = null;
 
   /** Always `DurablePromise`. */
   get [Symbol.toStringTag](): string {
@@ -51,6 +53,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
     onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
   ): Promise<R1 | R2> {
     this.#consumed = true;
+    this.#onObserved?.();
     const inner = new Promise<T>((resolve, reject) => {
       if (this.#state === FULFILLED) {
         resolve(this.#value as T);
@@ -100,6 +103,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
   static {
     settleInternal = (promise, fulfilled, value) => promise.#settle(fulfilled, value);
     listenInternal = (promise, listener) => {
+      promise.#onObserved?.();
       if (promise.#state !== PENDING) {
         listener(promise.#state === FULFILLED, promise.#value);
       } else if (promise.#listeners !== null) {
@@ -112,6 +116,9 @@ export class DurablePromise<T> implements PromiseLike<T> {
       fulfilled: promise.#state === FULFILLED,
       value: promise.#value,
     });
+    watchInternal = (promise, onObserved) => {
+      promise.#onObserved = onObserved;
+    };
     abandonInternal = (promise) => {
       promise.#reactions = null;
       promise.#listeners = null;
@@ -136,6 +143,11 @@ export function listen(promise: DurablePromise<unknown>, listener: Listener): vo
 /** Whether workflow code has called `then` on the promise. */
 export function consumed(promise: DurablePromise<unknown>): boolean {
   return consumedInternal(promise);
+}
+
+/** Calls `onObserved` whenever workflow code or a combinator starts to observe the promise; null stops that. */
+export function watch(promise: DurablePromise<unknown>, onObserved: (() => void) | null): void {
+  watchInternal(promise, onObserved);
 }
 
 export function inspect(promise: DurablePromise<unknown>): { settled: boolean; fulfilled: boolean; value: unknown } {

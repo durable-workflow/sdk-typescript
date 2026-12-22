@@ -308,6 +308,65 @@ const overtaken = defineWorkflow(
   signals,
 );
 
+/** Undoes a member of a cancelled group only if it saw that member finish. */
+const undoing = defineWorkflow(
+  'it.waits.undoing',
+  async (ctx, scoped: boolean, look: 'never' | 'at once' | 'later') => {
+    let finished = false;
+    let started: PromiseLike<unknown> | undefined;
+    const group: Steps = (at) => {
+      const work = at.activity(brief);
+      if (look === 'at once') {
+        work.then(
+          () => {
+            finished = true;
+          },
+          () => undefined,
+        );
+      }
+      started = work;
+      return at.all([work, at.sleep(600)]);
+    };
+    try {
+      if (scoped) {
+        await ctx.cancellationScope(async (scope) => {
+          ctx.setSignalHandler(poke, () => scope.cancel('stop'));
+          await group(scope);
+        });
+      } else {
+        await group(ctx);
+      }
+    } catch {
+      if (look === 'later') {
+        try {
+          await started;
+          finished = true;
+        } catch {
+          finished = false;
+        }
+      }
+      if (finished) {
+        await ctx.activity(echo, 'undo');
+      }
+    }
+    await ctx.activity(echo, 'cleanup');
+    return finished;
+  },
+  signals,
+);
+
+/** A worker's `fetch` that holds its first delivery of a cancellation back until `handle` has recorded an event of `type`. */
+function deliveringAfter(handle: Handle, type: string, finish: () => void = () => undefined): typeof fetch {
+  let held = 0;
+  return async (input, init) => {
+    if (/\/(cancellation-scopes\/prepare|deliver-cancellation)$/.test(String(input)) && held++ === 0) {
+      finish();
+      await opened(handle, type, 1);
+    }
+    return await fetch(input, init);
+  };
+}
+
 let serverCapabilities: ServerCapabilities | undefined;
 
 async function capabilities(): Promise<ServerCapabilities> {
@@ -545,19 +604,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
         const settles = (settling[kind] as [Steps, string])[1];
         const taskQueue = unique('ts-it-waits');
         const handle = await client().start(overtaken, { workflowId: unique('waits'), taskQueue, args: [kind, scoped] });
-        let held = 0;
-        const options = {
-          taskQueue,
-          workflows: [overtaken, child],
-          activities,
-          stickyCacheSize: 0,
-          fetch: (async (input, init) => {
-            if (/\/(cancellation-scopes\/prepare|deliver-cancellation)$/.test(String(input)) && held++ === 0) {
-              await opened(handle, settles, 1);
-            }
-            return await fetch(input, init);
-          }) as typeof fetch,
-        };
+        const options = { taskQueue, workflows: [overtaken, child], activities, stickyCacheSize: 0, fetch: deliveringAfter(handle, settles) };
         await withWorker(options, async () => {
           await eventually(async () => ((await count(handle, 'ActivityScheduled')) + (await count(handle, 'TimerScheduled')) + (await count(handle, 'ChildWorkflowScheduled')) > 0 ? true : undefined));
           await (scoped ? handle.signal(poke) : handle.requestCancellation('stop'));
@@ -571,6 +618,103 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
         assert.ok(settled > 0 && settled < delivery, `${name}: the outcome comes before the delivery in history`);
         await replayRecorded(overtaken as never, events, [kind, scoped]);
       }),
+    );
+  });
+
+  const finishing = [true, false].flatMap((scoped) =>
+    (['never', 'at once', 'later'] as const).flatMap((look) => [0, 100].map((stickyCacheSize) => ({ scoped, look, stickyCacheSize, name: `${scoped ? 'scope' : 'run'}, ${look}, cache ${stickyCacheSize}` }))),
+  );
+
+  /** Cancels an `undoing` run whose requests go through `send`, and returns the names of its cleanup steps. */
+  async function cancelUndoing({ scoped, look, stickyCacheSize }: (typeof finishing)[number], send: (handle: Handle, finish: () => void) => typeof fetch): Promise<unknown[]> {
+    const taskQueue = unique('ts-it-waits');
+    const handle = await client().start(undoing, { workflowId: unique('waits'), taskQueue, args: [scoped, look] });
+    let finish: () => void = () => undefined;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const work = implementActivity(brief, async (context) => {
+      context.signal.addEventListener('abort', finish, { once: true });
+      await finished;
+      return 'done';
+    });
+    await withWorker({ taskQueue, workflows: [undoing], activities: [work, ...activities.slice(1)], stickyCacheSize, fetch: send(handle, finish) }, async () => {
+      await opened(handle, 'ActivityStarted', 1);
+      await (scoped ? handle.signal(poke) : handle.requestCancellation('stop'));
+      await eventually(async () => ((await count(handle, 'WorkflowCompleted')) + (await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000);
+    });
+    const events = (await handle.history()) as unknown as HistoryEvent[];
+    await replayRecorded(undoing as never, events, [scoped, look]);
+    const steps = events.filter((event) => event.event_type === 'ActivityScheduled').map((event) => (event.payload['activity'] as { arguments: unknown }).arguments);
+    return steps.slice(1).map((envelope) => (fromEnvelope(envelope) as unknown[])[0]);
+  }
+
+  /** Counts the history reads that follow a delivery and passes each to `answer`. */
+  function readingAfter(deliver: typeof fetch, answer: (read: number, real: () => Promise<Response>) => Promise<Response>): { send: typeof fetch; reads: () => number } {
+    let delivered = false;
+    let reads = 0;
+    const send: typeof fetch = async (input, init) => {
+      if (delivered && /\/workflow-tasks\/[^/]+\/history$/.test(String(input))) {
+        return await answer(++reads, () => deliver(input, init));
+      }
+      const response = await deliver(input, init);
+      delivered ||= /\/(cancellation-scopes\/deliver|deliver-cancellation)$/.test(String(input));
+      return response;
+    };
+    return { send, reads: () => reads };
+  }
+
+  test('a group member that finishes while the cancellation is delivered is seen once and for all', async () => {
+    await Promise.all(
+      finishing.map(async (shape) => {
+        let reads = () => 0;
+        const steps = await cancelUndoing(shape, (handle, finish) => {
+          const reading = readingAfter(deliveringAfter(handle, 'ActivityCompleted', finish), (_, real) => real());
+          reads = reading.reads;
+          return reading.send;
+        });
+        assert.deepEqual(steps, shape.look === 'never' ? ['cleanup'] : ['undo', 'cleanup'], shape.name);
+        assert.equal(reads(), shape.look === 'never' ? 0 : 1, `${shape.name}: history reads after the delivery`);
+      }),
+    );
+  });
+
+  test('a cancellation that overlaps no outcome reads no history', async () => {
+    await Promise.all(
+      finishing.map(async (shape) => {
+        let reads = () => 0;
+        const steps = await cancelUndoing(shape, () => {
+          const reading = readingAfter(fetch, (_, real) => real());
+          reads = reading.reads;
+          return reading.send;
+        });
+        assert.deepEqual(steps, ['cleanup'], shape.name);
+        // The Server's answer for a run doesn't say what the delivery cancelled.
+        assert.equal(reads(), shape.scoped || shape.look === 'never' ? 0 : 1, `${shape.name}: history reads after the delivery`);
+      }),
+    );
+  });
+
+  test('a history read that fails or is slow after the delivery repeats no cleanup', async () => {
+    const answers: Array<(read: number, real: () => Promise<Response>) => Promise<Response>> = [
+      async (read, real) => (read === 1 ? new Response('{"reason":"unavailable"}', { status: 400 }) : await real()),
+      async (read, real) => (read <= 3 ? await Promise.reject(new TypeError('fetch failed')) : await real()),
+      async (read, real) => {
+        if (read === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 12_000));
+        }
+        return await real();
+      },
+    ];
+    await Promise.all(
+      answers.flatMap((answer, index) =>
+        finishing
+          .filter(({ look }) => look !== 'never')
+          .map(async (shape) => {
+            const steps = await cancelUndoing(shape, (handle, finish) => readingAfter(deliveringAfter(handle, 'ActivityCompleted', finish), answer).send);
+            assert.deepEqual(steps, ['undo', 'cleanup'], `${shape.name}, answer ${index}`);
+          }),
+      ),
     );
   });
 });

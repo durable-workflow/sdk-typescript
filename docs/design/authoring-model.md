@@ -423,8 +423,24 @@ the outcome before the delivery. A delivery, of a scope or of the run, names the
 wait the workflow was held at, so replay applies it before an outcome that would
 have ended that wait. An outcome that leaves a group open keeps its place in
 history, because the workflow may have read that member by itself. Times aren't
-used, as Server nodes can have different clocks. If the member finished during
-the delivery itself, history doesn't tell whether the workflow saw it
+used, as Server nodes can have different clocks.
+
+History can't tell whether the delivering task saw such a member, if it
+finished during the delivery itself. So the live run follows history: after a
+delivery, the worker reads the events recorded since the task began, and the
+run replays them, the delivery included. It does that only when the difference
+can matter:
+
+- Workflow code looks at a member by itself, before the delivery or after it.
+  A plain `await ctx.all([...])` never reads.
+- The Server's answer doesn't show that the delivery cancelled this member. For
+  a scope it does, so a scope reads only if a member did finish. The answer for
+  a run doesn't say it, so there each such delivery reads once.
+
+If no code looks, the run compares the history that comes with its next task,
+and replays cold if a member finished first. If the read fails, the task fails
+and the next attempt replays from the recorded delivery; no command was sent
+before. SDK 0.4.5 and earlier didn't do any of this
 (https://github.com/durable-workflow/sdk-typescript/issues/120).
 
 **The run's own cancellation.** `handle.requestCancellation()` records
@@ -476,8 +492,11 @@ as completed; any other failure, including an error that wraps it or a new
 cleanup. Native closes the run with `WorkflowTimedOut` and
 `timeout_cleanup.outcome` whatever the workflow sends; replay matches that
 event to the workflow's own terminal command. A `WorkflowTimedOut` without a
-cleanup outcome is the Server's own close, which offline replay stops at,
-as for a termination. A child's `timeoutCleanupSeconds` is sent as
+cleanup outcome is the Server's own close, as for a termination, a
+cancellation with `handle.cancel()` or a passed cleanup deadline. Native first
+records `ActivityCancelled` and `TimerCancelled` for what is still open. No
+workflow code observes any of that, so replay ends before it, and a query finds
+the workflow where it was. A child's `timeoutCleanupSeconds` is sent as
 `timeout_cleanup_seconds` and needs the Server's `timeout_cleanup`
 capability, version 1 (`unsupported_capability` otherwise).
 

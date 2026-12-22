@@ -57,6 +57,35 @@ async function running(subject: Worker, body: (stop: () => Promise<void>) => Pro
 }
 
 describe('Worker registration and lifecycle', () => {
+  test('an event this SDK does not know is logged once per type, and the run goes on', async () => {
+    const server = new FakeServer();
+    for (const run of ['one', 'two']) {
+      server.workflowTasks.push(
+        workflowTask({
+          run,
+          type: 'test.workflow',
+          arguments: encodeArguments(['ada']),
+          events: [
+            ['WorkflowStarted', {}],
+            ['SomethingNew', { note: 'from outside' }],
+          ],
+        }),
+      );
+    }
+    const warnings: Array<[string, unknown]> = [];
+    await running(worker(server, { logger: { warn: (message, fields) => void warnings.push([message, fields]) } }), async (stop) => {
+      const until = Date.now() + 10_000;
+      while (server.received.filter((request) => request.path.endsWith('/complete')).length < 2) {
+        assert.ok(Date.now() < until, JSON.stringify(warnings));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await stop();
+    });
+    assert.deepEqual(warnings, [
+      ['replay passed over a history event that this SDK does not know; it names no step of the workflow', { eventType: 'SomethingNew', sdkVersion: SDK_VERSION }],
+    ]);
+  });
+
   test('a poll the Server refuses for good stops every loop after running tasks finish', async () => {
     const server = new FakeServer();
     let finish: () => void = () => undefined;

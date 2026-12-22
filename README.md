@@ -85,6 +85,18 @@ by default), and the Server then sends it only the new events. Another
 worker, or the same one after a restart, replays the whole history to the
 same result. `stickyCacheSize: 0` turns this off.
 
+**Wait for every promise your code creates, or add a `catch`.** Node.js ends the
+process when a promise rejects and nothing handles it, and also when a
+`setTimeout` callback throws. If that happens in workflow or activity code, the
+worker stops with all its other work. In a workflow it happens again: the Server
+offers the task to the next worker, which stops too.
+
+```ts
+void notify(order);                                       // a rejection stops the worker
+await notify(order);                                      // a rejection fails the workflow or activity
+notify(order).catch((error) => log.warn('notify', error)); // a rejection is logged
+```
+
 ## Worker sessions
 
 A worker session keeps a series of activities on one worker, for steps that

@@ -9,7 +9,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { fromEnvelope, type HistoryEvent, implementActivity, replay, ServerError, type WorkflowDefinition } from '../../src/index.ts';
+import { defineActivity, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, ServerError, type WorkflowDefinition } from '../../src/index.ts';
 import { chain, echo } from '../workflow/fixtures/replay/workflows.ts';
 import { client, registered, skip, unique, withWorker } from './support.ts';
 
@@ -104,4 +104,41 @@ describe('workflow identity and the replay-aware logger against a real Native Se
     assert.equal(reused.startOutcome, 'returned_existing_active');
     await first.terminate('test cleanup');
   });
+
+  for (const stickyCacheSize of [0, 100]) {
+    test(`a run goes on after refused starts with its workflow id, with a cache of ${stickyCacheSize}`, async () => {
+      const taskQueue = unique('ts-it-identity-refused');
+      const work = defineActivity<[number], number>('identity.refused.work');
+      const waiting = defineWorkflow('identity.refused', async (ctx): Promise<number[]> => [await ctx.activity(work, 1), await ctx.activity(work, 2)]);
+      const again = async (): Promise<void> =>
+        assert.rejects(client().start(waiting, { workflowId: taskQueue, taskQueue, args: [] }), (error: unknown) => error instanceof ServerError && error.reason === 'instance_already_started');
+      const warnings: string[] = [];
+      let held = true;
+      const handle = await client().start(waiting, { workflowId: taskQueue, taskQueue, args: [] });
+      await again();
+      await withWorker(
+        {
+          taskQueue,
+          workflows: [waiting],
+          // One refused start arrives while the activity runs.
+          activities: [implementActivity(work, async (_context, value) => (value === 1 ? again().then(() => value) : value))],
+          stickyCacheSize,
+          logger: { warn: (message) => void warnings.push(message) },
+          fetch: async (url, init) => {
+            if (held && /workflow-tasks\/[^/]+\/complete$/.test(String(url))) {
+              held = false;
+              // Another one arrives while the first task runs.
+              await again();
+            }
+            return fetch(url, init);
+          },
+        },
+        async () => assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(60_000) }), [1, 2]),
+      );
+      const recorded = (await handle.history()).map((event) => event.event_type);
+      assert.equal(recorded.filter((type) => type === 'StartRejected').length, 3, recorded.join(' '));
+      assert.ok(recorded.lastIndexOf('ActivityScheduled') > recorded.lastIndexOf('StartRejected'));
+      assert.deepEqual(warnings, []);
+    });
+  }
 });

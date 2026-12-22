@@ -99,6 +99,36 @@ describe('cancellation scopes', () => {
     await replaysClean(definition, history);
   });
 
+  test('a repeated task leaves out of the checkpoint what an earlier attempt committed', async () => {
+    const definition = workflow(async (ctx) => {
+      const first = ctx.sleep(5);
+      const one = await ctx.cancellationScope(async (scope) => {
+        await scope.sleep(1);
+        return 'one';
+      });
+      await first;
+      return one;
+    });
+    const attempt = async (record: (history: History) => void) => {
+      const routes = stubRoutes();
+      const { results } = await drive(definition, [], options({ routes }), 'warm', record);
+      return { routes, steps: results[0]?.steps ?? [], result: results[0] };
+    };
+    const fresh = await attempt(() => undefined);
+    assert.deepEqual(names(fresh.steps), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'start_timer']);
+
+    // The checkpoint was recorded, and its answer was lost or the scope was not opened.
+    const checkpointed = await attempt((history) => void history.record(fresh.steps.slice(0, 1)));
+    assert.equal(checkpointed.routes.checkpoints, 0);
+    assert.deepEqual(names(checkpointed.steps), ['cancellation-scopes/open', 'start_timer']);
+    assert.deepEqual(checkpointed.steps, fresh.steps.slice(1));
+
+    // The scope was opened too, and the completion was lost.
+    const opened = await attempt((history) => void history.record(fresh.steps.slice(0, 2)));
+    assert.equal(opened.routes.checkpoints + opened.routes.opened, 0);
+    assert.deepEqual(names(opened.steps), ['start_timer']);
+  });
+
   test('a scope after a signal wait in the same task is refused', async () => {
     const { results } = await drive(
       workflow(async (ctx) => {

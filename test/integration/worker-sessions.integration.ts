@@ -302,7 +302,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
     const sessionId = unique('sess-drain');
     const c = client();
     const short = defineWorkflow('it.session.drain', async (ctx, id: string) =>
-      ctx.activity(withActivityOptions(step, { startToCloseTimeout: 30, workerSession: { id, leaseSeconds: 2, ttlSeconds: 120 } }), 'slow'),
+      ctx.activity(withActivityOptions(step, { startToCloseTimeout: 60, workerSession: { id, leaseSeconds: 10, ttlSeconds: 120 } }), 'slow'),
     );
     let begun: () => void = () => undefined;
     const started = new Promise<void>((resolve) => {
@@ -310,18 +310,19 @@ describe('worker sessions against a real Native Server', { skip }, () => {
     });
     let statusAtEnd: string | undefined;
     const slow = implementActivity(step, async (_ctx, label) => {
+      const leased = Date.parse((await c.workerSession(sessionId)).leaseExpiresAt ?? '');
       begun();
-      await new Promise((resolve) => setTimeout(resolve, 5_000));
+      await new Promise((resolve) => setTimeout(resolve, leased - Date.now() + 1_000));
       const session = await c.workerSession(sessionId);
-      statusAtEnd = `${session.status}:${Date.parse(session.leaseExpiresAt ?? '') > Date.now() ? 'leased' : 'lapsed'}`;
+      statusAtEnd = `${session.status}:${Date.parse(session.leaseExpiresAt ?? '') > leased ? 'renewed' : 'not renewed'}`;
       return `done:${label}`;
     });
-    await withWorker({ taskQueue, workflows: [short], activities: [slow], workerSessions: true, activityShutdownGraceMs: 10_000 }, async () => {
+    await withWorker({ taskQueue, workflows: [short], activities: [slow], workerSessions: true, activityShutdownGraceMs: 30_000 }, async () => {
       await c.start(short, { workflowId: unique('wf-sess-drain'), taskQueue, args: [sessionId] });
       await started;
       // Leaving stops the worker, which waits for the running activity.
     });
-    assert.equal(statusAtEnd, 'active:leased');
+    assert.equal(statusAtEnd, 'active:renewed');
     assert.equal((await c.workerSession(sessionId)).status, 'closed');
   });
 
