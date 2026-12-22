@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { Client, fromEnvelope, toEnvelope, TransportError } from '../../src/index.ts';
+import { Client, fromEnvelope, toEnvelope, TransportError, WorkflowFailedError, WorkflowStreamFailedError } from '../../src/index.ts';
 
 const open = { stream_name: 'log', status: 'open', last_offset: 1, total_items: 2, pending_items: 1, opened_at: '2026-12-22T10:00:00Z', closed_at: null, error_reason: null, retention_seconds: null };
 const item = (offset: number, payload: unknown) => ({ offset, payload: toEnvelope(payload), payload_codec: 'avro', origin: 'external' });
@@ -47,6 +47,7 @@ describe('workflow streams in the client', () => {
     assert.deepEqual(calls.map((call) => call.url.searchParams.get('from')), ['3', '4', null, '4']);
   });
 
+  const completed = { run_id: 'r', is_terminal: true, status: 'completed', closed_reason: 'completed' };
   const missing = new Response(JSON.stringify({ reason: 'stream_not_found' }), { status: 404 });
   const values = async (...answers: unknown[]): Promise<unknown[]> => {
     const seen: unknown[] = [];
@@ -62,11 +63,51 @@ describe('workflow streams in the client', () => {
 
   test('items() ends with a run that left its stream open, after what it wrote last', async () => {
     const page = (payloads: string[], next: number) => ({ stream: open, items: payloads.map((payload, index) => item(next - payloads.length + index, payload)), next_offset: next, terminal: false });
-    assert.deepEqual(await values(page(['a'], 1), page([], 1), { is_terminal: true }, page(['b'], 2), page([], 2)), ['a', 'b']);
+    assert.deepEqual(await values(page(['a'], 1), page([], 1), completed, page(['b'], 2), page([], 2)), ['a', 'b']);
   });
 
   test('items() of a stream that the closed run never began says so', async () => {
-    await assert.rejects(values(missing.clone(), { is_terminal: true }, missing.clone()), /stream_not_found/);
+    await assert.rejects(values(missing.clone(), completed, missing.clone()), /stream_not_found/);
+  });
+
+  test('items() throws the reason of a stream that failed, after its last item', async () => {
+    const seen: unknown[] = [];
+    const { client } = answering({ stream: { ...open, status: 'errored', error_reason: 'model overloaded' }, items: [item(0, 'a')], next_offset: 1, terminal: true });
+    await assert.rejects(
+      async () => {
+        for await (const { payload } of client.handle('w', 'r').workflowStream('log').items()) {
+          seen.push(payload);
+        }
+      },
+      (error: unknown) => error instanceof WorkflowStreamFailedError && error.reason === 'model overloaded' && error.streamName === 'log' && error.runId === 'r',
+    );
+    assert.deepEqual(seen, ['a']);
+  });
+
+  test('items() throws what result() throws when the run failed with its stream open, or without one', async () => {
+    const failed = { run_id: 'r', is_terminal: true, status: 'failed', closed_reason: 'failed', failure: { message: 'boom' } };
+    const nothing = { stream: open, items: [], next_offset: 0, terminal: false };
+    await assert.rejects(values(nothing, failed, nothing), (error: unknown) => error instanceof WorkflowFailedError && error.message === 'boom');
+    await assert.rejects(values(missing.clone(), failed, missing.clone()), WorkflowFailedError);
+  });
+
+  test('items() goes on in the run that a run continued as, unless told not to', async () => {
+    const page = (payloads: string[]) => ({ stream: open, items: payloads.map((payload, index) => item(index, payload)), next_offset: payloads.length, terminal: false });
+    const continued = { run_id: 'r', is_terminal: true, status: 'completed', closed_reason: 'continued' };
+    const answers = [page(['a']), page([]), continued, { run_id: 'r2', is_terminal: false, status: 'running' }, page([]), missing.clone(), { run_id: 'r2', is_terminal: false }, { stream: { ...open, status: 'closed' }, items: [item(0, 'b')], next_offset: 1, terminal: true }];
+    const { client, calls } = answering(...answers);
+    const seen: unknown[] = [];
+    const stream = client.handle('w', 'r').workflowStream('log');
+    for await (const { runId, offset, payload } of stream.items()) {
+      seen.push([runId, offset, payload]);
+    }
+    assert.deepEqual(seen, [['r', 0, 'a'], ['r2', 0, 'b']]);
+    assert.match(calls.at(-1)?.url.pathname ?? '', /runs\/r2\/streams/);
+    const only: unknown[] = [];
+    for await (const { payload } of answering(page(['a']), page([]), continued, page([])).client.handle('w', 'r').workflowStream('log').items({ followContinueAsNew: false })) {
+      only.push(payload);
+    }
+    assert.deepEqual(only, ['a']);
   });
 
   test('an item stored by reference names it and has no payload', async () => {

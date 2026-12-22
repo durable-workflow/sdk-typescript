@@ -99,8 +99,10 @@ export {
   type WorkflowStreamAppendItem,
   type WorkflowStreamAppendResult,
   type WorkflowStreamDescription,
+  WorkflowStreamFailedError,
   WorkflowStreamHandle,
   type WorkflowStreamItem,
+  type WorkflowStreamItemsOptions,
   type WorkflowStreamPage,
   type WorkflowStreamReadOptions,
 } from './workflow-streams.ts';

@@ -51,9 +51,9 @@ export function streamName(name: unknown): string {
 }
 
 /** The wire form of the items of one append. */
-export function streamItems(items: unknown, most: number): Record<string, unknown>[] {
-  if (!Array.isArray(items) || items.length === 0 || items.length > most) {
-    throw new TypeError(`an append to a workflow stream takes a list of 1 to ${most} items`);
+export function streamItems(items: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(items)) {
+    throw new TypeError('an append to a workflow stream takes a list of items');
   }
   return items.map((item: WorkflowStreamItemInput | null, index) => {
     if (item === null || typeof item !== 'object' || !('payload' in item)) {

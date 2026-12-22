@@ -6,16 +6,16 @@
   runs: `ctx.appendWorkflowStream(name, items)` writes to a durable output stream of
   the run, and `ctx.closeWorkflowStream` and `ctx.failWorkflowStream` end it. Clients
   read it with `handle.workflowStream(name)`: `items()` waits for new items until the
-  stream ends, `read()` returns one page from an offset, and `append()` writes from
-  outside the workflow. Replays and repeated requests write an item once
+  stream ends, and throws when it or its workflow failed. `read()` returns one page, and
+  `append()` writes from outside the workflow. Replays and repeated requests write an
+  item once
   ([#53](https://github.com/durable-workflow/sdk-typescript/issues/53)).
-- **Calls to other namespaces.** `ctx.serviceOperation(operation, { namespace, args })`
-  calls an operation that a namespace publishes in its service catalog, and returns its
-  result. A failed, refused or cancelled call is a `ServiceOperationFailure`.
+- **Calls to other namespaces.** `ctx.serviceOperation(operation, { args })` calls an
+  operation that a namespace publishes in its service catalog, and returns its result. A
+  failed, refused or cancelled call is a `ServiceOperationFailure`.
   `ctx.startServiceOperation()` waits only until the call is admitted. When the run is
-  cancelled, the workflow that the call started is asked to cancel too, if the
-  operation allows it
-  ([#54](https://github.com/durable-workflow/sdk-typescript/issues/54)).
+  cancelled, the workflow that the call started is asked to cancel too, if the operation
+  allows it ([#54](https://github.com/durable-workflow/sdk-typescript/issues/54)).
 - **Test workflows without a Server.** `WorkflowTestEnvironment` in
   `@durable-workflow/sdk/testing` runs a workflow in the test's own process, with
   mocked or real activities and child workflows, and a clock that skips waits. The
@@ -33,6 +33,14 @@
 - **A fetched history has its times.** The events of `handle.history()` came without
   `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
   `handle.describe()` now returns `startedAt`, which `replay()` takes for `ctx.now()`.
+- **`replay(workflow, await handle.history())` works as it is.** It took the recorded
+  results undecoded, so unchanged code was reported as nondeterministic unless you gave
+  `decodePayload`. It now decodes them, and takes `input` and `startedAt` from the history
+  of a run that a client started.
+- **Forgotten arguments no longer compile.** `client.start(workflow, { … })` without the
+  `args` that the workflow requires is a type error now, as are `signalWithStart` and
+  `ctx.child`. So is an activity or a handler whose result lacks a field of the declared
+  type.
 - **`replay()` takes the history of every race.** Without the Server's capabilities as an
   option, it reported a race as nondeterministic, unless it was between an activity and
   a timer.
@@ -42,6 +50,8 @@
 - **More in two answers.** A `WorkflowUpdateFailedError` has the `runId`, and the Server's
   answer as its `cause` when the request was refused. `requestCancellation()` also returns
   `requestedAt` and `cleanupDeadlineAt`, the time until which the run can clean up.
+- **Smaller things.** `ApplicationFailure` can be imported from the workflow and worker
+  entry points too, and the package contains this changelog.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
   a schedule, such as its triggers and changes, also after it was deleted.
   `historyPage()` returns one page.

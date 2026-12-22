@@ -114,7 +114,10 @@ export {
   type WorkflowMessages,
   type WorkerSessionOptions,
   withActivityOptions,
+  type CallOptions,
+  type RequiredArgs,
 } from './references.ts';
 export { RunCache } from './cache.ts';
 export type { StagedPatchState, WorkflowTaskTurn, WorkflowTurns } from './turns.ts';
 export type { WorkflowStreamAppendOptions, WorkflowStreamCloseOptions, WorkflowStreamItemInput } from '../streams.ts';
+export { type ActivityFailureCause, ApplicationFailure, type ApplicationFailureOptions, FailureCause } from '../failure.ts';

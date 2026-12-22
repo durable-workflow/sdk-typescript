@@ -34,7 +34,7 @@ Each part of the SDK has its own entry point:
 | `@durable-workflow/sdk/worker` | Running a worker and implementing activities |
 | `@durable-workflow/sdk/client` | Starting workflows and sending them signals, queries and updates |
 | `@durable-workflow/sdk/testing` | Testing a workflow without a Server, and replaying recorded histories |
-| `@durable-workflow/sdk` | All of the above, plus the payload codec |
+| `@durable-workflow/sdk` | The workflow, worker and client entries in one, plus the payload codec |
 
 The SDK uses only Web APIs (`fetch`, `AbortSignal`, `TextDecoder`), so it
 runs on Node.js 22.18+, Bun and Deno, and the client and workflow entries
@@ -540,14 +540,22 @@ for await (const item of running.workflowStream('progress').items()) {
 }
 ```
 
-The loop waits for the stream to begin and for new items, and ends with the stream or
-its run. Replay doesn't write an item again. A stream holds 10,000 items that nobody has
-read. After that, the workflow stops at its next append until a client has read the
-stream to its end. So don't write a stream that nobody reads, and set a lower limit with
-`maxPendingItems`. A reader that has to go on after a restart stores `item.offset` together with
-the item's effect, and starts with `items({ from: offset + 1 })`. `read()` returns
-one page instead, and `append()` writes from outside the workflow; give those items
-an `idempotencyKey`, so that a retry doesn't write them twice.
+The loop waits for the stream to begin and for new items, and returns after the last one
+when the stream was closed or the workflow completed. If the output is incomplete, it
+throws instead: a `WorkflowStreamFailedError` with the `reason` when the workflow ended the
+stream with `ctx.failWorkflowStream(name, reason)`, or the error of `result()` when the
+workflow failed or was cancelled with the stream open. When a workflow continues as new
+with the stream open, the items of the next run follow.
+
+- **Going on after a restart:** store `item.runId` and `item.offset` together with the
+  item's effect, and read on with
+  `client.handle(id, runId).workflowStream('progress').items({ from: offset + 1 })`.
+- **Limits:** a stream holds 10,000 items that nobody has read. After that, the workflow
+  stops at its next append until a client has read the stream to its end. So don't write
+  a stream that nobody reads, and set a lower limit with `maxPendingItems`.
+- **Other ways:** `read()` returns one page, and `append()` writes up to 500 items from
+  outside the workflow. Give those an `idempotencyKey`, so that a retry doesn't write
+  them twice.
 
 ### Call another namespace
 
@@ -558,11 +566,12 @@ calls it by name and gets the result:
 ```ts
 import { defineServiceOperation, ServiceOperationFailure } from '@durable-workflow/sdk';
 
-const createInvoice = defineServiceOperation<[{ amount: number }], { id: string }>('billing', 'invoices', 'create');
+// The endpoint, service and operation, and the namespace that publishes them.
+const createInvoice = defineServiceOperation<[{ amount: number }], { id: string }>('billing', 'invoices', 'create', { namespace: 'finance' });
 
 export const checkout = defineWorkflow('orders.checkout', async (ctx, amount: number) => {
   try {
-    const invoice = await ctx.serviceOperation(createInvoice, { namespace: 'billing', args: [{ amount }] });
+    const invoice = await ctx.serviceOperation(createInvoice, { args: [{ amount }] });
     return invoice.id;
   } catch (error) {
     if (error instanceof ServiceOperationFailure && error.failureType === 'NoCredit') {
@@ -574,7 +583,8 @@ export const checkout = defineWorkflow('orders.checkout', async (ctx, amount: nu
 ```
 
 `ctx.startServiceOperation()` returns the call's id as soon as the other namespace has
-admitted the call, and doesn't wait for the result. See
+admitted the call, and doesn't wait for the result. Both take a `namespace` that replaces
+the one of the definition. See
 [Cross-namespace service calls](https://durable-workflow.com/docs/polyglot/service-operations/)
 for publishing an operation, its deadline and its access rules.
 
@@ -696,7 +706,12 @@ workflow streams or staged patches, and doesn't apply heartbeat timeouts. Test t
 against a Server.
 
 `replay()` from the same entry point checks new workflow code against the recorded
-history of a run.
+history of a run:
+
+```ts
+const replayed = await replay(fulfil, await client.handle('order-7').history());
+assert.notEqual(replayed.outcome, 'nondeterminism');
+```
 
 ## Staged patches
 

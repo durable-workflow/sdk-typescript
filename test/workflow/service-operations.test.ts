@@ -29,7 +29,7 @@ function commands(result: ActivationResult | undefined): Extract<Step, { kind: '
 const granted = () => options({ capabilities: { ...capabilities(), service_operations: true } });
 
 const caller = defineWorkflow('test.service.caller', async (ctx) => {
-  const receipt = await ctx.serviceOperation(charge, { namespace: 'billing-prod', args: [12], taskQueue: 'q', labels: { a: 'b' }, duplicateStartPolicy: 'return_existing_active' });
+  const receipt = await ctx.serviceOperation(charge, { namespace: 'billing-prod', args: [12], taskQueue: 'q', labels: { a: 'b' }, duplicatePolicy: 'use-existing' });
   const started = await ctx.startServiceOperation(charge, { args: [13] });
   const failures: unknown[] = [];
   for (const operation of [charge, missing]) {
@@ -83,7 +83,7 @@ describe('service operations in workflow code', () => {
             started: { serviceCallId: 'call-2', status: 'started', linkedWorkflowId: 'target-1', linkedRunId: null },
             failures: [
               ['charge', 'service_call_cancelled', 'cancelled', null, 'call-3', 'service operation billing/invoices/charge was cancelled'],
-              ['missing', 'unknown_target', 'failed', 'rejected_not_found', 'call-4', 'no such operation'],
+              ['missing', 'unknown_target', 'failed', 'rejected_not_found', 'call-4', "no such operation (service operation billing/invoices/missing in the workflow's own namespace)"],
             ],
           },
         },
@@ -121,9 +121,9 @@ describe('service operations in workflow code', () => {
       (ctx) => ctx.serviceOperation('charge' as never),
       (ctx) => ctx.serviceOperation(charge, null as never),
       (ctx) => ctx.serviceOperation(charge, { args: 1 as never }),
-      (ctx) => ctx.serviceOperation(charge, { namespace: ' ' }),
-      (ctx) => ctx.serviceOperation(charge, { memo: [] as never }),
-      (ctx) => ctx.startServiceOperation(charge, { duplicateStartPolicy: 'both' as never }),
+      (ctx) => ctx.serviceOperation(charge, { args: [1], namespace: ' ' }),
+      (ctx) => ctx.serviceOperation(charge, { args: [1], memo: [] as never }),
+      (ctx) => ctx.startServiceOperation(charge, { args: [1], duplicatePolicy: 'both' as never }),
     ];
     const checked = defineWorkflow('test.service.checked', async (ctx) => {
       for (const call of wrong) {

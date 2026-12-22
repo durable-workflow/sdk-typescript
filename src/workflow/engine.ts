@@ -32,6 +32,7 @@ import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
+import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle, watch } from './durable-promise.ts';
 import {
@@ -83,6 +84,7 @@ import {
   REVISION_PATTERN,
   type WorkflowDefinition,
   wireName,
+  type CallOptions,
 } from './references.ts';
 import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
@@ -684,7 +686,7 @@ export interface ConditionOptions {
 export interface ServiceOperationOptions {
   /** The operation's arguments. */
   args?: readonly unknown[];
-  /** The namespace that publishes the operation. Default: the workflow's own. */
+  /** The namespace that publishes the operation. Default: the reference's, else the workflow's own. */
   namespace?: string;
   /** Names the call: a second call of this run with the same key takes the first one's outcome. Default: one key per call. */
   idempotencyKey?: string;
@@ -699,8 +701,8 @@ export interface ServiceOperationOptions {
   labels?: Readonly<Record<string, string>>;
   memo?: Readonly<Record<string, unknown>>;
   searchAttributes?: Readonly<Record<string, unknown>>;
-  /** What to do when the workflow the operation starts is running already: fail (the default), or wait for that run. */
-  duplicateStartPolicy?: 'reject_duplicate' | 'return_existing_active';
+  /** What to do when the workflow the operation starts is running already: fail the call (`fail`, the default), or wait for that run (`use-existing`). */
+  duplicatePolicy?: 'fail' | 'use-existing';
 }
 
 /** A service operation call the target namespace has admitted. */
@@ -1013,13 +1015,16 @@ function serviceCall(event: HistoryEvent): ServiceCall {
 function serviceOperationFailure(event: HistoryEvent, op: OpState): ServiceOperationFailure {
   const payload = event.payload;
   const cancelled = event.event_type === 'ServiceCallCancelled';
+  const message = text(payload['message']) ?? `${op.label} ${cancelled ? 'was cancelled' : 'failed'}`;
+  const namespace = text(op.fields['namespace']);
   return new ServiceOperationFailure(
-    text(payload['message']) ?? `${op.label} ${cancelled ? 'was cancelled' : 'failed'}`,
+    // The Server's text doesn't say which name it looked for.
+    text(payload['exception_type']) === 'unknown_target' ? `${message} (${op.label} in ${namespace === null ? "the workflow's own namespace" : `the namespace ${namespace}`})` : message,
     {
       endpoint: String(op.fields['endpoint_name']),
       service: String(op.fields['service_name']),
       operation: String(op.fields['operation_name']),
-      namespace: text(op.fields['namespace']),
+      namespace,
     },
     {
       failureType: text(payload['exception_type']),
@@ -4194,7 +4199,9 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'ungrouped_concurrent_await',
-          `workflow code is waiting on ${waiting.join(' and ')} at once outside an SDK combinator; native Promise.all, race, any and allSettled cannot record an all-group or selection. Use ctx.all, ctx.allSettled, ctx.race or ctx.any`,
+          `workflow code is waiting on ${waiting.join(' and ')} at once outside an SDK combinator; native Promise.all, race, any and allSettled cannot record an all-group or selection. ${
+            waiting.some((label) => label.startsWith('service operation ')) ? 'Await each service operation on its own: ctx.all and the other combinators take none' : 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any'
+          }`,
         ),
       );
     }
@@ -6093,11 +6100,12 @@ class RunCore {
    * A refused run's result. Replay that cannot express the recorded shape
    * is a nondeterminism error at the first recorded step it could not
    * produce. Steps the refused turn did produce are none: an earlier attempt
-   * records them ahead of its completion when it opens a scope.
+   * records them ahead of its completion when it opens a scope. A clock that
+   * lacks the run's start says nothing about the code, so it stays refused.
    */
   #refusalResult(refusal: WorkflowShapeError): ActivationResult {
     const produced = this.#outbox.filter((entry) => entry.auto !== true);
-    for (let index = this.#cursor; index < this.#history.length; index++) {
+    for (let index = refusal.kind === 'replay_clock_unavailable' ? this.#history.length : this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
       if (this.#isRecord(event)) {
         if (produced[0]?.match(event) === null) {
@@ -6255,7 +6263,7 @@ function emitStream(context: WorkflowContext, directive: Record<string, unknown>
   guarded(run, () => run.emitStream(directive, `${what} of the workflow stream ${String(directive['stream_name'])}`), () => undefined);
 }
 
-/** The most items one append from workflow code takes. */
+/** The most items one command appends. */
 const MAX_STREAM_ITEMS = 100;
 
 /** The command types a slot sends, other than for an op or a combinator. */
@@ -6598,8 +6606,11 @@ function serviceOperationFields(call: string, operation: ServiceOperationReferen
   if (options.args !== undefined && !Array.isArray(options.args)) {
     throw new TypeError(`${call} args is an array`);
   }
-  if (options.duplicateStartPolicy !== undefined && !['reject_duplicate', 'return_existing_active'].includes(options.duplicateStartPolicy)) {
-    throw new TypeError(`${call} duplicateStartPolicy is 'reject_duplicate' or 'return_existing_active'`);
+  if (options.duplicatePolicy !== undefined && options.duplicatePolicy !== 'fail' && options.duplicatePolicy !== 'use-existing') {
+    throw new TypeError(`${call} duplicatePolicy is 'fail' or 'use-existing'`);
+  }
+  if (options.namespace === undefined && operation.namespace !== undefined) {
+    options = { ...options, namespace: operation.namespace };
   }
   const fields: Record<string, unknown> = {
     endpoint_name: operation.endpoint,
@@ -6635,8 +6646,8 @@ function serviceOperationFields(call: string, operation: ServiceOperationReferen
       fields[field] = { ...value };
     }
   }
-  if (options.duplicateStartPolicy !== undefined) {
-    fields['duplicate_start_policy'] = options.duplicateStartPolicy;
+  if (options.duplicatePolicy !== undefined) {
+    fields['duplicate_start_policy'] = options.duplicatePolicy === 'fail' ? 'reject_duplicate' : 'return_existing_active';
   }
   return fields;
 }
@@ -6970,12 +6981,12 @@ export class WorkflowContext {
    * order. A handler that throws fails the workflow.
    */
   setSignalHandler<Payload extends readonly unknown[]>(
-    signal: SignalReference<Payload>,
-    handler: NoInfer<(...args: Payload) => void | PromiseLike<void>> | undefined,
+    signal: string,
+    handler: ((...args: Payload) => void | PromiseLike<void>) | undefined,
   ): void;
   setSignalHandler<Payload extends readonly unknown[]>(
     signal: SignalReference<Payload> | string,
-    handler: ((...args: Payload) => void | PromiseLike<void>) | undefined,
+    handler: NoInfer<(...args: Payload) => void | PromiseLike<void>> | undefined,
   ): void;
   setSignalHandler<Payload extends readonly unknown[]>(
     signal: SignalReference<Payload> | string,
@@ -6986,12 +6997,12 @@ export class WorkflowContext {
 
   /** Answers a query from the workflow's state. The handler returns its answer synchronously and must not change state. */
   setQueryHandler<Args extends readonly unknown[], Result>(
-    query: QueryReference<Args, Result>,
-    handler: NoInfer<(...args: Args) => Result> | undefined,
+    query: string,
+    handler: ((...args: Args) => Result) | undefined,
   ): void;
   setQueryHandler<Args extends readonly unknown[], Result>(
     query: QueryReference<Args, Result> | string,
-    handler: ((...args: Args) => Result) | undefined,
+    handler: NoInfer<(...args: Args) => Result> | undefined,
   ): void;
   setQueryHandler<Args extends readonly unknown[], Result>(
     query: QueryReference<Args, Result> | string,
@@ -7007,14 +7018,14 @@ export class WorkflowContext {
    * `validator` can reject the update before Native accepts it.
    */
   setUpdateHandler<Args extends readonly unknown[], Result>(
-    update: UpdateReference<Args, Result>,
-    handler: NoInfer<(...args: Args) => Result | PromiseLike<Result>> | undefined,
-    options?: NoInfer<UpdateHandlerOptions<Args>>,
+    update: string,
+    handler: ((...args: Args) => Result | PromiseLike<Result>) | undefined,
+    options?: UpdateHandlerOptions<Args>,
   ): void;
   setUpdateHandler<Args extends readonly unknown[], Result>(
     update: UpdateReference<Args, Result> | string,
-    handler: ((...args: Args) => Result | PromiseLike<Result>) | undefined,
-    options?: UpdateHandlerOptions<Args>,
+    handler: NoInfer<(...args: Args) => Result | PromiseLike<Result>> | undefined,
+    options?: NoInfer<UpdateHandlerOptions<Args>>,
   ): void;
   setUpdateHandler<Args extends readonly unknown[], Result>(
     update: UpdateReference<Args, Result> | string,
@@ -7030,7 +7041,7 @@ export class WorkflowContext {
   /** Starts a child workflow and resolves with its result, or rejects with a ChildWorkflowFailure. */
   child<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
-    options: ChildWorkflowOptions & { args?: Args } = {},
+    ...[options = {}]: CallOptions<ChildWorkflowOptions, Args>
   ): DurablePromise<Result> {
     const workflowType = childWorkflowType(workflow, options);
     const run = core(this);
@@ -7058,7 +7069,7 @@ export class WorkflowContext {
    */
   serviceOperation<Args extends readonly unknown[], Result>(
     operation: ServiceOperationReference<Args, Result>,
-    options: ServiceOperationOptions & { args?: Args } = {},
+    ...[options = {}]: CallOptions<ServiceOperationOptions, Args>
   ): DurablePromise<Result> {
     const fields = serviceOperationFields('ctx.serviceOperation()', operation, options, 'completed');
     const run = core(this);
@@ -7073,7 +7084,7 @@ export class WorkflowContext {
    */
   startServiceOperation<Args extends readonly unknown[], Result>(
     operation: ServiceOperationReference<Args, Result>,
-    options: ServiceOperationOptions & { args?: Args } = {},
+    ...[options = {}]: CallOptions<ServiceOperationOptions, Args>
   ): DurablePromise<ServiceCall> {
     const fields = serviceOperationFields('ctx.startServiceOperation()', operation, options, 'accepted');
     const run = core(this);
@@ -7126,7 +7137,11 @@ export class WorkflowContext {
    * client that reads it to its end lets it go on.
    */
   appendWorkflowStream(name: string, items: readonly WorkflowStreamItemInput[], options: WorkflowStreamAppendOptions = {}): void {
-    emitStream(this, { operation: 'append', stream_name: streamName(name), items: streamItems(items, MAX_STREAM_ITEMS), ...streamAppendFields(options) }, 'an append');
+    const [stream_name, fields] = [streamName(name), streamAppendFields(options)];
+    const wire = streamItems(items);
+    for (let first = 0; first < wire.length; first += MAX_STREAM_ITEMS) {
+      emitStream(this, { operation: 'append', stream_name, items: wire.slice(first, first + MAX_STREAM_ITEMS), ...fields }, 'an append');
+    }
   }
 
   /** Ends one of the run's output streams normally. Its items can be read until the retention is over. */
@@ -7502,7 +7517,7 @@ export class MemberContext {
   /** Starts a child workflow as this branch's member, which makes the group a child all-group. */
   child<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
-    options: ChildWorkflowOptions & { args?: Args } = {},
+    ...[options = {}]: CallOptions<ChildWorkflowOptions, Args>
   ): DurablePromise<Result> {
     const workflowType = childWorkflowType(workflow, options);
     const slot = memberOf.get(this) as { combinator: CombinatorState; member: MemberState; scope: ScopeState };
@@ -7618,8 +7633,40 @@ export interface ReplayOptions extends WorkflowRunOptions {
   turns?: readonly WorkflowTaskTurn[];
 }
 
+/** `options` with the `input` and `startedAt` they lack, if the history has them: a client's start records both. */
+function withRecordedStart(history: readonly HistoryEvent[], options: ReplayOptions): ReplayOptions {
+  const command = history.find((event) => event.event_type === 'WorkflowStarted')?.payload['command'];
+  const { type, payload, accepted_at: startedAt } = (command ?? {}) as Record<string, unknown>;
+  if (type !== 'start') {
+    return options;
+  }
+  const complete = { ...options };
+  if (options.startedAt === undefined && typeof startedAt === 'string') {
+    complete.startedAt = startedAt;
+  }
+  if (options.input === undefined && payload !== null && payload !== undefined) {
+    try {
+      complete.input = decodeArguments(payload);
+    } catch (error) {
+      // It may be stored outside the history.
+      throw new TypeError('replay() cannot read the input that the history records; pass it as the option `input`', { cause: error });
+    }
+  }
+  return complete;
+}
+
 /**
  * Replays a complete history offline and disposes the run.
+ *
+ * ```ts
+ * const { outcome, nondeterminism } = await replay(fulfil, await handle.history());
+ * ```
+ *
+ * The outcome is `completed`, `failed` or `open` when the code still fits the
+ * history, and `nondeterminism` when it doesn't. `input` and `startedAt` come
+ * from the history if a client started the run. Give them for a child, a
+ * scheduled run or a run that continued another one. Recorded Avro payloads
+ * are decoded; `decodePayload` replaces that.
  *
  * With `options.stagedPatchIds`, a staged patch follows its recorded
  * decision, or the old branch where history records none, and a recorded
@@ -7631,7 +7678,11 @@ export async function replay(
   history: readonly HistoryEvent[],
   options: ReplayOptions = {},
 ): Promise<ActivationResult> {
-  const run = new WorkflowRun(definition, options);
+  const run = new WorkflowRun(definition, {
+    // A history written by hand may hold plain values. An external or foreign payload is refused, not passed on as it is.
+    decodePayload: (payload) => (typeof (payload as Record<string, unknown> | null)?.['codec'] === 'string' ? fromEnvelope(payload) : payload),
+    ...withRecordedStart(history, options),
+  });
   try {
     if (options.stagedPatchIds !== undefined) {
       refuseUndeclaredPatches(history, new Set(options.stagedPatchIds));

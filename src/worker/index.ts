@@ -32,3 +32,4 @@ export {
   type ExternalPayloadOptions,
   type ExternalPayloadReference,
 } from '../transport/external-payload.ts';
+export { type ActivityFailureCause, ApplicationFailure, type ApplicationFailureOptions, FailureCause } from '../failure.ts';

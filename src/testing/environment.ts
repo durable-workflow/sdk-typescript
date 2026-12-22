@@ -8,9 +8,9 @@ import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, local
 import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
 import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
-import { NondeterminismError, WorkflowShapeError } from '../workflow/errors.ts';
+import { NondeterminismError, ServiceOperationFailure, WorkflowShapeError } from '../workflow/errors.ts';
 import type { Command, DeliveryAnswer, HistoryEvent, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, ServerCapabilities, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
-import type { ActivityReference, QueryReference, ServiceOperationReference, SignalReference, UpdateReference, WorkflowDefinition } from '../workflow/references.ts';
+import type { ActivityReference, CallOptions, QueryReference, ServiceOperationReference, SignalReference, UpdateReference, WorkflowDefinition } from '../workflow/references.ts';
 import { ServerHistory } from './server-history.ts';
 
 /** The options of a {@link WorkflowTestEnvironment}. */
@@ -152,7 +152,12 @@ class TestRun {
       whole: true,
       startedAt: now,
       encode: encodeValue,
-      started: { workflow_instance_id: workflowId, workflow_run_id: runId, workflow_type: definition.name, arguments: encodeArguments(args) },
+      started: {
+        workflow_instance_id: workflowId,
+        workflow_run_id: runId,
+        workflow_type: definition.name,
+        ...(parent === null ? { command: { type: 'start', payload: encodeArguments(args), accepted_at: new Date(now).toISOString() } } : { arguments: encodeArguments(args) }),
+      },
     });
   }
 
@@ -241,13 +246,13 @@ export class WorkflowTestEnvironment {
    * arguments. An error it throws fails the attempt.
    */
   mockActivity<Args extends readonly unknown[], Result>(
-    activity: ActivityReference<Args, Result>,
-    implementation: NoInfer<ActivityFunction<Args, Awaited<Result>>>,
+    activity: string,
+    implementation: ActivityFunction<Args, Awaited<Result>>,
     options?: MockActivityOptions,
   ): this;
   mockActivity<Args extends readonly unknown[], Result>(
     activity: ActivityReference<Args, Result> | string,
-    implementation: ActivityFunction<Args, Awaited<Result>>,
+    implementation: NoInfer<ActivityFunction<Args, Awaited<Result>>>,
     options?: MockActivityOptions,
   ): this;
   mockActivity<Args extends readonly unknown[], Result>(
@@ -265,12 +270,12 @@ export class WorkflowTestEnvironment {
 
   /** Runs `implementation` with a child workflow's arguments, in place of the workflow. An error it throws fails the child. */
   mockChildWorkflow<Args extends readonly unknown[], Result>(
-    workflow: WorkflowDefinition<Args, Result>,
-    implementation: NoInfer<(...args: Args) => Result | PromiseLike<Result>>,
+    workflow: string,
+    implementation: (...args: Args) => Result | PromiseLike<Result>,
   ): this;
   mockChildWorkflow<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
-    implementation: (...args: Args) => Result | PromiseLike<Result>,
+    implementation: NoInfer<(...args: Args) => Result | PromiseLike<Result>>,
   ): this;
   mockChildWorkflow<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
@@ -280,7 +285,7 @@ export class WorkflowTestEnvironment {
     return this;
   }
 
-  /** Runs `implementation` with the arguments of a service operation call. An error it throws fails the call. */
+  /** Runs `implementation` with the arguments of a service operation call. An error it throws fails the call; a `ServiceOperationFailure` arrives as it is. */
   mockServiceOperation<Args extends readonly unknown[], Result>(
     operation: ServiceOperationReference<Args, Result>,
     implementation: NoInfer<(...args: Args) => Result | PromiseLike<Result>>,
@@ -295,7 +300,7 @@ export class WorkflowTestEnvironment {
    */
   async start<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result>,
-    options: TestStartOptions<Args> = {},
+    ...[options = {}]: CallOptions<TestStartOptions<Args>, Args>
   ): Promise<WorkflowTestHandle<Result>> {
     const workflowId = options.workflowId ?? `workflow-${this.#current.size + 1}`;
     if (this.#current.has(workflowId)) {
@@ -1231,7 +1236,13 @@ export class WorkflowTestEnvironment {
         this.#at(run).serviceCallEnded(sequence, 'Completed', { response_payload: outcome.result });
       } else {
         const failed = outcome as Extract<Outcome, { status: 'failed' }>;
-        this.#at(run).serviceCallEnded(sequence, 'Failed', { message: failed.message, exception_type: failed.type });
+        // A mock that throws a ServiceOperationFailure says how the call ends, such as refused or timed out.
+        const refusal = !settled.ok && settled.error instanceof ServiceOperationFailure ? settled.error : null;
+        this.#at(run).serviceCallEnded(sequence, refusal?.closedReason === 'cancelled' ? 'Cancelled' : 'Failed', {
+          message: failed.message,
+          exception_type: refusal === null ? failed.type : refusal.failureType,
+          ...(refusal === null || refusal.outcome === null ? {} : { outcome: refusal.outcome }),
+        });
       }
       this.#wake(run);
     });

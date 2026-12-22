@@ -324,7 +324,7 @@ function scheduleHistoryPage(answer: Record<string, unknown>): ScheduleHistoryPa
         payload: record(event['payload']),
       };
     }),
-    nextCursor: answer['has_more'] === true && typeof answer['next_cursor'] === 'number' ? answer['next_cursor'] : null,
+    nextAfterSequence: answer['has_more'] === true && typeof answer['next_cursor'] === 'number' ? answer['next_cursor'] : null,
   };
 }
 
@@ -372,33 +372,33 @@ export function scheduleListQuery(options: ScheduleListOptions): Record<string, 
 /** Which part of a schedule's audit history to read. */
 export interface ScheduleHistoryOptions {
   /** The most events one page holds, 1 to 500 (default 100). */
-  limit?: number;
-  /** Reads the events after this sequence: the `nextCursor` of the page before. */
+  pageSize?: number;
+  /** Reads the events after this sequence: the `nextAfterSequence` of the page before. */
   afterSequence?: number;
 }
 
 /** One entry of a schedule's audit history. */
 export interface ScheduleHistoryEvent {
   /** The event's position in the schedule's history, from 1. */
-  sequence: number;
+  readonly sequence: number;
   /** What happened, for example `ScheduleCreated`, `SchedulePaused`, `ScheduleTriggered` or `ScheduleDeleted`. */
-  eventType: string;
+  readonly eventType: string;
   /** When the Server recorded it (RFC 3339). */
-  recordedAt: string | null;
+  readonly recordedAt: string | null;
   /** The id of the workflow the schedule started, for a fire. */
-  workflowId: string | null;
+  readonly workflowId: string | null;
   /** The id of the run the schedule started, for a fire. */
-  runId: string | null;
+  readonly runId: string | null;
   /** The details the Server recorded, among them who made the change. */
-  payload: Record<string, unknown>;
+  readonly payload: Record<string, unknown>;
 }
 
 /** One page of a schedule's audit history. */
 export interface ScheduleHistoryPage {
   /** The events, oldest first. */
-  events: ScheduleHistoryEvent[];
+  readonly events: readonly ScheduleHistoryEvent[];
   /** The `afterSequence` of the next page, or `null` on the last one. */
-  nextCursor: number | null;
+  readonly nextAfterSequence: number | null;
 }
 
 /** A schedule by id. Get one from {@link Client.createSchedule} or {@link Client.scheduleHandle}. */
@@ -433,8 +433,8 @@ export class ScheduleHandle {
    */
   async historyPage(options: ScheduleHistoryOptions = {}): Promise<ScheduleHistoryPage> {
     const query: Record<string, number> = {};
-    if (options.limit !== undefined) {
-      query['limit'] = wholeSeconds('history limit', options.limit, 1, 500);
+    if (options.pageSize !== undefined) {
+      query['limit'] = wholeSeconds('page size', options.pageSize, 1, 500);
     }
     if (options.afterSequence !== undefined) {
       query['after_sequence'] = wholeSeconds('afterSequence', options.afterSequence, 0, Number.MAX_SAFE_INTEGER);
@@ -444,14 +444,14 @@ export class ScheduleHandle {
 
   /**
    * Iterates over the schedule's audit history, oldest event first, reading
-   * further pages as needed. `limit` is the size of a page, not of the whole.
+   * further pages as needed.
    */
   async *history(options: ScheduleHistoryOptions = {}): AsyncGenerator<ScheduleHistoryEvent, void, undefined> {
     let next: ScheduleHistoryOptions | null = options;
     while (next !== null) {
       const page: ScheduleHistoryPage = await this.historyPage(next);
       yield* page.events;
-      next = page.nextCursor === null ? null : { ...options, afterSequence: page.nextCursor };
+      next = page.nextAfterSequence === null ? null : { ...options, afterSequence: page.nextAfterSequence };
     }
   }
 

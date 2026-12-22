@@ -74,7 +74,7 @@ describe('ctx.now() against a real Native Server', { skip }, () => {
         }
         // A replay of the fetched history reads them too.
         const replayed = replays.length;
-        await replay(timed, events, { input: [true], startedAt, decodePayload: (payload) => fromEnvelope(payload) });
+        await replay(timed, events);
         assert.equal(replays.length, replayed + 1);
         assert.deepEqual(replays.at(-1), seen);
         // The body ended with the failure, which a query sees too.

@@ -107,7 +107,7 @@ describe('start options, signal-with-start and schedules against a real Native S
         await handle.delete();
       }
       const history = [];
-      for await (const event of handle.history({ limit: 2 })) {
+      for await (const event of handle.history({ pageSize: 2 })) {
         history.push(event);
       }
       assert.deepEqual(history.map((event) => event.sequence), history.map((_, index) => index + 1));

@@ -26,7 +26,7 @@ import {
 } from './attempts.ts';
 import { openRejectionScope, RejectionOwner, type RejectionScope } from './rejections.ts';
 import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
-import { type CauseLimits, causeLimits, classifyFailure, failureCauses, type FailureReport, failureReport } from '../failure.ts';
+import { CAUSE_LIMITS, type CauseLimits, causeLimits, classifyFailure, failureCauses, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
@@ -1177,6 +1177,7 @@ export class Worker {
   #heartbeatResume = false;
   /** The limits of the failure causes the Server takes, or null when it takes none. */
   #causeLimits: CauseLimits | null = null;
+  #causesWarned = false;
   #running = false;
   #stop: AbortController | null = null;
   #activityControllers = new Set<AbortController>();
@@ -3560,7 +3561,11 @@ export class Worker {
       });
       return;
     }
-    const causes = this.#causeLimits === null ? [] : failureCauses(error, this.#causeLimits);
+    const causes = failureCauses(error, this.#causeLimits ?? CAUSE_LIMITS);
+    if (this.#causeLimits === null && causes.splice(0).length > 0 && !this.#causesWarned) {
+      this.#causesWarned = true;
+      this.#logger.warn?.('an activity failure has a FailureCause, but the Server takes none; failures are reported without their causes. Start the Server with DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true', { activityType: task.activity_type });
+    }
     await this.#failActivity(task, { ...failureReport(error, 'TypeScriptActivityFailure'), ...(causes.length === 0 ? {} : { causes }) }, error);
   }
 

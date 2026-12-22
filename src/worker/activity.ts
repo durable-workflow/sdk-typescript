@@ -202,12 +202,12 @@ export interface ActivityImplementation<Args extends readonly unknown[] = readon
  */
 // The reference alone gives the types, so an implementation may leave out arguments it doesn't use.
 export function implementActivity<Args extends readonly unknown[], Result>(
-  reference: ActivityReference<Args, Result>,
-  run: NoInfer<ActivityFunction<Args, Awaited<Result>>>,
+  reference: string,
+  run: ActivityFunction<Args, Awaited<Result>>,
 ): ActivityImplementation<Args, Awaited<Result>>;
 export function implementActivity<Args extends readonly unknown[], Result>(
   reference: ActivityReference<Args, Result> | string,
-  run: ActivityFunction<Args, Awaited<Result>>,
+  run: NoInfer<ActivityFunction<Args, Awaited<Result>>>,
 ): ActivityImplementation<Args, Awaited<Result>>;
 export function implementActivity<Args extends readonly unknown[], Result>(
   reference: ActivityReference<Args, Result> | string,

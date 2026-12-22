@@ -22,7 +22,7 @@ function failure(chain: readonly ActivityFailureCause[], last?: unknown): Applic
 }
 
 /** The failure reports a worker sends for an activity that throws `error`. */
-async function reports(error: Error, descriptor: unknown, refusal?: { status: number; reason: string }): Promise<Record<string, unknown>[]> {
+async function reports(error: Error, descriptor: unknown, refusal?: { status: number; reason: string }, warnings: string[] = []): Promise<Record<string, unknown>[]> {
   const server = new FakeServer();
   server.registrationCapabilities = descriptor === undefined ? {} : { activity_failure_cause_chain: descriptor };
   server.activityTasks.push(activityTask({ id: 'x', type: 'ledger.post', arguments: encodeArguments([]) }));
@@ -30,7 +30,7 @@ async function reports(error: Error, descriptor: unknown, refusal?: { status: nu
     server.handlers.set('/fail', (body) => ('causes' in (body['failure'] as object) ? { status: refusal.status, body: { reason: refusal.reason, recorded: false } } : undefined));
   }
   const shutdown = new AbortController();
-  const worker = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch: server.fetch, logger: {}, activities: [implementActivity(post, () => Promise.reject(error))] });
+  const worker = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch: server.fetch, logger: { warn: (message) => warnings.push(message) }, activities: [implementActivity(post, () => Promise.reject(error))] });
   const done = worker.run({ signal: shutdown.signal });
   await server.until('/fail', refusal === undefined ? 1 : 2);
   shutdown.abort();
@@ -48,7 +48,9 @@ describe('the causes of an activity failure', () => {
 
   for (const descriptor of [undefined, null, true, { ...DESCRIPTOR, version: 2 }, { ...DESCRIPTOR, max_causes: 0 }, { version: 1 }]) {
     test(`are left out for a Server that says ${JSON.stringify(descriptor)}`, async () => {
-      assert.equal('causes' in ((await reports(failure(causes), descriptor))[0] as object), false);
+      const warnings: string[] = [];
+      assert.equal('causes' in ((await reports(failure(causes), descriptor, undefined, warnings))[0] as object), false);
+      assert.equal(warnings.filter((message) => message.includes('DW_ACTIVITY_FAILURE_CAUSES_ENABLED')).length, 1);
     });
   }
 
@@ -64,6 +66,12 @@ describe('the causes of an activity failure', () => {
       assert.deepEqual(more, []);
     });
   }
+
+  test('of an ordinary error are no reason to warn', async () => {
+    const warnings: string[] = [];
+    await reports(new Error('wrapped', { cause: new Error('below') }), undefined, undefined, warnings);
+    assert.equal(warnings.some((message) => message.includes('CAUSES')), false);
+  });
 
   test('end at the first that the Server would refuse, and are never cut', () => {
     const [busy, reset] = causes as [ActivityFailureCause, ActivityFailureCause];

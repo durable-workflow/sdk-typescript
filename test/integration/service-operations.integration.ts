@@ -120,7 +120,7 @@ describe('service operations', { skip }, () => {
             seven: 7,
             failures: [
               ['refuse', 'NoCredit', 'failed', 'handler_failed', 'no credit'],
-              ['missing', 'unknown_target', 'failed', 'rejected_not_found', 'Service contract component [operation] did not resolve.'],
+              ['missing', 'unknown_target', 'failed', 'rejected_not_found', `Service contract component [operation] did not resolve. (service operation billing/invoices/missing in the namespace ${NAMESPACE})`],
             ],
           });
           const types = eventTypes(await history(handle.workflowId, handle.runId as string));

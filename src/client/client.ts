@@ -52,6 +52,7 @@ import {
   type UpdateReference,
   type WorkflowDefinition,
   wireName,
+  type RequiredArgs,
 } from '../workflow/references.ts';
 
 /** Options for {@link Client}: the transport options plus how results decode. */
@@ -654,7 +655,7 @@ export class Client {
   /** Starts a workflow and returns a handle bound to the new (or reused) run. */
   async start<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
-    options: StartWorkflowOptions<Args>,
+    options: StartWorkflowOptions<Args> & RequiredArgs<Args>,
   ): Promise<WorkflowHandle<Result>> {
     const body: Record<string, unknown> = { workflow_id: options.workflowId, ...startFields(workflow, options) };
     await this.offload(body, [{ holder: body, key: 'input' }]);
@@ -679,7 +680,7 @@ export class Client {
   async signalWithStart<Args extends readonly unknown[], Result, SignalArgs extends readonly unknown[]>(
     workflow: WorkflowDefinition<Args, Result> | string,
     signal: Name<SignalReference<SignalArgs>>,
-    options: SignalWithStartOptions<Args, SignalArgs>,
+    options: SignalWithStartOptions<Args, SignalArgs> & RequiredArgs<Args>,
   ): Promise<{
     /** A handle bound to the run that took the signal. */
     handle: WorkflowHandle<Result>;
@@ -1044,6 +1045,28 @@ export class WorkflowHandle<Result = unknown> {
       await wait(interval, options.signal);
     }
     return runId;
+  }
+
+  /**
+   * How one run ended: null while it's open, else the run it continued as,
+   * and the error `result()` throws for a run that didn't complete.
+   *
+   * @internal
+   */
+  async runEnd(runId: string, options: ResultOptions, patience: Patience): Promise<{ next: string | null; error: Error | null } | null> {
+    const answer = await patience.ask(() => this.#read('describe workflow', `/workflows/${segment(this.workflowId)}/runs/${segment(runId)}`, options.signal));
+    const description = describeAnswer(answer);
+    if (!description.isTerminal) {
+      return null;
+    }
+    if (description.status !== 'completed') {
+      return { next: null, error: this.#closedError(description, answer) };
+    }
+    let next: string | null = null;
+    while (description.closedReason === 'continued' && options.followContinueAsNew !== false && next === null) {
+      next = await this.#continuedRun(description, 500, options, patience);
+    }
+    return { next, error: null };
   }
 
   /** The error for a run that closed other than completed: failed, timed out, cancelled or terminated. */

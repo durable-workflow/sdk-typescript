@@ -321,7 +321,7 @@ describe('Client signal-with-start, start options and schedules', () => {
     await client.start(order, { workflowId: 'o-1', taskQueue: 'orders', args: ['o-1', false], memo: { a: 1 }, searchAttributes: { Region: 'eu' } });
     assert.deepEqual(calls[0]?.body['memo'], { a: 1 });
     assert.deepEqual(calls[0]?.body['search_attributes'], { Region: 'eu' });
-    await assert.rejects(client.start(order, { workflowId: 'o-2', taskQueue: 'orders', memo: [] as unknown as Record<string, unknown> }), TypeError);
+    await assert.rejects(client.start(order, { workflowId: 'o-2', args: ['o', true], taskQueue: 'orders', memo: [] as unknown as Record<string, unknown> }), TypeError);
   });
 
   test('signalWithStart posts the start and the signal to the workflow id path and reads the receipt', async () => {
@@ -418,14 +418,14 @@ describe('Client signal-with-start, start options and schedules', () => {
     });
     const handle = client.scheduleHandle('s-1');
     const events = [];
-    for await (const entry of handle.history({ limit: 2 })) {
+    for await (const entry of handle.history({ pageSize: 2 })) {
       events.push(entry);
     }
     assert.deepEqual(events.map((entry) => entry.eventType), ['ScheduleCreated', 'SchedulePaused', 'ScheduleTriggered']);
     assert.deepEqual(events[2], { sequence: 3, eventType: 'ScheduleTriggered', recordedAt: '2026-01-01T00:00:00+00:00', workflowId: 'w-1', runId: 'r-1', payload: { n: 3 } });
     assert.deepEqual(calls.map((call) => call.url.search), ['?limit=2', '?limit=2&after_sequence=2']);
-    assert.equal((await handle.historyPage()).nextCursor, null);
-    await assert.rejects(handle.historyPage({ limit: 501 }), TypeError);
+    assert.equal((await handle.historyPage()).nextAfterSequence, null);
+    await assert.rejects(handle.historyPage({ pageSize: 501 }), TypeError);
     await assert.rejects(handle.historyPage({ afterSequence: -1 }), TypeError);
   });
 
@@ -590,8 +590,8 @@ describe('Client timeout cleanup', () => {
       'POST /workflows': (body) => ({ status: 201, body: { workflow_id: body['workflow_id'], run_id: 'run-1', outcome: 'started_new' } }),
       'POST /workflows/order-7/signal-with-start/rush': () => ({ body: { workflow_id: 'order-7', run_id: 'run-2', start_outcome: 'started_new' } }),
     });
-    await client.start(order, { workflowId: 'order-7', taskQueue: 'orders', executionTimeoutSeconds: 600, timeoutCleanupSeconds: 60 });
-    await client.signalWithStart(order, 'rush', { workflowId: 'order-7', taskQueue: 'orders', runTimeoutSeconds: 120, timeoutCleanupSeconds: 30 });
+    await client.start(order, { workflowId: 'order-7', args: ['o', true], taskQueue: 'orders', executionTimeoutSeconds: 600, timeoutCleanupSeconds: 60 });
+    await client.signalWithStart(order, 'rush', { workflowId: 'order-7', args: ['o', true], taskQueue: 'orders', runTimeoutSeconds: 120, timeoutCleanupSeconds: 30 });
     assert.equal(calls[0]?.body['timeout_cleanup_seconds'], 60);
     assert.equal(calls[1]?.body['timeout_cleanup_seconds'], 30);
     assert.equal(calls[1]?.body['run_timeout_seconds'], 120);
@@ -606,7 +606,7 @@ describe('Client timeout cleanup', () => {
       [{ timeoutCleanupSeconds: 10 }, /needs executionTimeoutSeconds or runTimeoutSeconds/],
       [{ executionTimeoutSeconds: 600, runTimeoutSeconds: 10, timeoutCleanupSeconds: 10 }, /each longer/],
     ] as const) {
-      await assert.rejects(client.start(order, { workflowId: 'order-8', taskQueue: 'orders', ...options }), pattern);
+      await assert.rejects(client.start(order, { workflowId: 'order-8', args: ['o', true], taskQueue: 'orders', ...options }), pattern);
     }
     assert.equal(calls.length, 0);
   });
@@ -617,7 +617,7 @@ describe('Client timeout cleanup', () => {
       'POST /workflows': () => ({ status: 422, body: refusal }),
       'POST /workflows/order-9/signal-with-start/rush': () => ({ status: 422, body: { reason: 'timeout_cleanup_not_supported' } }),
     });
-    await assert.rejects(client.start(order, { workflowId: 'order-9', taskQueue: 'orders', executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }), (error: unknown) => {
+    await assert.rejects(client.start(order, { workflowId: 'order-9', args: ['o', true], taskQueue: 'orders', executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }), (error: unknown) => {
       assert.ok(error instanceof TimeoutCleanupNotSupportedError);
       assert.ok(error instanceof ServerError);
       assert.equal(error.name, 'TimeoutCleanupNotSupportedError');
@@ -628,14 +628,14 @@ describe('Client timeout cleanup', () => {
       return true;
     });
     await assert.rejects(
-      client.signalWithStart(order, 'rush', { workflowId: 'order-9', taskQueue: 'fallback', executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }),
+      client.signalWithStart(order, 'rush', { workflowId: 'order-9', args: ['o', true], taskQueue: 'fallback', executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }),
       (error: unknown) => error instanceof TimeoutCleanupNotSupportedError && error.taskQueue === 'fallback',
     );
   });
 
   test('another refusal stays a ServerError', async () => {
     const { client } = server({ 'POST /workflows': () => ({ status: 409, body: { reason: 'timeout_cleanup_not_supported' } }) });
-    await assert.rejects(client.start(order, { workflowId: 'order-10', taskQueue: 'orders' }), (error: unknown) => error instanceof ServerError && !(error instanceof TimeoutCleanupNotSupportedError));
+    await assert.rejects(client.start(order, { workflowId: 'order-10', args: ['o', true], taskQueue: 'orders' }), (error: unknown) => error instanceof ServerError && !(error instanceof TimeoutCleanupNotSupportedError));
   });
 });
 

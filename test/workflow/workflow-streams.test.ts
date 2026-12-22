@@ -47,6 +47,18 @@ describe('workflow streams in workflow code', () => {
     }
   });
 
+  test('an append of any length fits: none sends nothing, many go in several commands', async () => {
+    const flow = defineWorkflow('test.lengths', async (ctx) => {
+      ctx.appendWorkflowStream('progress', []);
+      ctx.appendWorkflowStream('progress', Array.from({ length: 250 }, (_, index) => ({ payload: index })));
+    });
+    const { results, history } = await drive(flow, [], { capabilities: granted });
+    const appended = commands(results[0]).map(directive).filter((each) => each !== undefined);
+    assert.deepEqual(appended.map((each) => [each.command_ordinal, each.items?.length]), [[0, 100], [1, 100], [2, 50]]);
+    assert.equal(fromEnvelope(appended[2]?.items?.[49]?.['payload']), 249);
+    assert.equal((await replay(flow, history.events)).outcome, 'completed');
+  });
+
   test('are sent at once, also when the code then waits for nothing new', async () => {
     const flow = defineWorkflow('test.progress', async (ctx) => {
       const long = ctx.sleep(600);
@@ -85,8 +97,7 @@ describe('workflow streams in workflow code', () => {
   test('are checked before anything is recorded', async () => {
     const wrong: ((ctx: WorkflowContext) => void)[] = [
       (ctx) => ctx.appendWorkflowStream('-x', [{ payload: 1 }]),
-      (ctx) => ctx.appendWorkflowStream('x', []),
-      (ctx) => ctx.appendWorkflowStream('x', Array.from({ length: 101 }, () => ({ payload: 1 }))),
+      (ctx) => ctx.appendWorkflowStream('x', { payload: 1 } as never),
       (ctx) => ctx.appendWorkflowStream('x', [{} as never]),
       (ctx) => ctx.appendWorkflowStream('x', [{ payload: 1, itemType: 'é'.repeat(33) }]),
       (ctx) => ctx.appendWorkflowStream('x', [{ payload: 1 }], { maxPendingItems: 10_001 }),

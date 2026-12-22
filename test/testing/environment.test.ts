@@ -7,13 +7,14 @@ import {
   defineActivity,
   defineQuery,
   defineServiceOperation,
+  ServiceOperationFailure,
   defineSignal,
   defineUpdate,
   defineWorkflow,
   implementActivity,
   WorkflowFailedError,
 } from '../../src/index.ts';
-import { NondeterminismError, WorkflowTestEnvironment } from '../../src/testing/index.ts';
+import { NondeterminismError, replay, WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { type CaseResult, cases, comparable, playHere } from './cases.ts';
 
 const DAY = 24 * 60 * 60;
@@ -178,6 +179,47 @@ describe('mocks', () => {
     const asks = defineWorkflow('asks', async (ctx) => ctx.serviceOperation(quote, { args: ['book'] }));
     const env = new WorkflowTestEnvironment().mockServiceOperation(quote, (item) => item.length);
     assert.equal(await (await env.start(asks)).result(), 4);
+  });
+
+  test('a service operation fails as its mock says', async () => {
+    const quote = defineServiceOperation<[string], number>('shop', 'prices', 'quote', { namespace: 'shop' });
+    const asks = defineWorkflow('asks', async (ctx) => {
+      try {
+        return await ctx.serviceOperation(quote, { args: ['book'] });
+      } catch (error) {
+        assert.ok(error instanceof ServiceOperationFailure);
+        return [error.message, error.failureType, error.closedReason, error.outcome, error.namespace];
+      }
+    });
+    const call = { endpoint: 'shop', service: 'prices', operation: 'quote' };
+    const result = async (error: Error): Promise<unknown> => (await new WorkflowTestEnvironment().mockServiceOperation(quote, () => Promise.reject(error)).start(asks)).result();
+    assert.deepEqual(await result(new ServiceOperationFailure('too late', call, { failureType: 'ServiceCallTimedOut', outcome: 'timed_out' })), ['too late', 'ServiceCallTimedOut', 'failed', 'timed_out', 'shop']);
+    assert.deepEqual(await result(new ServiceOperationFailure('stopped', call, { closedReason: 'cancelled' })), ['stopped', 'service_call_cancelled', 'cancelled', null, 'shop']);
+    assert.deepEqual(await result(new ApplicationFailure('no stock', { type: 'NoStock' })), ['no stock', 'NoStock', 'failed', null, 'shop']);
+  });
+
+  test('replay() needs only the history, of the environment and of the client', async () => {
+    const buy = defineActivity<[string], { id: string }>('buy');
+    const shop = defineWorkflow('shop', async (ctx, item: string) => {
+      const at = ctx.now().getTime();
+      const { id } = await ctx.activity(buy, item);
+      return [item, id, ctx.now().getTime() - at];
+    });
+    const env = new WorkflowTestEnvironment({ workflows: [shop] }).mockActivity(buy, (_ctx, item) => ({ id: `${item}-1` }));
+    const handle = await env.start(shop, { args: ['book'] });
+    const value = await handle.result();
+    const replayed = await replay(shop, handle.history());
+    assert.equal(replayed.outcome, 'completed');
+    assert.deepEqual(value, ['book', 'book-1', 0]);
+    // Without the start of the run, ctx.now() has no time. That isn't a change of the code.
+    const unknown = handle.history().map((event) => ({ ...event, payload: { ...event.payload, command: undefined } }));
+    const refused = await replay(shop, unknown, { input: ['book'] });
+    assert.equal(refused.outcome === 'refused' ? refused.refusal.kind : refused.outcome, 'replay_clock_unavailable');
+    assert.equal((await replay(shop, unknown, { input: ['book'], startedAt: new Date() })).outcome, 'completed');
+    const elsewhere = handle.history().map((event) => ({ ...event, payload: { ...event.payload, command: { type: 'start', payload: { codec: 'avro', external_payload: {} } } } }));
+    await assert.rejects(replay(shop, elsewhere), /pass it as the option `input`/);
+    const other = defineWorkflow('shop', async (ctx, item: string) => [item, await ctx.activity(buy, 'other')]);
+    assert.equal((await replay(other, handle.history())).outcome, 'nondeterminism');
   });
 
   test('what is missing is named', async () => {
