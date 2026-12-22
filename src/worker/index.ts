@@ -14,6 +14,8 @@ export {
   type ActivityFunction,
   ActivityHeartbeatCheckpoint,
   ActivityHeartbeatResumeUnavailable,
+  ActivityOutcomesLostError,
+  type LostActivityOutcome,
   type ActivityImplementation,
   type ActivityInfo,
   ActivityStopped,
