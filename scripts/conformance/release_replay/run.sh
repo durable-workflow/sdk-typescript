@@ -34,15 +34,16 @@ native_version=3.68.0
 image_index=sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
 image=ghcr.io/durable-workflow/server@$image_index
 # The durable-workflow/.github commit that holds the predecessor's retained set:
-# the TypeScript 0.1.1, 0.1.2, 0.2.0, 0.2.1, 0.3.0, 0.4.0, 0.4.1, 0.4.2, 0.4.3, 0.4.4 and 0.4.5 sets. 0.1.2 was
+# the TypeScript 0.1.1, 0.1.2, 0.2.0, 0.2.1, 0.3.0, 0.4.0, 0.4.1, 0.4.2, 0.4.3, 0.4.4, 0.4.5 and 0.4.6 sets. 0.1.2 was
 # compared at f6dd1b1, which holds 0.1.1, 0.2.0 at 89f99c3, which holds 0.1.2,
 # 0.2.1 at c278b60, which holds 0.2.0, 0.3.0 at 8665dac, which holds 0.2.1,
 # 0.4.0 at b6ed023, which holds 0.3.0, 0.4.1 at 9d4b2ec, which holds 0.4.0,
 # 0.4.2 at 1a75075, which holds 0.4.1,
 # 0.4.3 at e361cf6, which holds 0.4.2,
 # 0.4.4 at 5d5765b, which holds 0.4.3,
-# and 0.4.5 at 2b14c87, which holds 0.4.4.
-corpus_revision=16e08c2ca0b92f361ffd8bbba9fed7c043a9cadc
+# 0.4.5 at 2b14c87, which holds 0.4.4,
+# and 0.4.6 at 16e08c2, which holds 0.4.5.
+corpus_revision=2c76d2d897a2d99c02ea53a34b628c301b777a0b
 corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revision/conformance/cross-release-replay"
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results
