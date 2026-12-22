@@ -939,6 +939,27 @@ function isApplication(event: HistoryEvent): boolean {
   return TASK_OUTCOME_EVENTS.has(event.event_type) || event.event_type === 'MessageCursorAdvanced';
 }
 
+const DELIVERY_EVENTS: ReadonlySet<string> = new Set(['CancellationScopeDeliveryPrepared', 'CooperativeCancellationDelivered']);
+
+/** Outcomes that Native records by itself, also while a workflow task is leased. */
+const OUTSIDE_OUTCOMES: ReadonlySet<string> = new Set([
+  'ActivityCompleted',
+  'ActivityFailed',
+  'ActivityTimedOut',
+  'TimerFired',
+  'ChildRunCompleted',
+  'ChildRunFailed',
+  'ChildRunCancelled',
+  'ChildRunTerminated',
+  'SelectionResolved',
+]);
+
+const FULFILLING_OUTCOMES: ReadonlySet<string> = new Set(['ActivityCompleted', 'TimerFired', 'ChildRunCompleted']);
+
+function isOutsideOutcome(event: HistoryEvent): boolean {
+  return OUTSIDE_OUTCOMES.has(event.event_type) && !writtenByTask(event);
+}
+
 /** The failed run a redriven run continues, from its `WorkflowStarted`, or null for any other run. */
 function redriveSource(started: HistoryEvent): string | null {
   return started.payload?.['recovery_kind'] === 'redrive' ? text(started.payload['continued_from_run_id']) : null;
@@ -1380,8 +1401,8 @@ class RunCore {
         this.#turnCursor.enterAfter(this.#cursor);
       }
       if (step === 'next' && (this.#outbox.length === 0 || this.#runCancellationWaits())) {
-        const recorded = this.#history[this.#cursor];
-        step = this.#deliveryStep(await this.#deliverCancellation());
+        const recorded = this.#deliveryBefore(this.#history[this.#cursor]) ?? this.#history[this.#cursor];
+        step = this.#deliveryStep(await this.#deliverCancellation(recorded));
         if (step === 'settle') {
           this.#enterTurnOf(recorded);
         }
@@ -4801,8 +4822,7 @@ class RunCore {
    * the task's steps, as Native records it. A scope's cancellation is
    * delivered only while no step of this task is outstanding.
    */
-  async #deliverCancellation(): Promise<'none' | 'delivered' | 'waiting' | 'released'> {
-    const event = this.#history[this.#cursor];
+  async #deliverCancellation(event: HistoryEvent | undefined): Promise<'none' | 'delivered' | 'waiting' | 'released'> {
     if (event !== undefined) {
       return this.#deliverRecorded(event);
     }
@@ -4855,7 +4875,80 @@ class RunCore {
     return this.#deliverRun(boundary, null, true);
   }
 
-  /** Replays the cancellation delivery the event at the cursor records, if it records one. */
+  /**
+   * The recorded delivery that the workflow observed instead of `event`, an
+   * outcome that history lists first. Native accepts a delivery at a wait
+   * that closed after the request, so the outcome can be recorded while the
+   * task that delivers is running and can't see it. A delivery names the wait
+   * the workflow was held at, so an outcome that would have ended that wait
+   * was never seen. Any other outcome keeps its place in history: the
+   * workflow may have read one member of a group that was still open.
+   */
+  #deliveryBefore(event: HistoryEvent | undefined): HistoryEvent | null {
+    if (event === undefined || this.#outbox.length > 0 || !isOutsideOutcome(event)) {
+      return null;
+    }
+    for (let index = this.#cursor + 1; index < this.#history.length; index++) {
+      const later = this.#history[index] as HistoryEvent;
+      if (DELIVERY_EVENTS.has(later.event_type)) {
+        const boundary = this.#awaitedDelivery(later);
+        return boundary !== null && this.#ends(boundary, event) ? later : null;
+      }
+      if (this.#isRecord(later)) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /** The boundary that `delivery` names, if the workflow waits there now with that cancellation pending. */
+  #awaitedDelivery(delivery: HistoryEvent): Boundary | null {
+    const { payload } = delivery;
+    let boundary: Boundary | null = null;
+    if (delivery.event_type === 'CooperativeCancellationDelivered') {
+      boundary = this.#runCancellationWaits() ? this.#boundary(this.rootScope, false, payload['sequence']) : null;
+    } else {
+      const scope = this.#scopes.find((candidate) => candidate.id === payload['scope_id']);
+      boundary = scope !== undefined && this.#scopePending(scope) ? this.#boundary(scope, true, payload['sequence']) : null;
+    }
+    return boundary !== null && this.#boundaryMatches(payload, boundary, boundary.sequence ?? (payload['sequence'] as number)) ? boundary : null;
+  }
+
+  /** Whether `event` would end the wait at `boundary`. */
+  #ends(boundary: Boundary, event: HistoryEvent): boolean {
+    if (boundary.combinator !== null) {
+      return this.#outcomeOf(boundary.combinator, event) !== null;
+    }
+    return boundary.op !== null && event.payload['sequence'] === boundary.op.seq;
+  }
+
+  /** Whether the combinator would fulfil (true) or reject (false) if `event` were applied, or null if it would stay open. */
+  #outcomeOf(combinator: CombinatorState, event: HistoryEvent): boolean | null {
+    const { members, winner } = combinator;
+    if (event.event_type === 'SelectionResolved') {
+      const index = event.payload['member_index'];
+      const won = event.payload['selection_group_id'] === combinator.id && typeof index === 'number' ? members[index] : undefined;
+      return won?.settled === true ? selectionOutcome(combinator, won, won.fulfilled) : null;
+    }
+    for (const member of members) {
+      const fulfilled =
+        member.group !== null ? this.#outcomeOf(member.group, event) : member.op !== null && member.op.seq === event.payload['sequence'] ? FULFILLING_OUTCOMES.has(event.event_type) : null;
+      if (fulfilled === null || member.settled) {
+        continue;
+      }
+      if (combinator.type === 'selection') {
+        // Native names the winner of a selection in SelectionResolved, right after the outcome.
+        return winner === null ? null : selectionOutcome(combinator, members[winner] as MemberState, winner === member.index ? fulfilled : false, member.index === winner ? null : fulfilled);
+      }
+      if (combinator.policy !== 'settle' && !fulfilled) {
+        return false;
+      }
+      return members.every((other) => other === member || other.settled) ? true : null;
+    }
+    return null;
+  }
+
+  /** Replays the cancellation delivery that `event` records, if it records one. */
   #deliverRecorded(event: HistoryEvent): 'none' | Promise<'none' | 'delivered' | 'waiting' | 'released'> {
     if (event.event_type === 'CancellationScopeDeliveryPrepared' && this.#outbox.length === 0) {
       return this.#deliverRecordedScope(event);
@@ -5387,6 +5480,19 @@ function opBoundary(op: OpState): Boundary | null {
     return { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: op.seq, operation_sequence_span: 1, op, combinator: null };
   }
   return null;
+}
+
+/**
+ * How a selection ends once its winner settled: `fulfilled` is the winner's
+ * outcome and `remaining` that of the other member of an `any`, null while it
+ * is open. Null when the selection stays open.
+ */
+function selectionOutcome(combinator: CombinatorState, winner: MemberState, fulfilled: boolean, remaining: boolean | null = null): boolean | null {
+  if (fulfilled || combinator.mode === 'race') {
+    return fulfilled;
+  }
+  const other = combinator.members[1 - winner.index];
+  return remaining ?? (other?.settled === true ? other.fulfilled : null);
 }
 
 /** The boundary at a committed combinator workflow code awaits. */

@@ -23,6 +23,22 @@
     workflow and a cancellation scope until the cancellation is delivered. A run
     that needs one of them before its next wait still ends at its cleanup
     deadline ([server#2056](https://github.com/durable-workflow/server/issues/2056)).
+- **A run no longer stops when a wait finishes while its cancellation is being
+  delivered.** If an activity, a timer or a child finished in those few
+  milliseconds, history lists its outcome before the delivery. The next cold
+  replay then took the outcome, and the run stopped with
+  `workflow_nondeterministic`. All earlier versions do this, for a cancelled run
+  and for a cancelled scope. Since 0.4.0 it only shows after a restart, on
+  another worker, or when the run has left the worker's cache.
+  - **If a scope was cancelled,** upgrade and then repair the run with
+    `client.handle(workflowId).repair()`.
+  - **If the run was cancelled,** the Server refuses the repair. It closes the
+    run at the end of its cleanup time, and the rest of the cleanup code doesn't
+    run. Do that cleanup by hand where it matters.
+  - **Still open:** a member of a group that finishes in those milliseconds
+    while the group goes on. If workflow code reads that member by itself, a
+    cold replay can run a cleanup step twice
+    ([#120](https://github.com/durable-workflow/sdk-typescript/issues/120)).
 - An idle worker no longer logs `poll failed` every 75 seconds when the
   Server's `DW_WORKER_POLL_TIMEOUT` is longer than that. This started in 0.4.4.
   No task was lost.

@@ -413,9 +413,19 @@ delivery within its claim until five seconds before the lease expires, as Go
 does. If the claim ends first, the task ends with no steps. A child's close
 wakes the run to deliver again, but Native 3.68.0 does not wake it for a
 late activity acknowledgement (durable-workflow/server#1946), so an activity
-should stop within one workflow-task lease. An `abandon` activity is not fenced: the workflow sees its
-outcome if Native recorded it before the delivery, and the cancellation
-otherwise.
+should stop within one workflow-task lease. An `abandon` activity is not fenced
+and runs on, but the workflow sees the cancellation at the call it waited on.
+
+**An outcome recorded before the delivery.** Native refuses a delivery only at a
+wait that closed before the request. An activity, a timer or a child can
+therefore finish while the task that delivers is running, and history then lists
+the outcome before the delivery. A delivery, of a scope or of the run, names the
+wait the workflow was held at, so replay applies it before an outcome that would
+have ended that wait. An outcome that leaves a group open keeps its place in
+history, because the workflow may have read that member by itself. Times aren't
+used, as Server nodes can have different clocks. If the member finished during
+the delivery itself, history doesn't tell whether the workflow saw it
+(https://github.com/durable-workflow/sdk-typescript/issues/120).
 
 **The run's own cancellation.** `handle.requestCancellation()` records
 `CooperativeCancellationRequested`. The engine delivers it at the root
