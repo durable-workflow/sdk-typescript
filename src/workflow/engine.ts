@@ -1461,8 +1461,10 @@ class RunCore {
         this.#turnCursor.enterAfter(this.#cursor);
       }
       if (step === 'next' && (this.#outbox.length === 0 || this.#runCancellationWaits())) {
-        const recorded = this.#deliveryBefore(this.#history[this.#cursor]) ?? this.#history[this.#cursor];
-        step = this.#deliveryStep(await this.#deliverCancellation(recorded));
+        const next = this.#history[this.#cursor];
+        const recorded = this.#deliveryBefore(next) ?? next;
+        const overtaken = this.#overtakenScope(next);
+        step = this.#deliveryStep(await (overtaken === null ? this.#deliverCancellation(recorded) : this.#deliverScope(overtaken.scope, overtaken.boundary, null)));
         if (step === 'settle') {
           this.#enterTurnOf(recorded);
         }
@@ -4996,6 +4998,26 @@ class RunCore {
     return null;
   }
 
+  /**
+   * The scope whose requested cancellation is still undelivered where `event`,
+   * an outcome no task has continued from, would end its wait. The request
+   * came first, so the workflow sees the cancellation. Continuing instead
+   * could lose it: Native may have offered only this task for the delivery.
+   */
+  #overtakenScope(event: HistoryEvent | undefined): { scope: ScopeState; boundary: Boundary } | null {
+    if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#outbox.length > 0 || !isOutsideOutcome(event)) {
+      return null;
+    }
+    for (const scope of this.#scopes) {
+      const boundary = this.#scopePending(scope) ? this.#boundary(scope, true) : null;
+      if (boundary !== null && this.#ends(boundary, event)) {
+        const continued = this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later));
+        return continued ? null : { scope, boundary };
+      }
+    }
+    return null;
+  }
+
   /** The boundary that `delivery` names, if the workflow waits there now with that cancellation pending. */
   #awaitedDelivery(delivery: HistoryEvent): Boundary | null {
     const { payload } = delivery;
@@ -5431,12 +5453,18 @@ class RunCore {
   /**
    * A refused run's result. Replay that cannot express the recorded shape
    * is a nondeterminism error at the first recorded step it could not
-   * produce.
+   * produce. Steps the refused turn did produce are none: an earlier attempt
+   * records them ahead of its completion when it opens a scope.
    */
   #refusalResult(refusal: WorkflowShapeError): ActivationResult {
+    const produced = this.#outbox.filter((entry) => entry.auto !== true);
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
       if (this.#isRecord(event)) {
+        if (produced[0]?.match(event) === null) {
+          produced.shift();
+          continue;
+        }
         const sequence = event.payload['sequence'];
         return {
           outcome: 'nondeterminism',

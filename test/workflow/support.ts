@@ -508,6 +508,7 @@ export class History {
             child_workflow_type: command['workflow_type'],
             child_workflow_instance_id: command['workflow_id'] ?? `child-${String(sequence)}`,
             ...frame(command),
+            ...scoped(command),
           });
           break;
         case 'record_side_effect':
