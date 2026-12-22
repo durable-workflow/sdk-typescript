@@ -837,6 +837,26 @@ deadline. Compensations
 run in sequence; the Go SDK's option to continue past a failed compensation
 and parallel compensation are not offered.
 
+## The test environment
+
+`WorkflowTestEnvironment` (`src/testing/environment.ts`) plays the Server for the
+engine a worker uses. `ServerHistory` (`src/testing/server-history.ts`) records what
+Native records for each step, and the environment decides what comes next: it starts
+attempts, fires timers and closes children.
+
+- **Every workflow task replays the run from the start.** So code that isn't
+  deterministic fails in the test, without a cache that could hide it.
+- **The clock moves only when nothing else can run** and the test has had a turn of the
+  event loop. A test can therefore ask for the result first and send a signal after.
+  Activity functions that take real time are waited for before any timer fires.
+- **Errors that a Server would answer with endless retries end the test:** a
+  divergence, a refused call, a missing implementation. Nothing in a test would deploy
+  a fixed version.
+- **The Server is the reference.** `test/testing/cases.ts` has workflows that run in
+  the environment and on a Server. The integration test compares their ends and event
+  types directly. `test/testing/server-results.json` keeps what the Server did, for the
+  unit tests. A change of the environment starts with a case there.
+
 ## Known limits
 
 - **Update handlers cannot await durable calls**

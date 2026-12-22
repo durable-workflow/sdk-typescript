@@ -16,6 +16,14 @@
   cancelled, the workflow that the call started is asked to cancel too, if the
   operation allows it
   ([#54](https://github.com/durable-workflow/sdk-typescript/issues/54)).
+- **Test workflows without a Server.** `WorkflowTestEnvironment` in
+  `@durable-workflow/sdk/testing` runs a workflow in the test's own process, with
+  mocked or real activities and child workflows, and a clock that skips waits. The
+  README has an example
+  ([#55](https://github.com/durable-workflow/sdk-typescript/issues/55)).
+- **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
+  a schedule, such as its triggers and changes, also after it was deleted.
+  `historyPage()` returns one page.
 
 ## 0.5.5 - 2026-12-22
 

@@ -23,7 +23,8 @@ export {
   NoWorkerSessionError,
 } from './activity.ts';
 export { type WorkerSessionsOptions } from './sessions.ts';
-export { type Registration, toWireCommand, Worker, type WorkerLogger, type WorkerOptions, type WorkerRunOptions } from './worker.ts';
+export { toWireCommand } from './wire.ts';
+export { type Registration, Worker, type WorkerLogger, type WorkerOptions, type WorkerRunOptions } from './worker.ts';
 export {
   type ExternalPayloadEnvelope,
   ExternalPayloadError,

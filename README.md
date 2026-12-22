@@ -33,7 +33,7 @@ Each part of the SDK has its own entry point:
 | `@durable-workflow/sdk/workflow` | Defining workflows, activities, signals, queries and updates |
 | `@durable-workflow/sdk/worker` | Running a worker and implementing activities |
 | `@durable-workflow/sdk/client` | Starting workflows and sending them signals, queries and updates |
-| `@durable-workflow/sdk/testing` | Replaying a workflow against a recorded history, without a Server |
+| `@durable-workflow/sdk/testing` | Testing a workflow without a Server, and replaying recorded histories |
 | `@durable-workflow/sdk` | All of the above, plus the payload codec |
 
 The SDK uses only Web APIs (`fetch`, `AbortSignal`, `TextDecoder`), so it
@@ -647,6 +647,46 @@ cleanup at its deadline.
 
 [docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
 call's protocol form and the shapes the SDK refuses.
+
+## Testing workflows
+
+`WorkflowTestEnvironment` runs a workflow in your test, without a Server or a
+worker. Waits take no time: the environment's clock skips to the next timer.
+
+```ts
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { WorkflowTestEnvironment } from '@durable-workflow/sdk/testing';
+import { charge, fulfil } from './workflows.ts';
+
+test('an order is charged', async () => {
+  const env = new WorkflowTestEnvironment();
+  env.mockActivity(charge, (_ctx, orderId) => `receipt-${orderId}`);
+
+  const handle = await env.start(fulfil, { args: ['order-7', 1999] });
+  assert.deepEqual(await handle.result(), { orderId: 'order-7', receipt: 'receipt-order-7' });
+});
+```
+
+- **Activities** run with `mockActivity()`, or pass the real ones in `activities`.
+  Retries and timeouts follow the activity's options. `{ takesSeconds: 40 }` lets a
+  mock take 40 seconds on the environment's clock, for example to test a timeout.
+- **Child workflows** run too when you list them in `workflows`, and
+  `env.handle(id)` reaches one. `mockChildWorkflow()` and `mockServiceOperation()`
+  put a function in their place.
+- **The handle** has `signal()`, `query()`, `update()`, `requestCancellation()`,
+  `cancel()`, `terminate()` and `history()`. `env.sleep(3600)` moves the clock on by
+  an hour, so that you can look at a run in between.
+- **Mistakes fail the test:** code that isn't deterministic, a workflow that waits
+  for `setTimeout`, or a run that waits for a signal nobody sends.
+
+This package's own tests run 36 workflows both here and on a real Server, and compare
+their results and histories. The environment has no worker sessions, message streams,
+workflow streams or staged patches, and doesn't apply heartbeat timeouts. Test those
+against a Server.
+
+`replay()` from the same entry point checks new workflow code against the recorded
+history of a run.
 
 ## Staged patches
 

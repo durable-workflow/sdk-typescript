@@ -11,8 +11,19 @@
 // envelopes here, and the replay engine only sees values.
 
 import { CodecError } from '../codec/errors.ts';
-import { phpTrim } from '../php-trim.ts';
 import { randomUUID } from '../random.ts';
+import { toWireCommand } from './wire.ts';
+import {
+  type LocalAttempt,
+  localBackoff,
+  localFailure,
+  localRetries,
+  MAX_LOCAL_HEARTBEATS,
+  recordLocalFailure,
+  settleActivity,
+  settledLocalAttempt,
+  terminalLocalReport,
+} from './attempts.ts';
 import { openRejectionScope, RejectionOwner, type RejectionScope } from './rejections.ts';
 import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
 import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
@@ -639,68 +650,9 @@ interface PollIdentity {
   token: string;
 }
 
-/** Translates one engine step into a workflow-task command, encoding payloads at the wire boundary. */
-export function toWireCommand(command: Command, taskIdentity?: string): Record<string, unknown> {
-  const wire: Record<string, unknown> = { ...command };
-  switch (command.type) {
-    case 'schedule_activity':
-    case 'start_child_workflow':
-    case 'continue_as_new':
-    case 'record_local_activity':
-    case 'signal_external_workflow':
-      // A local activity's `result` and `failure_details` are already the
-      // envelopes the worker encoded when it ran the activity.
-      wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
-      break;
-    case 'start_service_operation':
-      wire['request_payload'] = encodeArguments((command['request_payload'] as unknown[] | undefined) ?? []);
-      break;
-    case 'complete_workflow':
-    case 'complete_update':
-    case 'record_side_effect':
-      wire['result'] = toEnvelope(command['result'] ?? null);
-      if (command['workflow_stream'] !== undefined) {
-        wire['workflow_stream'] = streamDirective(command['workflow_stream'] as Record<string, unknown>, taskIdentity ?? '');
-      }
-      break;
-    case 'upsert_memo':
-      wire['entries'] = toEnvelope(command['entries'] ?? {});
-      break;
-    case 'fail_workflow': {
-      const exception: Record<string, unknown> = {
-        type: command['exception_type'] ?? 'Error',
-        message: command['message'],
-        non_retryable: command['non_retryable'] === true,
-      };
-      if (command['details'] !== undefined) {
-        exception['details'] = toEnvelope(command['details']);
-      }
-      delete wire['details'];
-      wire['exception_type'] = exception['type'];
-      wire['exception'] = exception;
-      wire['non_retryable'] = command['non_retryable'] === true;
-      break;
-    }
-    default:
-      break;
-  }
-  return wire;
-}
-
 /** What stays the same when a task's completion is sent again: the command that made the task, or the task itself. */
 function streamIdentity(task: WorkflowTask): string {
   return task.workflow_command_id ?? task.task_id;
-}
-
-/** The directive with the keys that make a repeated completion write each item once. */
-function streamDirective(directive: Record<string, unknown>, identity: string): Record<string, unknown> {
-  const items = directive['items'] as Record<string, unknown>[] | undefined;
-  const keys = `dw-stream:${identity}:${String(directive['command_ordinal'])}`;
-  return {
-    ...directive,
-    command_identity: identity,
-    ...(items === undefined ? {} : { items: items.map((item, index) => ({ ...item, idempotency_key: `${keys}:${index}` })) }),
-  };
 }
 
 /**
@@ -922,18 +874,8 @@ class LocalClaimLost extends Error {
 const LOCAL_LEASE_RENEWAL_MS = 1_000;
 /** How long before its lease ends a local activity stops when the lease cannot be renewed. */
 const LOCAL_LEASE_MARGIN_MS = 15_000;
-/** Native's limit on the heartbeat reports of one `record_local_activity`. */
-const MAX_LOCAL_HEARTBEATS = 1000;
-/** Native's limit on a local activity's encoded `failure_details`. */
-const MAX_LOCAL_FAILURE_DETAILS_BYTES = 65_536;
 /** The protocol version from which Native accepts `local_activities`. */
 const LOCAL_ACTIVITIES_PROTOCOL_VERSION = '1.18';
-
-/** The backoff after attempt `number` (from one): the policy's entry, the last one repeating, or none. */
-function localBackoff(policy: LocalActivityRequest['retry_policy'], number: number): number {
-  const list = policy?.backoff_seconds ?? [];
-  return list.length === 0 ? 0 : (list[Math.min(number, list.length) - 1] as number);
-}
 
 /**
  * A local attempt's id: the same for a retried completion of the same task
@@ -994,11 +936,6 @@ function within<T>(promise: Promise<T>, ms: number, signal: AbortSignal): Promis
     );
   });
 }
-
-type LocalAttempt =
-  | { kind: 'completed'; result: unknown; heartbeats: LocalActivityHeartbeatReport[] }
-  | { kind: 'failed'; failure: FailureReport; heartbeats: LocalActivityHeartbeatReport[] }
-  | { kind: 'timed_out'; timeoutKind: string; heartbeats: LocalActivityHeartbeatReport[] };
 
 /** Workflow code left a rejected promise behind that nothing handles. */
 class UnhandledWorkflowRejection extends Error {
@@ -1062,24 +999,6 @@ function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: nu
   beats.last = now;
 }
 
-type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
-
-/** Runs the activity on a later microtask and resolves with how it settled. Never rejects. */
-function settleActivity(run: () => unknown): Promise<Settled> {
-  return new Promise<Settled>((resolve) => {
-    Promise.resolve()
-      .then(run)
-      .then(
-        (value) => {
-          resolve({ ok: true, value });
-        },
-        (error: unknown) => {
-          resolve({ ok: false, error });
-        },
-      );
-  });
-}
-
 /** The nearest of a local attempt's deadlines, its kind, and how long to wait before the next lease renewal or that deadline. */
 function nearestLocalDeadline(
   request: LocalActivityRequest,
@@ -1119,24 +1038,6 @@ function localDeadlineState(request: LocalActivityRequest, next: number | null, 
   return 'passed';
 }
 
-/** The attempt a settled local activity ends as: its encoded result, or a failure. */
-function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[]): LocalAttempt {
-  if (overflow) {
-    return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
-  }
-  if (!settled.ok) {
-    return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure'), heartbeats };
-  }
-  try {
-    return { kind: 'completed', result: toEnvelope(settled.value === undefined ? null : settled.value), heartbeats };
-  } catch (error) {
-    if (error instanceof CodecError) {
-      return { kind: 'failed', failure: { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'malformed_output' }, heartbeats };
-    }
-    throw error;
-  }
-}
-
 /** Renews the workflow task's lease; when that fails, stops the attempt and rethrows. */
 async function renewOrStop(renew: () => Promise<void>, controller: AbortController): Promise<void> {
   try {
@@ -1145,55 +1046,6 @@ async function renewOrStop(renew: () => Promise<void>, controller: AbortControll
     controller.abort(new ActivityStopped('lease_lost', error instanceof Error ? error.message : String(error)));
     throw error;
   }
-}
-
-/** How a failed or timed-out local attempt reports: its failure, trimmed type and message, retryability and timeout. */
-interface LocalFailure {
-  failure: FailureReport;
-  type: string;
-  message: string;
-  nonRetryable: boolean;
-  timeoutKind: string | null;
-}
-
-/** The report of a failed or timed-out local attempt, trimmed as Native records it. */
-function localFailure(attempt: Exclude<LocalAttempt, { kind: 'completed' }>, policy: LocalActivityRequest['retry_policy']): LocalFailure {
-  const failure: FailureReport =
-    attempt.kind === 'failed'
-      ? attempt.failure
-      : { type: 'LocalActivityTimeout', message: `local activity exceeded its ${attempt.timeoutKind.replaceAll('_', '-')} timeout`, non_retryable: false };
-  const type = phpTrim(failure.type) === '' ? 'TypeScriptActivityFailure' : phpTrim(failure.type);
-  const message = phpTrim(failure.message) === '' ? type : phpTrim(failure.message);
-  const nonRetryable = failure.non_retryable || (policy?.non_retryable_error_types?.includes(type) ?? false);
-  const timeoutKind = attempt.kind === 'timed_out' ? attempt.timeoutKind : null;
-  return { failure, type, message, nonRetryable, timeoutKind };
-}
-
-/** Writes a failed or timed-out attempt's outcome into its attempt report. */
-function recordLocalFailure(report: LocalActivityAttemptReport, failed: LocalFailure): void {
-  report.outcome = failed.timeoutKind === null ? 'failed' : 'timed_out';
-  report.message = failed.message;
-  report.exception_type = failed.type;
-  report.non_retryable = failed.nonRetryable;
-  if (failed.timeoutKind !== null) {
-    report.timeout_kind = failed.timeoutKind;
-  }
-}
-
-/** Whether a failed attempt is retried: attempts remain, the failure is retryable, and the schedule-to-close timeout has not passed. */
-function localRetries(number: number, maxAttempts: number, failed: LocalFailure): boolean {
-  return number < maxAttempts && !failed.nonRetryable && failed.timeoutKind !== 'schedule_to_close';
-}
-
-/** The report of a local activity whose last attempt failed or timed out. */
-function terminalLocalReport(outcome: LocalActivityReport['outcome'], attempts: LocalActivityAttemptReport[], failed: LocalFailure): LocalActivityReport {
-  const terminal: LocalActivityReport = { outcome, attempts, message: failed.message, exception_type: failed.type, non_retryable: failed.nonRetryable };
-  if (failed.timeoutKind !== null) {
-    terminal.timeout_kind = failed.timeoutKind;
-  } else if (failed.failure.details !== undefined && JSON.stringify(failed.failure.details).length <= MAX_LOCAL_FAILURE_DETAILS_BYTES) {
-    terminal.failure_details = failed.failure.details;
-  }
-  return terminal;
 }
 
 /** The delivery-pending reasons after which a scope delivery is retried within the claim. */

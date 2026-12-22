@@ -1,0 +1,822 @@
+{
+ "an activity, a side effect, a version and a timer": {
+  "end": {
+   "result": [
+    "hello ada",
+    7,
+    3
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "SideEffectRecorded",
+   "VersionMarkerRecorded",
+   "TimerScheduled",
+   "TimerFired",
+   "WorkflowCompleted"
+  ]
+ },
+ "an activity is retried by its policy": {
+  "end": {
+   "result": "attempt 3"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "an activity fails after its last attempt": {
+  "end": {
+   "result": {
+    "error": {
+     "failureType": "Flaky",
+     "message": "attempt 2",
+     "name": "ActivityFailure",
+     "nonRetryable": false,
+     "timeoutKind": null
+    }
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "WorkflowCompleted"
+  ]
+ },
+ "an activity without a policy runs once, and its failure ends the run": {
+  "end": {
+   "error": {
+    "name": "WorkflowFailedError",
+    "message": "attempt 1",
+    "failureType": "ActivityFailure"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "WorkflowFailed"
+  ]
+ },
+ "a failure that must not be retried keeps its details": {
+  "end": {
+   "result": {
+    "error": {
+     "details": {
+      "why": "no stock"
+     },
+     "failureType": "Rejected",
+     "message": "no stock",
+     "name": "ActivityFailure",
+     "nonRetryable": true,
+     "timeoutKind": null
+    }
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "WorkflowCompleted"
+  ]
+ },
+ "an activity passes its start-to-close timeout": {
+  "end": {
+   "result": {
+    "error": {
+     "failureType": "Workflow\\V2\\Exceptions\\ActivityTimeoutException",
+     "message": "Activity env.slow start-to-close deadline expired at TIME.",
+     "name": "ActivityFailure",
+     "nonRetryable": false,
+     "timeoutKind": "start_to_close"
+    }
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityTimedOut",
+   "WorkflowCompleted"
+  ]
+ },
+ "local activities": {
+  "end": {
+   "result": [
+    42,
+    {
+     "error": {
+      "details": {
+       "why": "locally"
+      },
+      "failureType": "Rejected",
+      "message": "locally",
+      "name": "ActivityFailure",
+      "nonRetryable": true,
+      "timeoutKind": null
+     }
+    },
+    "attempt 2"
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "a group of three": {
+  "end": {
+   "result": [
+    "hello a",
+    "hello b"
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityScheduled",
+   "TimerScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "TimerFired",
+   "WorkflowCompleted"
+  ]
+ },
+ "a group fails with its first failure": {
+  "end": {
+   "result": {
+    "error": {
+     "details": {
+      "why": "first"
+     },
+     "failureType": "Rejected",
+     "message": "first",
+     "name": "ActivityFailure",
+     "nonRetryable": true,
+     "timeoutKind": null
+    }
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "TimerScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "TimerCancelled",
+   "WorkflowCompleted"
+  ]
+ },
+ "a failing group cancels the rest": {
+  "end": {
+   "result": {
+    "error": {
+     "details": {
+      "why": "first"
+     },
+     "failureType": "Rejected",
+     "message": "first",
+     "name": "ActivityFailure",
+     "nonRetryable": true,
+     "timeoutKind": null
+    }
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "TimerScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "TimerCancelled",
+   "WorkflowCompleted"
+  ]
+ },
+ "every member of a group settles": {
+  "end": {
+   "result": [
+    "hello a",
+    {
+     "details": {
+      "why": "b"
+     },
+     "failureType": "Rejected",
+     "message": "b",
+     "name": "ActivityFailure",
+     "nonRetryable": true,
+     "timeoutKind": null
+    }
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "ActivityStarted",
+   "ActivityFailed",
+   "WorkflowCompleted"
+  ]
+ },
+ "a race of an activity and a timer": {
+  "end": {
+   "result": {
+    "key": "work",
+    "value": "hello fast"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "TimerScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "SelectionResolved",
+   "TimerCancelled",
+   "SelectionOperationCancelled",
+   "WorkflowCompleted"
+  ]
+ },
+ "a timer wins against an activity": {
+  "end": {
+   "result": {
+    "key": "limit",
+    "value": null
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "TimerScheduled",
+   "ActivityStarted",
+   "TimerFired",
+   "SelectionResolved",
+   "ActivityCancelled",
+   "SelectionOperationCancelled",
+   "WorkflowCompleted"
+  ]
+ },
+ "signals, a query and a condition": {
+  "end": {
+   "result": 5
+  },
+  "seen": 2,
+  "events": [
+   "WorkflowStarted",
+   "ConditionWaitOpened",
+   "SignalReceived",
+   "SignalApplied",
+   "ConditionWaitSatisfied",
+   "ConditionWaitOpened",
+   "SignalReceived",
+   "SignalApplied",
+   "ConditionWaitSatisfied",
+   "WorkflowCompleted"
+  ]
+ },
+ "a signal wait takes a signal, and another times out": {
+  "end": {
+   "result": [
+    9,
+    null
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "SignalWaitOpened",
+   "SignalReceived",
+   "SignalApplied",
+   "SignalWaitOpened",
+   "TimerScheduled",
+   "TimerFired",
+   "WorkflowCompleted"
+  ]
+ },
+ "a condition times out": {
+  "end": {
+   "result": false
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ConditionWaitOpened",
+   "TimerScheduled",
+   "TimerFired",
+   "WorkflowCompleted"
+  ]
+ },
+ "updates change the state, and a validator rejects one": {
+  "end": {
+   "result": 10
+  },
+  "seen": [
+   {
+    "value": 4
+   },
+   "WorkflowUpdateFailedError",
+   "WorkflowUpdateFailedError",
+   {
+    "value": 10
+   }
+  ],
+  "events": [
+   "WorkflowStarted",
+   "ConditionWaitOpened",
+   "UpdateAccepted",
+   "UpdateApplied",
+   "UpdateCompleted",
+   "UpdateAccepted",
+   "UpdateCompleted",
+   "UpdateRejected",
+   "UpdateAccepted",
+   "UpdateApplied",
+   "UpdateCompleted",
+   "ConditionWaitSatisfied",
+   "WorkflowCompleted"
+  ]
+ },
+ "child workflows: a result and a failure": {
+  "end": {
+   "result": [
+    "child good",
+    {
+     "error": {
+      "closedReason": "failed",
+      "failureType": "BadChild",
+      "message": "the child is bad",
+      "name": "ChildWorkflowFailure",
+      "nonRetryable": false
+     }
+    }
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ChildRunCompleted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ChildRunFailed",
+   "WorkflowCompleted"
+  ]
+ },
+ "the workflow continues as new": {
+  "end": {
+   "result": "done"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "the run is cancelled at a timer": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "TimerScheduled",
+   "CooperativeCancellationRequested",
+   "TimerCancelled",
+   "CooperativeCancellationDelivered",
+   "WorkflowCancelled"
+  ]
+ },
+ "a saga undoes its steps when the run is cancelled": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "TimerScheduled",
+   "CooperativeCancellationRequested",
+   "TimerCancelled",
+   "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled while an activity runs, and goes on": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "CooperativeCancellationRequested",
+   "ActivityCancelled",
+   "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
+ "a scope is cancelled by its own code": {
+  "end": {
+   "result": [
+    {
+     "error": {
+      "message": "cancellation scope ID was cancelled",
+      "name": "CancelledError",
+      "reason": "enough",
+      "scope": "scope"
+     }
+    },
+    "hello after"
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "TimerScheduled",
+   "CancellationScopeDeliveryPrepared",
+   "TimerCancelled",
+   "CancellationScopeDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "the run is cancelled while it waits in a scope": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "TimerScheduled",
+   "CooperativeCancellationRequested",
+   "CancellationScopeRequested",
+   "CancellationScopeDeliveryPrepared",
+   "TimerCancelled",
+   "CancellationScopeDelivered",
+   "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled while a child runs that has to be cancelled too": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "CooperativeCancellationRequested",
+   "ChildCancellationRequested",
+   "ChildRunCancelled",
+   "ChildCancellationResolved",
+   "CooperativeCancellationDelivered",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled while a child runs that is abandoned": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "CooperativeCancellationRequested",
+   "CooperativeCancellationDelivered",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is terminated": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as terminated (terminated)",
+    "status": "terminated",
+    "closedReason": "terminated"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "TimerScheduled",
+   "TerminateRequested",
+   "TimerCancelled",
+   "WorkflowTerminated"
+  ]
+ },
+ "a signal to a workflow that does not exist": {
+  "end": {
+   "result": {
+    "delivered": false,
+    "outcome": "target_not_found",
+    "reason": "instance_not_found"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ExternalSignalRequested",
+   "ExternalSignalFailed",
+   "WorkflowCompleted"
+  ]
+ },
+ "a child continues as new": {
+  "end": {
+   "result": "the last run"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ChildRunStarted",
+   "ChildRunCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "a child is retried by its policy": {
+  "end": {
+   "result": {
+    "error": {
+     "closedReason": "failed",
+     "failureType": "NotToday",
+     "message": "not today",
+     "name": "ChildWorkflowFailure",
+     "nonRetryable": false
+    }
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ChildRunStarted",
+   "ChildRunFailed",
+   "WorkflowCompleted"
+  ]
+ },
+ "a compensation fails after the run was cancelled": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "TimerScheduled",
+   "CooperativeCancellationRequested",
+   "TimerCancelled",
+   "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled while it waits in a scope inside a scope": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "CancellationScopeOpened",
+   "TimerScheduled",
+   "CooperativeCancellationRequested",
+   "CancellationScopeRequested",
+   "CancellationScopeRequested",
+   "CancellationScopeDeliveryPrepared",
+   "TimerCancelled",
+   "CancellationScopeDelivered",
+   "CooperativeCancellationDelivered",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled at once": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "TimerScheduled",
+   "CancelRequested",
+   "TimerCancelled",
+   "WorkflowCancelled"
+  ]
+ },
+ "a parent closes with the policy request_cancel": {
+  "end": {
+   "result": "limit"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "TimerFired",
+   "SelectionResolved",
+   "WorkflowCompleted",
+   "ParentClosePolicyApplied"
+  ],
+  "child": {
+   "end": {
+    "error": {
+     "name": "WorkflowClosedError",
+     "message": "workflow ID closed as cancelled (cancelled)",
+     "status": "cancelled",
+     "closedReason": "cancelled"
+    }
+   },
+   "events": [
+    "WorkflowStarted",
+    "SignalWaitOpened",
+    "CancelRequested",
+    "WorkflowCancelled"
+   ]
+  }
+ },
+ "a parent closes with the policy request_cancellation": {
+  "end": {
+   "result": "limit"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "TimerFired",
+   "SelectionResolved",
+   "WorkflowCompleted",
+   "ParentCloseCancellationRequested",
+   "ParentClosePolicyApplied"
+  ],
+  "child": {
+   "end": {
+    "error": {
+     "name": "WorkflowClosedError",
+     "message": "workflow ID closed as cancelled (cancelled)",
+     "status": "cancelled",
+     "closedReason": "cancelled"
+    }
+   },
+   "events": [
+    "WorkflowStarted",
+    "SignalWaitOpened",
+    "CooperativeCancellationRequested",
+    "CooperativeCancellationDelivered",
+    "WorkflowCancelled"
+   ]
+  }
+ },
+ "a parent closes with the policy terminate": {
+  "end": {
+   "result": "limit"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "TimerFired",
+   "SelectionResolved",
+   "WorkflowCompleted",
+   "ParentClosePolicyApplied"
+  ],
+  "child": {
+   "end": {
+    "error": {
+     "name": "WorkflowClosedError",
+     "message": "workflow ID closed as terminated (terminated)",
+     "status": "terminated",
+     "closedReason": "terminated"
+    }
+   },
+   "events": [
+    "WorkflowStarted",
+    "SignalWaitOpened",
+    "TerminateRequested",
+    "WorkflowTerminated"
+   ]
+  }
+ }
+}
