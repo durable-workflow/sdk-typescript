@@ -222,9 +222,21 @@ tag, and the worker learns the digest from its next answer.
 
 Every lease request (polls, completions, failures, heartbeats, history pages)
 carries the returned `registration_token`. The fleet heartbeat runs every
-`heartbeat_interval_seconds`. A poll that answers
-`poll_status: stale_worker_registration`, or a heartbeat refused as stale,
-makes the worker register again; that rotates the token and clears the warm
+`heartbeat_interval_seconds`. Registration and heartbeat both send
+`process_metrics` with the process ID and start time. The Server ties a held
+poll to that identity. Without one it compares the registration's heartbeat
+time instead, so the worker's own heartbeat ends the poll as stale.
+
+A registration puts the worker's leased activities back in the queue, so a
+worker that registers again while activities run has them started twice. It
+does so only when the Server no longer has its registration: a heartbeat
+refused as `stale_worker_registration`, `lease_credential_mismatch` or
+`worker_not_registered`. Another 404, such as a proxy's, doesn't count. A
+poll that answers `poll_status: stale_worker_registration` may only mean
+missed heartbeats, after an outage or while the process was blocked. The
+worker then sends a heartbeat, keeps its registration if the Server accepts
+it, and registers again if it is refused, or if polls stay stale after ten
+accepted heartbeats. Registering again rotates the token and clears the warm
 run cache. Registration retries transient failures with jittered backoff.
 
 ## Polling and concurrency
