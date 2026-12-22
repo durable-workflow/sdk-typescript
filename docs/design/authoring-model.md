@@ -425,6 +425,13 @@ and the cancellation is delivered at that latest opening. Replay also accepts a
 recorded delivery that names an earlier one. A condition that already held
 recorded nothing, so a later wait's delivery never belongs to it.
 
+If the awaited call finishes after the request and before the delivery, the
+cancellation still arrives at that call, and its outcome isn't used. The engine
+can't leave the delivery to a later task: Native offers a task for the request
+only while the run has no other open one, so the task that brings the outcome
+may be the last (#130). Once history records a later step, a task has already
+gone on from the outcome, and the delivery waits for the next awaited call.
+
 The worker calls `prepare` then `deliver`. On delivery the engine rejects the
 boundary and every unsettled call in the scope and its unshielded descendants
 with `CancelledError` (`scopeId`, `reason`) and aborts `scope.signal`.

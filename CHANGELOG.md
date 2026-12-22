@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.8 - 2026-12-22
+
+- **A scope's cancellation is no longer missed when a step in the scope
+  finishes just before the worker delivers it.** If a child workflow completed,
+  an activity in a group failed or a `ctx.race()` got its winner in that moment,
+  the workflow went on to its next step. It didn't see the cancellation while
+  that step was open, and never saw it if the workflow ended afterwards. All
+  earlier versions do this. Now the cancellation arrives at the step that
+  finished, because it was requested first
+  ([#130](https://github.com/durable-workflow/sdk-typescript/issues/130)).
+  - **Runs that are past this point and still open** are cancelled when their
+    next step finishes, once the worker is upgraded. To cancel one at once, send
+    it the signal or update that cancels the scope again. That works with
+    earlier versions too. `handle.repair()` doesn't help.
+  - **To find them,** look for a `CancellationScopeRequested` event without a
+    later `CancellationScopeDeliveryPrepared` for the same `scope_id`.
+  - **Runs that ended without seeing the cancellation** can't be changed. Their
+    cleanup didn't run, so do it by hand where it matters.
+- **A refused workflow task no longer blocks its run as nondeterministic.** If
+  the task had opened a cancellation scope before the SDK refused it, for
+  example because it cancelled that scope and opened another one inside it, the
+  second attempt reported nondeterminism. Now each attempt gets the same
+  refusal, and the run goes on by itself once the workflow is fixed
+  ([#131](https://github.com/durable-workflow/sdk-typescript/issues/131)).
+  - **Runs that are blocked already** need `handle.repair()` after the workflow
+    is fixed.
+
 ## 0.4.7 - 2026-12-22
 
 - **A promise that workflow or activity code leaves behind no longer stops the
