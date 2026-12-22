@@ -115,9 +115,13 @@ export class ActivityHeartbeatCheckpoint {
 
 /** An activity attempt whose outcome the Server didn't get. */
 export interface LostActivityOutcome {
+  /** The activity's type name. */
   readonly activityType: string;
+  /** The workflow that called it, or null when the task didn't name it. */
   readonly workflowId: string | null;
+  /** The run that called it, or null when the task didn't name it. */
   readonly runId: string | null;
+  /** The number of the attempt, from 1. */
   readonly attempt: number;
 }
 
