@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.5 - 2026-12-22
+
+- **A run that is cancelled before its next step now observes the
+  cancellation.** `requestCancellation()` could arrive before the run's first
+  workflow task, or between two steps. If the next step was then a child, a
+  condition, a signal wait, a group or a race, the worker sent that step, the
+  Server refused it with `cancellation_cleanup_command_not_available` or
+  `development_selection_cancellation_unqualified`, and the task repeated. After
+  the run's cleanup time, 10 minutes by default, the Server closed it as
+  `cancelled` without running its `catch` and `finally` blocks. All earlier
+  versions do this.
+  - **Runs that are stuck now** go on by themselves after the upgrade, if their
+    cleanup time isn't over.
+  - **Runs that ended this way** have a `WorkflowCancelled` event with the
+    `cancellation_cleanup` outcome `deadline_expired`. Do their cleanup by hand
+    where it matters.
+  - **An activity or a timer** as the next step isn't started any more. Before,
+    an activity ran to its end although the run was already cancelled.
+  - **Still open:** the Server refuses a version marker (`patched()`,
+    `getVersion()`), a memo or search attribute upsert, a signal to another
+    workflow and a cancellation scope until the cancellation is delivered. A run
+    that needs one of them before its next wait still ends at its cleanup
+    deadline ([server#2056](https://github.com/durable-workflow/server/issues/2056)).
+- A query on a run whose cancellation isn't delivered yet is answered. It used
+  to fail.
+- Replay accepts the history of a run that ended without observing its
+  cancellation. It used to report a different result.
+
 ## 0.4.4 - 2026-12-22
 
 **Check for runs that you tried to cancel and that are still open.** In

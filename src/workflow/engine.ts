@@ -3967,12 +3967,12 @@ class RunCore {
   }
 
   /**
-   * After the run's cancellation was delivered, Native closes the run as
-   * cancelled whatever terminal command it gets; during timeout cleanup, as
-   * timed out, with the command's cleanup outcome.
+   * Once the run's cancellation is requested, delivered or not, Native closes
+   * the run as cancelled whatever terminal command it gets; during timeout
+   * cleanup, as timed out, with the command's cleanup outcome.
    */
   #cancelledClose(event: HistoryEvent): boolean {
-    if (this.#runRequest?.delivered !== true) {
+    if (this.#runRequest === null) {
       return false;
     }
     if (event.event_type === 'WorkflowTimedOut') {
@@ -4808,7 +4808,8 @@ class RunCore {
     }
     // The frontier. A delivery after the claim was applied would land after
     // it in history, so it waits for the next task.
-    if (this.#completion !== null) {
+    // A query replays without routes and leaves the delivery to a task.
+    if (this.#completion !== null || this.#routes === undefined) {
       return 'none';
     }
     if (this.#outbox.length > 0) {
@@ -4829,7 +4830,7 @@ class RunCore {
    */
   #deliverBeforeSteps(): 'none' | Promise<'none' | 'delivered' | 'released'> {
     const at = this.#runBoundary();
-    if (at === null || this.#routes === undefined) {
+    if (at === null) {
       return 'none';
     }
     const { boundary, unsent } = at;

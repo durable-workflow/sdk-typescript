@@ -238,7 +238,7 @@ describe('ctx.saga()', () => {
       const routes = stubRoutes();
       const { results, history } = await drive(
         definition,
-        [(h) => h.fail(1, 'declined'), (h) => h.requestRunCancellation('late'), (h) => h.complete(2, 'undid hotel'), (h) => h.complete(3, 'undid flight'), () => undefined],
+        [(h) => h.fail(1, 'declined'), (h) => h.requestRunCancellation('late'), (h) => h.complete(2, 'undid hotel'), (h) => h.complete(3, 'undid flight')],
         options({ routes }),
         mode,
       );
@@ -246,11 +246,11 @@ describe('ctx.saga()', () => {
       assert.equal(results[2]?.outcome, 'open');
       assert.deepEqual(results[2]?.steps, []);
       assert.deepEqual(commands(results[3]), [{ sequence: 3, type: 'schedule_activity', activity_type: undo.name, arguments: ['flight'] }]);
-      assert.deepEqual(names(results[4]?.steps), ['start_timer']);
-      // It reaches the first await after the compensations.
-      assert.deepEqual(results[5]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 4, call_kind: 'timer' });
+      // It reaches the first await after the compensations, in place of the timer.
+      assert.deepEqual(names(results[4]?.steps), ['deliver-cancellation', 'complete_workflow']);
+      assert.deepEqual(results[4]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 4, call_kind: 'timer' });
       assert.equal(routes.runDeliveries, 1);
-      assert.deepEqual(result(results[5]), { outcome: { kind: 'failed', message: 'declined' }, after: { kind: 'cancelled', reason: 'late' } });
+      assert.deepEqual(result(results[4]), { outcome: { kind: 'failed', message: 'declined' }, after: { kind: 'cancelled', reason: 'late' } });
       await replaysClean(definition, history);
     }
   });

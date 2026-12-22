@@ -241,6 +241,35 @@ const runAfterHeld = defineWorkflow(
   signals,
 );
 
+type Steps = (ctx: WorkflowContext) => PromiseLike<unknown>;
+
+/** What a run is about to wait for when its cancellation arrives. */
+const nextSteps: Record<string, Steps> = {
+  ...interrupted,
+  'timed condition': (ctx) => ctx.condition('open', () => false, { timeout: 600 }),
+  'group with a timer': (ctx) => ctx.all([ctx.activity(echo, 'x'), ctx.sleep(600), ctx.sleep(700)]),
+  'group of children': (ctx) => ctx.all([ctx.child(child), ctx.child(child)]),
+  race: (ctx) => ctx.race({ work: ctx.activity(echo, 'x'), timeout: ctx.sleep(600) }),
+  'side effect, then a condition': async (ctx) => {
+    await ctx.sideEffect(() => 'noted');
+    await ctx.condition('open', () => false);
+  },
+};
+
+const cancelledAhead = defineWorkflow('it.waits.cancelled-ahead', async (ctx, kind: string, first: boolean) => {
+  try {
+    if (!first) {
+      await ctx.sleep(1);
+    }
+    await (nextSteps[kind] as Steps)(ctx);
+  } catch (error) {
+    await ctx.activity(echo, 'cleanup 1');
+    await ctx.activity(echo, 'cleanup 2');
+    throw error;
+  }
+  return 'finished';
+});
+
 let serverCapabilities: ServerCapabilities | undefined;
 
 async function capabilities(): Promise<ServerCapabilities> {
@@ -433,6 +462,38 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
           assert.equal(events[at]?.payload['sequence'], waited.at(-1)?.payload['sequence'] ?? 'delivered', name);
           await replayRecorded(runAfterHeld as never, events, [kind]);
           await replayRecorded(scopeAfterHeld as never, (await scoped.history()) as unknown as HistoryEvent[], [kind]);
+        }),
+      );
+    });
+  });
+
+  test('a run that is cancelled before its next step observes it there', async () => {
+    const taskQueue = unique('ts-it-waits');
+    const definitions = { taskQueue, workflows: [cancelledAhead, child], activities };
+    const start = (first: boolean) =>
+      Promise.all(
+        Object.keys(nextSteps).map(async (kind) => ({ kind, first, handle: await client().start(cancelledAhead, { workflowId: unique('waits'), taskQueue, args: [kind, first] }) })),
+      );
+    const later = await start(false);
+    await withWorker(definitions, async () => {
+      await Promise.all(later.map(({ handle }) => opened(handle, 'TimerScheduled', 1)));
+    });
+    // No worker runs now, so each request comes before the run's next task.
+    await Promise.all(later.map(({ handle }) => opened(handle, 'TimerFired', 1)));
+    const runs = [...later, ...(await start(true))];
+    await Promise.all(runs.map(({ handle }) => handle.requestCancellation('stop')));
+    await withWorker(definitions, async () => {
+      await Promise.all(
+        runs.map(async ({ kind, first, handle }) => {
+          const name = `${kind}, ${first ? 'before the first task' : 'between two steps'}`;
+          await eventually(async () => ((await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000);
+          const events = (await handle.history()) as unknown as HistoryEvent[];
+          const delivered = events.find((event) => event.event_type === 'CooperativeCancellationDelivered');
+          const at = (first ? 1 : 2) + (kind.startsWith('side effect') ? 1 : 0);
+          assert.equal(delivered?.payload['sequence'], at, name);
+          const cleanups = events.filter((event) => event.event_type === 'ActivityCompleted');
+          assert.deepEqual(cleanups.map((event) => event.payload['sequence']), [at + 1, at + 2], name);
+          await replayRecorded(cancelledAhead as never, events, [kind, first]);
         }),
       );
     });
