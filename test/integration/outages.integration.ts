@@ -99,6 +99,13 @@ describe('outages against a real Native Server', { skip }, () => {
     const ended = await run(() => lost.fetch);
     assert.equal(ended.result, 'done');
     assert.deepEqual(lost.answers.map((answer) => answer.status), [200, 409]);
+    const [first, repeated] = lost.answers.map((answer) => JSON.parse(answer.text) as Record<string, unknown>);
+    assert.equal(first?.['recorded'], true);
+    assert.equal(repeated?.['recorded'], false);
+    assert.equal(repeated?.['reason'], 'stale_attempt');
+    assert.equal(repeated?.['activity_status'], 'completed');
+    assert.equal(repeated?.['task_id'], first?.['task_id']);
+    assert.equal(repeated?.['activity_attempt_id'], first?.['activity_attempt_id']);
     assert.equal(ended.starts, 1);
     assert.equal(count(ended.types, 'ActivityCompleted'), 1);
     assert.deepEqual(ended.warnings, ['could not complete activity task; trying again while the claim lasts']);
@@ -111,7 +118,10 @@ describe('outages against a real Native Server', { skip }, () => {
     assert.deepEqual(lost.answers.map((answer) => answer.status), [200, 409]);
     assert.equal(ended.starts, 1);
     assert.equal(count(ended.types, 'ActivityFailed'), 1);
-    assert.deepEqual(ended.warnings, ['could not fail activity task; trying again while the claim lasts']);
+    assert.deepEqual(ended.warnings, [
+      'could not fail activity task; trying again while the claim lasts',
+      'the attempt was already closed when its failure was sent again; the Server does not say whether it recorded the first copy',
+    ]);
   });
 
   test('a workflow task completed although its answer was lost schedules its activity once', async () => {

@@ -162,7 +162,7 @@ describe('An activity outcome', () => {
     );
   });
 
-  test('that is a failure and is refused when repeated is taken as recorded, as Native does not say how the attempt ended', async () => {
+  test('that is a failure and is refused when repeated says that its outcome is unknown, as Native does not name it', async () => {
     const server = new FakeServer();
     const refusal = { task_id: 'at-x', activity_attempt_id: 'aa-x', outcome: 'failed', recorded: false, reason: 'stale_attempt' };
     script(server, '/at-x/fail', lost, () => ({ status: 409, body: refusal }));
@@ -173,13 +173,25 @@ describe('An activity outcome', () => {
       await settle();
     });
     assert.deepEqual(
-      lines.filter(({ level }) => level !== 'info').map(({ message }) => message),
-      ['could not fail activity task; trying again while the claim lasts'],
+      lines.map(({ message }) => message),
+      [
+        'could not fail activity task; trying again while the claim lasts',
+        'the attempt was already closed when its failure was sent again; the Server does not say whether it recorded the first copy',
+      ],
     );
   });
 
   test('that the Server closed another way is reported as refused', async () => {
-    for (const steps of [[lost, () => ({ status: 409, body: { ...recorded, attempt_status: 'expired' } })], [() => ({ status: 409, body: recorded })]]) {
+    const others = [
+      { task_id: 'at-y' },
+      { activity_attempt_id: 'aa-y' },
+      { lease_owner: 'worker-2' },
+      { activity_status: 'pending' },
+      { attempt_status: 'expired' },
+      { reason: 'activity_cancelled' },
+    ].map((other) => [lost, () => ({ status: 409, body: { ...recorded, ...other } })]);
+    // The last case is a first report that is refused, not a repeat.
+    for (const steps of [...others, [() => ({ status: 409, body: recorded })]]) {
       const server = new FakeServer();
       script(server, '/at-x/complete', ...steps);
       server.activityTasks.push(task());

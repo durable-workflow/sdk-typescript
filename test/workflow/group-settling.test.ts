@@ -22,6 +22,7 @@ import {
   type WorkflowDefinition,
 } from '../../src/index.ts';
 import { capabilities } from '../corpus/harness.ts';
+import { cancelledScopes } from './fixtures/cancelled-scopes/workflows.ts';
 import { heldGroups, stop as recordedStop } from './fixtures/held-groups/workflows.ts';
 import { drive, type History } from './support.ts';
 
@@ -273,6 +274,31 @@ describe('runs recorded by SDK 0.4.2 on Server 3.73.0', () => {
       const replayed = await replay(definition, run.history, { capabilities: capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
       assert.equal(replayed.outcome, run.expect === 'blocked' ? 'nondeterminism' : 'open', JSON.stringify(replayed));
       assert.deepEqual(replayed.steps, []);
+    });
+  }
+});
+
+describe('runs recorded by SDK 0.4.3 that call into a cancelled scope', () => {
+  const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'cancelled-scopes', 'sdk-0.4.3.json'), 'utf8')) as Array<{
+    workflow_type: string;
+    /** `blocked`: 0.4.3 could not go on after the cancellation. */
+    outcome: 'completed' | 'blocked';
+    result: unknown;
+    history: HistoryEvent[];
+  }>;
+  for (const run of recorded) {
+    test(`${run.workflow_type}: ${run.outcome === 'completed' ? 'completes with the same result and nothing new' : 'goes on from where it was blocked'}`, async () => {
+      const definition = cancelledScopes.get(run.workflow_type);
+      assert.ok(definition !== undefined);
+      const replayed = await replay(definition, run.history, { capabilities: capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
+      if (run.outcome === 'completed') {
+        assert.equal(replayed.outcome === 'completed' ? 'completed' : JSON.stringify(replayed), 'completed');
+        assert.deepEqual(replayed.steps, []);
+        assert.deepEqual(replayed.outcome === 'completed' ? replayed.result : null, run.result);
+      } else {
+        assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
+        assert.deepEqual(replayed.steps.map((entry) => (entry.kind === 'command' ? entry.command.type : entry.kind)), ['schedule_activity']);
+      }
     });
   }
 });

@@ -275,6 +275,42 @@ when the other process registered and then crashed.
 
 Registration retries transient failures with jittered backoff.
 
+## Lost requests and answers
+
+A request about a claimed task is sent again after a transient failure: a
+lost connection, a 429 or 5xx answer that says `retryable: true`, or a 500,
+502, 503 or 504 that names no other reason than an outage. `retryable: false`
+is final. The wait is random, up to 250 ms, doubling to 4 seconds, and at
+least the answer's `retry_after`, up to 60 seconds. The PHP, Python and Rust
+SDKs share these rules.
+
+| Request | Sent again until |
+| --- | --- |
+| Activity result or failure | The attempt's lease ends. The end is the time between two times of the Server's clock, counted from when the request was sent, and each accepted heartbeat moves it. |
+| Workflow task completion or failure, history page | The task's lease ends. |
+| Query answer, update validation | 10 seconds, because a caller is waiting. |
+| External payload read or upload | 30 seconds. |
+
+- **An answer that was lost:** the Server may have recorded the first copy.
+  It answers a repeated workflow task completion with `already_completed`. A
+  repeated activity result gets a 409 `stale_attempt` that names the same
+  attempt and lease owner as completed, which counts as delivered. For a
+  repeated failure, Server 3.73.0 doesn't say how the attempt ended, so the
+  worker logs that it doesn't know whether the first copy was recorded.
+- **Shutdown:** a stopping worker gives up on a report after
+  `activityShutdownGraceMs`, or 5 seconds if that is longer, counted from the
+  shutdown or from when the activity ended.
+- **Polls** send a `poll_request_id` and keep it while a poll is repeated. If
+  the answer with a task was lost, the Server gives the same poll the same
+  task again. Otherwise the task would wait until its lease ends.
+- **Time limits:** 10 seconds for a heartbeat, 30 for other requests, and the
+  Server's longest wait plus 15 seconds for a poll, so a connection that went
+  silent can't hold the worker.
+- **Activity heartbeats** aren't repeated. `context.heartbeat()` rejects, and
+  the activity decides what to do, as in the Go and Python SDKs.
+- **Local activities** go on while a lease renewal fails, until 15 seconds
+  before the workflow task's lease ends.
+
 ## Polling and concurrency
 
 Workflow and activity tasks each have one long-poll loop with a slot limit

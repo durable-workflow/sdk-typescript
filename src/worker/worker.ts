@@ -126,7 +126,9 @@ export interface WorkerOptions extends TransportOptions {
   pollTimeoutSeconds?: number;
   /**
    * On shutdown, how long running activities may finish before their signal
-   * aborts with reason `worker_shutdown` (default 10,000 ms).
+   * aborts with reason `worker_shutdown` (default 10,000 ms). A result that
+   * cannot be delivered is also tried again for this long, and for at least
+   * 5 seconds.
    */
   activityShutdownGraceMs?: number;
   /** How `LongValue`s decode for workflow and activity code (default `number`). */
@@ -3511,8 +3513,8 @@ export class Worker {
             if (action !== 'fail' || error.reason !== 'stale_attempt' || error.body?.['attempt_status'] !== undefined) {
               throw error;
             }
-            // Native does not say how the attempt ended when it refuses a failure.
-            this.#logger.info?.('the attempt was already closed when its failure was sent again; the first copy was probably recorded', named);
+            // Native does not say how the attempt ended when it refuses a failure, so this is not taken for delivered.
+            this.#logger.warn?.('the attempt was already closed when its failure was sent again; the Server does not say whether it recorded the first copy', named);
           }
         }
       });
