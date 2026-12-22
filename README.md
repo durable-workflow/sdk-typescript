@@ -397,6 +397,8 @@ console.log(await handle.result()); // { orderId: 'order-42', receipt: 'receipt-
 the run's next task, the client says so after 5 and after 30 seconds, for example
 `no worker on the task queue "orders" runs the workflow type "orders.fulfill" yet; its workers run "orders.fulfil"`.
 It prints that on standard error, or to the client's `logger`.
+A Server that is away for a while doesn't end the wait: the client warns and asks again
+until `timeoutMs` is over, or without one for 5 minutes.
 
 A workflow runs activities at the same time with `ctx.all`. `Promise.all` isn't
 allowed for them, and the worker's error says so:
