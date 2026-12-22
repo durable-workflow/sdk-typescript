@@ -1,7 +1,7 @@
 // Signal and condition waits against a real Native Server: several waits
 // open at once, timed signal waits, waits racing children, a child group, a
-// timer and each other, a condition reopened inside a race, and a condition
-// in an all-group. Each recorded history is replayed offline, cold.
+// timer and each other, a condition reopened inside a race, and conditions
+// in all-groups, also ones that already hold when the group is built. Each recorded history is replayed offline, cold.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -125,6 +125,45 @@ const groupWithCondition = defineWorkflow(
       approved = true;
     });
     return ctx.all([ctx.activity(echo, 'x'), ctx.condition('approved', () => approved)]);
+  },
+  signals,
+);
+
+/** Every place a condition that already holds can take beside a timer, a timed wait and an activity. */
+const heldInGroups = defineWorkflow(
+  'it.waits.held-in-groups',
+  async (ctx) => {
+    const results: string[] = [];
+    for (const combinator of ['all', 'allSettled'] as const) {
+      for (const position of [0, 1, 2]) {
+        for (const kind of ['timer', 'condition', 'activity'] as const) {
+          const other = () =>
+            kind === 'timer' ? ctx.sleep(1) : kind === 'condition' ? ctx.condition('never', () => false, { timeout: 1 }) : ctx.activity(echo, 'x');
+          const members: unknown[] = [other(), other()];
+          members.splice(position, 0, ctx.condition('held', () => true));
+          const settled = (await ctx[combinator](members as never[])) as unknown[];
+          const values = combinator === 'all' ? settled : settled.map((entry) => (entry as { value?: unknown }).value);
+          results.push(values.map((value) => (value === undefined ? 'fired' : String(value))).join(' '));
+        }
+      }
+    }
+    return results;
+  },
+  signals,
+);
+
+/** A run cancelled while it waits for a group whose first member already held. */
+const heldThenCancelled = defineWorkflow(
+  'it.waits.held-then-cancelled',
+  async (ctx) => {
+    const inScope = await ctx.cancellationScope(async (scope) => {
+      ctx.setSignalHandler(poke, () => scope.cancel('poked'));
+      return scope.all([scope.condition('held', () => true), scope.sleep(600), scope.sleep(601)]).then(
+        () => 'finished',
+        (error: unknown) => (error as Error).name,
+      );
+    });
+    return { inScope, after: await ctx.activity(echo, 'after') };
   },
   signals,
 );
@@ -253,5 +292,30 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
       await handle.signal(first, 'yes');
     });
     assert.deepEqual(result, ['echo:x', true]);
+  });
+
+  test('a group waits for every member beside a condition that already holds', async () => {
+    const { result } = await run(heldInGroups as never, async () => undefined);
+    const expected: string[] = [];
+    for (let combinator = 0; combinator < 2; combinator++) {
+      for (const position of [0, 1, 2]) {
+        for (const other of ['fired', 'false', 'echo:x']) {
+          const values = [other, other];
+          values.splice(position, 0, 'true');
+          expected.push(values.join(' '));
+        }
+      }
+    }
+    assert.deepEqual(result, expected);
+  });
+
+  test('a scope is cancelled while its group waits beside a condition that already holds', async () => {
+    const { result, events } = await run(heldThenCancelled as never, async (handle) => {
+      await opened(handle, 'TimerScheduled', 2);
+      await handle.signal(poke);
+    });
+    assert.deepEqual(result, { inScope: 'CancelledError', after: 'echo:after' });
+    const delivered = events.find((event) => event.event_type === 'CancellationScopeDelivered');
+    assert.equal(delivered?.payload['sequence_span'], 2);
   });
 });
