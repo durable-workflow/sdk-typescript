@@ -47,6 +47,17 @@ describe('workflow streams in workflow code', () => {
     }
   });
 
+  test('are sent at once, also when the code then waits for nothing new', async () => {
+    const flow = defineWorkflow('test.progress', async (ctx) => {
+      const long = ctx.sleep(600);
+      await ctx.sleep(5);
+      ctx.appendWorkflowStream('progress', [{ payload: 'halfway' }]);
+      await long;
+    });
+    const { results } = await drive(flow, [(h) => h.fire(2)], { capabilities: granted });
+    assert.deepEqual(commands(results[1]).map((command) => directive(command)?.operation), ['append']);
+  });
+
   test('get keys from the task, so that a repeated completion has the same ones', async () => {
     const { results } = await drive(reporting, [], { capabilities: granted });
     const wire = toWireCommand(commands(results[0])[0] as never, 'task-7');

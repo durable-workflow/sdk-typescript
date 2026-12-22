@@ -261,21 +261,30 @@ test('a timer that fires while a task runs moves the clock where the first execu
   assert.deepEqual(cold, live);
 });
 
-test('after a local activity the clock is refused until the next result', async () => {
-  const run = async (sleep: boolean): Promise<unknown> => {
-    const env = new WorkflowTestEnvironment();
-    env.mockActivity(step, () => 'done');
-    const handle = await env.start(
-      defineWorkflow('test.clock.local', async (ctx) => {
+test('a local activity leaves the clock, also for handlers while the run waits', async () => {
+  const go = defineSignal<[]>('test.clock.go');
+  const time = defineQuery<[], number>('test.clock.time');
+  const env = new WorkflowTestEnvironment();
+  env.mockActivity(step, () => 'done');
+  const handle = await env.start(
+    defineWorkflow(
+      'test.clock.local',
+      async (ctx) => {
+        const start = ctx.now().getTime();
+        let signalled: number | null = null;
+        ctx.setSignalHandler(go, () => {
+          signalled = ctx.now().getTime();
+        });
+        ctx.setQueryHandler(time, () => ctx.now().getTime() - start);
         await ctx.localActivity(step);
-        if (sleep) {
-          await ctx.sleep(60);
-        }
-        return ctx.now().getTime();
-      }),
-    );
-    return handle.result();
-  };
-  assert.equal(typeof (await run(true)), 'number');
-  await assert.rejects(run(false), /no time right after a local activity/);
+        const after = ctx.now().getTime() - start;
+        await ctx.condition('signalled', () => signalled !== null);
+        return [after, Number(signalled) - start];
+      },
+      { signals: [go], queries: [time] },
+    ),
+  );
+  assert.equal(await handle.query(time), 0);
+  await handle.signal(go);
+  assert.deepEqual(await handle.result(), [0, 0]);
 });

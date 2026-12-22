@@ -540,8 +540,11 @@ for await (const item of running.workflowStream('progress').items()) {
 }
 ```
 
-The loop waits for the stream to begin and for new items, and ends with the stream or its run. Replay doesn't write an item
-again. A reader that has to go on after a restart stores `item.offset` together with
+The loop waits for the stream to begin and for new items, and ends with the stream or
+its run. Replay doesn't write an item again. A stream holds 10,000 items that nobody has
+read. After that, the workflow stops at its next append until a client has read the
+stream to its end. So don't write a stream that nobody reads, and set a lower limit with
+`maxPendingItems`. A reader that has to go on after a restart stores `item.offset` together with
 the item's effect, and starts with `items({ from: offset + 1 })`. `read()` returns
 one page instead, and `append()` writes from outside the workflow; give those items
 an `idempotencyKey`, so that a retry doesn't write them twice.
@@ -676,6 +679,8 @@ test('an order is charged', async () => {
 - **Activities** run with `mockActivity()`, or pass the real ones in `activities`.
   Retries and timeouts follow the activity's options. `{ takesSeconds: 40 }` lets a
   mock take 40 seconds on the environment's clock, for example to test a timeout.
+  A function that hangs until its `ctx.signal` aborts really takes its timeout, unless
+  the test moves the clock past it with `env.sleep()`.
 - **Child workflows** run too when you list them in `workflows`, and
   `env.handle(id)` reaches one. `mockChildWorkflow()` and `mockServiceOperation()`
   put a function in their place.

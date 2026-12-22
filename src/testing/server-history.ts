@@ -239,6 +239,7 @@ export class ServerHistory {
     }
     condition.open = false;
     this.add('ConditionWaitSatisfied', { sequence, condition_wait_id: condition.waitId, ...extra });
+    this.#conditionWins(sequence);
     if (condition.timed) {
       this.add('TimerCancelled', { sequence, timer_kind: 'condition_timeout', condition_wait_id: condition.waitId });
     }
@@ -385,7 +386,9 @@ export class ServerHistory {
       throw new Error(`no condition wait at sequence ${sequence}`);
     }
     condition.open = false;
-    return this.add('TimerFired', { sequence, timer_kind: 'condition_timeout', condition_wait_id: condition.waitId });
+    this.add('TimerFired', { sequence, timer_kind: 'condition_timeout', condition_wait_id: condition.waitId });
+    this.#conditionWins(sequence);
+    return this;
   }
 
   childCompleted(sequence: number, result: unknown): this {
@@ -827,6 +830,19 @@ export class ServerHistory {
   cancelTimer(sequence: number): this {
     const command = this.#scheduled(sequence);
     return this.add('TimerCancelled', { sequence, delay_seconds: command['delay_seconds'], ...frame(command) });
+  }
+
+  /** Whether a selection has its winner. */
+  resolved(groupId: string): boolean {
+    return this.#resolved.has(groupId);
+  }
+
+  /** A condition wait that ends, also at its timeout, wins the selection it is in. */
+  #conditionWins(sequence: number): void {
+    const command = this.#commands.get(sequence) ?? {};
+    if (this.#whole && command['parallel_group_mode'] === 'select' && !this.resolved(String(command['parallel_group_id']))) {
+      this.resolve(sequence);
+    }
   }
 
   /** Records SelectionResolved for the member scheduled at `sequence`. */

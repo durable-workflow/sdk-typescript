@@ -203,6 +203,101 @@ describe('mocks', () => {
   });
 });
 
+describe('cancellation and timeouts', () => {
+  const kinds = (events: ReadonlyArray<{ event_type: string }>): string[] => events.map((event) => event.event_type);
+
+  test('an activity that only ends when it is aborted times out', async () => {
+    const hangs = defineActivity<[], string>('hangs', { startToCloseTimeout: 1 });
+    const env = new WorkflowTestEnvironment().mockActivity(hangs, (ctx) => new Promise((_resolve, reject) => {
+      ctx.signal.addEventListener('abort', () => {
+        reject(ctx.signal.reason as Error);
+      });
+    }));
+    const flow = defineWorkflow('hangs', async (ctx) => ctx.activity(hangs).catch((error: unknown) => (error as { timeoutKind?: string }).timeoutKind));
+    assert.equal(await (await env.start(flow)).result(), 'start_to_close');
+  });
+
+  test('sleep() goes past the timeout of a function that hangs, without waiting for it', async () => {
+    const hangs = defineActivity<[], string>('hangs', { startToCloseTimeout: 3600 });
+    const env = new WorkflowTestEnvironment().mockActivity(hangs, () => new Promise<never>(() => undefined));
+    const handle = await env.start(defineWorkflow('hangs', async (ctx) => ctx.activity(hangs)));
+    await env.sleep(3601);
+    await assert.rejects(handle.result(), WorkflowFailedError);
+  });
+
+  test('a signal during a cancellation that waits for a child', async () => {
+    const stop = defineSignal<[]>('stop');
+    const child = defineWorkflow('child', async (ctx) => {
+      try {
+        await ctx.sleep(600);
+      } finally {
+        await ctx.cancellationShield(async () => {
+          await ctx.sleep(5);
+        });
+      }
+    });
+    const parent = defineWorkflow('parent', async (ctx) => {
+      ctx.setSignalHandler(stop, () => undefined);
+      await ctx.child(child, { cancellationPolicy: 'wait_cancellation_completed' });
+    }, { signals: [stop] });
+    const env = new WorkflowTestEnvironment({ workflows: [child] });
+    const handle = await env.start(parent);
+    await handle.requestCancellation('enough');
+    await handle.signal(stop);
+    await assert.rejects(handle.result(), /cancel/i);
+  });
+
+  test('a cancelled service operation ends as cancelled, and its mock comes too late', async () => {
+    const charge = defineServiceOperation<[], string>('billing', 'invoices', 'charge');
+    let finish: (value: string) => void = () => undefined;
+    const env = new WorkflowTestEnvironment().mockServiceOperation(charge, () => new Promise((resolve) => {
+      finish = resolve;
+    }));
+    const handle = await env.start(defineWorkflow('pays', async (ctx) => ctx.serviceOperation(charge)));
+    await handle.requestCancellation();
+    finish('paid');
+    await assert.rejects(handle.result(), /cancel/i);
+    assert.deepEqual(kinds(handle.history()).filter((kind) => kind.startsWith('ServiceCall')), ['ServiceCallStarted', 'ServiceCallCancelled']);
+  });
+
+  test('the schedule-to-close timeout covers all attempts of a local activity', async () => {
+    const flaky = defineActivity<[], string>('flaky', { scheduleToCloseTimeout: 10, retryPolicy: { maxAttempts: 5, backoffSeconds: [4] } });
+    let attempts = 0;
+    const env = new WorkflowTestEnvironment().mockActivity(flaky, () => {
+      attempts++;
+      throw new Error('busy');
+    }, { takesSeconds: 3 });
+    const start = env.now().getTime();
+    const flow = defineWorkflow('local', async (ctx) => ctx.localActivity(flaky).catch((error: unknown) => (error as { timeoutKind?: string }).timeoutKind));
+    assert.equal(await (await env.start(flow)).result(), 'schedule_to_close');
+    assert.deepEqual([attempts, env.now().getTime() - start], [2, 10_000]);
+  });
+
+  test('a condition that wins a race is recorded as its winner, once', async () => {
+    const go = defineSignal<[]>('go');
+    const flow = defineWorkflow('races', async (ctx) => {
+      let on = false;
+      ctx.setSignalHandler(go, () => {
+        on = true;
+      });
+      const { key, value } = await ctx.race({ met: ctx.condition('on', () => on, { timeout: 5 }), late: ctx.sleep(20) });
+      await ctx.sleep(30);
+      return { key, value };
+    }, { signals: [go] });
+    for (const signalled of [true, false]) {
+      const handle = await new WorkflowTestEnvironment().start(flow);
+      if (signalled) {
+        await handle.signal(go);
+      }
+      assert.deepEqual(await handle.result(), { key: 'met', value: signalled });
+      const events = kinds(handle.history());
+      const won = events.indexOf('SelectionResolved');
+      assert.equal(events[won - 1], signalled ? 'ConditionWaitSatisfied' : 'TimerFired');
+      assert.equal(events.filter((event) => event === 'SelectionResolved').length, 1);
+    }
+  });
+});
+
 describe('mistakes show up in the test', () => {
   test('code that is not deterministic', async () => {
     let runs = 0;

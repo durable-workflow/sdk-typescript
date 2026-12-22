@@ -1355,8 +1355,6 @@ class RunCore {
   #startIndex = 0;
   /** What `ctx.now()` returns: the latest time of a result the workflow has received, or null while no time is known. */
   #now: number | null = null;
-  /** Whether a local activity ended since: its time is recorded only after the code that follows it has run. */
-  #afterLocal = false;
   /**
    * The history sequences of the activity results a redrive copied from the
    * failed run without their `ActivityScheduled`. Each records its step and
@@ -2717,7 +2715,8 @@ class RunCore {
 
   #checkPair(combinator: CombinatorState): void {
     const [first, second] = combinator.members.map((member) => (member.held ? 'condition' : member.group !== null ? 'group' : (member.op as OpState).kind));
-    if (!this.#pairs.has(`${String(first)}+${String(second)}`)) {
+    // A recorded pair replays on any Server, and offline.
+    if (!this.#pairs.has(`${String(first)}+${String(second)}`) && this.#nextRecord() === undefined) {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_selection_shape',
@@ -4079,7 +4078,6 @@ class RunCore {
 
   /** Settles a replayed local activity at its recorded outcome. */
   #settleReplayedLocal(event: HistoryEvent, local: { promise: DurablePromise<unknown>; activityType: string; label: string }): void {
-    this.#afterLocal = true;
     const type = event.event_type;
     const payload = event.payload;
     if (type === 'ActivityCompleted') {
@@ -4094,7 +4092,6 @@ class RunCore {
   /** The clock moves on to a result's time, never back. */
   #advance(at: number | null): void {
     this.#now = later(this.#now, at);
-    this.#afterLocal &&= at === null;
   }
 
   /**
@@ -4120,10 +4117,9 @@ class RunCore {
 
   /** Reads the replay-safe clock. */
   now(): Date {
-    if (this.#now === null || Number.isNaN(this.#now) || this.#afterLocal) {
-      const problem = this.#afterLocal
-        ? 'ctx.now() has no time right after a local activity. Read it before, or return the time from the activity'
-        : this.#now === null
+    if (this.#now === null || Number.isNaN(this.#now)) {
+      const problem =
+        this.#now === null
           ? "ctx.now() has no time yet: nothing says when the run started. In a worker, the Server didn't prove it: read the time after the first result, or pass it in as an argument. In replay(), pass startedAt"
           : 'ctx.now() has no time: an event of this history has no recorded_at';
       throw this.#poison(new WorkflowShapeError('replay_clock_unavailable', problem));
@@ -4649,7 +4645,6 @@ class RunCore {
     this.#push({ kind: 'command', sequence, command: { ...base, ...fields } }, sequence, match(sequence), () => {
       local.acknowledged = true;
     });
-    this.#afterLocal = true;
     if (fields['outcome'] === 'completed') {
       settle(slot.promise, true, this.#recordedValue(fields['result']));
     } else {
@@ -6128,7 +6123,8 @@ class RunCore {
   /**
    * The steps this task sends. Native creates no task for a completion of
    * only side effects and version markers, which would strand the run, so
-   * those wait for the next task's blocking or terminal command.
+   * those wait for the next task's blocking or terminal command. Items of a
+   * workflow stream go out at once, because someone is reading along.
    */
   #taskSteps(): Step[] {
     const entries = this.#outbox.filter((entry) => entry.activation === this.#activation && entry.checkpointed !== true);
@@ -6139,7 +6135,7 @@ class RunCore {
       !(this.#deliveryHeld && this.#cancellationAhead()) &&
       // A staged decision belongs to the turn that made it. The workflow
       // still waits for something it opened before, so the run goes on.
-      !entries.some((entry) => entry.staged === true) &&
+      !entries.some((entry) => entry.staged === true || (entry.step.kind === 'command' && entry.step.command['workflow_stream'] !== undefined)) &&
       entries.every((entry) => entry.step.kind === 'command' && NON_BLOCKING_COMMANDS.has(entry.step.command.type))
     ) {
       for (const entry of entries) {
@@ -7123,9 +7119,11 @@ export class WorkflowContext {
    * read it with `handle.workflowStream(name)`, also while the run goes on.
    *
    * The items are stored together with the workflow task's other commands, in
-   * order, and replay doesn't append them again. When the stream would exceed
-   * `maxPendingItems` or has ended, the Server refuses the task's completion;
-   * the task fails and is offered again.
+   * order, and replay doesn't append them again. When more than
+   * `maxPendingItems` items (default 10,000) would wait for a reader, or the
+   * stream has ended, the Server refuses the task's completion, and the task
+   * is offered again. So a stream that nobody reads stops the workflow; a
+   * client that reads it to its end lets it go on.
    */
   appendWorkflowStream(name: string, items: readonly WorkflowStreamItemInput[], options: WorkflowStreamAppendOptions = {}): void {
     emitStream(this, { operation: 'append', stream_name: streamName(name), items: streamItems(items, MAX_STREAM_ITEMS), ...streamAppendFields(options) }, 'an append');
@@ -7213,10 +7211,8 @@ export class WorkflowContext {
    * a service operation's or a timeout's. After a group it is the latest
    * member's time, and after a race the time it was decided. It doesn't move
    * while the code runs. A signal or a condition that became true, a side
-   * effect and a cancellation leave it unchanged; `ctx.sideEffect(() =>
-   * Date.now())` records the time after one of those. Right after a local
-   * activity it is refused until the next result, because the Server records
-   * that time too late.
+   * effect, a local activity and a cancellation leave it unchanged. To record
+   * the time after one of those, use `ctx.sideEffect(() => Date.now())`.
    */
   now(): Date {
     return core(this).now();

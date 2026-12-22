@@ -59,6 +59,7 @@ const CAPABILITIES: ServerCapabilities = {
   search_attribute_upserts: true,
   child_workflow_retry_policy: true,
   service_operations: true,
+  service_operation_cancellation: true,
   local_activities: { supported: true },
   signal_external_workflow: true,
   cancellation_scopes: {
@@ -70,6 +71,9 @@ const CAPABILITIES: ServerCapabilities = {
 
 /** How many turns of the event loop work that is under way gets to finish before a call returns. */
 const QUIET_TURNS = 3;
+
+/** The longest delay `setTimeout` takes, in ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const encodeValue = (value: unknown): unknown => (Array.isArray(value) ? encodeArguments(value as unknown[]) : toEnvelope(value ?? null));
 
@@ -120,11 +124,14 @@ class TestRun {
   readonly activities = new Map<number, Execution>();
   readonly children = new Map<number, ChildCall>();
   readonly timers = new Map<string, Alarm>();
-  readonly selections = new Set<string>();
+  /** The service calls that run, by sequence. */
+  readonly services = new Set<number>();
   /** Signals and updates whose workflow task hasn't run yet. */
   readonly claims: Array<{ claim: TaskClaim; signal?: { name: string; args: unknown[] } }> = [];
   /** Whether the run needs a workflow task. */
   ready = true;
+  /** The workflow can't take its next message before something it waits for ends. */
+  held = false;
   /** The number of events the environment has acted on. */
   seen = 1;
   outcome: Outcome | null = null;
@@ -482,6 +489,7 @@ export class WorkflowTestEnvironment {
         this.#driving = true;
         void this.#drive();
       }
+      this.#arrived();
     });
   }
 
@@ -561,13 +569,15 @@ export class WorkflowTestEnvironment {
   /** Nothing can run at the current time: goes to the next alarm, or waits for an activity's function. */
   async #moveClock(): Promise<void> {
     const until = Math.min(...this.#goals.map((goal) => goal.until));
-    if (until === Number.POSITIVE_INFINITY && this.#running > 0) {
-      // Only calls that wait for an outcome are left: the outcome of a
-      // function that takes real time comes before any timer.
-      await this.#nextArrival();
-      return;
-    }
     const alarm = this.#alarms.reduce<Alarm | null>((first, each) => (first === null || each.at < first.at || (each.at === first.at && each.order < first.order) ? each : first), null);
+    if (until === Number.POSITIVE_INFINITY && this.#running > 0) {
+      // Only calls that wait for an outcome are left: a function that takes
+      // real time gets the time that is left until the next alarm. One that
+      // waits for its signal then sees its timeout.
+      if (await within(this.#nextArrival(), alarm === null ? Number.POSITIVE_INFINITY : alarm.at - this.#now)) {
+        return;
+      }
+    }
     if (alarm !== null && alarm.at <= until) {
       this.#alarms.splice(this.#alarms.indexOf(alarm), 1);
       this.#now = Math.max(this.#now, alarm.at);
@@ -635,6 +645,7 @@ export class WorkflowTestEnvironment {
   async #task(run: TestRun): Promise<void> {
     const entry = run.claims.shift();
     run.ready = false;
+    run.held = false;
     const engine = this.#newRun(run);
     let result: ActivationResult;
     try {
@@ -646,6 +657,7 @@ export class WorkflowTestEnvironment {
     if (result.outcome === 'released') {
       if (entry !== undefined) {
         run.claims.unshift(entry);
+        run.held = true;
       }
       return;
     }
@@ -708,6 +720,10 @@ export class WorkflowTestEnvironment {
       const child = run.children.get(sequence);
       if (child !== undefined && !child.closed && this.#stopChild(run, sequence, child)) {
         delivered = false;
+      }
+      if (run.services.delete(sequence)) {
+        // A mock has no workflow to ask: the call ends as cancelled at once.
+        this.#at(run).serviceCallEnded(sequence, 'Cancelled');
       }
       const activity = run.activities.get(sequence);
       if (activity !== undefined && !activity.closed && activity.command['cancellation_policy'] === 'wait_cancellation_completed') {
@@ -851,7 +867,7 @@ export class WorkflowTestEnvironment {
       }
     }
     const selection = command['parallel_group_mode'] === 'select' ? command : outer?.['parallel_group_mode'] === 'select' ? outer : null;
-    if (selection === null || run.selections.has(String(selection['parallel_group_id']))) {
+    if (selection === null || run.history.resolved(String(selection['parallel_group_id']))) {
       return;
     }
     if (selection !== command && succeeded) {
@@ -861,7 +877,6 @@ export class WorkflowTestEnvironment {
         }
       }
     }
-    run.selections.add(String(selection['parallel_group_id']));
     run.history.resolve(sequence, succeeded ? 'completed' : 'failed');
   }
 
@@ -1090,14 +1105,15 @@ export class WorkflowTestEnvironment {
     const policy = request.retry_policy;
     const encoded = encodeArguments(request.arguments);
     const attempts: LocalActivityAttemptReport[] = [];
+    const total = request.schedule_to_close_timeout === undefined ? Infinity : this.#now + request.schedule_to_close_timeout * 1000;
     for (let number = 1; ; number++) {
       const controller = new AbortController();
       const context = this.#activityContext(run, null, request.activity_type, `${run.runId}:${request.sequence}`, number, controller.signal);
-      const limit = request.start_to_close_timeout;
+      const limit = this.#now + (request.start_to_close_timeout ?? Infinity) * 1000;
       let attempt: LocalAttempt;
-      if (limit !== undefined && activity.takes > limit) {
-        this.#now += limit * 1000;
-        attempt = { kind: 'timed_out', timeoutKind: 'start_to_close', heartbeats: [] };
+      if (this.#now >= total || this.#now + activity.takes * 1000 > Math.min(limit, total)) {
+        this.#now = Math.min(limit, total);
+        attempt = { kind: 'timed_out', timeoutKind: total <= limit ? 'schedule_to_close' : 'start_to_close', heartbeats: [] };
       } else {
         const settled = await settleActivity(() => activity.run(context, ...decodeArguments(encoded)));
         this.#now += activity.takes * 1000;
@@ -1115,7 +1131,7 @@ export class WorkflowTestEnvironment {
       }
       report.retry_reason = failed.timeoutKind === null ? 'failure' : 'timeout';
       report.backoff_seconds = localBackoff(policy, number);
-      this.#now += report.backoff_seconds * 1000;
+      this.#now = Math.min(this.#now + report.backoff_seconds * 1000, total);
     }
   }
 
@@ -1205,8 +1221,9 @@ export class WorkflowTestEnvironment {
       throw new Error(`the workflow calls the service operation ${name}, which the test environment does not have: mock it with env.mockServiceOperation()`);
     }
     const args = decodeArguments(command['request_payload']);
+    run.services.add(sequence);
     this.#call(() => mock(...args), (settled) => {
-      if (run.closed) {
+      if (run.closed || !run.services.delete(sequence)) {
         return;
       }
       const outcome = mockOutcome(settled);
@@ -1389,7 +1406,7 @@ export class WorkflowTestHandle<Result = unknown> {
 
 /** Whether a run has a workflow task to run. */
 function hasWork(run: TestRun): boolean {
-  return !run.closed && (run.ready || run.claims.length > 0);
+  return !run.closed && (run.ready || (run.claims.length > 0 && !run.held));
 }
 
 /** Throws when a replay ended in an error of the workflow's code that a Server would keep retrying or hold for repair. */
@@ -1459,6 +1476,23 @@ function openWaits(events: readonly HistoryEvent[]): string[] {
     return stream === null ? `the condition ${JSON.stringify(payload['condition_key'])}` : `the message stream ${JSON.stringify(stream[1])}, which the test environment does not have,`;
   });
   return [...signals, ...conditions];
+}
+
+/** Whether `arrival` comes within `ms` of real time. */
+async function within(arrival: Promise<void>, ms: number): Promise<boolean> {
+  if (ms > MAX_TIMER_MS) {
+    await arrival;
+    return true;
+  }
+  let timer: unknown;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([arrival.then(() => true), late]);
+  } finally {
+    clearTimeout(timer as Parameters<typeof clearTimeout>[0]);
+  }
 }
 
 /** Resolves in a later turn of the event loop. */

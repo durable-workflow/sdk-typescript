@@ -13,6 +13,7 @@ import {
   defineUpdate,
   defineWorkflow,
   type HistoryEvent,
+  replay,
   RunCache,
   type Step,
   type WorkflowContext,
@@ -450,6 +451,15 @@ describe('replay checks', () => {
         assert.deepEqual(last.outcome === 'completed' ? last.result : last, { winner: winner === 1 ? 'work' : 'tick', x: 'X' });
       }
     }
+  });
+
+  test('a recorded race replays without the capabilities of the Server', async () => {
+    const flow = defineWorkflow('test.recorded-race', async (ctx) => {
+      const { key } = await ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) });
+      return key;
+    });
+    const { history } = await drive(flow, [(h) => h.fire(2).resolve(2)]);
+    assert.equal((await replay(flow, history.events)).outcome, 'completed');
   });
 
   test('a loser that is still open needs its recorded cancellation', async () => {
