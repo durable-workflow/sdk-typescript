@@ -11,6 +11,7 @@ import { client, eventTypes, history, skip, unique, withWorker } from './support
 
 const clean = defineActivity<[], string>('it.held.clean');
 const quick = defineActivity<[], string>('it.held.quick');
+const unaware = withActivityOptions(defineActivity<[ending: string], string>('it.held.unaware'), { cancellationPolicy: 'wait_cancellation_completed', retryPolicy: { maxAttempts: 1 } });
 const slow = withActivityOptions(defineActivity<[], string>('it.held.slow'), { cancellationPolicy: 'wait_cancellation_completed' });
 
 const child = defineWorkflow('it.held.child', async (ctx, ending: string) => {
@@ -32,6 +33,8 @@ const waited = (ctx: Pick<WorkflowContext, 'child'>, ending = 'cancelled') => ct
 /** Native delivers at no group or selection that holds a child (durable-workflow/server#2049). */
 const waits: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown>> = {
   'an activity': (ctx) => ctx.activity(slow),
+  'an activity that returns before it notices': (ctx) => ctx.activity(unaware, 'returns'),
+  'an activity that fails before it notices': (ctx) => ctx.activity(unaware, 'fails'),
   'a child': (ctx) => waited(ctx),
   'a child that returns a result': (ctx) => waited(ctx, 'returns'),
   'a child that fails': (ctx) => waited(ctx, 'fails'),
@@ -63,6 +66,13 @@ describe('a run cancelled while it waits for work that has to stop first', { ski
             return 'clean';
           }),
           implementActivity(quick, async () => 'quick'),
+          implementActivity(unaware, async (_ctx, ending) => {
+            await new Promise((resolve) => setTimeout(resolve, 4000));
+            if (ending === 'fails') {
+              throw new Error('it broke');
+            }
+            return 'done';
+          }),
           implementActivity(slow, async (ctx) => {
             for (;;) {
               await new Promise((resolve) => setTimeout(resolve, 100));

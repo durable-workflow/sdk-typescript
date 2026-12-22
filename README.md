@@ -332,31 +332,26 @@ Workflow code can also:
 `CancelledError`, and the workflow can clean up before the run closes. If that
 call is in a `ctx.cancellationScope()`, two cancellations arrive: first the
 scope's, then the run's own at the next step outside the scope. A plain cleanup
-call after the scope is interrupted by the second one before it starts. There are
-two safe ways:
+call after the scope is interrupted by the second one before it starts. Hold it
+back with `ctx.cancellationShield()`:
 
 ```ts
-// 1. A saga holds the run's cancellation back while it compensates.
-await ctx.saga().run(async (saga) => {
-  saga.addCompensation(releaseStock, orderId);
-  await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
-});
-
-// 2. Make the first cleanup call again if the run's cancellation interrupts it.
 try {
   await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
 } catch (error) {
   if (error instanceof CancelledError) {
-    await ctx.activity(releaseStock, orderId).catch((second: unknown) => {
-      if (second instanceof CancelledError && second.scopeId === 'root') {
-        return ctx.activity(releaseStock, orderId);
-      }
-      throw second;
+    await ctx.cancellationShield(async () => {
+      await ctx.activity(releaseStock, orderId);
+      await ctx.activity(notifyCustomer, orderId);
     });
   }
   throw error;
 }
 ```
+
+The shield is safe everywhere: use it for every cleanup, with or without a
+scope. A `ctx.saga()` compensates under one, so it needs none of its own. The
+Server still ends the cleanup at its deadline.
 
 [docs/design/authoring-model.md](docs/design/authoring-model.md) lists each
 call's protocol form and the shapes the SDK refuses.

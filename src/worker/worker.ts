@@ -496,6 +496,8 @@ const UNKNOWN_LEASE_MS = 60_000;
 const CALLER_WAITS_MS = 10_000;
 /** How long a payload transfer is tried again before the task fails. */
 const PAYLOAD_RETRY_MS = 30_000;
+/** The least time an activity's stop is reported again. The Server takes it after the claim's end too. */
+const STOP_RETRY_MS = 60_000;
 /** The least time a stopping worker keeps trying to deliver a report. */
 const MIN_REPORT_DRAIN_MS = 5_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
@@ -3702,17 +3704,29 @@ export class Worker {
 
   /**
    * A cancelled activity whose policy is `wait_cancellation_completed` holds
-   * its scope's delivery until the worker reports that the function stopped.
-   * The attempt's status names the request to acknowledge.
+   * the delivery of the cancellation until the worker reports that the
+   * function stopped. That is also so if the function finished before it could
+   * notice, and the Server refused its outcome. The attempt's status names the
+   * request to acknowledge, and whether it still waits.
    */
   async #acknowledgeStop(task: ActivityTask): Promise<void> {
-    const fence = { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: this.#token() };
+    const named = { taskId: task.task_id, activityType: task.activity_type };
+    const ends = Math.max(this.#claimEnds(task), performance.now() + STOP_RETRY_MS);
+    const send = async (operation: string, route: string, fields: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+      await this.#deliver(
+        operation,
+        ends,
+        named,
+        async (signal) =>
+          await this.#transport.request<Record<string, unknown>>(operation, `/worker/activity-tasks/${segment(task.task_id)}/${route}`, {
+            plane: 'worker',
+            body: { ...this.#activityFence(task), ...fields },
+            signal,
+            timeoutMs: REQUEST_TIMEOUT_MS,
+          }),
+      );
     try {
-      const status = await this.#transport.request<Record<string, unknown>>('read activity status', `/worker/activity-tasks/${segment(task.task_id)}/status`, {
-        plane: 'worker',
-        body: fence,
-      });
-      const receipt = status['cancellation_acknowledgement'];
+      const receipt = (await send('read activity status', 'status'))['cancellation_acknowledgement'];
       if (receipt === null || typeof receipt !== 'object') {
         return;
       }
@@ -3720,12 +3734,9 @@ export class Worker {
       if (typeof requestId !== 'string' || state !== 'unknown') {
         return;
       }
-      await this.#transport.request('acknowledge activity cancellation', `/worker/activity-tasks/${segment(task.task_id)}/acknowledge-cancellation`, {
-        plane: 'worker',
-        body: { ...fence, request_id: requestId },
-      });
+      await send('acknowledge activity cancellation', 'acknowledge-cancellation', { request_id: requestId });
     } catch (error) {
-      this.#logger.warn?.('could not acknowledge the activity stop', { taskId: task.task_id, error: error instanceof Error ? error.message : String(error) });
+      this.#logger.warn?.('could not acknowledge the activity stop', { ...named, error: error instanceof Error ? error.message : String(error) });
     }
   }
 
@@ -3744,6 +3755,7 @@ export class Worker {
     const operation = `${action} activity task`;
     const named = { taskId: task.task_id, activityType: task.activity_type };
     const body = { ...this.#activityFence(task), ...fields };
+    let refused = false;
     try {
       await this.#deliver(operation, this.#claimEnds(task), named, async (signal, repeated) => {
         try {
@@ -3763,6 +3775,7 @@ export class Worker {
               throw error;
             }
             // Native does not say how the attempt ended when it refuses a failure, so this is not taken for delivered.
+            refused = true;
             this.#logger.warn?.('the attempt was already closed when its failure was sent again; the Server does not say whether it recorded the first copy', named);
           }
         }
@@ -3777,6 +3790,9 @@ export class Worker {
             : `activity ${action} was refused`,
           { ...named, reason: error.reason },
         );
+        if (!replaced) {
+          await this.#acknowledgeStop(task);
+        }
         return;
       }
       if (undelivered(error)) {
@@ -3787,6 +3803,9 @@ export class Worker {
         return;
       }
       throw error;
+    }
+    if (refused) {
+      await this.#acknowledgeStop(task);
     }
   }
 }

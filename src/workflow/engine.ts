@@ -1356,10 +1356,10 @@ class RunCore {
    * runs, a pending run cancellation is not delivered at the root awaits it
    * makes, as the Go, PHP, Python and Rust SDKs shield saga compensation.
    */
-  async shielded(body: () => Promise<void>): Promise<void> {
+  async shielded<T>(body: () => PromiseLike<T> | T): Promise<T> {
     this.#shields++;
     try {
-      await body();
+      return await body();
     } finally {
       this.#shields--;
     }
@@ -5080,8 +5080,39 @@ class RunCore {
     if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#outbox.length > 0 || !isOutsideOutcome(event)) {
       return null;
     }
-    const held = this.#heldRunBoundary(this.#cursor + 1);
-    return held !== null && this.#ends(held, event) ? this.#deliverRun(held, null) : null;
+    const boundary = this.#heldRunBoundary(this.#cursor + 1) ?? this.#overtakenRunBoundary();
+    return boundary !== null && this.#ends(boundary, event) ? this.#deliverRun(boundary, null) : null;
+  }
+
+  /**
+   * The wait that still has to see the run's cancellation although its outcome
+   * is next in history: the request came first, and no task has gone on from
+   * the outcome. If the workflow took the outcome and had no further step, it
+   * would never learn of the cancellation.
+   *
+   * Native refuses the delivery at a group or selection that holds a child or
+   * a condition (durable-workflow/server#2049). There the workflow takes the
+   * outcome, and its next step sees the cancellation.
+   *
+   * The same goes for a step that started after a scope had seen its
+   * cancellation: that is a cleanup, in a shield or started by SDK 0.4.4 or
+   * earlier, and what it achieved counts.
+   */
+  #overtakenRunBoundary(): Boundary | null {
+    if (!this.#runCancellationWaits() || this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later))) {
+      return null;
+    }
+    const boundary = this.#boundary(this.rootScope, false);
+    const deliverable = boundary?.combinator == null || boundaryOps(boundary).every((op) => op.kind === 'activity' || op.kind === 'timer');
+    if (boundary === null || !deliverable) {
+      return null;
+    }
+    const before = this.#history.slice(0, this.#cursor);
+    const requested = before.findLastIndex(({ event_type: type }) => type === 'CooperativeCancellationRequested');
+    const scopeSaw = before.findIndex(({ event_type: type }, index) => index > requested && type === 'CancellationScopeDelivered');
+    const sequences = boundaryOps(boundary).map((op) => op.seq);
+    const cleansUp = scopeSaw !== -1 && before.slice(scopeSaw + 1).some((event) => this.#isRecord(event) && sequences.includes(event.payload['sequence'] as number));
+    return cleansUp ? null : boundary;
   }
 
   /**
@@ -6626,6 +6657,36 @@ export class WorkflowContext {
   saga(): Saga {
     const run = core(this);
     return newSaga(new WorkflowContext(run, run.rootScope), (body) => run.shielded(body));
+  }
+
+  /**
+   * Runs `body` with the run's cancellation held back, so that a cleanup can
+   * finish, and resolves with its result. Use it to clean up around a
+   * cancellation scope: when the run is cancelled while the workflow waits in
+   * the scope, the wait receives the scope's cancellation, and the first call
+   * after the scope would receive the run's own.
+   *
+   * ```ts
+   * try {
+   *   await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
+   * } catch (error) {
+   *   if (error instanceof CancelledError) {
+   *     await ctx.cancellationShield(() => ctx.activity(releaseStock, orderId));
+   *   }
+   *   throw error;
+   * }
+   * ```
+   *
+   * The run's cancellation arrives at the first wait after `body`, if it
+   * hasn't yet. A scope's cancellation isn't held back: open the scope with
+   * `shieldParent` for that. The Server's cleanup deadline stays as it is.
+   * Shields can be nested, and `ctx.saga()` compensates under one.
+   */
+  cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {
+    if (typeof body !== 'function') {
+      throw new TypeError('ctx.cancellationShield(body) takes a function');
+    }
+    return core(this).shielded(body);
   }
 
   /** Aborts when a cancellation of this context's scope is delivered. */

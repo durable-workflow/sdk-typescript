@@ -24,11 +24,11 @@ const waits: Record<string, (scope: ScopeContext, idle: string) => PromiseLike<u
 
 const flow = defineWorkflow(
   'it.in-scope.flow',
-  async (ctx, kind: string, idle: string, saga: boolean) => {
+  async (ctx, kind: string, idle: string, cleanUp: 'twice' | 'saga' | 'shield') => {
     const work = async (): Promise<void> => {
       await ctx.cancellationScope((outer) => outer.cancellationScope((scope) => (waits[kind] as (typeof waits)[string])(scope, idle)));
     };
-    if (saga) {
+    if (cleanUp === 'saga') {
       await ctx.saga().run(async (compensations) => {
         compensations.addCompensation(cleanup);
         await work();
@@ -38,6 +38,10 @@ const flow = defineWorkflow(
     try {
       await work();
     } catch (error) {
+      if (cleanUp === 'shield') {
+        await ctx.cancellationShield(() => ctx.activity(cleanup));
+        throw error;
+      }
       await ctx.activity(cleanup).catch((second: unknown) => {
         assert.ok(second instanceof CancelledError && second.scopeId === 'root');
         return ctx.activity(cleanup);
@@ -50,12 +54,14 @@ const flow = defineWorkflow(
 
 describe('a run that is cancelled while it waits in a cancellation scope', { skip }, () => {
   for (const kind of Object.keys(waits)) {
-    for (const [when, saga] of [
-      ['the wait is open', false],
-      ['the task that begins the wait runs', false],
-      ['the task that begins the wait runs', true],
+    for (const [when, cleanUp] of [
+      ['the wait is open', 'twice'],
+      ['the wait is open', 'shield'],
+      ['the task that begins the wait runs', 'twice'],
+      ['the task that begins the wait runs', 'saga'],
+      ['the task that begins the wait runs', 'shield'],
     ] as const) {
-      test(`has its cleanup${saga ? ' in a saga' : ''}: ${kind}, ${when}`, { timeout: 60_000 }, async () => {
+      test(`has its cleanup, ${cleanUp}: ${kind}, ${when}`, { timeout: 60_000 }, async () => {
         const taskQueue = unique('in-scope');
         const running = when.startsWith('the task');
         const cancel = () => client().handle(taskQueue).requestCancellation('stop', { cleanupTimeoutSeconds: 40 });
@@ -84,7 +90,7 @@ describe('a run that is cancelled while it waits in a cancellation scope', { ski
           }),
         ];
         await withWorker({ taskQueue, workflows: [flow], activities, fetch: fetching }, async () => {
-          const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind, `${taskQueue}-idle`, saga] });
+          const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind, `${taskQueue}-idle`, cleanUp] });
           if (!running) {
             await waiting;
             await cancel();
@@ -95,7 +101,7 @@ describe('a run that is cancelled while it waits in a cancellation scope', { ski
           const types = eventTypes(await history(taskQueue, String(handle.runId)));
           assert.equal(types.at(-1), 'WorkflowCancelled');
           assert.ok(types.includes('CancellationScopeDelivered'));
-          assert.equal(types.includes('CooperativeCancellationDelivered'), !saga);
+          assert.equal(types.includes('CooperativeCancellationDelivered'), cleanUp === 'twice');
           assert.equal(cleanups, 1);
         });
       });

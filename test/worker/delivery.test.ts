@@ -554,3 +554,66 @@ describe('A poll', () => {
     });
   }
 });
+
+describe('An activity that was cancelled before its worker noticed', () => {
+  const refused = (extra: Record<string, unknown> = {}): Answer => ({ status: 409, body: { reason: 'stale_attempt', ...extra } });
+  const receipt = (state: string): Answer => ({ status: 200, body: { cancel_requested: true, cancellation_acknowledgement: { request_id: 'req-1', callback_state: state } } });
+  const fails = { activities: [implementActivity(charge, async () => Promise.reject(new Error('declined')))] };
+
+  test('reports that its function stopped after its result or its failure was refused', async () => {
+    for (const [suffix, options] of [['/at-x/complete', {}], ['/at-x/fail', fails]] as const) {
+      const server = new FakeServer();
+      script(server, suffix, () => refused({ activity_status: 'cancelled' }));
+      script(server, '/at-x/status', () => receipt('unknown'));
+      server.activityTasks.push(task());
+      const { subject, starts } = worker(server, options);
+      await running(subject, async () => {
+        const [stopped] = await server.until('/at-x/acknowledge-cancellation');
+        assert.equal(stopped?.body['request_id'], 'req-1');
+        assert.equal(stopped?.body['activity_attempt_id'], server.calls(suffix)[0]?.body['activity_attempt_id']);
+        await settle();
+      });
+      assert.equal(server.calls(suffix).length, 1);
+      assert.equal(server.calls('/at-x/acknowledge-cancellation').length, 1);
+      assert.ok(starts() <= 1);
+    }
+  });
+
+  test('reports it too if the refusal comes for a failure that was sent again', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/fail', lost, () => refused());
+    script(server, '/at-x/status', () => receipt('unknown'));
+    server.activityTasks.push(task());
+    await running(worker(server, fails).subject, async () => {
+      await server.until('/at-x/acknowledge-cancellation');
+    });
+  });
+
+  test('reports it again after a lost connection', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/complete', () => refused());
+    script(server, '/at-x/status', lost, () => receipt('unknown'));
+    script(server, '/at-x/acknowledge-cancellation', lost, () => outage(), () => ({ status: 200, body: { acknowledged: true } }));
+    server.activityTasks.push(task());
+    await running(worker(server).subject, async () => {
+      await server.until('/at-x/acknowledge-cancellation', 3);
+      await settle();
+    });
+    assert.equal(server.calls('/at-x/status').length, 2);
+    assert.equal(server.calls('/at-x/acknowledge-cancellation').length, 3);
+  });
+
+  test('reports nothing if the Server no longer waits for it', async () => {
+    for (const answer of [receipt('stopped'), { status: 200, body: { cancellation_acknowledgement: null } }]) {
+      const server = new FakeServer();
+      script(server, '/at-x/complete', () => refused());
+      script(server, '/at-x/status', () => answer);
+      server.activityTasks.push(task());
+      await running(worker(server).subject, async () => {
+        await server.until('/at-x/status');
+        await settle();
+      });
+      assert.equal(server.calls('/at-x/acknowledge-cancellation').length, 0);
+    }
+  });
+});
