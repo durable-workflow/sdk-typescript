@@ -26,8 +26,8 @@
   ID says so.
 - A workflow task that the Server gave to another attempt, or whose run was closed,
   is logged as a warning, not as an error.
-- The README has a complete quickstart: the project, three files, the commands and
-  a `tsconfig.json`.
+- The README has a complete quickstart with the steps of the documentation site, and
+  CI follows it literally with the packed package.
 - **When you upgrade:** finish or terminate open runs that use cancellation
   scopes first. A run in which such a shielded call ended without running can
   fail with `nondeterminism` on the new version, or make the call twice if the

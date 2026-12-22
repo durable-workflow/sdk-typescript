@@ -419,15 +419,36 @@ jobs:
       - name: Check the shared identity, SDK order, links and snippets
         run: npm run docs:check
 
+  readme-quickstart:
+    name: README quickstart
+    needs: [pack]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: sdk-tarball
+          path: test/consumers/.pack
+      - name: Follow the README literally on the oldest Node.js it names
+        run: timeout 300 node test/consumers/quickstart/run.ts node:22.18.0-slim
+      - name: Follow the README literally on Node.js 24
+        run: timeout 300 node test/consumers/quickstart/run.ts node:24-slim
+
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [test, typecheck, docs, pack, publish-dry-run, consumer-node, consumer-bundlers, consumer-test-runners, consumer-workerd]
+    needs: [test, typecheck, docs, pack, publish-dry-run, consumer-node, consumer-bundlers, consumer-test-runners, consumer-workerd, readme-quickstart]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       # Bun and Deno are tier 2 and do not gate the branch.
-      - name: Require every Node cell, the typecheck, the API reference, the publish dry run and the tier-1 consumers, including Cloudflare Workers
+      - name: Require every Node cell, the typecheck, the API reference, the publish dry run and the tier-1 consumers, including Cloudflare Workers and the README quickstart
         env:
           TEST_RESULT: ${{ needs.test.result }}
           TYPECHECK_RESULT: ${{ needs.typecheck.result }}
@@ -438,6 +459,7 @@ jobs:
           CONSUMER_BUNDLERS_RESULT: ${{ needs.consumer-bundlers.result }}
           CONSUMER_TEST_RUNNERS_RESULT: ${{ needs.consumer-test-runners.result }}
           CONSUMER_WORKERD_RESULT: ${{ needs.consumer-workerd.result }}
+          README_QUICKSTART_RESULT: ${{ needs.readme-quickstart.result }}
         run: |
           test "$TEST_RESULT" = success
           test "$TYPECHECK_RESULT" = success
@@ -448,3 +470,4 @@ jobs:
           test "$CONSUMER_BUNDLERS_RESULT" = success
           test "$CONSUMER_TEST_RUNNERS_RESULT" = success
           test "$CONSUMER_WORKERD_RESULT" = success
+          test "$README_QUICKSTART_RESULT" = success
