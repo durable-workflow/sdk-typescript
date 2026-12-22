@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.2 - 2026-12-22
+
+- **Two live workers on one `workerId`:** they no longer replace each other in
+  a tight loop. Each registration takes the other worker's away, and the
+  worker that lost it registered again at once: about 2,000 registrations in
+  40 seconds, with the running activity started again and again. A worker now
+  registers again at once only the first time, then waits 1 second, doubling
+  to 60, until it has kept its registration for a while. Only workers with a
+  `workerId` you set are affected, for example in a rolling deploy where the
+  new process starts before the old one stops.
+- **Use one `workerId` per live process.** Two processes that share one still
+  replace each other, only much less often, and each time the running
+  activities start again. Leave `workerId` out, or make it unique per process.
+- **Activities of a worker that lost its registration** are now stopped: their
+  signal aborts with `lease_lost`, and their outcome is not sent. The Server
+  already refused it, because it gives those activities out again. A worker
+  that keeps its registration, for example after a short outage, still lets
+  its activities finish.
+- **Logs:** two warnings name each recovery, with the attempt, the delay and a
+  short hash of the old and the new registration token.
+
 ## 0.4.1 - 2026-12-22
 
 **Upgrade if you run a worker with 0.1.1 to 0.4.0.** With default settings,
