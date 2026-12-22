@@ -101,6 +101,33 @@ describe('workflow streams', { skip }, () => {
     });
   });
 
+  test('a reader that starts before the first item reads all of them, also when the run leaves the stream open', { timeout: 60_000 }, async () => {
+    const taskQueue = unique('streams');
+    const slow = defineWorkflow('streams.slow', async (ctx, name: string, close: boolean) => {
+      await ctx.sleep(2);
+      if (name !== '') {
+        ctx.appendWorkflowStream(name, [{ payload: 'one' }]);
+        await ctx.sleep(1);
+        ctx.appendWorkflowStream(name, [{ payload: 'two' }]);
+      }
+      if (close) {
+        ctx.closeWorkflowStream(name);
+      }
+    });
+    await withWorker({ taskQueue, workflows: [slow] }, async () => {
+      const read = async (id: string, name: string, close: boolean): Promise<unknown[]> => {
+        const handle = await client().start(slow, { workflowId: `${taskQueue}-${id}`, taskQueue, args: [name, close] });
+        const seen: unknown[] = [];
+        for await (const { payload } of handle.workflowStream('log').items()) {
+          seen.push(payload);
+        }
+        return seen;
+      };
+      const [closed, left] = await Promise.all([read('closed', 'log', true), read('left', 'log', false), assert.rejects(read('none', '', false), /stream_not_found/)]);
+      assert.deepEqual([closed, left], [['one', 'two'], ['one', 'two']]);
+    });
+  });
+
   test('a client appends with keys, within the limit, until the stream has ended', { timeout: 60_000 }, async () => {
     const taskQueue = unique('streams');
     await withWorker({ taskQueue, workflows: [report], activities }, async () => {

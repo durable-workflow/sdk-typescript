@@ -22,7 +22,7 @@ import {
   type SchedulePage,
   scheduleListQuery,
 } from './schedules.ts';
-import { Patience, RESULT_READ_TIMEOUT_MS } from './away.ts';
+import { Patience, RESULT_READ_TIMEOUT_MS, wait } from './away.ts';
 import { MAX_TIMER_MS, WaitWatch } from './wait-watch.ts';
 import { listStreams, type WorkflowStreamDescription, WorkflowStreamHandle } from './workflow-streams.ts';
 import { type WorkflowListOptions, type WorkflowPage, workflowListQuery, workflowPage, type WorkflowSummary } from './workflows.ts';
@@ -521,24 +521,6 @@ function nameOf(kind: string, reference: { readonly name: string } | string): st
 
 function text(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
-}
-
-function wait(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted === true) {
-      reject(signal.reason);
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', aborted);
-      resolve();
-    }, ms);
-    function aborted(): void {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    }
-    signal?.addEventListener('abort', aborted, { once: true });
-  });
 }
 
 /** The start request fields shared by `start` and `signalWithStart`. */

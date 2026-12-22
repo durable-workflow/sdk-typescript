@@ -538,7 +538,7 @@ for await (const item of running.workflowStream('progress').items()) {
 }
 ```
 
-The loop waits for new items and ends with the stream. Replay doesn't write an item
+The loop waits for the stream to begin and for new items, and ends with the stream or its run. Replay doesn't write an item
 again. A reader that has to go on after a restart stores `item.offset` together with
 the item's effect, and starts with `items({ from: offset + 1 })`. `read()` returns
 one page instead, and `append()` writes from outside the workflow; give those items

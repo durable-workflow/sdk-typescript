@@ -2,14 +2,18 @@
 // written, and append to a stream from outside the workflow.
 
 import { streamAppendFields, streamCloseFields, streamItems, streamName, type WorkflowStreamAppendOptions, type WorkflowStreamCloseOptions, type WorkflowStreamItemInput } from '../streams.ts';
-import { segment, TransportError } from '../transport/http.ts';
+import { segment, ServerError, TransportError } from '../transport/http.ts';
+import { Patience, RESULT_READ_TIMEOUT_MS, wait } from './away.ts';
 import type { Client, WorkflowHandle } from './client.ts';
 
 const MAX_APPEND_ITEMS = 500;
 const MAX_READ_ITEMS = 500;
 const MAX_WAIT_SECONDS = 60;
 /** How long the iterator's reads wait for new items. */
-const ITERATOR_WAIT_SECONDS = 30;
+const ITERATOR_WAIT_SECONDS = 10;
+/** The waits between two looks for a stream that hasn't begun. */
+const FIRST_PAUSE_MS = 100;
+const LONGEST_PAUSE_MS = 1_000;
 /** What an answer may take beyond the time the Server waits. */
 const ANSWER_MARGIN_MS = 10_000;
 
@@ -204,19 +208,59 @@ export class WorkflowStreamHandle {
   }
 
   /**
-   * Every item from an offset on, until the stream ends. It waits for new
-   * items, and ends with an abort of `signal`. To go on after a restart, start
-   * `from` the offset after the last item whose effect is stored.
+   * Every item from an offset on, until the stream ends. It waits for the
+   * stream to begin and for new items, also while the Server is away for up to
+   * 5 minutes. It ends too when the run closed without ending the stream. A run
+   * that closed without beginning it answers 404 `stream_not_found`. To go on after a restart, start `from` the
+   * offset after the last item whose effect is stored.
    */
   async *items<Payload = unknown>(options: Pick<WorkflowStreamReadOptions, 'from' | 'maxItems' | 'signal'> = {}): AsyncGenerator<WorkflowStreamItem<Payload>, void, undefined> {
+    const { signal } = options;
+    const patience = new Patience(this.#client.logger, this.#workflowId, false, (ms) => wait(ms, signal));
     let from = options.from ?? 0;
-    for (;;) {
-      const page = await this.read<Payload>({ ...options, from, waitSeconds: ITERATOR_WAIT_SECONDS });
-      yield* page.items;
-      from = page.nextOffset;
-      if (page.isLast) {
+    let runClosed = false;
+    let begun = false;
+    for (let pause = FIRST_PAUSE_MS; ; ) {
+      const start = from;
+      const page = await patience.ask(() => this.#page<Payload>({ ...options, from: start, waitSeconds: runClosed ? 0 : ITERATOR_WAIT_SECONDS }, !begun && !runClosed));
+      if (page !== null) {
+        begun = true;
+        yield* page.items;
+        from = page.nextOffset;
+        if (page.isLast) {
+          return;
+        }
+        if (page.items.length > 0) {
+          continue;
+        }
+      }
+      // Nothing new. After the run's end one more read finds what it wrote last.
+      if (runClosed) {
         return;
       }
+      runClosed = await patience.ask(() => this.#runClosed(signal));
+      if (page === null && !runClosed) {
+        await wait(pause, signal);
+        pause = Math.min(pause * 1.5, LONGEST_PAUSE_MS);
+      }
+    }
+  }
+
+  async #runClosed(signal: AbortSignal | undefined): Promise<boolean> {
+    const path = `/workflows/${segment(this.#workflowId)}/runs/${segment(this.#runId as string)}`;
+    const run = await this.#client.transport.request<Record<string, unknown>>('describe workflow', path, { plane: 'control', timeoutMs: RESULT_READ_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) });
+    return run['is_terminal'] === true;
+  }
+
+  /** One page, or null when the stream may still begin and hasn't. */
+  async #page<Payload>(options: WorkflowStreamReadOptions, mayBegin: boolean): Promise<WorkflowStreamPage<Payload> | null> {
+    try {
+      return await this.read<Payload>(options);
+    } catch (error) {
+      if (mayBegin && error instanceof ServerError && error.reason === 'stream_not_found') {
+        return null;
+      }
+      throw error;
     }
   }
 
