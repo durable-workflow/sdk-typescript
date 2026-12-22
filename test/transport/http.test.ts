@@ -52,6 +52,24 @@ describe('HttpTransport', () => {
     assert.equal(controlHeaders['X-Durable-Workflow-Protocol-Version'], undefined);
   });
 
+  test('gives up on a request that gets no complete answer in time, and leaves no timer behind', async () => {
+    const silent = (_url: string, init: RequestInit): Promise<Response> =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => {
+          reject(new DOMException('aborted', 'AbortError'));
+        });
+      });
+    const transport = new HttpTransport({ endpoint: 'http://server', fetch: silent });
+    await assert.rejects(
+      transport.request('beat', '/worker/heartbeat', { plane: 'worker', body: {}, timeoutMs: 30 }),
+      (error: unknown) => error instanceof TransportError && error.code === 'request_failed' && /no complete answer within 30 ms/.test(error.message),
+    );
+    const caller = new AbortController();
+    const pending = transport.request('beat', '/worker/heartbeat', { plane: 'worker', body: {}, timeoutMs: 60_000, signal: caller.signal });
+    caller.abort();
+    await assert.rejects(pending, (error: unknown) => error instanceof TransportError && error.code === 'aborted');
+  });
+
   test('a worker request may send a later protocol version; a control request never sends one', async () => {
     const server = fakeFetch(() => json(200, { ok: true }));
     const transport = new HttpTransport({ endpoint: 'http://server', fetch: server.fetch });

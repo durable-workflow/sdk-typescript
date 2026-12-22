@@ -326,6 +326,7 @@ interface ActivityTask {
   last_heartbeat_details?: unknown;
   /** When the Server recorded those details. */
   last_heartbeat_at?: unknown;
+  lease_expires_at?: string | null;
   /** The worker session Native admitted this activity attempt into, when present. */
   worker_session?: unknown;
 }
@@ -448,6 +449,94 @@ function retryable(error: unknown): boolean {
     return error.status >= 500 || error.status === 429 || error.status === 408;
   }
   return false;
+}
+
+/** How long a request that only needs a short answer may take: a worker heartbeat, or a lease renewal. */
+const HEARTBEAT_TIMEOUT_MS = 10_000;
+/** How long any other request may take, except a poll. */
+const REQUEST_TIMEOUT_MS = 30_000;
+/** The longest a Server holds a poll, for a worker that leaves the wait to the Server. */
+const MAX_POLL_WAIT_SECONDS = 60;
+/** How much longer than the Server's wait a poll's answer may take. */
+const POLL_ANSWER_MARGIN_MS = 15_000;
+/** How long a report is sent again when the claim names no lease expiry, and for a query or a validation, whose caller is waiting. */
+const UNKNOWN_LEASE_MS = 60_000;
+const CALLER_WAITS_MS = 10_000;
+/** How long a payload transfer is tried again before the task fails. */
+const PAYLOAD_RETRY_MS = 30_000;
+/** The least time a stopping worker keeps trying to deliver a report. */
+const MIN_REPORT_DRAIN_MS = 5_000;
+const MAX_RETRY_AFTER_SECONDS = 60;
+/** Reasons that name an outage rather than a refusal of the request. */
+const OUTAGE_REASONS: ReadonlySet<string> = new Set(['request_refused', 'server_error', 'storage_unavailable', 'backend_unavailable']);
+
+/**
+ * Whether the same request can be sent again after this failure, as the PHP,
+ * Python and Rust SDKs decide it: the network lost it, or the Server or a
+ * proxy before it was briefly unavailable. A refusal that names its own
+ * reason is final unless it says `retryable`.
+ */
+function transient(error: unknown): boolean {
+  if (error instanceof TransportError) {
+    return error.code === 'request_failed';
+  }
+  if (error instanceof ExternalPayloadError) {
+    // Without a cause, the namespace has no storage: trying again changes nothing.
+    return error.retryable && error.cause !== undefined;
+  }
+  if (!(error instanceof ServerError) || (error.status < 500 && error.status !== 429 && error.status !== 408)) {
+    return false;
+  }
+  const said = error.body?.['retryable'];
+  return typeof said === 'boolean' ? said : OUTAGE_REASONS.has(error.reason);
+}
+
+/** The wait before the nth repeat: random, up to 250 ms doubling to 4 seconds, and at least what the Server asked for. The other SDKs share it. */
+function repeatDelay(failures: number, error: unknown): number {
+  const ceiling = Math.min(4_000, 250 * 2 ** Math.min(failures - 1, 4));
+  const asked = error instanceof ServerError || error instanceof ExternalPayloadError ? (error.retryAfterSeconds ?? 0) : 0;
+  return Math.max(ceiling * Math.random(), Math.min(asked, MAX_RETRY_AFTER_SECONDS) * 1_000); // NOSONAR: retry jitter, not a security value
+}
+
+/**
+ * When a lease ends, on this process's monotonic clock: the time left between
+ * two times of the Server's clock, counted from when the request was sent.
+ * Null when the answer names no usable expiry.
+ */
+function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number | null {
+  const parse = (value: unknown): number => (typeof value === 'string' ? Date.parse(value) : Number.NaN);
+  const now = parse(serverTime);
+  const left = parse(expires) - (Number.isFinite(now) ? now : Date.now());
+  return Number.isFinite(left) && left > 0 ? sentAt + left : null;
+}
+
+/** Whether a report failed without the Server deciding about it. */
+function undelivered(error: unknown): boolean {
+  return transient(error) || (error instanceof TransportError && error.code === 'aborted');
+}
+
+/** Whether a refusal answers the repeat of a report the Server had already recorded for this attempt. */
+function alreadyRecorded(error: ServerError, task: ActivityTask, action: 'complete' | 'fail'): boolean {
+  const body = error.body;
+  if (
+    body === null ||
+    error.reason !== 'stale_attempt' ||
+    body['recorded'] !== false ||
+    body['task_id'] !== task.task_id ||
+    body['activity_attempt_id'] !== task.activity_attempt_id ||
+    body['lease_owner'] !== task.lease_owner
+  ) {
+    return false;
+  }
+  return action === 'fail'
+    ? body['attempt_status'] === 'failed'
+    : ['activity_status', 'attempt_status', 'task_status'].every((key) => body[key] === 'completed');
+}
+
+/** One poll loop's request ID. The Server answers a repeated poll with the task it already leased to it. */
+interface PollIdentity {
+  id: string | null;
+  token: string;
 }
 
 /** Translates one engine step into a workflow-task command, encoding payloads at the wire boundary. */
@@ -701,6 +790,8 @@ class LocalClaimLost extends Error {
 
 /** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
 const LOCAL_LEASE_RENEWAL_MS = 1_000;
+/** How long before its lease ends a local activity stops when the lease cannot be renewed. */
+const LOCAL_LEASE_MARGIN_MS = 15_000;
 /** Native's limit on the heartbeat reports of one `record_local_activity`. */
 const MAX_LOCAL_HEARTBEATS = 1000;
 /** Native's limit on a local activity's encoded `failure_details`. */
@@ -1057,6 +1148,8 @@ export class Worker {
   #localStopping = false;
   #activeWorkflowTasks = 0;
   #activeActivityTasks = 0;
+  /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
+  readonly #leases = new WeakMap<object, number>();
 
   constructor(options: WorkerOptions) {
     this.#transport = new HttpTransport(options);
@@ -1148,7 +1241,7 @@ export class Worker {
             'workflow',
             positiveInteger('maxConcurrentWorkflowTasks', this.#options.maxConcurrentWorkflowTasks, 4),
             stop.signal,
-            (signal) => this.#pollWorkflowTask(signal),
+            (signal, poll) => this.#pollWorkflowTask(signal, poll),
             (task) => this.#handleWorkflowTask(task),
             () => this.#drainLocalActivities(),
           ),
@@ -1160,7 +1253,7 @@ export class Worker {
             'query',
             2,
             stop.signal,
-            (signal) => this.#pollQueryTask(signal),
+            (signal, poll) => this.#pollQueryTask(signal, poll),
             (task) => this.#handleQueryTask(task),
           ),
         );
@@ -1171,7 +1264,7 @@ export class Worker {
             'update validation',
             2,
             stop.signal,
-            (signal) => this.#pollValidationTask(signal),
+            (signal, poll) => this.#pollValidationTask(signal, poll),
             (task) => this.#handleValidationTask(task),
           ),
         );
@@ -1182,7 +1275,7 @@ export class Worker {
             'activity',
             positiveInteger('maxConcurrentActivityTasks', this.#options.maxConcurrentActivityTasks, 8),
             stop.signal,
-            (signal) => this.#pollActivityTask(signal),
+            (signal, poll) => this.#pollActivityTask(signal, poll),
             (task) => this.#handleActivityTask(task),
             () => this.#drainActivities(),
           ),
@@ -1283,6 +1376,7 @@ export class Worker {
     const answer = await this.#transport.request<Record<string, unknown>>('register worker', '/worker/register', {
       plane: 'worker',
       body,
+      timeoutMs: REQUEST_TIMEOUT_MS,
       signal,
     });
     const token = answer['registration_token'];
@@ -1331,7 +1425,7 @@ export class Worker {
    */
   async #clusterInfo(signal: AbortSignal): Promise<Record<string, unknown>> {
     try {
-      return await this.#transport.request<Record<string, unknown>>('discover server capabilities', '/cluster/info', { plane: 'control', signal });
+      return await this.#transport.request<Record<string, unknown>>('discover server capabilities', '/cluster/info', { plane: 'control', signal, timeoutMs: REQUEST_TIMEOUT_MS });
     } catch (error) {
       if (signal.aborted || retryable(error)) {
         throw error;
@@ -1654,7 +1748,7 @@ export class Worker {
     if (this.#sessions !== null) {
       body['available_worker_session_slots'] = this.#sessions.availableSlots();
     }
-    await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal });
+    await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
     const registration = this.#registration;
     if (registration?.registrationToken === token && performance.now() - this.#recoveredAt >= registration.heartbeatIntervalSeconds * 1000) {
       this.#recoveries = 0;
@@ -1788,13 +1882,14 @@ export class Worker {
     kind: string,
     slots: number,
     stop: AbortSignal,
-    poll: (signal: AbortSignal) => Promise<T | null>,
+    poll: (signal: AbortSignal, identity: PollIdentity) => Promise<T | null>,
     handle: (task: T) => Promise<void>,
     drain?: () => Promise<void>,
   ): Promise<void> {
     const inflight = new Set<Promise<void>>();
     let failures = 0;
     let refusal: { error: unknown } | null = null;
+    const identity: PollIdentity = { id: null, token: '' };
     while (!stop.aborted) {
       await waitForSlot(inflight, slots, stop);
       // A worker that lost its registration takes no new work until it has another.
@@ -1804,9 +1899,13 @@ export class Worker {
       }
       let task: T | null;
       try {
-        task = await poll(stop);
+        task = await poll(stop, identity);
+        identity.id = null;
         failures = 0;
       } catch (error) {
+        if (!transient(error)) {
+          identity.id = null;
+        }
         if (stop.aborted) {
           break;
         }
@@ -1847,12 +1946,104 @@ export class Worker {
     inflight.add(running);
   }
 
-  async #pollWorkflowTask(signal: AbortSignal): Promise<WorkflowTask | null> {
-    const token = this.#token();
-    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
+  /**
+   * A poll's request. Its ID stays the same while the poll is repeated after
+   * a failure, so an answer the network lost is not a task lost until its
+   * lease ends. Another registration starts over.
+   */
+  #pollBody(poll: PollIdentity, token: string): Record<string, unknown> {
+    if (poll.id === null || poll.token !== token) {
+      poll.id = `ts-poll-${randomUUID()}`;
+      poll.token = token;
+    }
+    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, poll_request_id: poll.id, registration_token: token };
     if (this.#options.pollTimeoutSeconds !== undefined) {
       body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
     }
+    return body;
+  }
+
+  #pollTimeoutMs(): number {
+    return (this.#options.pollTimeoutSeconds ?? MAX_POLL_WAIT_SECONDS) * 1_000 + POLL_ANSWER_MARGIN_MS;
+  }
+
+  /** Notes when the lease of a task a poll was given ends. */
+  #leased<T extends WorkflowTask | ActivityTask>(task: T, sentAt: number, answer: Record<string, unknown>): T {
+    this.#holdLease(task, leaseEnd(sentAt, task.lease_expires_at, answer['server_time']));
+    return task;
+  }
+
+  #holdLease(task: object, ends: number | null): void {
+    if (ends !== null) {
+      this.#leases.set(task, ends);
+    }
+  }
+
+  /**
+   * Sends one request about a claimed task, and sends it again after a
+   * transient failure until `ends`. A worker that is stopping gives up after
+   * the shutdown grace period, so an unreachable Server cannot hold it.
+   * `send` gets the signal to pass on and whether this is a repeat. Throws
+   * the last failure.
+   */
+  async #deliver<T>(operation: string, ends: number, fields: Record<string, unknown>, send: (signal: AbortSignal, repeated: boolean) => Promise<T>): Promise<T> {
+    const over = new AbortController();
+    const stop = this.#stop?.signal;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onStop = (): void => {
+      timer ??= setTimeout(
+        () => {
+          over.abort();
+        },
+        Math.max(MIN_REPORT_DRAIN_MS, this.#options.activityShutdownGraceMs ?? 10_000),
+      );
+    };
+    if (stop?.aborted === true) {
+      onStop();
+    } else {
+      stop?.addEventListener('abort', onStop, { once: true });
+    }
+    let last: unknown;
+    try {
+      for (let failures = 0; ; ) {
+        try {
+          return await send(over.signal, failures > 0);
+        } catch (error) {
+          if (over.signal.aborted) {
+            throw last ?? error;
+          }
+          if (!transient(error)) {
+            throw error;
+          }
+          last = error;
+          const delayMs = Math.round(repeatDelay(++failures, error));
+          if (performance.now() + delayMs >= ends) {
+            throw error;
+          }
+          if (failures === 1) {
+            this.#logger.warn?.(`could not ${operation}; trying again while the claim lasts`, { ...fields, error: String(error) });
+          }
+          await sleep(delayMs, over.signal);
+          if (over.signal.aborted) {
+            throw error;
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      stop?.removeEventListener('abort', onStop);
+    }
+  }
+
+  /** Until when requests about a claimed task are repeated. */
+  #claimEnds(task: object): number {
+    return this.#leases.get(task) ?? performance.now() + UNKNOWN_LEASE_MS;
+  }
+
+  async #pollWorkflowTask(signal: AbortSignal, poll: PollIdentity): Promise<WorkflowTask | null> {
+    const token = this.#token();
+    const body = this.#pollBody(poll, token);
+    const sentAt = performance.now();
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
     }
@@ -1860,6 +2051,7 @@ export class Worker {
       plane: 'worker',
       body,
       signal,
+      timeoutMs: this.#pollTimeoutMs(),
       ...this.#workflowProtocol(),
     });
     this.#observeCapabilities(answer);
@@ -1867,15 +2059,13 @@ export class Worker {
       return null;
     }
     const task = answer['task'];
-    return task !== null && typeof task === 'object' ? (task as WorkflowTask) : null;
+    return task !== null && typeof task === 'object' ? this.#leased(task as WorkflowTask, sentAt, answer) : null;
   }
 
-  async #pollActivityTask(signal: AbortSignal): Promise<ActivityTask | null> {
+  async #pollActivityTask(signal: AbortSignal, poll: PollIdentity): Promise<ActivityTask | null> {
     const token = this.#token();
-    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
-    if (this.#options.pollTimeoutSeconds !== undefined) {
-      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
-    }
+    const body = this.#pollBody(poll, token);
+    const sentAt = performance.now();
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
     }
@@ -1883,24 +2073,23 @@ export class Worker {
       plane: 'worker',
       body,
       signal,
+      timeoutMs: this.#pollTimeoutMs(),
     });
     if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
     const task = answer['task'];
-    return task !== null && typeof task === 'object' ? (task as ActivityTask) : null;
+    return task !== null && typeof task === 'object' ? this.#leased(task as ActivityTask, sentAt, answer) : null;
   }
 
-  async #pollQueryTask(signal: AbortSignal): Promise<QueryTask | null> {
+  async #pollQueryTask(signal: AbortSignal, poll: PollIdentity): Promise<QueryTask | null> {
     const token = this.#token();
-    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
-    if (this.#options.pollTimeoutSeconds !== undefined) {
-      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
-    }
+    const body = this.#pollBody(poll, token);
     const answer = await this.#transport.request<Record<string, unknown>>('poll query tasks', '/worker/query-tasks/poll', {
       plane: 'worker',
       body,
       signal,
+      timeoutMs: this.#pollTimeoutMs(),
     });
     if (await this.#staleRegistration(answer, signal, token)) {
       return null;
@@ -1960,16 +2149,14 @@ export class Worker {
     }
   }
 
-  async #pollValidationTask(signal: AbortSignal): Promise<UpdateValidationTask | null> {
+  async #pollValidationTask(signal: AbortSignal, poll: PollIdentity): Promise<UpdateValidationTask | null> {
     const token = this.#token();
-    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, registration_token: token };
-    if (this.#options.pollTimeoutSeconds !== undefined) {
-      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
-    }
+    const body = this.#pollBody(poll, token);
     const answer = await this.#transport.request<Record<string, unknown>>('poll update validation tasks', '/worker/update-validation-tasks/poll', {
       plane: 'worker',
       body,
       signal,
+      timeoutMs: this.#pollTimeoutMs(),
     });
     if (await this.#staleRegistration(answer, signal, token)) {
       return null;
@@ -2033,21 +2220,29 @@ export class Worker {
   /** Approves the update (`failure` null) or rejects it. */
   async #reportValidation(task: UpdateValidationTask, failure: Record<string, unknown> | null): Promise<void> {
     const action = failure === null ? 'approve' : 'reject';
+    const operation = `${action} update validation task`;
+    const body = {
+      lease_owner: task.lease_owner ?? this.workerId,
+      update_validation_attempt: task.update_validation_attempt,
+      registration_token: this.#token(),
+      ...(failure === null ? {} : { failure }),
+    };
+    const fields = { taskId: task.update_validation_task_id };
     try {
-      await this.#transport.request(
-        `${action} update validation task`,
-        `/worker/update-validation-tasks/${segment(task.update_validation_task_id)}/${action}`,
-        {
+      await this.#deliver(operation, performance.now() + CALLER_WAITS_MS, fields, (signal) =>
+        this.#transport.request(operation, `/worker/update-validation-tasks/${segment(task.update_validation_task_id)}/${action}`, {
           plane: 'worker',
-          body: {
-            lease_owner: task.lease_owner ?? this.workerId,
-            update_validation_attempt: task.update_validation_attempt,
-            registration_token: this.#token(),
-            ...(failure === null ? {} : { failure }),
-          },
-        },
+          body,
+          signal,
+          timeoutMs: CALLER_WAITS_MS,
+        }),
       );
     } catch (error) {
+      if (undelivered(error)) {
+        // Not a failure of the validator: the Server never heard its answer.
+        this.#logger.error?.(`could not ${operation}`, { ...fields, error: String(error) });
+        return;
+      }
       if (error instanceof ServerError && (error.status === 409 || error.status === 404) && VALIDATION_FENCED.has(error.reason)) {
         this.#logger.debug?.('update validation task was no longer leased', { taskId: task.update_validation_task_id, reason: error.reason });
         return;
@@ -2057,17 +2252,22 @@ export class Worker {
   }
 
   async #reportQuery(task: QueryTask, action: 'complete' | 'fail', fields: Record<string, unknown>): Promise<void> {
+    const operation = `${action} query task`;
+    const body = {
+      lease_owner: task.lease_owner ?? this.workerId,
+      query_task_attempt: task.query_task_attempt,
+      registration_token: this.#token(),
+      ...fields,
+    };
     try {
-      await this.#transport.request(`${action} query task`, `/worker/query-tasks/${segment(task.query_task_id)}/${action}`, {
-        plane: 'worker',
-        body: {
-          lease_owner: task.lease_owner ?? this.workerId,
-          query_task_attempt: task.query_task_attempt,
-          registration_token: this.#token(),
-          ...fields,
-        },
-      });
+      await this.#deliver(operation, performance.now() + CALLER_WAITS_MS, { queryTaskId: task.query_task_id }, (signal) =>
+        this.#transport.request(operation, `/worker/query-tasks/${segment(task.query_task_id)}/${action}`, { plane: 'worker', body, signal, timeoutMs: CALLER_WAITS_MS }),
+      );
     } catch (error) {
+      if (undelivered(error)) {
+        this.#logger.error?.(`could not ${operation}`, { queryTaskId: task.query_task_id, error: String(error) });
+        return;
+      }
       if (error instanceof ServerError && (error.status === 409 || error.status === 404)) {
         this.#logger.debug?.('query task was no longer leased', { queryTaskId: task.query_task_id, reason: error.reason });
         return;
@@ -2147,10 +2347,14 @@ export class Worker {
         seen.add(token);
         body['next_history_page_token'] = token;
       }
-      const page = await this.#transport.request<Record<string, unknown>>(
-        'read workflow task history',
-        `/worker/workflow-tasks/${segment(task.task_id)}/history`,
-        { plane: 'worker', body, ...this.#workflowProtocol() },
+      const page = await this.#deliver('read workflow task history', this.#claimEnds(task), { runId: task.run_id }, (signal) =>
+        this.#transport.request<Record<string, unknown>>('read workflow task history', `/worker/workflow-tasks/${segment(task.task_id)}/history`, {
+          plane: 'worker',
+          body,
+          signal,
+          timeoutMs: REQUEST_TIMEOUT_MS,
+          ...this.#workflowProtocol(),
+        }),
       );
       const more = page['history_events'];
       if (!Array.isArray(more)) {
@@ -2516,12 +2720,17 @@ export class Worker {
     const targeted = commands.find((command) => command['type'] === 'continue_as_new' && command['target_build'] !== undefined);
     let answer: Record<string, unknown> | undefined;
     try {
-      answer = await this.#transport.request<Record<string, unknown>>('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
-        plane: 'worker',
-        body: completion,
-        // Native reads a target build only at protocol 1.21 or later.
-        ...this.#workflowProtocol(targeted === undefined ? undefined : TARGET_BUILD_PROTOCOL_VERSION),
-      });
+      // Native answers a repeat of the completion it recorded as `already_completed`.
+      answer = await this.#deliver('complete workflow task', this.#claimEnds(task), { runId: task.run_id }, (signal) =>
+        this.#transport.request<Record<string, unknown>>('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
+          plane: 'worker',
+          body: completion,
+          signal,
+          timeoutMs: REQUEST_TIMEOUT_MS,
+          // Native reads a target build only at protocol 1.21 or later.
+          ...this.#workflowProtocol(targeted === undefined ? undefined : TARGET_BUILD_PROTOCOL_VERSION),
+        }),
+      );
     } catch (error) {
       run.dispose();
       this.#sticky.delete(task.run_id);
@@ -2553,6 +2762,7 @@ export class Worker {
     const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
+        timeoutMs: path === 'heartbeat' ? HEARTBEAT_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
         ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
       });
@@ -2618,14 +2828,20 @@ export class Worker {
         // through the next task, as in Go.
         const renew = async (): Promise<void> => {
           let answer: Record<string, unknown>;
+          const sentAt = performance.now();
           try {
             answer = await route('heartbeat workflow task', 'heartbeat', {});
           } catch (error) {
+            // The local activity goes on while the lease it was given lasts.
+            if (transient(error) && performance.now() + LOCAL_LEASE_MARGIN_MS < (this.#leases.get(task) ?? 0)) {
+              return;
+            }
             throw new LocalClaimLost(`the workflow task lease could not be renewed: ${error instanceof Error ? error.message : String(error)}`);
           }
           if (answer['renewed'] !== true) {
             throw new LocalClaimLost('the Server did not renew the workflow task lease');
           }
+          this.#holdLease(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time']));
           const requested = answer['cancellation_request'];
           const carried = task.cancellation_request;
           if (requested !== undefined && requested !== null && (carried === undefined || carried === null)) {
@@ -2641,7 +2857,7 @@ export class Worker {
   async #resolvePayloads<T extends object>(task: T, fields: readonly (keyof T & string)[]): Promise<void> {
     for (const field of fields) {
       if (task[field] !== undefined && task[field] !== null) {
-        task[field] = await this.#payloads.resolve(task[field]);
+        task[field] = await this.#deliver('read an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#payloads.resolve(task[field]));
       }
     }
   }
@@ -2680,7 +2896,7 @@ export class Worker {
           break;
       }
     }
-    await this.#payloads.offload(body, slots, 'completion', { kind: 'workflow' });
+    await this.#deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
   }
 
   // ---------------------------------------------------------- local activities
@@ -2930,15 +3146,27 @@ export class Worker {
     if (patch !== undefined) {
       Object.assign(report, unsupportedPatch(patch));
     }
-    await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
-      plane: 'worker',
-      ...this.#workflowProtocol(failure.protocolVersion),
-      body: {
-        lease_owner: task.lease_owner,
-        workflow_task_attempt: task.workflow_task_attempt,
-        registration_token: this.#token(),
-        failure: report,
-      },
+    const body = {
+      lease_owner: task.lease_owner,
+      workflow_task_attempt: task.workflow_task_attempt,
+      registration_token: this.#token(),
+      failure: report,
+    };
+    await this.#deliver('fail workflow task', this.#claimEnds(task), { runId: task.run_id }, async (signal, repeated) => {
+      try {
+        await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
+          plane: 'worker',
+          ...this.#workflowProtocol(failure.protocolVersion),
+          body,
+          signal,
+          timeoutMs: REQUEST_TIMEOUT_MS,
+        });
+      } catch (error) {
+        // The first report ended the claim, or its lease did: either way the task is no longer this worker's.
+        if (!(repeated && error instanceof ServerError && error.status === 409)) {
+          throw error;
+        }
+      }
     });
   }
 
@@ -3137,12 +3365,14 @@ export class Worker {
       if (task.namespace !== undefined && task.namespace.toLowerCase() !== this.#transport.namespace.toLowerCase() && this.#payloads.offloads) {
         throw new ExternalPayloadError('upload activity result', 'external_payload_completion_invalid', `the activity claim names namespace ${task.namespace}, not this worker's`);
       }
-      await this.#payloads.offload(body, [{ holder: body, key: 'result' }], 'request', {
-        kind: 'activity',
-        taskId: task.task_id,
-        attemptId: task.activity_attempt_id,
-        leaseOwner: task.lease_owner,
-      });
+      await this.#deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, { taskId: task.task_id, activityType: task.activity_type }, () =>
+        this.#payloads.offload(body, [{ holder: body, key: 'result' }], 'request', {
+          kind: 'activity',
+          taskId: task.task_id,
+          attemptId: task.activity_attempt_id,
+          leaseOwner: task.lease_owner,
+        }),
+      );
       return true;
     } catch (error) {
       if (error instanceof ExternalPayloadError) {
@@ -3188,11 +3418,13 @@ export class Worker {
       }
     }
     const startedAt = Date.now();
+    const sentAt = performance.now();
     let answer: Record<string, unknown>;
     try {
       answer = await this.#transport.request<Record<string, unknown>>('record activity heartbeat', `/worker/activity-tasks/${segment(task.task_id)}/heartbeat`, {
         plane: 'worker',
         body,
+        timeoutMs: HEARTBEAT_TIMEOUT_MS,
       });
     } catch (error) {
       if (error instanceof ServerError && error.status === 409) {
@@ -3210,6 +3442,7 @@ export class Worker {
       this.#stopActivityForReason(controller, heldSession, reason, `the attempt can no longer continue (${reason})`);
       return;
     }
+    this.#holdLease(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time'] ?? answer['last_heartbeat_at']));
     if (heldSession !== null) {
       // Activity heartbeats also renew the session lease on the Server.
       heldSession.renewedAtMs = startedAt;
@@ -3255,16 +3488,26 @@ export class Worker {
     await this.#reportActivity(task, 'fail', { failure });
   }
 
+  /** Reports an attempt's outcome, repeating the report until the Server answers it or the lease ends. */
   async #reportActivity(task: ActivityTask, action: 'complete' | 'fail', fields: Record<string, unknown>): Promise<void> {
+    const operation = `${action} activity task`;
+    const named = { taskId: task.task_id, activityType: task.activity_type };
+    const body = { ...this.#activityFence(task), ...fields };
     try {
-      await this.#transport.request(`${action} activity task`, `/worker/activity-tasks/${segment(task.task_id)}/${action}`, {
-        plane: 'worker',
-        body: {
-          activity_attempt_id: task.activity_attempt_id,
-          lease_owner: task.lease_owner,
-          registration_token: this.#token(),
-          ...fields,
-        },
+      await this.#deliver(operation, this.#claimEnds(task), named, async (signal, repeated) => {
+        try {
+          await this.#transport.request(operation, `/worker/activity-tasks/${segment(task.task_id)}/${action}`, {
+            plane: 'worker',
+            body,
+            signal,
+            timeoutMs: REQUEST_TIMEOUT_MS,
+          });
+        } catch (error) {
+          // The Server recorded an earlier copy whose answer was lost.
+          if (!(repeated && error instanceof ServerError && error.status === 409 && alreadyRecorded(error, task, action))) {
+            throw error;
+          }
+        }
       });
     } catch (error) {
       if (error instanceof ServerError && error.status === 409) {
@@ -3274,8 +3517,15 @@ export class Worker {
           replaced
             ? `activity ${action} was refused: this worker's registration was replaced while the activity ran, so its outcome is lost and the Server may run the activity again`
             : `activity ${action} was refused`,
-          { taskId: task.task_id, activityType: task.activity_type, reason: error.reason },
+          { ...named, reason: error.reason },
         );
+        return;
+      }
+      if (undelivered(error)) {
+        this.#logger.error?.(`activity ${action} could not be delivered while the claim lasted, so its outcome is lost and the Server may run the activity again`, {
+          ...named,
+          error: String(error),
+        });
         return;
       }
       throw error;

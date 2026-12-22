@@ -1,0 +1,381 @@
+// What a worker does when a request about work it holds fails without an
+// answer: a lost connection, an outage (429, 5xx) or a silent network. The
+// scripted fake Server fails some requests and answers the next.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  type ActivityImplementation,
+  defineActivity,
+  defineUpdate,
+  defineWorkflow,
+  encodeArguments,
+  fromEnvelope,
+  implementActivity,
+  Worker,
+  type WorkerOptions,
+} from '../../src/index.ts';
+import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
+
+type Answer = { status: number; body: unknown } | undefined;
+
+const charge = defineActivity<[], string>('test.charge');
+const order = defineWorkflow('test.order', async (ctx) => ctx.activity(charge));
+
+/** Loses the connection, as a `fetch` that rejects. */
+function lost(): never {
+  throw new TypeError('fetch failed');
+}
+
+const outage = (status = 503, body: unknown = {}): Answer => ({ status, body });
+
+/** Answers requests ending with `suffix` with each step in turn, then as usual. */
+function script(server: FakeServer, suffix: string, ...steps: Array<() => Answer>): void {
+  server.handlers.set(suffix, () => steps.shift()?.());
+}
+
+interface Line {
+  level: string;
+  message: string;
+  fields: Record<string, unknown>;
+}
+
+function worker(server: FakeServer, options: Partial<WorkerOptions> = {}): { subject: Worker; lines: Line[]; starts: () => number } {
+  const lines: Line[] = [];
+  let starts = 0;
+  const log =
+    (level: string) =>
+    (message: string, fields: Record<string, unknown> = {}): void => {
+      lines.push({ level, message, fields });
+    };
+  const activity: ActivityImplementation<[], string> = implementActivity(charge, async () => {
+    starts++;
+    return 'charged';
+  });
+  const subject = new Worker({
+    endpoint: 'http://server',
+    token: 'secret',
+    taskQueue: 'q',
+    workerId: 'worker-1',
+    fetch: server.fetch,
+    activities: [activity],
+    logger: { warn: log('warn'), error: log('error') },
+    ...options,
+  });
+  return { subject, lines, starts: () => starts };
+}
+
+async function running(subject: Worker, body: () => Promise<void>): Promise<void> {
+  const controller = new AbortController();
+  const done = subject.run({ signal: controller.signal });
+  try {
+    await body();
+  } finally {
+    controller.abort();
+    await done;
+  }
+}
+
+const settle = (ms = 100): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const inMs = (ms: number): string => new Date(Date.now() + ms).toISOString();
+const task = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({ ...activityTask({ id: 'x', type: 'test.charge', arguments: encodeArguments([]) }), ...extra });
+const startTask = (run: string, type: string): Record<string, unknown> => workflowTask({ run, type, arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] });
+
+describe('An activity outcome', () => {
+  const failures: Array<[string, () => Answer]> = [
+    ['a lost connection', lost],
+    ['a 503 without a body', () => outage()],
+    ['a 429 from a proxy', () => outage(429)],
+    ['a 500 with the generic reason', () => outage(500, { reason: 'server_error' })],
+    ['a typed refusal that says retryable', () => outage(503, { reason: 'storage_pressure', retryable: true })],
+  ];
+  for (const [name, fail] of failures) {
+    test(`is sent again after ${name}, without running the activity again`, async () => {
+      const server = new FakeServer();
+      script(server, '/at-x/complete', fail, fail);
+      server.activityTasks.push(task());
+      const { subject, lines, starts } = worker(server);
+      await running(subject, async () => {
+        await server.until('/at-x/complete', 3);
+        await settle();
+      });
+      const sent = server.calls('/at-x/complete');
+      assert.equal(sent.length, 3);
+      assert.deepEqual(sent[2]?.body, sent[0]?.body);
+      assert.equal(fromEnvelope(sent[2]?.body['result']), 'charged');
+      assert.equal(starts(), 1);
+      assert.deepEqual(lines.map(({ level }) => level), ['warn']);
+    });
+  }
+
+  test('that is a failure is sent again too', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/fail', lost);
+    server.activityTasks.push(task());
+    const { subject } = worker(server, { activities: [implementActivity(charge, async () => Promise.reject(new Error('declined')))] });
+    await running(subject, async () => {
+      await server.until('/at-x/fail', 2);
+    });
+    const [first, second] = server.calls('/at-x/fail');
+    assert.deepEqual(second?.body, first?.body);
+  });
+
+  test('is not sent again after a refusal', async () => {
+    for (const refusal of [outage(422, { reason: 'invalid_result' }), outage(503, { reason: 'some_rule' }), outage(503, { reason: 'server_error', retryable: false })]) {
+      const server = new FakeServer();
+      script(server, '/at-x/complete', () => refusal);
+      server.activityTasks.push(task());
+      const { subject, lines } = worker(server);
+      await running(subject, async () => {
+        await server.until('/at-x/complete');
+        await settle(400);
+      });
+      assert.equal(server.calls('/at-x/complete').length, 1);
+      assert.equal(lines.filter(({ level }) => level === 'error').length, 1);
+    }
+  });
+
+  const recorded = {
+    task_id: 'at-x',
+    activity_attempt_id: 'aa-x',
+    lease_owner: 'worker-1',
+    recorded: false,
+    reason: 'stale_attempt',
+    activity_status: 'completed',
+    attempt_status: 'completed',
+    task_status: 'completed',
+  };
+
+  test('that the Server recorded before its answer was lost counts as delivered', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/complete', lost, () => ({ status: 409, body: recorded }));
+    server.activityTasks.push(task());
+    const { subject, lines } = worker(server);
+    await running(subject, async () => {
+      await server.until('/at-x/complete', 2);
+      await settle();
+    });
+    assert.deepEqual(
+      lines.map(({ message }) => message),
+      ['could not complete activity task; trying again while the claim lasts'],
+    );
+  });
+
+  test('that the Server closed another way is reported as refused', async () => {
+    for (const steps of [[lost, () => ({ status: 409, body: { ...recorded, attempt_status: 'expired' } })], [() => ({ status: 409, body: recorded })]]) {
+      const server = new FakeServer();
+      script(server, '/at-x/complete', ...steps);
+      server.activityTasks.push(task());
+      const { subject, lines } = worker(server);
+      await running(subject, async () => {
+        await server.until('/at-x/complete', steps.length);
+        await settle();
+      });
+      assert.equal(lines.at(-1)?.message, 'activity complete was refused');
+    }
+  });
+
+  test('is given up when the lease ends, by the time between two times of the Server', async () => {
+    const server = new FakeServer();
+    server.handlers.set('/at-x/complete', lost);
+    // The Server's clock is a day behind this one.
+    const day = 86_400_000;
+    let offered = false;
+    server.handlers.set('/worker/activity-tasks/poll', () => {
+      const first = !offered;
+      offered = true;
+      return first ? { status: 200, body: { task: task({ lease_expires_at: inMs(1_500 - day) }), server_time: inMs(-day) } } : undefined;
+    });
+    const { subject, lines } = worker(server);
+    const startedAt = performance.now();
+    await running(subject, async () => {
+      while (!lines.some(({ level }) => level === 'error')) {
+        assert.ok(performance.now() - startedAt < 4_000, 'it gives up when the lease ends');
+        await settle(20);
+      }
+    });
+    assert.ok(server.calls('/at-x/complete').length > 1);
+    const given = lines.find(({ level }) => level === 'error');
+    assert.match(given?.message ?? '', /could not be delivered while the claim lasted, so its outcome is lost/);
+    assert.equal(given?.fields['activityType'], 'test.charge');
+  });
+
+  for (const [name, answer] of [
+    ['refuses connections', lost],
+    ['never answers', undefined],
+  ] as const) {
+    test(`does not keep a stopping worker when the Server ${name}`, { timeout: 15_000 }, async () => {
+      const server = new FakeServer();
+      if (answer !== undefined) {
+        server.handlers.set('/at-x/complete', answer);
+      }
+      const fetch = (url: string, init: RequestInit): Promise<Response> =>
+        answer === undefined && url.endsWith('/at-x/complete')
+          ? new Promise((_resolve, reject) => {
+              void server.fetch(url, init);
+              init.signal?.addEventListener('abort', () => {
+                reject(new DOMException('aborted', 'AbortError'));
+              });
+            })
+          : server.fetch(url, init);
+      server.activityTasks.push(task());
+      const { subject, lines } = worker(server, { fetch, activityShutdownGraceMs: 0 });
+      const controller = new AbortController();
+      const done = subject.run({ signal: controller.signal });
+      await server.until('/at-x/complete');
+      const stoppedAt = performance.now();
+      controller.abort();
+      await done;
+      const took = performance.now() - stoppedAt;
+      assert.ok(took > 4_000 && took < 7_000, `it stopped after ${Math.round(took)} ms`);
+      assert.match(lines.at(-1)?.message ?? '', /could not be delivered/);
+      assert.equal(server.calls('/deregister').length, 1);
+    });
+  }
+
+  test('is delivered before the worker replaces a lost registration', async () => {
+    const server = new FakeServer();
+    let down = true;
+    server.handlers.set('/at-x/complete', () => (down ? outage() : undefined));
+    script(server, '/worker/heartbeat', () => {
+      server.token = 'b'.repeat(32);
+      return { status: 409, body: { reason: 'worker_registration_superseded' } };
+    });
+    server.activityTasks.push(task());
+    const { subject } = worker(server);
+    await running(subject, async () => {
+      await server.until('/worker/heartbeat', 1, 5000);
+      await settle(200);
+      assert.equal(server.calls('/worker/register').length, 1);
+      down = false;
+      await server.until('/worker/register', 2, 10_000);
+    });
+    const paths = server.received.map(({ path }) => path);
+    assert.ok(paths.lastIndexOf('/worker/register') > paths.lastIndexOf('/worker/activity-tasks/at-x/complete'));
+    assert.ok(server.calls('/at-x/complete').every(({ body }) => body['registration_token'] === 'a'.repeat(32)));
+  });
+});
+
+describe('A workflow task', () => {
+  test('sends the same completion again, and takes `already_completed` for an answer', async () => {
+    const server = new FakeServer();
+    script(server, '/complete', lost, () => outage(), () => ({ status: 200, body: { outcome: 'completed', recorded: false, reason: 'already_completed', run_status: 'waiting' } }));
+    server.workflowTasks.push(startTask('r1', 'test.order'));
+    const { subject, lines } = worker(server, { workflows: [order] });
+    await running(subject, async () => {
+      await server.until('/complete', 3);
+      await settle();
+    });
+    const sent = server.calls('/complete');
+    assert.equal(sent.length, 3);
+    assert.deepEqual(sent[2]?.body, sent[0]?.body);
+    assert.deepEqual(lines.map(({ level }) => level), ['warn']);
+    assert.equal(server.calls('/fail').length, 0);
+  });
+
+  test('sends its failure again, and ends when the first copy had released the claim', async () => {
+    const server = new FakeServer();
+    script(server, '/fail', lost, () => ({ status: 409, body: { reason: 'task_not_leased' } }));
+    server.workflowTasks.push(startTask('r1', 'test.unknown'));
+    const { subject, lines } = worker(server, { workflows: [order] });
+    await running(subject, async () => {
+      await server.until('/fail', 2);
+      await settle();
+    });
+    assert.equal(lines.filter(({ level }) => level === 'error').length, 0);
+  });
+
+  test('reads a history page again', async () => {
+    const server = new FakeServer();
+    script(server, '/history', lost, () => ({ status: 200, body: { history_events: [], next_history_page_token: null } }));
+    server.workflowTasks.push({ ...startTask('r1', 'test.order'), next_history_page_token: 'p2' });
+    const { subject } = worker(server, { workflows: [order] });
+    await running(subject, async () => {
+      const [complete] = await server.until('/complete');
+      assert.equal((complete?.body['commands'] as unknown[]).length, 1);
+    });
+    assert.equal(server.calls('/history').length, 2);
+  });
+
+  test('keeps a local activity running while a lease renewal fails and the lease lasts', async () => {
+    const server = new FakeServer();
+    server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+    server.handlers.set('/wt-r1-1/heartbeat', lost);
+    server.workflowTasks.push({ ...startTask('r1', 'test.local'), lease_expires_at: inMs(60_000) });
+    let starts = 0;
+    let aborted = false;
+    const slow = implementActivity(charge, async (ctx) => {
+      starts++;
+      await settle(2_500);
+      aborted = ctx.signal.aborted;
+      return 'charged';
+    });
+    const { subject } = worker(server, { workflows: [defineWorkflow('test.local', async (ctx) => ctx.localActivity(charge))], activities: [slow] });
+    await running(subject, async () => {
+      await server.until('/wt-r1-1/complete', 1, 6_000);
+    });
+    assert.ok(server.calls('/wt-r1-1/heartbeat').length >= 2);
+    assert.deepEqual([starts, aborted], [1, false]);
+  });
+});
+
+describe('An update validation', () => {
+  test('whose approval cannot be sent is not rejected instead', async () => {
+    const spend = defineUpdate<[], null>('test.spend');
+    const wallet = defineWorkflow(
+      'test.wallet',
+      async (ctx) => {
+        ctx.setUpdateHandler(spend, () => null, { validator: () => undefined });
+        await ctx.activity(charge);
+      },
+      { updates: [spend], updateValidators: [spend] },
+    );
+    const server = new FakeServer();
+    script(server, '/v-1/approve', lost, () => outage());
+    server.validationTasks.push({
+      task_kind: 'update_validation',
+      update_validation_task_id: 'v-1',
+      update_id: 'v-1',
+      update_validation_attempt: 1,
+      workflow_type: 'test.wallet',
+      update_name: 'test.spend',
+      update_arguments: encodeArguments([]),
+      workflow_arguments: encodeArguments([]),
+      lease_owner: 'worker-1',
+      history_events: [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }],
+    });
+    const { subject } = worker(server, { workflows: [wallet], activities: [] });
+    await running(subject, async () => {
+      await server.until('/v-1/approve', 3);
+      await settle();
+    });
+    assert.equal(server.calls('/v-1/reject').length, 0);
+  });
+});
+
+describe('A poll', () => {
+  test('keeps its request ID while it is repeated, and takes another after an answer', async () => {
+    const server = new FakeServer();
+    script(server, '/worker/activity-tasks/poll', lost, () => outage());
+    const { subject } = worker(server);
+    await running(subject, async () => {
+      await server.until('/worker/activity-tasks/poll', 5);
+    });
+    const ids = server.calls('/worker/activity-tasks/poll').map(({ body }) => body['poll_request_id']);
+    assert.match(String(ids[0]), /^ts-poll-[0-9a-f-]{36}$/);
+    assert.deepEqual([ids[1], ids[2]], [ids[0], ids[0]]);
+    assert.equal(new Set(ids.slice(2)).size, ids.length - 2);
+  });
+
+  test('takes another request ID after a refusal, and under another registration', async () => {
+    const server = new FakeServer();
+    script(server, '/worker/activity-tasks/poll', () => outage(409, { reason: 'some_conflict' }));
+    const { subject } = worker(server);
+    await running(subject, async () => {
+      await server.until('/worker/activity-tasks/poll', 2);
+    });
+    const [first, second] = server.calls('/worker/activity-tasks/poll').map(({ body }) => body['poll_request_id']);
+    assert.notEqual(first, second);
+  });
+});

@@ -73,6 +73,12 @@ export interface RequestOptions {
   /** Aborts the request; an abort is a {@link TransportError} with code `aborted`. */
   signal?: AbortSignal;
   /**
+   * How long to wait for the complete answer, in milliseconds. A request that
+   * takes longer fails as one the network lost. Without it, a connection that
+   * went silent holds the request for as long as the runtime's `fetch` does.
+   */
+  timeoutMs?: number;
+  /**
    * The worker protocol version a worker-plane request sends in place of
    * {@link WORKER_PROTOCOL_VERSION}, for a request that needs a feature of a
    * later version the registration negotiated, such as a continue-as-new
@@ -279,7 +285,7 @@ export class HttpTransport {
     const url = `${this.endpoint}/api${path}${queryString(options.query)}`;
     let bytes: Uint8Array;
     try {
-      ({ bytes } = await this.#send(operation, url, init, options.signal, this.#maxResponseBytes));
+      ({ bytes } = await this.#send(operation, url, init, options.signal, this.#maxResponseBytes, options.timeoutMs));
     } catch (error) {
       if (sent !== undefined && error instanceof ServerError && error.body !== null) {
         this.#restoreRefusal(error.body, sent);
@@ -431,6 +437,41 @@ export class HttpTransport {
     return headers;
   }
 
+  /** {@link #send}, given up on after `timeoutMs`. Its timer and listener end with the request. */
+  async #sendWithin(
+    timeoutMs: number,
+    operation: string,
+    url: string,
+    init: RequestInit,
+    signal: AbortSignal | undefined,
+    maxBytes: number,
+  ): Promise<{ status: number; headers: Headers; bytes: Uint8Array }> {
+    const either = new AbortController();
+    let late = false;
+    const onAbort = (): void => {
+      either.abort();
+    };
+    if (signal?.aborted === true) {
+      either.abort();
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      late = true;
+      either.abort();
+    }, timeoutMs);
+    try {
+      return await this.#send(operation, url, init, either.signal, maxBytes);
+    } catch (error) {
+      if (late && signal?.aborted !== true && error instanceof TransportError && error.code === 'aborted') {
+        throw new TransportError(operation, 'request_failed', `no complete answer within ${timeoutMs} ms`, error);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
   /** Sends one request, reads its body within `maxBytes`, and throws a {@link ServerError} for a non-2xx status. */
   async #send(
     operation: string,
@@ -438,7 +479,11 @@ export class HttpTransport {
     init: RequestInit,
     signal: AbortSignal | undefined,
     maxBytes: number,
+    timeoutMs?: number,
   ): Promise<{ status: number; headers: Headers; bytes: Uint8Array }> {
+    if (timeoutMs !== undefined) {
+      return await this.#sendWithin(timeoutMs, operation, url, init, signal, maxBytes);
+    }
     if (signal !== undefined) {
       init.signal = signal;
     }
