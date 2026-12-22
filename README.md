@@ -544,6 +544,35 @@ the item's effect, and starts with `items({ from: offset + 1 })`. `read()` retur
 one page instead, and `append()` writes from outside the workflow; give those items
 an `idempotencyKey`, so that a retry doesn't write them twice.
 
+### Call another namespace
+
+A namespace can publish operations in its service catalog: each one starts, signals,
+updates or queries a workflow there, or runs an activity. A workflow in any namespace
+calls it by name and gets the result:
+
+```ts
+import { defineServiceOperation, ServiceOperationFailure } from '@durable-workflow/sdk';
+
+const createInvoice = defineServiceOperation<[{ amount: number }], { id: string }>('billing', 'invoices', 'create');
+
+export const checkout = defineWorkflow('orders.checkout', async (ctx, amount: number) => {
+  try {
+    const invoice = await ctx.serviceOperation(createInvoice, { namespace: 'billing', args: [{ amount }] });
+    return invoice.id;
+  } catch (error) {
+    if (error instanceof ServiceOperationFailure && error.failureType === 'NoCredit') {
+      return null;
+    }
+    throw error;
+  }
+});
+```
+
+`ctx.startServiceOperation()` returns the call's id as soon as the other namespace has
+admitted the call, and doesn't wait for the result. See
+[Cross-namespace service calls](https://durable-workflow.com/docs/polyglot/service-operations/)
+for publishing an operation, its deadline and its access rules.
+
 ### What else workflow code can do
 
 Workflow code can also:

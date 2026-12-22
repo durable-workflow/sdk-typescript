@@ -378,12 +378,18 @@ export function defineActivity<Args extends readonly unknown[] = readonly unknow
 
 /** A service operation that a namespace publishes, from {@link defineServiceOperation}. */
 export interface ServiceOperationReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  /** Always `service-operation`. */
   readonly kind: 'service-operation';
+  /** The endpoint's name in the catalog. */
   readonly endpoint: string;
+  /** The service's name. */
   readonly service: string;
+  /** The operation's name. */
   readonly operation: string;
-  /** Types only: never set. */
-  readonly __types?: (...args: Args) => Result;
+  /** Carries the argument types for type checking only; never set at runtime. */
+  readonly [argsType]?: Args;
+  /** Carries the result type for type checking only; never set at runtime. */
+  readonly [resultType]?: Result;
 }
 
 /**

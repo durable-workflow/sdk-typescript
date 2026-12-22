@@ -9,6 +9,13 @@
   stream ends, `read()` returns one page from an offset, and `append()` writes from
   outside the workflow. Replays and repeated requests write an item once
   ([#53](https://github.com/durable-workflow/sdk-typescript/issues/53)).
+- **Calls to other namespaces.** `ctx.serviceOperation(operation, { namespace, args })`
+  calls an operation that a namespace publishes in its service catalog, and returns its
+  result. A failed, refused or cancelled call is a `ServiceOperationFailure`.
+  `ctx.startServiceOperation()` waits only until the call is admitted. When the run is
+  cancelled, the workflow that the call started is asked to cancel too, if the
+  operation allows it
+  ([#54](https://github.com/durable-workflow/sdk-typescript/issues/54)).
 
 ## 0.5.5 - 2026-12-22
 

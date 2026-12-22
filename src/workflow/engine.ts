@@ -6479,7 +6479,7 @@ function childWorkflowType(workflow: { kind: string; name: string } | string, op
 }
 
 /** Checks a service operation call, and returns the fields of its command. */
-function serviceOperationFields(call: string, operation: Omit<ServiceOperationReference, '__types'>, options: ServiceOperationOptions, waitFor: 'completed' | 'accepted'): Record<string, unknown> {
+function serviceOperationFields(call: string, operation: ServiceOperationReference, options: ServiceOperationOptions, waitFor: 'completed' | 'accepted'): Record<string, unknown> {
   if (operation === null || typeof operation !== 'object' || operation.kind !== 'service-operation') {
     throw new TypeError(`${call} takes a reference from defineServiceOperation(endpoint, service, operation)`);
   }
