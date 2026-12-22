@@ -213,6 +213,12 @@ interface ScopeState {
   delivered: boolean;
 }
 
+/** A cancellation shield that is running. */
+interface Shield {
+  /** Whether its steps in a cancelled scope go to the scope around it; null until it makes one. */
+  outward: boolean | null;
+}
+
 interface OpState {
   readonly kind: OpKind;
   readonly promise: DurablePromise<unknown>;
@@ -295,6 +301,7 @@ type Slot =
   | { type: 'combinator'; combinator: CombinatorState }
   | { type: 'scope'; scope: ScopeState }
   | { type: 'request-cancel'; scope: ScopeState }
+  | { type: 'shield' }
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
   | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean }
   | {
@@ -1315,8 +1322,8 @@ class RunCore {
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
   #resettle = false;
-  /** The shields that are running, each by its place in the order of scopes and shields. */
-  readonly #shields = new Set<number>();
+  /** The shields that are running, by their place in the order of scopes and shields. */
+  readonly #shields = new Map<number, Shield>();
   /** Steps that start with a scope which can't open in this task, because it requests another scope's cancellation first, or because it is a query's replay. */
   #heldSlots: Slot[] = [];
   #opened = 0;
@@ -1368,13 +1375,72 @@ class RunCore {
    * makes, as the Go, PHP, Python and Rust SDKs shield saga compensation.
    */
   async shielded<T>(body: () => PromiseLike<T> | T): Promise<T> {
-    const shield = ++this.#opened;
-    this.#shields.add(shield);
+    const place = ++this.#opened;
+    this.#shields.set(place, { outward: null });
     try {
       return await body();
     } finally {
-      this.#shields.delete(shield);
+      this.#shields.delete(place);
     }
+  }
+
+  /**
+   * Whether the steps that a shield makes in a cancelled scope go to the scope
+   * around it. The shield records a marker before its first such step. Where
+   * history has another step instead, it is from SDK 0.5.2 or earlier: the step
+   * ended with the scope's cancellation, and it replays that way.
+   */
+  #goesOutward(shield: Shield): boolean {
+    if (shield.outward === null) {
+      const recorded = this.#nextRecord(this.#slots.reduce((steps, slot) => steps + slotSteps(slot), 0));
+      shield.outward = recorded === undefined || this.#isShieldRecord(recorded);
+      if (shield.outward) {
+        this.#slots.push({ type: 'shield' });
+      }
+    }
+    return shield.outward;
+  }
+
+  #isShieldRecord(event: HistoryEvent): boolean {
+    if (event.event_type !== 'SideEffectRecorded') {
+      return false;
+    }
+    const value = this.#recordedValue(event.payload['result'] ?? null, event);
+    return typeof value === 'object' && value !== null && (value as { type?: unknown }).type === SHIELD_RECORD_TYPE;
+  }
+
+  /** Records a shield's marker. */
+  #commitShield(): void {
+    const sequence = this.#allocate();
+    this.#push({ kind: 'command', sequence, command: { type: 'record_side_effect', result: { type: SHIELD_RECORD_TYPE } } }, sequence, (event) =>
+      event.payload['sequence'] === sequence && this.#isShieldRecord(event)
+        ? null
+        : `a cancellation shield continued outside its cancelled scope at sequence ${sequence}, where history records ${event.event_type}`,
+    );
+  }
+
+  /**
+   * Where a step made in `scope` belongs: under a shield that began in a
+   * cancelled scope, the nearest scope around that isn't cancelled, or the run.
+   */
+  #target(scope: ScopeState): ScopeState {
+    for (let target: ScopeState | null = scope; target !== null; ) {
+      let cancelled: ScopeState | null = target;
+      while (cancelled !== null && !cancelled.delivered) {
+        cancelled = cancelled.shieldParent ? null : cancelled.parent;
+      }
+      if (cancelled === null) {
+        return target;
+      }
+      const from = cancelled.openedAt;
+      const shields = [...this.#shields].filter(([place]) => place > from).map(([, shield]) => shield);
+      const inner = shields.at(-1);
+      if (inner === undefined || (!shields.some((shield) => shield.outward === true) && !this.#goesOutward(inner))) {
+        return scope;
+      }
+      target = cancelled.parent;
+    }
+    return scope;
   }
 
   /** Disposed, refused or nondeterministic: workflow code's durable calls become inert. */
@@ -2136,6 +2202,7 @@ class RunCore {
   ): DurablePromise<unknown> {
     this.#assertCanSchedule();
     const promise = existing ?? this.#track(new DurablePromise<unknown>());
+    scope = member === null ? this.#target(scope) : scope;
     if (this.#delivered(scope)) {
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       this.#notStarted.add(promise);
@@ -2205,6 +2272,7 @@ class RunCore {
 
   createGroup(scope: ScopeState, members: readonly unknown[], policy: GroupPolicy): DurablePromise<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     if (!Array.isArray(members)) {
       throw new TypeError('ctx.all() and ctx.allSettled() take an array of members');
     }
@@ -2245,6 +2313,7 @@ class RunCore {
 
   createSelection(scope: ScopeState, members: SelectionMembers, mode: SelectionMode): SelectionHandle<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     const entries: Array<readonly [string, unknown]> = Array.isArray(members)
       ? (members as ReadonlyArray<readonly [string, unknown]>).slice()
       : Object.entries(members as Record<string, unknown>);
@@ -2568,13 +2637,14 @@ class RunCore {
       );
     }
     const handle = this.#track(new DurablePromise<T>());
+    parent = this.#target(parent);
     if (this.#delivered(parent)) {
       settle(handle as DurablePromise<unknown>, false, new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason));
       return handle;
     }
     // Only a shield that began in the parent scope is between the two. A scope
     // whose parent is inside the same shield is still cancelled with its parent.
-    const shielded = [...this.#shields].some((shield) => shield > parent.openedAt);
+    const shielded = [...this.#shields.keys()].some((place) => place > parent.openedAt);
     const scope = this.#newScope(parent, options.shieldParent === true || shielded);
     scope.shieldedByBody = options.shieldParent !== true && shielded;
     this.#slots.push({ type: 'scope', scope });
@@ -3028,6 +3098,7 @@ class RunCore {
   /** Sends `signal_external_workflow` when the workflow next goes quiet; the promise settles at the recorded outcome. */
   createExternalSignal(scope: ScopeState, workflowId: string, runId: string | null, signalName: string, args: readonly unknown[]): DurablePromise<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     const label = `signal ${signalName} to workflow ${workflowId}${runId === null ? '' : ` run ${runId}`}`;
     if (!scope.root) {
       throw this.#poison(
@@ -3057,6 +3128,7 @@ class RunCore {
 
   createLocalActivity(scope: ScopeState, activityType: string, args: readonly unknown[], options: Readonly<ActivityOptions> | undefined): DurablePromise<unknown> {
     this.#assertCanSchedule();
+    scope = this.#target(scope);
     const label = `local activity ${activityType}`;
     if (!scope.root) {
       throw this.#poison(
@@ -3290,8 +3362,8 @@ class RunCore {
    * The recorded event the next step will be matched against, or undefined
    * at the frontier. Steps already committed and not yet matched come first.
    */
-  #nextRecord(): HistoryEvent | undefined {
-    let pending = 0;
+  #nextRecord(ahead = 0): HistoryEvent | undefined {
+    let pending = ahead;
     for (const entry of this.#outbox) {
       if (entry.auto !== true) {
         pending++;
@@ -4032,6 +4104,9 @@ class RunCore {
         return true;
       case 'request-cancel':
         this.#commitRequest(slot.scope);
+        return true;
+      case 'shield':
+        this.#commitShield();
         return true;
       case 'cancel-selection':
         this.#commitCancelSelection(slot.combinator, slot.member);
@@ -6072,6 +6147,23 @@ function streamPosition(value: unknown, min: number): number | null {
 function budgetCount(value: unknown): number | null {
   const number = typeof value === 'bigint' ? Number(value) : value;
   return typeof number === 'number' && Number.isSafeInteger(number) && number >= 0 ? number : null;
+}
+
+/** What a cancellation shield in a cancelled scope records as a side effect. */
+const SHIELD_RECORD_TYPE = 'durable-workflow.cancellation-shield';
+
+/** How many sequences a step that isn't committed yet takes. */
+function slotSteps(slot: Slot): number {
+  switch (slot.type) {
+    case 'combinator':
+      return slot.combinator.members.reduce((steps, member) => steps + (member.group === null ? 1 : member.group.members.length), 0);
+    case 'condition-check':
+    case 'update':
+    case 'version':
+      return 0;
+    default:
+      return 1;
+  }
 }
 
 /**
