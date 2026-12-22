@@ -11,6 +11,28 @@
 - A workflow that catches a scope's cancellation and goes on in that scope in an
   endless loop no longer blocks the worker. After 2,000 calls that ended at once,
   the workflow task fails with `cancelled_scope_loop`.
+- **The worker prints its events on standard error by default:** its registration,
+  failed workflow tasks, failed activity attempts and requests it repeats. Before,
+  a worker without a `logger` printed nothing, even when every workflow task
+  failed. `logger: {}` turns this off.
+- **A running worker no longer stops at the first 401 or 403.** It logs an error
+  and keeps trying, and activity results wait until the token works again. It
+  stops when one kind of request has been refused for 5 minutes. The new option
+  `refusedTokenTimeout` sets the time in seconds, and 0 stops at the first
+  refusal, as before. A worker that is refused when it starts still stops at once
+  ([.github#911](https://github.com/durable-workflow/.github/issues/911)).
+- **On shutdown, running activities have 25 seconds to finish**, not 10. After
+  that, an activity that watches its signal fails, and its retry policy decides
+  whether it runs again. `activityShutdownGraceMs` changes the time. Kubernetes
+  kills a container after 30 seconds by default, so raise
+  `terminationGracePeriodSeconds` too if you raise it.
+- Clearer errors: a request that never reached the Server names the cause, such as
+  `ECONNREFUSED`; a `401` says when no token was set; a start with a used workflow
+  ID says so.
+- A workflow task that the Server gave to another attempt, or whose run was closed,
+  is logged as a warning, not as an error.
+- The README has a complete quickstart with the steps of the documentation site, and
+  CI follows it literally with the packed package.
 - **When you upgrade:** finish or terminate open runs that use cancellation
   scopes first. A run in which such a shielded call ended without running can
   fail with `nondeterminism` on the new version, or make the call twice if the

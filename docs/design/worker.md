@@ -320,8 +320,16 @@ Workflow and activity tasks each have one long-poll loop with a slot limit
 default 8). Query tasks have a loop with two slots when any registered
 workflow declares a query, and update validation tasks another when any
 declares an update validator. A loop polls only when it has a free slot. Poll failures back off
-from 250 ms to 30 s with jitter; 401, 403 and `unsupported_protocol_version`
-stop the worker, because retrying cannot fix them.
+from 250 ms to 30 s with jitter. `unsupported_protocol_version` stops the
+worker, because retrying cannot fix it.
+
+A 401 or 403 stops a worker that is starting. A running worker logs an error
+and keeps trying, because a proxy can have a short fault and a token can change
+on the Server. It stops when one kind of request, a route without its IDs, has
+been refused for `refusedTokenTimeout` seconds (300 by default). Only an
+accepted request of the same kind starts that time again, so refused heartbeats
+stop the worker though its polls succeed. Reports about a claimed task are
+repeated until the claim ends.
 
 ## Workflow tasks
 
@@ -711,7 +719,7 @@ Aborting the run signal:
 
 1. aborts the in-flight long polls;
 2. lets running workflow tasks finish;
-3. waits up to `activityShutdownGraceMs` (default 10 s) for running
+3. waits up to `activityShutdownGraceMs` (default 25 s) for running
    activities, then aborts their signals with `worker_shutdown`. An activity
    that then rejects is reported as the retryable `worker_lost` failure Go
    reports, so the Server retries it on another worker;

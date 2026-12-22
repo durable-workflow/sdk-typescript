@@ -65,12 +65,16 @@ export interface ClientOptions extends TransportOptions {
   externalPayloads?: ExternalPayloadOptions;
 }
 
-/** What `start` does when the workflow id already has an open run: refuse (`fail`) or return that run (`use-existing`). */
+/**
+ * What `start` does when the workflow id was used before: refuse (`fail`), or
+ * return its run if that is still open (`use-existing`). An id whose run has
+ * closed is refused either way.
+ */
 export type DuplicatePolicy = 'fail' | 'use-existing';
 
 /** Options for {@link Client.start}. */
 export interface StartWorkflowOptions<Args extends readonly unknown[]> {
-  /** The workflow id; one id has at most one open run. */
+  /** The workflow id. An id can be used once, also after its run has closed. */
   workflowId: string;
   /** The task queue whose workers run the workflow. */
   taskQueue: string;
@@ -93,7 +97,7 @@ export interface StartWorkflowOptions<Args extends readonly unknown[]> {
    */
   timeoutCleanupSeconds?: number;
   /**
-   * What to do when the workflow id has an open run. The Server's default
+   * What to do when the workflow id was used before. The Server's default
    * for `start` is `fail`: the start is refused with a `ServerError` whose
    * reason is `instance_already_started`. For `signalWithStart` the default
    * is `use-existing`, so the open run takes the signal.

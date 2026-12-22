@@ -39,21 +39,125 @@ Each part of the SDK has its own entry point:
 The SDK uses only Web APIs (`fetch`, `AbortSignal`, `TextDecoder`), so it
 runs on Node.js 22.18+, Bun and Deno, and the client and workflow entries
 bundle for browsers and Edge runtimes with no Node.js built-ins. TypeScript
-projects need `moduleResolution` `nodenext`, `node16` or `bundler`.
+projects need `moduleResolution` `nodenext`, `node16` or `bundler`; the
+[quickstart](#quickstart) has a `tsconfig.json` that works.
 
-## Running a worker
+## Quickstart
+
+These are the steps of the
+[Quickstart](https://durable-workflow.com/docs/quickstart/) on the documentation
+site. You need Docker and Node.js 22.18 or newer.
+
+**1. Start a local Server.** It listens on `localhost:8080`, and its token is
+`dev-token`:
+
+```bash
+export DW_SERVER_IMAGE=durableworkflow/server:3
+export DW_AUTH_TOKEN=dev-token
+
+docker volume create durable-workflow-quickstart
+
+docker rm -f durable-workflow-server >/dev/null 2>&1 || true
+docker run -d --pull always --name durable-workflow-server \
+  -p 127.0.0.1:8080:8080 \
+  -v durable-workflow-quickstart:/app/database \
+  -e DW_AUTH_TOKEN="$DW_AUTH_TOKEN" \
+  "$DW_SERVER_IMAGE"
+
+until curl -sf http://localhost:8080/api/ready >/dev/null; do sleep 1; done
+curl -H "Authorization: Bearer $DW_AUTH_TOKEN" \
+  http://localhost:8080/api/cluster/info
+```
+
+**2. Create a project.** `type=module` makes Node.js read your files as ES modules:
+
+```bash
+mkdir durable-workflow-typescript-quickstart
+cd durable-workflow-typescript-quickstart
+npm init -y
+npm pkg set type=module
+npm install @durable-workflow/sdk
+```
+
+**3. Run a worker and a client.** Save this as `main.ts`:
+
+```ts
+import { Client } from '@durable-workflow/sdk/client';
+import { implementActivity, Worker } from '@durable-workflow/sdk/worker';
+import { defineActivity, defineWorkflow } from '@durable-workflow/sdk/workflow';
+
+type Greeting = { greeting: string; language: string };
+
+const greet = defineActivity<[name: string], Greeting>('quickstart.greet');
+const greeter = defineWorkflow('quickstart.greeter', async (ctx, name: string) => ctx.activity(greet, name));
+
+const endpoint = 'http://localhost:8080';
+const token = 'dev-token';
+const taskQueue = 'quickstart-typescript';
+
+const worker = new Worker({
+  endpoint,
+  token,
+  taskQueue,
+  workflows: [greeter],
+  activities: [
+    implementActivity(greet, (_ctx, name) => ({ greeting: `Hello, ${name}!`, language: 'typescript' })),
+  ],
+});
+const stopWorker = new AbortController();
+const running = worker.run({ signal: stopWorker.signal });
+
+try {
+  const client = new Client({ endpoint, token });
+  const handle = await client.start(greeter, {
+    workflowId: `quickstart-typescript-greeter-${crypto.randomUUID().slice(0, 8)}`,
+    taskQueue,
+    args: ['TypeScript'],
+  });
+
+  const result = await handle.result({ signal: AbortSignal.timeout(30_000) });
+  const execution = await handle.describe();
+
+  console.log(`workflow_id=${execution.workflowId}`);
+  console.log(`status=${execution.status}`);
+  console.log(`result=${JSON.stringify(result)}`);
+} finally {
+  stopWorker.abort();
+  await running;
+}
+```
+
+Node.js runs the TypeScript file directly:
+
+```bash
+node main.ts
+```
+
+It prints `status=completed` and `"greeting":"Hello, TypeScript!"`.
+
+### A worker and a client of their own
+
+An application usually runs them as separate processes. In the same project,
+`workflows.ts` defines a workflow and names the activity it calls:
 
 ```ts
 import { defineActivity, defineWorkflow } from '@durable-workflow/sdk/workflow';
-import { implementActivity, Worker } from '@durable-workflow/sdk/worker';
 
-const charge = defineActivity<[string, number], string>('orders.charge');
+// Wire names are explicit strings, shared with workers in any language.
+export const charge = defineActivity<[orderId: string, amount: number], string>('orders.charge');
 
-const fulfil = defineWorkflow('orders.fulfil', async (ctx, orderId: string, amount: number) => {
+export const fulfil = defineWorkflow('orders.fulfil', async (ctx, orderId: string, amount: number) => {
   const receipt = await ctx.activity(charge, orderId, amount);
-  await ctx.sleep(60);
+  await ctx.sleep(5); // a durable timer, in whole seconds
   return { orderId, receipt };
 });
+```
+
+`worker.ts` runs both:
+
+```ts
+import { implementActivity, Worker } from '@durable-workflow/sdk/worker';
+import { charge, fulfil } from './workflows.ts';
 
 const worker = new Worker({
   endpoint: 'http://localhost:8080',
@@ -70,15 +174,112 @@ const worker = new Worker({
 });
 
 const shutdown = new AbortController();
+process.once('SIGINT', () => shutdown.abort()); // Ctrl+C
 process.once('SIGTERM', () => shutdown.abort());
 await worker.run({ signal: shutdown.signal });
 ```
+
+`client.ts` starts the workflow and waits for its result:
+
+```ts
+import { Client } from '@durable-workflow/sdk/client';
+import { fulfil } from './workflows.ts';
+
+const client = new Client({ endpoint: 'http://localhost:8080', token: process.env.DW_OPERATOR_TOKEN });
+const orderId = `order-${crypto.randomUUID().slice(0, 8)}`;
+
+const handle = await client.start(fulfil, {
+  workflowId: orderId, // each workflow ID can be used once
+  taskQueue: 'orders', // the worker's task queue
+  args: [orderId, 1999],
+});
+const { receipt } = await handle.result();
+console.log(receipt); // receipt-order-…-1999
+```
+
+Run the worker in one terminal and the client in another:
+
+```bash
+DW_WORKER_TOKEN=dev-token node worker.ts
+DW_OPERATOR_TOKEN=dev-token node client.ts
+```
+
+The client prints the receipt after about five seconds. Stop the worker with
+Ctrl+C.
+
+The SDK doesn't read environment variables itself: the two names above are this
+example's. A Server can have separate tokens for workers and operators; the local
+one uses the same token for both.
+
+For type checks, install TypeScript and the types of Node.js:
+
+```bash
+npm install --save-dev typescript @types/node
+```
+
+Save this as `tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "module": "nodenext",
+    "target": "es2023",
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true
+  }
+}
+```
+
+This prints nothing when the types are right:
+
+```bash
+npx tsc
+```
+
+To remove the Server and its data:
+
+```bash
+docker rm -f durable-workflow-server
+docker volume rm durable-workflow-quickstart
+```
+
+### If something doesn't work
+
+| What you see | What to do |
+| --- | --- |
+| `Cannot use import statement outside a module` | Run `npm pkg set type=module`. |
+| `HTTP 401 (unauthorized)` | Set the token the Server was started with. |
+| `request_failed: fetch failed (...)` | The Server isn't running at `endpoint`. |
+| `HTTP 409 (instance_already_started)` | Start each workflow with a new `workflowId`. |
+| The client waits, and the worker prints nothing | Give both the same `taskQueue`. |
+| The client waits, and the worker prints `workflow task failed` | Fix what the message names and restart the worker. The run goes on by itself. |
+
+## Running a worker
 
 The worker speaks worker protocol 1.20 over the global `fetch`, encodes and
 decodes every payload with the Avro codec at the wire boundary, and on
 shutdown drains running work before it deregisters. Throw
 `ApplicationFailure` from an activity or workflow to report a portable
 failure type, a non-retryable flag and details.
+
+The worker prints what happens to it on standard error: its registration, failed
+workflow tasks, failed activity attempts and requests it repeats. Pass your own
+`logger` to send that elsewhere, or `logger: {}` to print nothing.
+
+When its signal aborts, the worker takes no new work and gives running activities
+25 seconds to finish. Then their `ctx.signal` aborts. An activity that stops for
+it fails, and runs again if its retry policy allows another attempt; without one,
+the workflow sees the failure, and a saga compensates. `activityShutdownGraceMs`
+changes the time. Keep it a few seconds below the time after which your platform
+kills the process, 30 seconds in Kubernetes by default
+(`terminationGracePeriodSeconds`).
+
+If the Server refuses the token when the worker starts, `run()` rejects at once.
+A running worker keeps trying, and stops when the Server has refused one kind of
+request for `refusedTokenTimeout` seconds (300 by default).
 
 The worker keeps up to `stickyCacheSize` runs in memory between tasks (100
 by default), and the Server then sends it only the new events. Another

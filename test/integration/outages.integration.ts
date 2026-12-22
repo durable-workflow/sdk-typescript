@@ -163,6 +163,7 @@ describe('outages against a real Native Server', { skip }, () => {
     assert.equal(ended.starts, 1);
     assert.equal(count(ended.types, 'ActivityFailed'), 1);
     assert.deepEqual(ended.warnings, [
+      'activity attempt failed',
       'could not fail activity task; trying again while the claim lasts',
       'the attempt was already closed when its failure was sent again; the Server does not say whether it recorded the first copy',
     ]);

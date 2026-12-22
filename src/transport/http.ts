@@ -181,7 +181,11 @@ export class HttpTransport {
   readonly #avroJson: AvroJsonState | null;
   readonly #capabilities = new CapabilitiesDigest();
 
-  constructor(options: TransportOptions) {
+  readonly #answered: ((operation: string, status: number, refusal: ServerError | null) => void) | undefined;
+
+  /** `answered` hears of every answer, and of the refusal if it was one. */
+  constructor(options: TransportOptions, answered?: (operation: string, status: number, refusal: ServerError | null) => void) {
+    this.#answered = answered;
     this.endpoint = checkEndpoint(options.endpoint);
     this.namespace = options.namespace ?? 'default';
     if (this.namespace === '') {
@@ -502,8 +506,11 @@ export class HttpTransport {
       throw unreadBody(operation, response.status, ok, signal, error);
     }
     if (!ok) {
-      throw refusal(operation, response.status, bytes);
+      const refused = refusal(operation, response.status, bytes, this.#token === undefined || this.#token === '');
+      this.#answered?.(operation, response.status, refused);
+      throw refused;
     }
+    this.#answered?.(operation, response.status, null);
     return { status: response.status, headers: response.headers, bytes };
   }
 }
@@ -528,7 +535,17 @@ function failedRequest(operation: string, signal: AbortSignal | undefined, error
   if (signal?.aborted === true) {
     return new TransportError(operation, 'aborted', 'the request was aborted', error);
   }
-  return new TransportError(operation, 'request_failed', error instanceof Error ? error.message : String(error), error);
+  return new TransportError(operation, 'request_failed', failureMessage(error), error);
+}
+
+/** The error's message with what caused it: `fetch` only says `fetch failed` when nothing listens at the endpoint. */
+function failureMessage(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return String(error);
+  }
+  const cause = error.cause as { message?: unknown; code?: unknown } | null | undefined;
+  const detail = typeof cause?.message === 'string' && cause.message !== '' ? cause.message : cause?.code;
+  return typeof detail === 'string' && !error.message.includes(detail) ? `${error.message} (${detail})` : error.message;
 }
 
 /** The error for an answer whose body could not be read within its limit. */
@@ -542,8 +559,20 @@ function unreadBody(operation: string, status: number, ok: boolean, signal: Abor
   return failedRequest(operation, signal, error);
 }
 
+/** The Server's message, with what to do about the refusals that a first program runs into. */
+function refusalMessage(status: number, reason: string, body: Record<string, unknown> | null, withoutToken: boolean): string {
+  const message = typeof body?.['message'] === 'string' ? body['message'] : '';
+  if (status === 401 && withoutToken) {
+    return `${message} The request had no token: set the \`token\` option.`.trim();
+  }
+  if (message === '' && reason === 'instance_already_started') {
+    return `a workflow was already started with the ID ${String(body?.['workflow_id'])}; an ID can be used once, so choose another workflowId`;
+  }
+  return message;
+}
+
 /** The Server's refusal body as a {@link ServerError}. */
-function refusal(operation: string, status: number, bytes: Uint8Array): ServerError {
+function refusal(operation: string, status: number, bytes: Uint8Array, withoutToken: boolean): ServerError {
   const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
   let parsed: unknown = null;
   if (text.trim() !== '') {
@@ -559,7 +588,7 @@ function refusal(operation: string, status: number, bytes: Uint8Array): ServerEr
     : typeof body?.['code'] === 'string' && body['code'] !== ''
       ? body['code']
       : 'request_refused';
-  const message = typeof body?.['message'] === 'string' ? body['message'] : '';
+  const message = refusalMessage(status, reason, body, withoutToken);
   const retry = body?.['retry_after_seconds'];
   return new ServerError(operation, status, reason, message, body, typeof retry === 'number' && Number.isFinite(retry) && retry > 0 ? retry : null);
 }
