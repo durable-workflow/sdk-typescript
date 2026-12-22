@@ -1,0 +1,80 @@
+{
+  "case": "external_payload",
+  "boundary": "external_payload_integrity",
+  "status": "pass",
+  "notes": [
+    "TypeScript verifies a fetched object itself and reports a digest or size mismatch as external_payload_integrity_mismatch, the code Go and Native use for the condition the fixture names external_payload_sha256_mismatch.",
+    "altered one byte of stored object fb2354b4efd7648da15ed728a96cf7c1bba7467543fd63a55b5db78cdcace3b4",
+    "restored the stored object"
+  ],
+  "binding": null,
+  "payload": {
+    "golden_case": "map_keys_0_1",
+    "blob": "wwHioz3/VYAiNw4EAjAKCHplcm8CMQoGb25lAA=="
+  },
+  "workflow_id": "general-ts040-dr-external-payload-737ede65",
+  "run_id": "01MADY2RQXDCBKD97YAADM82VM",
+  "fault_event": "ActivityCompleted",
+  "fault_sequence": 5,
+  "codec_error": {
+    "expected": "external_payload_integrity_mismatch",
+    "fixture": "external_payload_sha256_mismatch"
+  },
+  "faults": [
+    {
+      "task_id": "01MADY2S3P6MQ28EQTV1BRA1XV",
+      "polled": {
+        "lease_owner": "general-ts040-dr-external-payload-737ede65-incompatible-585e1898",
+        "workflow_task_attempt": 1
+      },
+      "lease_owner": "general-ts040-dr-external-payload-737ede65-incompatible-585e1898",
+      "workflow_task_attempt": 1,
+      "status": 200,
+      "type": "ExternalPayloadFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 5,
+      "message": "external payload failed verification: external_payload_integrity_mismatch in ActivityCompleted at history sequence 5",
+      "codec_error": "external_payload_integrity_mismatch",
+      "at_ms": 679,
+      "consecutive_fault_count": 1,
+      "available_at": "2026-12-22T03:52:50.792000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    },
+    {
+      "task_id": "01MADY2S9CC3J81SNRFAKG72B6",
+      "polled": {
+        "lease_owner": "general-ts040-dr-external-payload-737ede65-incompatible-585e1898",
+        "workflow_task_attempt": 2
+      },
+      "lease_owner": "general-ts040-dr-external-payload-737ede65-incompatible-585e1898",
+      "workflow_task_attempt": 2,
+      "status": 200,
+      "type": "ExternalPayloadFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 5,
+      "message": "external payload failed verification: external_payload_integrity_mismatch in ActivityCompleted at history sequence 5",
+      "codec_error": "external_payload_integrity_mismatch",
+      "at_ms": 1858,
+      "consecutive_fault_count": 2,
+      "available_at": "2026-12-22T03:52:52.972000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    }
+  ],
+  "second_attempt_delay_ms": 1135,
+  "prefix_preserved": true,
+  "final_status": "completed",
+  "settled_work": {
+    "activity_executions": 1,
+    "activity_scheduled_events": 1,
+    "activity_completed_events": 1
+  },
+  "expected_settled_work": {
+    "activity_executions": 1,
+    "activity_scheduled_events": 1,
+    "activity_completed_events": 1
+  },
+  "result_matches": true,
+  "offline_replay": "pass"
+}
