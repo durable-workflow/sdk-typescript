@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.7 - 2026-12-22
+
+- **A promise that workflow or activity code leaves behind no longer stops the
+  worker when it rejects.** Node.js ends the process if nothing handles a
+  rejection. In a workflow it happened again on each worker that got the task.
+  Now the workflow task fails and is offered again with a growing delay, or the
+  activity attempt fails and its retry policy decides. The worker logs the
+  workflow or activity, its IDs and the stack
+  ([#125](https://github.com/durable-workflow/sdk-typescript/issues/125)).
+  - Rejections in the rest of the process still go to Node.js.
+  - `unhandledRejections: 'process'` in the worker's options restores what
+    earlier versions did.
+
 ## 0.4.6 - 2026-12-22
 
 - **A run no longer stops when somebody starts a workflow with its workflow

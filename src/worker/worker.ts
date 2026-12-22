@@ -128,10 +128,14 @@ export interface WorkerOptions extends TransportOptions {
    *   task, and the activity's retry policy decides about the attempt.
    * - `'process'`: Node.js decides. By default it ends the process.
    *
-   * Rejections from other code always go to Node.js. So does one that comes
-   * after its activity attempt or its run on this worker has ended. `'task'`
-   * needs Node.js, and has no effect if the process sets
-   * `--unhandled-rejections`.
+   * The worker logs each one with its stack. If one comes from workflow code
+   * whose task has ended, the run's next task on this worker fails; if the
+   * worker no longer keeps the run, it is only logged.
+   *
+   * Rejections from other code go to Node.js, and so does one that comes after
+   * its activity attempt has ended. An `unhandledRejection` listener of the
+   * application is called in every case. `'task'` needs Node.js, and has no
+   * effect if the process sets `--unhandled-rejections`.
    */
   unhandledRejections?: 'task' | 'process';
   /** Warm workflow runs kept between tasks (default 100; 0 always replays cold). */
