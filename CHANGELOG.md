@@ -11,14 +11,11 @@
 - A workflow that catches a scope's cancellation and goes on in that scope in an
   endless loop no longer blocks the worker. After 2,000 calls that ended at once,
   the workflow task fails with `cancelled_scope_loop`.
-- **When you upgrade:**
-  - A run that already went past such a shield and recorded something afterwards
-    goes on as before, without the refund. If it recorded nothing since, the
-    refund runs with its next workflow task.
-  - Replace all workers of a task queue together. A run whose shield recorded its
-    marker can't continue on an older worker: the task fails with
-    `nondeterminism`, and the run needs `handle.repair()` when the new workers
-    run. The Server refuses that repair while the run is being cancelled.
+- **When you upgrade:** finish or terminate open runs that use cancellation
+  scopes first. A run in which such a shielded call ended without running can
+  fail with `nondeterminism` on the new version, or make the call twice if the
+  workflow also made it after the scope. Other runs replay as before. Replace all
+  workers of a task queue together.
 
 ## 0.5.2 - 2026-12-22
 

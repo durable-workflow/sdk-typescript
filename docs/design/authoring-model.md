@@ -820,14 +820,8 @@ runs whose cancellation was already delivered at that point.
 **A shield in a scope that is already cancelled.** Native admits no step there,
 and a call without a shield ends at once with the scope's cancellation. A call
 in a shield that began in the cancelled scope goes to the nearest scope around
-it that isn't cancelled, or to the run. Before the shield's first such call, the
-engine records a side effect with the value
-`{ "type": "durable-workflow.cancellation-shield" }`. SDK 0.5.2 and earlier
-ended the call with the cancellation and sent nothing, so where history has
-another step instead of this marker, or the end of the run, the shield's calls
-end that way again. Comparing the call itself with the next step isn't enough:
-an older run may have made the same call after the scope, and replay would take
-the one for the other. A workflow that makes no such call records no marker.
+it that isn't cancelled, or to the run. SDK 0.5.2 and earlier ended the call with
+the cancellation and sent nothing.
 
 A loop that catches the cancellation and goes on in the scope would never give
 the task back. After 2,000 calls in a row that ended at once, the engine refuses
