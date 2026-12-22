@@ -19,6 +19,15 @@
 // sent, and replay that would send a step other than the recorded one stops
 // with a nondeterminism error. Either way the task fails, not the run.
 
+import {
+  streamAppendFields,
+  streamCloseFields,
+  streamItems,
+  streamName,
+  type WorkflowStreamAppendOptions,
+  type WorkflowStreamCloseOptions,
+  type WorkflowStreamItemInput,
+} from '../streams.ts';
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { ApplicationFailure, classifyFailure } from '../failure.ts';
@@ -309,6 +318,7 @@ type Slot =
       label?: string;
     }
   | { type: 'upsert'; command: Command; event: 'MemoUpserted' | 'SearchAttributesUpserted'; label: string }
+  | { type: 'stream'; directive: Record<string, unknown>; label: string }
   | { type: 'external-signal'; promise: DurablePromise<unknown>; command: Command; label: string }
   | { type: 'local'; promise: DurablePromise<unknown>; activityType: string; args: unknown[]; fields: Record<string, unknown>; label: string }
   | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number; staged: boolean }
@@ -1321,6 +1331,8 @@ class RunCore {
   /** Signals sent to other workflows, by sequence, until their recorded outcome settles them. */
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
+  /** How many workflow stream directives the run has made. */
+  #streamDirectives = 0;
   #resettle = false;
   /** The shields that are running, each by its place in the order of scopes and shields. */
   readonly #shields = new Set<number>();
@@ -3077,6 +3089,12 @@ class RunCore {
     });
   }
 
+  /** Records a workflow stream directive in order with the other commands. */
+  emitStream(directive: Record<string, unknown>, label: string): void {
+    this.#assertCanSchedule();
+    this.#slots.push({ type: 'stream', directive, label });
+  }
+
   /** Sends `signal_external_workflow` when the workflow next goes quiet; the promise settles at the recorded outcome. */
   createExternalSignal(scope: ScopeState, workflowId: string, runId: string | null, signalName: string, args: readonly unknown[]): DurablePromise<unknown> {
     this.#assertCanSchedule();
@@ -4101,6 +4119,8 @@ class RunCore {
         return this.#commitSideEffect(slot);
       case 'upsert':
         return this.#commitUpsert(slot);
+      case 'stream':
+        return this.#commitStream(slot);
       case 'external-signal':
         return this.#commitExternalSignal(slot);
       case 'version':
@@ -4247,6 +4267,36 @@ class RunCore {
       event.event_type === slot.event && event.payload['sequence'] === sequence
         ? null
         : `the workflow made ${slot.label} at sequence ${sequence}, where history records ${event.event_type}`,
+    );
+    return true;
+  }
+
+  /**
+   * A workflow stream directive. The Server applies it in the completion that
+   * records its side effect, so replay takes the recorded side effect and
+   * appends nothing again. Its ordinal counts the run's directives, and the
+   * worker derives the items' idempotency keys from it.
+   */
+  #commitStream(slot: Extract<Slot, { type: 'stream' }>): boolean {
+    const recorded = this.#nextRecord();
+    if (recorded !== undefined && recorded.event_type !== 'SideEffectRecorded') {
+      const at = recorded.payload['sequence'];
+      this.#nondeterministic(`the workflow made ${slot.label} where history records ${recordedLabel(recorded)}`, typeof at === 'number' ? at : null, recorded.event_type);
+      return false;
+    }
+    if (recorded === undefined && this.#options.capabilities?.workflow_stream_directives !== true) {
+      // A recorded directive replays on any Server; a new one needs a Server that applies it.
+      this.#refuse(
+        new WorkflowShapeError('unsupported_capability', `${slot.label} needs the Server's workflow_stream_directives capability, which it does not advertise`, 'workflow_stream_directives'),
+      );
+      return false;
+    }
+    const sequence = this.#allocate();
+    const directive = { ...slot.directive, command_ordinal: this.#streamDirectives++ };
+    this.#push({ kind: 'command', sequence, command: { type: 'record_side_effect', result: null, workflow_stream: directive } }, sequence, (event) =>
+      event.event_type === 'SideEffectRecorded' && event.payload['sequence'] === sequence
+        ? null
+        : `the workflow made ${slot.label} at sequence ${sequence}, where history records ${recordedLabel(event)}`,
     );
     return true;
   }
@@ -5948,6 +5998,14 @@ function setMessageHandler(
   core(context).setHandler(kind, name, handler, validator);
 }
 
+function emitStream(context: WorkflowContext, directive: Record<string, unknown>, what: string): void {
+  const run = core(context);
+  guarded(run, () => run.emitStream(directive, `${what} of the workflow stream ${String(directive['stream_name'])}`), () => undefined);
+}
+
+/** The most items one append from workflow code takes. */
+const MAX_STREAM_ITEMS = 100;
+
 /** The command types a slot sends, other than for an op or a combinator. */
 const SLOT_COMMAND_TYPES: ReadonlyMap<string, string> = new Map([
   ['condition-check', 'open_condition_wait'],
@@ -6686,6 +6744,30 @@ export class WorkflowContext {
     }
     const run = core(this);
     guarded(run, () => run.upsert('search attributes', command), () => undefined);
+  }
+
+  /**
+   * Appends items to one of the run's output streams, for example progress or
+   * the tokens of a language model. The first append opens the stream. Clients
+   * read it with `handle.workflowStream(name)`, also while the run goes on.
+   *
+   * The items are stored together with the workflow task's other commands, in
+   * order, and replay doesn't append them again. When the stream would exceed
+   * `maxPendingItems` or has ended, the Server refuses the task's completion;
+   * the task fails and is offered again.
+   */
+  appendWorkflowStream(name: string, items: readonly WorkflowStreamItemInput[], options: WorkflowStreamAppendOptions = {}): void {
+    emitStream(this, { operation: 'append', stream_name: streamName(name), items: streamItems(items, MAX_STREAM_ITEMS), ...streamAppendFields(options) }, 'an append');
+  }
+
+  /** Ends one of the run's output streams normally. Its items can be read until the retention is over. */
+  closeWorkflowStream(name: string, options: WorkflowStreamCloseOptions = {}): void {
+    emitStream(this, { operation: 'close', stream_name: streamName(name), ...streamCloseFields(options) }, 'a close');
+  }
+
+  /** Ends one of the run's output streams with an error reason that readers see, at most 191 bytes. */
+  failWorkflowStream(name: string, reason: string, options: WorkflowStreamCloseOptions = {}): void {
+    emitStream(this, { operation: 'error', stream_name: streamName(name), ...streamCloseFields(options, reason) }, 'a failure');
   }
 
   /**

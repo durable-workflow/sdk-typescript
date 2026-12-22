@@ -1,0 +1,95 @@
+// Workflow streams: run-scoped output logs that a workflow or a client writes
+// and clients read. The checks here follow the Server's workflow-streams
+// contract, version 1, for both writers.
+
+import { toEnvelope } from './transport/payload.ts';
+
+const NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/;
+const MAX_PENDING_ITEMS = 10_000;
+const MAX_RETENTION_SECONDS = 30 * 24 * 60 * 60;
+const MAX_TEXT_BYTES = 191;
+const MAX_ITEM_TYPE_BYTES = 64;
+
+/** One item to append to a workflow stream. */
+export interface WorkflowStreamItemInput {
+  /** The item's value. It is stored inline, as Avro, also with external payload storage. */
+  payload: unknown;
+  /** A tag readers can tell items apart by, at most 64 bytes. */
+  itemType?: string;
+  /** Describes the payload, for example `text/markdown`; at most 191 bytes. */
+  contentType?: string;
+}
+
+/** Options for an append to a workflow stream. */
+export interface WorkflowStreamAppendOptions {
+  /**
+   * Refuses the append when the stream would then hold more unread items than
+   * this (1 to 10,000, the Server's default).
+   */
+  maxPendingItems?: number;
+}
+
+/** Options for closing or failing a workflow stream. */
+export interface WorkflowStreamCloseOptions {
+  /** How long the ended stream can still be read, in whole seconds (1 second to 30 days). The Server's default is one hour. */
+  retentionSeconds?: number;
+}
+
+function limited(what: string, value: unknown, bytes: number): string {
+  if (typeof value !== 'string' || value === '' || new TextEncoder().encode(value).length > bytes) {
+    throw new TypeError(`${what} is a text of 1 to ${bytes} bytes`);
+  }
+  return value;
+}
+
+/** Checks a stream name as the Server does. */
+export function streamName(name: unknown): string {
+  if (typeof name !== 'string' || !NAME.test(name)) {
+    throw new TypeError(`a workflow stream name has 1 to 191 letters, digits or . _ : - and starts with a letter or digit, not ${JSON.stringify(name)}`);
+  }
+  return name;
+}
+
+/** The wire form of the items of one append. */
+export function streamItems(items: unknown, most: number): Record<string, unknown>[] {
+  if (!Array.isArray(items) || items.length === 0 || items.length > most) {
+    throw new TypeError(`an append to a workflow stream takes a list of 1 to ${most} items`);
+  }
+  return items.map((item: WorkflowStreamItemInput | null, index) => {
+    if (item === null || typeof item !== 'object' || !('payload' in item)) {
+      throw new TypeError(`workflow stream item ${index} is an object with a payload`);
+    }
+    const wire: Record<string, unknown> = { payload: toEnvelope(item.payload ?? null), payload_codec: 'avro' };
+    if (item.itemType !== undefined) {
+      wire['item_type'] = limited('itemType', item.itemType, MAX_ITEM_TYPE_BYTES);
+    }
+    if (item.contentType !== undefined) {
+      wire['content_type'] = limited('contentType', item.contentType, MAX_TEXT_BYTES);
+    }
+    return wire;
+  });
+}
+
+/** The wire fields of an append's options. */
+export function streamAppendFields(options: WorkflowStreamAppendOptions): Record<string, unknown> {
+  const most = options.maxPendingItems;
+  if (most === undefined) {
+    return {};
+  }
+  if (!Number.isSafeInteger(most) || most < 1 || most > MAX_PENDING_ITEMS) {
+    throw new TypeError(`maxPendingItems is a whole number from 1 to ${MAX_PENDING_ITEMS}`);
+  }
+  return { max_pending_items: most };
+}
+
+/** The wire fields that end a stream, with an error reason or without. */
+export function streamCloseFields(options: WorkflowStreamCloseOptions, reason?: string): Record<string, unknown> {
+  const retention = options.retentionSeconds;
+  if (retention !== undefined && (!Number.isSafeInteger(retention) || retention < 1 || retention > MAX_RETENTION_SECONDS)) {
+    throw new TypeError(`retentionSeconds is a whole number from 1 to ${MAX_RETENTION_SECONDS}`);
+  }
+  return {
+    ...(retention === undefined ? {} : { retention_seconds: retention }),
+    ...(reason === undefined ? {} : { error_reason: limited("a workflow stream's error reason", reason, MAX_TEXT_BYTES) }),
+  };
+}

@@ -514,6 +514,38 @@ await lineHandle.appendMessage('lines', 'order-44:line-1', 'sku-1'); // duplicat
 await lineHandle.appendMessage('lines', 'order-44:close', null);
 ```
 
+### Show a workflow's output while it runs
+
+A workflow can write progress, log lines or a model's tokens to an output stream.
+Clients read it while the workflow runs, and for an hour after the stream ended:
+
+```ts
+const importRows = defineActivity<[batch: number], number>('orders.import');
+
+export const importOrders = defineWorkflow('orders.import-all', async (ctx, batches: number) => {
+  for (let batch = 1; batch <= batches; batch++) {
+    const rows = await ctx.activity(importRows, batch);
+    ctx.appendWorkflowStream('progress', [{ payload: { batch, rows } }]);
+  }
+  ctx.closeWorkflowStream('progress');
+});
+```
+
+```ts
+const running = await client.start(importOrders, { workflowId: 'import-1', taskQueue: 'orders', args: [3] });
+for await (const item of running.workflowStream('progress').items()) {
+  console.log(item.offset, item.payload); // 0 { batch: 1, rows: … }
+}
+```
+
+The loop waits for new items and ends with the stream. Replay doesn't write an item
+again. A reader that has to go on after a restart stores `item.offset` together with
+the item's effect, and starts with `items({ from: offset + 1 })`. `read()` returns
+one page instead, and `append()` writes from outside the workflow; give those items
+an `idempotencyKey`, so that a retry doesn't write them twice.
+
+### What else workflow code can do
+
 Workflow code can also:
 
 - wait for state with `ctx.condition(key, predicate, { timeout })`, woken

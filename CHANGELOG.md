@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 - 2026-12-22
+
+- **Workflow streams.** A workflow shows its progress or a model's tokens while it
+  runs: `ctx.appendWorkflowStream(name, items)` writes to a durable output stream of
+  the run, and `ctx.closeWorkflowStream` and `ctx.failWorkflowStream` end it. Clients
+  read it with `handle.workflowStream(name)`: `items()` waits for new items until the
+  stream ends, `read()` returns one page from an offset, and `append()` writes from
+  outside the workflow. Replays and repeated requests write an item once
+  ([#53](https://github.com/durable-workflow/sdk-typescript/issues/53)).
+
 ## 0.5.5 - 2026-12-22
 
 - **The first example survives a worker that dies.** Its activity had no

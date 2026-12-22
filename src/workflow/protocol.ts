@@ -179,6 +179,8 @@ export interface ServerCapabilities {
   local_activities?: LocalActivitiesCapability;
   /** Whether the Server delivers `signal_external_workflow` from workflow code. */
   signal_external_workflow?: boolean;
+  /** Whether the Server applies the workflow stream directives of `record_side_effect`. */
+  workflow_stream_directives?: boolean;
   /** Whether the Server retries a failed child run under the `retry_policy` of `start_child_workflow` (`capabilities.child_workflow_retry_policy` of the cluster info). */
   child_workflow_retry_policy?: boolean;
   /**

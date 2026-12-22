@@ -92,3 +92,13 @@ export {
   type ExternalPayloadReference,
 } from '../transport/external-payload.ts';
 export type { Logger } from '../logger.ts';
+export {
+  type WorkflowStreamAppendItem,
+  type WorkflowStreamAppendResult,
+  type WorkflowStreamDescription,
+  WorkflowStreamHandle,
+  type WorkflowStreamItem,
+  type WorkflowStreamPage,
+  type WorkflowStreamReadOptions,
+} from './workflow-streams.ts';
+export type { WorkflowStreamAppendOptions, WorkflowStreamCloseOptions, WorkflowStreamItemInput } from '../streams.ts';

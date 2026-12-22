@@ -24,6 +24,7 @@ import {
 } from './schedules.ts';
 import { Patience, RESULT_READ_TIMEOUT_MS } from './away.ts';
 import { MAX_TIMER_MS, WaitWatch } from './wait-watch.ts';
+import { listStreams, type WorkflowStreamDescription, WorkflowStreamHandle } from './workflow-streams.ts';
 import { type WorkflowListOptions, type WorkflowPage, workflowListQuery, workflowPage, type WorkflowSummary } from './workflows.ts';
 import {
   type WorkerSessionDescription,
@@ -955,6 +956,16 @@ export class WorkflowHandle<Result = unknown> {
   /** Describes the targeted run (or the current run). */
   async describe(signal?: AbortSignal): Promise<WorkflowDescription> {
     return describeAnswer(await this.#request('describe workflow', this.#path(), undefined, signal));
+  }
+
+  /** One of the run's output streams, which workflow code writes with `ctx.appendWorkflowStream`. Sends no request. */
+  workflowStream(name: string): WorkflowStreamHandle {
+    return new WorkflowStreamHandle(this, name);
+  }
+
+  /** Lists the output streams of the run. Without a run ID in the handle, those of the current run. */
+  async workflowStreams(signal?: AbortSignal): Promise<WorkflowStreamDescription[]> {
+    return await listStreams(this.client, this.workflowId, this.runId ?? (await this.describe(signal)).runId, signal);
   }
 
   /**

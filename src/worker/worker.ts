@@ -241,6 +241,7 @@ export interface Registration {
 
 interface WorkflowTask {
   task_id: string;
+  workflow_command_id?: string | null;
   workflow_id: string;
   run_id: string;
   workflow_type: string;
@@ -639,7 +640,7 @@ interface PollIdentity {
 }
 
 /** Translates one engine step into a workflow-task command, encoding payloads at the wire boundary. */
-export function toWireCommand(command: Command): Record<string, unknown> {
+export function toWireCommand(command: Command, taskIdentity?: string): Record<string, unknown> {
   const wire: Record<string, unknown> = { ...command };
   switch (command.type) {
     case 'schedule_activity':
@@ -655,6 +656,9 @@ export function toWireCommand(command: Command): Record<string, unknown> {
     case 'complete_update':
     case 'record_side_effect':
       wire['result'] = toEnvelope(command['result'] ?? null);
+      if (command['workflow_stream'] !== undefined) {
+        wire['workflow_stream'] = streamDirective(command['workflow_stream'] as Record<string, unknown>, taskIdentity ?? '');
+      }
       break;
     case 'upsert_memo':
       wire['entries'] = toEnvelope(command['entries'] ?? {});
@@ -680,6 +684,22 @@ export function toWireCommand(command: Command): Record<string, unknown> {
   return wire;
 }
 
+/** What stays the same when a task's completion is sent again: the command that made the task, or the task itself. */
+function streamIdentity(task: WorkflowTask): string {
+  return task.workflow_command_id ?? task.task_id;
+}
+
+/** The directive with the keys that make a repeated completion write each item once. */
+function streamDirective(directive: Record<string, unknown>, identity: string): Record<string, unknown> {
+  const items = directive['items'] as Record<string, unknown>[] | undefined;
+  const keys = `dw-stream:${identity}:${String(directive['command_ordinal'])}`;
+  return {
+    ...directive,
+    command_identity: identity,
+    ...(items === undefined ? {} : { items: items.map((item, index) => ({ ...item, idempotency_key: `${keys}:${index}` })) }),
+  };
+}
+
 /**
  * The capabilities the engine may use. The worker masks the ones whose
  * worker-side contract it does not implement yet, so the engine refuses those
@@ -687,9 +707,12 @@ export function toWireCommand(command: Command): Record<string, unknown> {
  */
 function engineCapabilities(server: Record<string, unknown>, cluster: Record<string, unknown>): ServerCapabilities {
   const capabilities: ServerCapabilities = {};
-  // Child retries are a top-level capability of the cluster info, read at registration.
+  // These two are top-level capabilities of the cluster info, read at registration.
   if (cluster['child_workflow_retry_policy'] === true) {
     capabilities.child_workflow_retry_policy = true;
+  }
+  if (cluster['workflow_stream_directives'] === true) {
+    capabilities.workflow_stream_directives = true;
   }
   if (objectBlock(server['workflow_memo_updates'])?.['supported'] === true) {
     capabilities.memo_upserts = true;
@@ -2956,7 +2979,7 @@ export class Worker {
   ): Promise<void> {
     let commands: Record<string, unknown>[];
     try {
-      commands = result.steps.filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => toWireCommand(step.command));
+      commands = result.steps.filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => toWireCommand(step.command, streamIdentity(task)));
     } catch (error) {
       run.dispose();
       this.#sticky.delete(task.run_id);
@@ -3073,7 +3096,7 @@ export class Worker {
         return { scope_id: scopeId };
       },
       checkpoint: async (request) => {
-        const commands = request.commands.map((command) => toWireCommand(command));
+        const commands = request.commands.map((command) => toWireCommand(command, streamIdentity(task)));
         const body: Record<string, unknown> = { checkpoint_id: request.checkpoint_id, start_sequence: request.start_sequence, commands };
         await this.#offloadCommands(body, commands);
         const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
