@@ -22,7 +22,8 @@
   - **To find runs that lost their cleanup,** look for closed runs with a
     `CooperativeCancellationRequested` event and no
     `CooperativeCancellationDelivered`. Do their cleanup by hand where it
-    matters.
+    matters. A run that was cancelled in a scope and cleaned up with
+    `ctx.saga()` has no such event either.
   - `cleanupTimeoutSeconds` counts from the request. Its description said from the
     delivery.
   - **Every other refused completion is reported too,** for example one with a
@@ -32,6 +33,13 @@
   stuck.** The run's own cancellation never arrived, or not even the scope's, so
   no cleanup step ran before the cleanup time was over. Both now arrive in one
   task ([#136](https://github.com/durable-workflow/sdk-typescript/issues/136)).
+  - **Are you affected?** With 0.4.5 to 0.4.7, you are whenever a run is
+    cancelled while it waits in a scope, unless `ctx.saga()` does the cleanup.
+    This is a regression in 0.4.5. In all versions up to 0.4.7, you also are if
+    the request arrives while a workflow task runs that ends in a wait in the
+    scope for a signal or a condition, a child workflow, a group or a
+    `ctx.race()`; then `ctx.saga()` doesn't help. More cleanup time helps in
+    neither case.
   - **The workflow sees two cancellations,** first the scope's and then, at its
     next step outside the scope, the run's own with `scopeId` `'root'`. A single
     cleanup call after the scope would therefore be interrupted before it starts.
