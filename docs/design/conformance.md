@@ -7,10 +7,11 @@ to a commit with its SHA-256 in `fixtures/manifest.json`
 (`npm run fixtures:verify` checks them; `scripts/refresh-fixtures.ts` moves
 them). `npm test` runs every suite marked `pass` below. Suites that need a
 running Server are run against one elsewhere, as noted. The live suites run
-the published npm release, `@durable-workflow/sdk@0.4.8`, installed with
-`scripts/conformance/install.sh npm:0.4.8`, and their 0.4.8 receipts are in
-[`conformance/receipts/0.4.8`](../../conformance/receipts/0.4.8). The 0.4.7, 0.4.6, 0.4.5, 0.4.4, 0.4.3, 0.4.2, 0.4.1, 0.4.0, 0.3.0,
-0.2.1, 0.2.0, 0.1.2 and 0.1.1 receipts stay in [`conformance/receipts/0.4.7`](../../conformance/receipts/0.4.7),
+the published npm release, `@durable-workflow/sdk@0.4.9`, installed with
+`scripts/conformance/install.sh npm:0.4.9`, and their 0.4.9 receipts are in
+[`conformance/receipts/0.4.9`](../../conformance/receipts/0.4.9). The 0.4.8, 0.4.7, 0.4.6, 0.4.5, 0.4.4, 0.4.3, 0.4.2, 0.4.1, 0.4.0, 0.3.0,
+0.2.1, 0.2.0, 0.1.2 and 0.1.1 receipts stay in [`conformance/receipts/0.4.8`](../../conformance/receipts/0.4.8),
+[`conformance/receipts/0.4.7`](../../conformance/receipts/0.4.7),
 [`conformance/receipts/0.4.6`](../../conformance/receipts/0.4.6),
 [`conformance/receipts/0.4.5`](../../conformance/receipts/0.4.5),
 [`conformance/receipts/0.4.4`](../../conformance/receipts/0.4.4),
@@ -31,7 +32,7 @@ and [`conformance/receipts/0.1.1`](../../conformance/receipts/0.1.1).
 | `async-ordering` | pass | `test/workflow/corpus.test.ts` runs every scenario turn by turn, warm and cold, and each upgrade; `test/workflow/randomized-replay.test.ts` and `test/workflow/unhandled-rejection.test.ts` replay the same corpus. See [authoring-model.md](authoring-model.md). |
 | `cancellation` | not applicable | The fixtures record how published Temporal, Restate and DBOS releases behave under cancellation, with Python workers on each engine. They compare other engines and run no Durable Workflow SDK. |
 | `command-keys` | not run | A transport control for SDK and CLI adapters: a loopback proxy that drops the response to one committed request. `handle.signal`, `handle.update` and `client.signalWithStart` send a durable `request_id` (random unless `requestId` is given, through `handle.signalWithOptions` for a signal); `client.start` sends none and relies on the workflow id and `duplicatePolicy`. An adapter would route a `Client` through the proxy against a Native Server, arm the signal, update and signal-with-start routes, resend the same key after the dropped response, and check one admission and the original outcome; for start, that the resend with the same workflow id returns the existing run rather than a second one. This SDK has no command-keys adapter. |
-| `cross-release-replay` | pass | `scripts/conformance/release_replay/` on Native 3.68.0. 0.1.1 recorded the first TypeScript set: the six shared families and the reorder-after-restart control, each resumed by a new process after its checkpoint and replayed offline. 0.1.2 recorded its set the same way with predecessor 0.1.1, and the release comparison passed in both directions: each release replayed the other's exports offline to the same results, resumed the other's runs after the checkpoint to the same decisions and terminal results, and reported the same reorder divergence live and offline. 0.2.0 did the same with predecessor 0.1.2, 0.2.1 with predecessor 0.2.0, 0.3.0 with predecessor 0.2.1, 0.4.0 with predecessor 0.3.0, 0.4.1 with predecessor 0.4.0, 0.4.2 with predecessor 0.4.1, 0.4.3 with predecessor 0.4.2, 0.4.4 with predecessor 0.4.3, 0.4.5 with predecessor 0.4.4, 0.4.6 with predecessor 0.4.5, 0.4.7 with predecessor 0.4.6, and 0.4.8 with predecessor 0.4.7; each one's decision records equal its predecessor's case for case. The sets are retained in `.github` at `sets/typescript/durable-workflow-sdk/<version>/sqlite` (`rollback_window.previous_stable_releases: 1`). |
+| `cross-release-replay` | pass | `scripts/conformance/release_replay/` on Native 3.68.0. 0.1.1 recorded the first TypeScript set: the six shared families and the reorder-after-restart control, each resumed by a new process after its checkpoint and replayed offline. 0.1.2 recorded its set the same way with predecessor 0.1.1, and the release comparison passed in both directions: each release replayed the other's exports offline to the same results, resumed the other's runs after the checkpoint to the same decisions and terminal results, and reported the same reorder divergence live and offline. 0.2.0 did the same with predecessor 0.1.2, 0.2.1 with predecessor 0.2.0, 0.3.0 with predecessor 0.2.1, 0.4.0 with predecessor 0.3.0, 0.4.1 with predecessor 0.4.0, 0.4.2 with predecessor 0.4.1, 0.4.3 with predecessor 0.4.2, 0.4.4 with predecessor 0.4.3, 0.4.5 with predecessor 0.4.4, 0.4.6 with predecessor 0.4.5, 0.4.7 with predecessor 0.4.6, 0.4.8 with predecessor 0.4.7, and 0.4.9 with predecessor 0.4.8; each one's decision records equal its predecessor's case for case. The sets are retained in `.github` at `sets/typescript/durable-workflow-sdk/<version>/sqlite` (`rollback_window.previous_stable_releases: 1`). |
 | `failures` | pass | `failure-envelope-v1.json`: `test/conformance/failures.test.ts`. The installed pairwise matrix (`failures/pairwise`) passes all 8 TypeScript directions on Native 3.69.0 with the npm release, and all 20 directions of the five SDKs; see [below](#failures-installed-pairwise-matrix). The activity causes fixture (`activity-failure-causes-v1.json`, `failures/causes`) is not supported: this SDK's failure report has no `causes` list, so there is no ordered cause chain to send or compare. |
 | `lifecycle` | pass | All 7 cells of `worker-lifecycle-v1.json` pass on Native 3.68.0 with the npm release, and `check_receipts.py` accepts the receipt: `scripts/conformance/worker_lifecycle/`, run by the `worker-lifecycle` workflow. See [below](#lifecycle-worker-lifecycle-v1json). |
 | `parallel-groups` | pass | `fixtures-v1.json`: `test/conformance/parallel-groups.test.ts`. |
@@ -67,8 +68,8 @@ The [shared runner](https://github.com/durable-workflow/.github/tree/main/confor
 runs the `retryable_outer_classification_keeps_inner_stop` case between
 separate producer and receiver workers on a disposable Native 3.69.0. The
 TypeScript adapter, `scripts/conformance/failure_envelope/adapter.ts`, runs
-from the npm registry tarball of 0.4.8, and the receipt records its version,
-its SHA-256 and the `v0.4.8` commit. The other four adapters are Go v1.0.0, PHP 3.52.0, Python 2.44.0 and Rust 5.12.1.
+from the npm registry tarball of 0.4.9, and the receipt records its version,
+its SHA-256 and the `v0.4.9` commit. The other four adapters are Go v1.0.0, PHP 3.52.0, Python 2.44.0 and Rust 5.12.1.
 
 | Direction | Result |
 | --- | --- |
