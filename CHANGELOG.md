@@ -2,6 +2,24 @@
 
 ## 0.4.9 - 2026-12-22
 
+- **A cleanup is no longer lost after a wait for work that has to stop first.**
+  This is about activities and children with the policy
+  `cancellationPolicy: 'wait_cancellation_completed'`. If the run was cancelled
+  while the workflow waited for one, the worker took its end for the end of the
+  wait, and the run's cancellation interrupted the next step instead. That step
+  was usually the first step of the cleanup, so no cleanup ran, and the run still
+  closed as cancelled. Now the workflow gets one `CancelledError`, at the wait
+  ([#140](https://github.com/durable-workflow/sdk-typescript/issues/140)).
+  - **Are you affected?** Only with that policy, if you cancel runs with
+    `requestCancellation()` or use `timeoutCleanupSeconds`. For a child, all
+    earlier versions; there the workflow got a `ChildWorkflowFailure`, so a check
+    for `CancelledError` didn't match either. For an activity, alone or in a
+    group, 0.4.5 to 0.4.8. A `ctx.race()` isn't affected.
+  - **If you can't upgrade yet,** clean up with `ctx.saga()`. Its compensations
+    ran in every case we tested with 0.4.3 to 0.4.8.
+  - **When you upgrade,** existing runs continue. Replace all workers of a task
+    queue: 0.4.8 and earlier can't replay a run that was cancelled this way
+    under 0.4.9.
 - **A completion that the network lost is sent again for as long as the task's
   lease really lasts.** The worker counted the lease from the moment it sent the
   poll, but a poll can wait up to a minute for its task. After a long poll, it
