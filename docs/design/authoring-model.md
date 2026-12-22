@@ -338,9 +338,10 @@ next time. A cold worker creates a new run from the full prefix. The corpus
 tests run both, and they must send identical steps.
 
 Activity results are passed through `options.decodePayload` when one is set.
-That is where the Avro Value codec (`src/codec`) plugs in, for example
-`decodePayload: (p) => decodePayload(p as string)`. A test decodes recorded
-Avro results this way. A decoding error, such as `unsafe_integer` for a
+That is where the Avro Value codec (`src/codec`) plugs in: the worker gives a
+`WorkflowRun` its decoder. `replay(definition, history)` decodes recorded Avro
+envelopes by itself, reads the input from the history or the export, and
+throws when it can't read a payload. A decoding error, such as `unsafe_integer` for a
 `LongValue` past ±(2^53−1), fails the task, not the workflow, and disposes
 the run so it is never reused half-applied. For a payload history records,
 `activate` throws `HistoryPayloadError`, a `CodecError` that names the event

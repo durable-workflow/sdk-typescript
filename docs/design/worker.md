@@ -304,9 +304,12 @@ is gone stops it at once.
   attempt and lease owner as completed, which counts as delivered. For a
   repeated failure, Server 3.73.0 doesn't say how the attempt ended, so the
   worker logs that it doesn't know whether the first copy was recorded.
-- **Shutdown:** a stopping worker gives up on a report after
-  `activityShutdownGraceMs`, or 5 seconds if that is longer, counted from the
-  shutdown or from when the activity ended.
+- **Shutdown:** a stopping worker repeats a report until
+  `activityShutdownGraceMs` after the shutdown, and for at least 5 seconds. It
+  gives up a request without an answer after 10 seconds, and sends the report
+  again. If the outcome of an activity is lost then, `run()` rejects with an
+  `ActivityOutcomesLostError`, as
+  [every SDK does](https://github.com/durable-workflow/.github/issues/933).
 - **Polls** send a `poll_request_id` and keep it while a poll is repeated. If
   the answer with a task was lost, the Server gives the same poll the same
   task again. Otherwise the task would wait until its lease ends.
@@ -734,13 +737,15 @@ Aborting the run signal:
 1. aborts the in-flight long polls;
 2. lets running workflow tasks finish;
 3. waits up to `activityShutdownGraceMs` (default 25 s) for running
-   activities, then aborts their signals with `worker_shutdown`. An activity
+   activities, then names those still running in a warning and aborts their
+   signals with `worker_shutdown`. An activity
    that then rejects is reported as the retryable `worker_lost` failure Go
    reports, so the Server retries it on another worker;
 4. clears the warm run cache and deregisters through
    `/worker/registrations/{id}/deregister` with the registration token.
 
-`run()` resolves when all of that is done.
+`run()` settles when all of that is done. It rejects if the outcome of a
+finished activity didn't reach the Server.
 
 ## Not implemented
 

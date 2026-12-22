@@ -1,5 +1,7 @@
 // Follows the README's "Quickstart" section literally: every command runs as it
-// is written there, and every file has the content shown there.
+// is written there, every file has the content shown there, and the output has
+// the lines shown there. Then, in the same project, it runs the worker and the
+// client of the landing page (site/snippets) in two terminals.
 //
 //   test/consumers/pack.sh
 //   node test/consumers/quickstart/run.ts [node image] [README]
@@ -43,9 +45,9 @@ function blocks(readme: string): Block[] {
     }
     const end = part.indexOf('\n');
     const language = part.slice(0, end);
-    const file = language === 'bash' ? null : (/`([\w.]+\.(?:ts|json))`/.exec(before)?.[1] ?? null);
+    const file = language === 'ts' ? (/`([\w.]+\.ts)`/.exec(before)?.[1] ?? null) : null;
     const text = `${part.slice(end + 1)}\n`;
-    if (language !== 'bash' && file === null) {
+    if (language === 'ts' && file === null) {
       throw new Error(`the README names no file for this block:\n${text}`);
     }
     found.push({ language, text, file });
@@ -127,8 +129,17 @@ try {
     throw new Error("the README's quickstart no longer says how to remove the Server and its data");
   }
   const done: string[] = [];
-  for (const { text, file } of all) {
+  let printed = '';
+  for (const { language, text, file } of all) {
     if (text === cleanUp) {
+      continue;
+    }
+    if (language === 'text') {
+      for (const line of text.trimEnd().split('\n')) {
+        const parts = line.split('…').map((part) => part.replaceAll(/[$()*+.?[\\\]^{|}]/g, '\\$&'));
+        expect(printed, new RegExp(`^${parts.join('.+')}$`, 'm'));
+      }
+      done.push('the output');
       continue;
     }
     if (file !== null) {
@@ -138,26 +149,26 @@ try {
       continue;
     }
     console.log(`\n$ ${text.trimEnd()}`);
-    const [first = '', second = ''] = text.split('\n');
-    if (first.endsWith('node worker.ts')) {
-      await twoTerminals(first, second);
-    } else if (text.includes('docker run')) {
+    const [first = ''] = text.split('\n');
+    if (text.includes('docker run')) {
       expect(await run('bash', ['-e', '-c', text]), /^The Server is ready\.$/m);
     } else {
-      const output = await run('docker', terminal(text));
-      if (text === 'node main.ts\n') {
-        expect(output, /^status=completed$/m);
-        expect(output, /"greeting":"Hello, TypeScript!"/);
-      }
+      printed = await run('docker', terminal(text));
     }
     done.push(first);
   }
-  for (const step of ['main.ts', 'node main.ts', 'workflows.ts', 'worker.ts', 'client.ts', 'DW_WORKER_TOKEN=dev-token node worker.ts', 'tsconfig.json', 'npx tsc']) {
+  for (const step of ['main.ts', 'node main.ts', 'the output']) {
     if (!done.includes(step)) {
       throw new Error(`the README's quickstart no longer has the step "${step}"`);
     }
   }
-  console.log('\nThe README quickstart works as written.');
+  console.log('\nThe README quickstart works as written.\n');
+
+  for (const file of ['workflows.ts', 'worker.ts', 'client.ts']) {
+    await run('docker', ['exec', '-i', PROJECT, 'bash', '-c', `cat > "$(cat /tmp/cwd)/${file}"`], readFileSync(join(HERE, '../../../site/snippets', file), 'utf8'));
+  }
+  await twoTerminals('DW_WORKER_TOKEN=dev-token node worker.ts', 'DW_OPERATOR_TOKEN=dev-token node client.ts');
+  console.log("\nThe landing page's worker and client work as written.");
 } finally {
   if (cleanUp !== null) {
     await run('bash', ['-c', cleanUp]).catch((error: unknown) => console.error(error));

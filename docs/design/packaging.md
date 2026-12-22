@@ -31,7 +31,7 @@ through the `prepack` script, so a tarball always holds a fresh build.
 | `type` | `module` | ESM only. There is no CommonJS build; CommonJS consumers use `require(esm)`. |
 | `sideEffects` | `false` | No module does work on import, so bundlers drop whatever is not used. |
 | `engines.node` | `>=22.18.0` | The first Node.js 22 release that strips types by default, which the repository's tests rely on. |
-| `files` | `dist`, `src` | The build, plus the sources that the declaration maps point into. `npm pack` adds `package.json`, `README.md` and `LICENSE`. |
+| `files` | `dist`, `src`, `CHANGELOG.md` | The build, the sources that the declaration maps point into, and what changed. `npm pack` adds `package.json`, `README.md` and `LICENSE`. |
 | `dependencies` | none | The SDK has no runtime dependencies. |
 | `private` | `false` | Publishing happens only from a `v*` tag in `release.yml`, through npm trusted publishing; no npm token exists, so a checkout cannot publish (see [Releasing](#releasing)). |
 

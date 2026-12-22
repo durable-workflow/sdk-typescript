@@ -18,34 +18,22 @@
   allows it ([#54](https://github.com/durable-workflow/sdk-typescript/issues/54)).
 - **Test workflows without a Server.** `WorkflowTestEnvironment` in
   `@durable-workflow/sdk/testing` runs a workflow in the test's own process, with
-  mocked or real activities and child workflows, and a clock that skips waits. The
-  README has an example
+  mocked or real activities and child workflows, and a clock that skips waits
   ([#55](https://github.com/durable-workflow/sdk-typescript/issues/55)).
 - **The time in workflow code.** `ctx.now()` returns a `Date` that is the same on every
   replay, so code can compare it with a deadline. It is when the run started, and then
-  when the latest result was recorded that the workflow received
+  when the latest result was recorded that the workflow received.
+  `handle.describe()` returns `startedAt`, which `replay()` takes for `ctx.now()`
   ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
 - **Why an activity failed.** Give an `ApplicationFailure` a `FailureCause` as its
   `cause`, and workflow code in any SDK finds its type and message in the failure's
   `causes`. The Server takes causes with `DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true`;
   without it the failure arrives as before
   ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
-- **A fetched history has its times.** The events of `handle.history()` came without
-  `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
-  `handle.describe()` now returns `startedAt`, which `replay()` takes for `ctx.now()`.
-- **`replay()` no longer reports unchanged code as nondeterministic.** That happened with a
-  history from a Server unless you gave `decodePayload`, because the workflow got the
-  recorded results undecoded. `replay(workflow, await handle.history())` now decodes them
-  and takes the input from the history, and `replay()` also takes the file that
-  `dw workflow:history-export` writes. Give `decodePayload` only for encrypted payloads. A
-  payload that can't be decoded is an error that says so.
 - **Forgotten arguments no longer compile.** `client.start(workflow, { … })` without the
   `args` that the workflow requires is a type error now, as are `signalWithStart` and
   `ctx.child`. So is an activity or a handler whose result lacks a field of the declared
   type.
-- **`replay()` takes the history of every race.** Without the Server's capabilities as an
-  option, it reported a race as nondeterministic, unless it was between an activity and
-  a timer.
 - **Waiting for an update survives a Server that is away.** Once the Server had accepted
   an update, one failed read still ended `handle.update()` with an error. It now waits
   on for up to 5 minutes, as `handle.result()` does.
@@ -57,6 +45,32 @@
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
   a schedule, such as its triggers and changes, also after it was deleted.
   `historyPage()` returns one page.
+
+## 0.5.6 - 2026-12-22
+
+- **`replay()` no longer reports unchanged code as nondeterministic.** That happened with a
+  history from a Server unless you gave `decodePayload`, because the workflow got the
+  recorded results undecoded. `replay(workflow, await handle.history())` now decodes them
+  and takes the input from the history, and `replay()` also takes the file that
+  `dw workflow:history-export` writes. Give `decodePayload` only for encrypted payloads. A
+  payload that can't be decoded is an error that says so.
+- **`replay()` takes the history of every race.** Without the Server's capabilities as an
+  option, it reported a race as nondeterministic, unless it was between an activity and
+  a timer.
+- **A fetched history has its times.** The events of `handle.history()` came without
+  `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
+- **A stopping worker no longer hides that a finished activity's result was lost.** When
+  the Server doesn't answer until the shutdown time is over, the worker names the
+  activity, its workflow and the attempt, and says what follows. `worker.run()` then
+  rejects with an `ActivityOutcomesLostError`, so the process ends with an error. Until
+  now it ended with exit code 0.
+- **A stopping worker keeps to its shutdown time.** An activity that finished late got the
+  whole time again for its report, which could outlast the platform's limit. The report
+  now ends with the shutdown time, but is tried for 5 seconds at least, and a request
+  without an answer is sent again after 10 seconds. The worker also names an activity that
+  still runs when the time is over.
+- **A short README.** It is a quickstart with links; everything else is in the
+  [TypeScript guide](https://durable-workflow.com/docs/polyglot/typescript/).
 
 ## 0.5.5 - 2026-12-22
 
