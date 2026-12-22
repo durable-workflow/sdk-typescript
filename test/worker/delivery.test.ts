@@ -406,4 +406,45 @@ describe('A poll', () => {
     const [first, second] = server.calls('/worker/activity-tasks/poll').map(({ body }) => body['poll_request_id']);
     assert.notEqual(first, second);
   });
+
+  for (const [name, options, limit, warnings] of [
+    ['is repeated without a warning when the Server chose the wait', {}, 75_000, 0],
+    ['is repeated with a warning when the worker chose the wait', { pollTimeoutSeconds: 20 }, 35_000, 1],
+  ] as const) {
+    test(`that gets no answer in time ${name}`, async (t) => {
+      const server = new FakeServer();
+      const realTimeout = globalThis.setTimeout;
+      const realNow = performance.now.bind(performance);
+      let passed = 0;
+      t.mock.method(performance, 'now', () => realNow() + passed);
+      t.mock.method(globalThis, 'setTimeout', ((callback: () => void, ms: number) =>
+        ms === limit
+          ? realTimeout(() => {
+              passed += limit;
+              callback();
+            }, 20)
+          : realTimeout(callback, ms)) as typeof setTimeout);
+      let silent = 1;
+      const sent: unknown[] = [];
+      const { subject, lines } = worker(server, {
+        ...options,
+        fetch: async (input, init) => {
+          if (String(input).endsWith('/worker/activity-tasks/poll')) {
+            sent.push(JSON.parse(String(init?.body)).poll_request_id);
+            if (silent-- > 0) {
+              return await new Promise<never>((_, reject) => {
+                init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+              });
+            }
+          }
+          return await server.fetch(input, init);
+        },
+      });
+      await running(subject, async () => {
+        await server.until('/worker/activity-tasks/poll', 1);
+      });
+      assert.equal(sent[1], sent[0]);
+      assert.equal(lines.filter((line) => line.message === 'activity poll failed').length, warnings, JSON.stringify(lines));
+    });
+  }
 });

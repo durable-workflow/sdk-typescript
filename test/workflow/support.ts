@@ -749,15 +749,18 @@ function asClaim(value: unknown): TaskClaim | undefined {
 
 /**
  * Drives a workflow through tasks. A script entry may return the claim of the
- * next task (`history.signal(...)`, `history.update(...)`).
+ * next task (`history.signal(...)`, `history.update(...)`). `prepare` runs
+ * before the first task.
  */
 export async function drive(
   definition: WorkflowDefinition<readonly unknown[], unknown>,
   script: ReadonlyArray<(history: History, result: ActivationResult) => unknown>,
   runOptions: WorkflowRunOptions = options(),
   mode: 'warm' | 'cold' = 'warm',
+  prepare: (history: History) => unknown = () => undefined,
 ): Promise<{ results: ActivationResult[]; history: History }> {
   const history = new History();
+  prepare(history);
   const results: ActivationResult[] = [];
   let run = new WorkflowRun(definition, runOptions);
   try {

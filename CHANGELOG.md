@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.4.5 - 2026-12-22
+
+- **A run that is cancelled before its next step now observes the
+  cancellation.** `requestCancellation()` could arrive before the run's first
+  workflow task, or between two steps. If the next step was then a child, a
+  condition, a signal wait, a group or a race, the worker sent that step, the
+  Server refused it with `cancellation_cleanup_command_not_available` or
+  `development_selection_cancellation_unqualified`, and the task repeated. After
+  the run's cleanup time, 10 minutes by default, the Server closed it as
+  `cancelled` without running its `catch` and `finally` blocks. All earlier
+  versions do this.
+  - **Runs that are stuck now** go on by themselves after the upgrade, if their
+    cleanup time isn't over.
+  - **Runs that ended this way** have a `WorkflowCancelled` event with the
+    `cancellation_cleanup` outcome `deadline_expired`. Do their cleanup by hand
+    where it matters.
+  - **An activity or a timer** as the next step isn't started any more. Before,
+    an activity ran to its end although the run was already cancelled.
+  - **Still open:** the Server refuses a version marker (`patched()`,
+    `getVersion()`), a memo or search attribute upsert, a signal to another
+    workflow and a cancellation scope until the cancellation is delivered. A run
+    that needs one of them before its next wait still ends at its cleanup
+    deadline ([server#2056](https://github.com/durable-workflow/server/issues/2056)).
+- **A run no longer stops when a wait finishes while its cancellation is being
+  delivered.** If an activity, a timer or a child finished in those few
+  milliseconds, history lists its outcome before the delivery. The next cold
+  replay then took the outcome, and the run stopped with
+  `workflow_nondeterministic`. All earlier versions do this, for a cancelled run
+  and for a cancelled scope. Since 0.4.0 it only shows after a restart, on
+  another worker, or when the run has left the worker's cache.
+  - **If a scope was cancelled,** upgrade and then repair the run with
+    `client.handle(workflowId).repair()`.
+  - **If the run was cancelled,** the Server refuses the repair. It closes the
+    run at the end of its cleanup time, and the rest of the cleanup code doesn't
+    run. Do that cleanup by hand where it matters.
+  - **Still open:** a member of a group that finishes in those milliseconds
+    while the group goes on. If workflow code reads that member by itself, a
+    cold replay can run a cleanup step twice
+    ([#120](https://github.com/durable-workflow/sdk-typescript/issues/120)).
+- An idle worker no longer logs `poll failed` every 75 seconds when the
+  Server's `DW_WORKER_POLL_TIMEOUT` is longer than that. This started in 0.4.4.
+  No task was lost.
+- A query on a run whose cancellation isn't delivered yet is answered. It used
+  to fail.
+- Replay accepts the history of a run that ended without observing its
+  cancellation. It used to report a different result.
+
 ## 0.4.4 - 2026-12-22
 
 **Check the runs that you cancelled.** In 0.1.1 to 0.4.3, a run or a scope

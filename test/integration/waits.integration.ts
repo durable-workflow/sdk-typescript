@@ -28,7 +28,12 @@ const other = defineSignal<[]>('it.waits.other');
 const signals = { signals: [first, second, poke, other] };
 const echo = defineActivity<[string], string>('it.waits.echo');
 const endless = defineActivity<[], string>('it.waits.endless');
+const brief = defineActivity<[], string>('it.waits.brief');
 const activities = [
+  implementActivity(brief, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    return 'done';
+  }),
   implementActivity(echo, async (_context, text) => `echo:${text}`),
   implementActivity(endless, async (context) => {
     await new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true }));
@@ -241,6 +246,68 @@ const runAfterHeld = defineWorkflow(
   signals,
 );
 
+type Steps = (ctx: WorkflowContext) => PromiseLike<unknown>;
+
+/** What a run is about to wait for when its cancellation arrives. */
+const nextSteps: Record<string, Steps> = {
+  ...interrupted,
+  'group with a timer': (ctx) => ctx.all([ctx.activity(echo, 'x'), ctx.sleep(600), ctx.sleep(700)]),
+  'group of children': (ctx) => ctx.all([ctx.child(child), ctx.child(child)]),
+  race: (ctx) => ctx.race({ work: ctx.activity(echo, 'x'), timeout: ctx.sleep(600) }),
+  'side effect, then a condition': async (ctx) => {
+    await ctx.sideEffect(() => 'noted');
+    await ctx.condition('open', () => false);
+  },
+};
+
+const cancelledAhead = defineWorkflow('it.waits.cancelled-ahead', async (ctx, kind: string, first: boolean) => {
+  try {
+    if (!first) {
+      await ctx.sleep(1);
+    }
+    await (nextSteps[kind] as Steps)(ctx);
+  } catch (error) {
+    await ctx.activity(echo, 'cleanup 1');
+    await ctx.activity(echo, 'cleanup 2');
+    throw error;
+  }
+  return 'finished';
+});
+
+/** Waits that settle within about a second, and the event that settles each. */
+const settling: Record<string, [Steps, string]> = {
+  activity: [(ctx) => ctx.activity(brief), 'ActivityCompleted'],
+  timer: [(ctx) => ctx.sleep(1), 'TimerFired'],
+  child: [(ctx) => ctx.child(child, { args: [1] }), 'ChildRunCompleted'],
+  group: [(ctx) => ctx.all([ctx.activity(brief)]), 'ActivityCompleted'],
+  race: [(ctx) => ctx.race({ work: ctx.activity(brief), timeout: ctx.sleep(600) }), 'SelectionResolved'],
+  any: [(ctx) => ctx.any({ work: ctx.activity(brief), timeout: ctx.sleep(600) }), 'SelectionResolved'],
+};
+
+const overtaken = defineWorkflow(
+  'it.waits.overtaken',
+  async (ctx, kind: string, scoped: boolean) => {
+    const wait = (settling[kind] as [Steps, string])[0];
+    let seen = 'settled';
+    try {
+      if (scoped) {
+        await ctx.cancellationScope(async (scope) => {
+          ctx.setSignalHandler(poke, () => scope.cancel('stop'));
+          await wait(scope);
+        });
+      } else {
+        await wait(ctx);
+      }
+    } catch (error) {
+      seen = (error as Error).name;
+    }
+    await ctx.activity(echo, 'cleanup 1');
+    await ctx.activity(echo, 'cleanup 2');
+    return seen;
+  },
+  signals,
+);
+
 let serverCapabilities: ServerCapabilities | undefined;
 
 async function capabilities(): Promise<ServerCapabilities> {
@@ -436,5 +503,74 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
         }),
       );
     });
+  });
+
+  test('a run that is cancelled before its next step observes it there', async () => {
+    const taskQueue = unique('ts-it-waits');
+    const definitions = { taskQueue, workflows: [cancelledAhead, child], activities };
+    const start = (first: boolean) =>
+      Promise.all(
+        Object.keys(nextSteps).map(async (kind) => ({ kind, first, handle: await client().start(cancelledAhead, { workflowId: unique('waits'), taskQueue, args: [kind, first] }) })),
+      );
+    const later = await start(false);
+    await withWorker(definitions, async () => {
+      await Promise.all(later.map(({ handle }) => opened(handle, 'TimerScheduled', 1)));
+    });
+    // No worker runs now, so each request comes before the run's next task.
+    await Promise.all(later.map(({ handle }) => opened(handle, 'TimerFired', 1)));
+    const runs = [...later, ...(await start(true))];
+    await Promise.all(runs.map(({ handle }) => handle.requestCancellation('stop')));
+    await withWorker(definitions, async () => {
+      await Promise.all(
+        runs.map(async ({ kind, first, handle }) => {
+          const name = `${kind}, ${first ? 'before the first task' : 'between two steps'}`;
+          await eventually(async () => ((await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000);
+          const events = (await handle.history()) as unknown as HistoryEvent[];
+          const delivered = events.find((event) => event.event_type === 'CooperativeCancellationDelivered');
+          const at = (first ? 1 : 2) + (kind.startsWith('side effect') ? 1 : 0);
+          assert.equal(delivered?.payload['sequence'], at, name);
+          const cleanups = events.filter((event) => event.event_type === 'ActivityCompleted');
+          assert.deepEqual(cleanups.map((event) => event.payload['sequence']), [at + 1, at + 2], name);
+          await replayRecorded(cancelledAhead as never, events, [kind, first]);
+        }),
+      );
+    });
+  });
+
+  test('a wait that settles while its cancellation is delivered replays as cancelled', async () => {
+    const cases = Object.keys(settling).flatMap((kind) => [true, false].map((scoped) => ({ kind, scoped })));
+    await Promise.all(
+      cases.map(async ({ kind, scoped }) => {
+        const name = `${kind}, ${scoped ? 'scope' : 'run'}`;
+        const settles = (settling[kind] as [Steps, string])[1];
+        const taskQueue = unique('ts-it-waits');
+        const handle = await client().start(overtaken, { workflowId: unique('waits'), taskQueue, args: [kind, scoped] });
+        let held = 0;
+        const options = {
+          taskQueue,
+          workflows: [overtaken, child],
+          activities,
+          stickyCacheSize: 0,
+          fetch: (async (input, init) => {
+            if (/\/(cancellation-scopes\/prepare|deliver-cancellation)$/.test(String(input)) && held++ === 0) {
+              await opened(handle, settles, 1);
+            }
+            return await fetch(input, init);
+          }) as typeof fetch,
+        };
+        await withWorker(options, async () => {
+          await eventually(async () => ((await count(handle, 'ActivityScheduled')) + (await count(handle, 'TimerScheduled')) + (await count(handle, 'ChildWorkflowScheduled')) > 0 ? true : undefined));
+          await (scoped ? handle.signal(poke) : handle.requestCancellation('stop'));
+          await eventually(async () => ((await count(handle, 'WorkflowCompleted')) + (await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000).catch(() =>
+            assert.fail(`${name} did not close`),
+          );
+        });
+        const events = (await handle.history()) as unknown as HistoryEvent[];
+        const settled = events.findIndex((event) => event.event_type === settles);
+        const delivery = events.findIndex((event) => /^CancellationScopeDeliveryPrepared$|^CooperativeCancellationDelivered$/.test(event.event_type));
+        assert.ok(settled > 0 && settled < delivery, `${name}: the outcome comes before the delivery in history`);
+        await replayRecorded(overtaken as never, events, [kind, scoped]);
+      }),
+    );
   });
 });

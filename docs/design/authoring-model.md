@@ -413,9 +413,19 @@ delivery within its claim until five seconds before the lease expires, as Go
 does. If the claim ends first, the task ends with no steps. A child's close
 wakes the run to deliver again, but Native 3.68.0 does not wake it for a
 late activity acknowledgement (durable-workflow/server#1946), so an activity
-should stop within one workflow-task lease. An `abandon` activity is not fenced: the workflow sees its
-outcome if Native recorded it before the delivery, and the cancellation
-otherwise.
+should stop within one workflow-task lease. An `abandon` activity is not fenced
+and runs on, but the workflow sees the cancellation at the call it waited on.
+
+**An outcome recorded before the delivery.** Native refuses a delivery only at a
+wait that closed before the request. An activity, a timer or a child can
+therefore finish while the task that delivers is running, and history then lists
+the outcome before the delivery. A delivery, of a scope or of the run, names the
+wait the workflow was held at, so replay applies it before an outcome that would
+have ended that wait. An outcome that leaves a group open keeps its place in
+history, because the workflow may have read that member by itself. Times aren't
+used, as Server nodes can have different clocks. If the member finished during
+the delivery itself, history doesn't tell whether the workflow saw it
+(https://github.com/durable-workflow/sdk-typescript/issues/120).
 
 **The run's own cancellation.** `handle.requestCancellation()` records
 `CooperativeCancellationRequested`. The engine delivers it at the root
@@ -428,6 +438,29 @@ workflow closes with is recorded as `WorkflowCancelled` with
 false`), the result is `outcome: 'released'` and the worker reports nothing.
 `handle.cancel()` is unchanged: Native closes the run at once. The error's
 `cancellationCause` is `cancellation`.
+
+**A cancellation that arrives before the next step.** The request can be
+recorded before the run's first task, or between two steps. The step the
+workflow then waits on isn't sent, because Native refuses most steps until the
+workflow has observed the cancellation. The delivery takes the step's place:
+
+- A single call is delivered at the call's own kind and sequence.
+- A group, a race or an `any` that was never sent is delivered as one
+  `parallel` boundary with its member count as `sequence_span`. The delivery
+  still takes one sequence, so the first cleanup step comes right after it.
+  Go counts the same way; PHP, Python and Rust count every member.
+- Steps before it in the same task, such as a side effect or a call that isn't
+  awaited, are sent first, by themselves. Native then offers another task for
+  the delivery.
+
+Native 3.73.0 refuses a version marker, a memo or search attribute upsert, a
+signal to another workflow and the opening of a cancellation scope in such a
+task (https://github.com/durable-workflow/server/issues/2056). A run that needs
+one of them before its next wait ends at its cleanup deadline, and its cleanup
+code doesn't run.
+
+A query replays without delivering anything. It sees the workflow as it was
+before the cancellation.
 
 **Timeout cleanup.** A run started with `timeoutCleanupSeconds` (or a child
 started with it) reserves the end of its execution or run timeout for
