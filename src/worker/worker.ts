@@ -807,6 +807,11 @@ function claimLost(error: unknown): boolean {
   return error instanceof LocalClaimLost || (error instanceof ServerError && (error.status === 409 || error.status === 404) && CLAIM_LOST.has(error.reason));
 }
 
+/** Whether a refused completion means that the task isn't this worker's to report: another claim holds it, or it's already settled. */
+function taskSettled(error: ServerError): boolean {
+  return claimLost(error) || registrationLost(error) || error.reason === 'task_not_leased' || error.reason === 'conflicting_completion';
+}
+
 /**
  * The workflow task's claim ended while a local activity ran: its lease could
  * not be renewed, the run's cancellation arrived, or the worker shut down.
@@ -2916,6 +2921,9 @@ export class Worker {
         });
         return;
       }
+      if (error instanceof ServerError && !transient(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
+        return;
+      }
       throw error;
     }
     const runStatus = typeof answer?.['run_status'] === 'string' ? answer['run_status'] : null;
@@ -3304,6 +3312,28 @@ export class Worker {
       }
     }
     return null;
+  }
+
+  /**
+   * Fails a task whose completion the Server refused. The Server recorded
+   * nothing and still leases the task to this worker, so without the report
+   * nobody gets the task until the lease ends, and `/debug` doesn't show why.
+   * A run that is being cancelled may not have that long. False if the Server
+   * refuses the report too.
+   *
+   * The report has a reason of its own, and the Server's is in the message: some
+   * reasons, and without one some words in the message, would block the run.
+   */
+  async #reportRefusal(task: WorkflowTask, refusal: ServerError): Promise<boolean> {
+    try {
+      await this.#failWorkflowTask(task, { type: 'WorkflowTaskCompletionRefused', message: refusal.message, reason: 'workflow_task_completion_refused' });
+      return true;
+    } catch (error) {
+      if (error instanceof ServerError) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async #failWorkflowTask(task: WorkflowTask, failure: WorkflowTaskFault): Promise<void> {

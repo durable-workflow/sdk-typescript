@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.4.8 - 2026-12-22
+
+- **Cancelling a run no longer loses its cleanup when one of its workflow tasks
+  is running.** The same goes for a run that reaches its work deadline with
+  `timeoutCleanupSeconds`. If such a task ended in a wait for a signal or a
+  condition, a child workflow, a group or a `ctx.race()`, the Server refused its
+  completion, as it should: the cancellation has to be delivered first. But the
+  worker only logged the refusal and kept the task until its lease ended, 60
+  seconds later. If the run had less time than that for its cleanup, it was
+  closed and no cleanup step ran. All earlier versions do this. Now the worker
+  reports the task as failed, and the cleanup starts within seconds
+  ([#134](https://github.com/durable-workflow/sdk-typescript/issues/134)).
+  - **Are you affected?** You are if a run can get 60 seconds or less for its
+    cleanup: `cleanupTimeoutSeconds` on `requestCancellation()`, where the
+    Server's default is 600, or `timeoutCleanupSeconds` on a start or a child.
+    With 0.4.5 to 0.4.7 and a longer time, the cleanup ran, but up to 60 seconds
+    late. With 0.4.4 and earlier, a longer time doesn't help.
+  - **If you can't upgrade yet,** use 0.4.5 or later and set both times well
+    above 60, for example to 300.
+  - **To find runs that lost their cleanup,** look for closed runs with a
+    `CooperativeCancellationRequested` event and no
+    `CooperativeCancellationDelivered`. Do their cleanup by hand where it
+    matters. A run that was cancelled in a scope and cleaned up with
+    `ctx.saga()` has no such event either.
+  - `cleanupTimeoutSeconds` counts from the request. Its description said from the
+    delivery.
+  - **Every other refused completion is reported too,** for example one with a
+    command that the Server doesn't know. `/debug` shows the Server's reason, and
+    the task comes back with a growing delay instead of once a minute.
+- **A run cancelled while it waits in a cancellation scope no longer gets
+  stuck.** The run's own cancellation never arrived, or not even the scope's, so
+  no cleanup step ran before the cleanup time was over. Both now arrive in one
+  task ([#136](https://github.com/durable-workflow/sdk-typescript/issues/136)).
+  - **Are you affected?** With 0.4.5 to 0.4.7, you are whenever a run is
+    cancelled while it waits in a scope, unless `ctx.saga()` does the cleanup.
+    This is a regression in 0.4.5. In all versions up to 0.4.7, you also are if
+    the request arrives while a workflow task runs that ends in a wait in the
+    scope for a signal or a condition, a child workflow, a group or a
+    `ctx.race()`; then `ctx.saga()` doesn't help. More cleanup time helps in
+    neither case.
+  - **The workflow sees two cancellations,** first the scope's and then, at its
+    next step outside the scope, the run's own with `scopeId` `'root'`. A single
+    cleanup call after the scope would therefore be interrupted before it starts.
+    Clean up with `ctx.saga()`, which holds the second one back, or make the call
+    again when it rejects with a `CancelledError` whose `scopeId` is `'root'`.
+    The README shows both. With 0.4.4 and earlier, the first cleanup activity
+    could still start.
+  - **Runs that are stuck now** continue when they get any signal, once the
+    worker is upgraded and while they have cleanup time left. `handle.repair()`
+    doesn't help.
+  - **Going back to an earlier version:** it can't replay a run in which 0.4.8
+    delivered a scope's cancellation before the scope's wait was sent. It
+    reports nondeterminism.
+- **A scope's cancellation is no longer missed when a step in the scope
+  finishes just before the worker delivers it.** If a child workflow completed,
+  an activity in a group failed or a `ctx.race()` got its winner in that moment,
+  the workflow went on to its next step. It didn't see the cancellation while
+  that step was open, and never saw it if the workflow ended afterwards. All
+  earlier versions do this. Now the cancellation arrives at the step that
+  finished, because it was requested first
+  ([#130](https://github.com/durable-workflow/sdk-typescript/issues/130)).
+  - **Runs that are past this point and still open** are cancelled when their
+    next step finishes, once the worker is upgraded. To cancel one at once, send
+    it the signal or update that cancels the scope again. That works with
+    earlier versions too. `handle.repair()` doesn't help.
+  - **To find them,** look for a `CancellationScopeRequested` event without a
+    later `CancellationScopeDeliveryPrepared` for the same `scope_id`.
+  - **Runs that ended without seeing the cancellation** can't be changed. Their
+    cleanup didn't run, so do it by hand where it matters.
+- **A refused workflow task no longer blocks its run as nondeterministic.** If
+  the task had opened a cancellation scope before the SDK refused it, for
+  example because it cancelled that scope and opened another one inside it, the
+  second attempt reported nondeterminism. Now each attempt gets the same
+  refusal, and the run goes on by itself once the workflow is fixed
+  ([#131](https://github.com/durable-workflow/sdk-typescript/issues/131)).
+  - **Runs that are blocked already** need `handle.repair()` after the workflow
+    is fixed.
+
 ## 0.4.7 - 2026-12-22
 
 - **A promise that workflow or activity code leaves behind no longer stops the

@@ -425,6 +425,19 @@ and the cancellation is delivered at that latest opening. Replay also accepts a
 recorded delivery that names an earlier one. A condition that already held
 recorded nothing, so a later wait's delivery never belongs to it.
 
+If the awaited call finishes after the request and before the delivery, the
+cancellation still arrives at that call, and its outcome isn't used. The engine
+can't leave the delivery to a later task: Native offers a task for the request
+only while the run has no other open one, so the task that brings the outcome
+may be the last (#130). Once history records a later step, a task has already
+gone on from the outcome, and the delivery waits for the next awaited call.
+
+When the run itself is being cancelled, Native refuses most new steps in a scope
+as well. A scope's delivery then takes the place of a wait that was never sent,
+as the run's delivery does (see "A cancellation that arrives before the next
+step"). A group or selection is one `parallel` boundary here too, but Native
+counts every member: the next step comes after the whole span.
+
 The worker calls `prepare` then `deliver`. On delivery the engine rejects the
 boundary and every unsettled call in the scope and its unshielded descendants
 with `CancelledError` (`scopeId`, `reason`) and aborts `scope.signal`.
@@ -500,6 +513,16 @@ signal to another workflow and the opening of a cancellation scope in such a
 task (https://github.com/durable-workflow/server/issues/2056). A run that needs
 one of them before its next wait ends at its cleanup deadline, and its cleanup
 code doesn't run.
+
+**A run cancelled while the workflow waits in a scope.** Native sends the request
+on to every unshielded scope, so there are two deliveries: the scope's, and the
+run's at the next root step. Both happen in one task, because Native may not
+offer another. The workflow sees two `CancelledError`s, first with the scope's
+`scopeId` and then with `root`, as in the Go and PHP SDKs. Saga compensations
+hold the run's delivery back, so they see only the first. In SDK 0.4.5 to 0.4.7
+the second delivery never came, and in all versions up to 0.4.7 the first never
+came if the scope's wait was refused
+(https://github.com/durable-workflow/sdk-typescript/issues/136).
 
 A query replays without delivering anything. It sees the workflow as it was
 before the cancellation.

@@ -316,7 +316,7 @@ export interface ResultOptions {
 
 /** Options for {@link WorkflowHandle.requestCancellation}. */
 export interface CancellationRequestOptions {
-  /** Whole seconds the workflow has for cleanup after the cancellation is delivered; the Server's default when omitted. */
+  /** Whole seconds, from the request on, that the run has to receive the cancellation and clean up; then the Server closes it as cancelled. The Server's default when omitted: 600. */
   cleanupTimeoutSeconds?: number;
 }
 

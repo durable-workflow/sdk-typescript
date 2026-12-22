@@ -74,8 +74,7 @@ for (const mode of ['warm', 'cold'] as const) {
             assert.equal(history.events.find((event) => event.event_type === 'CooperativeCancellationDelivered')?.payload['sequence'], expected);
           });
 
-          // The scripted Server records no scope on a child; the live suite covers it.
-          test(`scope: ${name}`, { skip: kind === 'child' }, async () => {
+          test(`scope: ${name}`, async () => {
             // Handling the signal that cancels the scope wakes a condition wait too.
             const { results } = await drive(cancelled('scope', held, wait), [...script, (h) => h.signal('test.stop'), () => undefined], undefined, mode);
             const last = results.at(-1);

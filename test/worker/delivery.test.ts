@@ -314,6 +314,65 @@ describe('A workflow task', () => {
     assert.equal(lines.filter(({ level }) => level === 'error').length, 0);
   });
 
+  const refusals: Array<[string, Answer]> = [
+    ['a wait that a cancelled run may not start', outage(422, { reason: 'validation_failed', message: 'the run is being cancelled' })],
+    ['a command it does not accept', outage(400, { reason: 'invalid_command' })],
+    ['a rule that conflicts', outage(409, { reason: 'some_conflict' })],
+    ['a reason that would block the run', outage(422, { reason: 'unsupported_payload_codec' })],
+    ['a 503 that is final', outage(503, { reason: 'some_rule' })],
+  ];
+  for (const [name, refusal] of refusals) {
+    test(`is reported as failed when the Server refuses its completion: ${name}`, async () => {
+      const server = new FakeServer();
+      script(server, '/complete', () => refusal);
+      server.workflowTasks.push(startTask('r1', 'test.order'));
+      const { subject, lines } = worker(server, { workflows: [order] });
+      await running(subject, async () => {
+        await server.until('/fail');
+        await settle();
+      });
+      assert.equal(server.calls('/complete').length, 1);
+      const [report, ...more] = server.calls('/fail');
+      assert.equal(more.length, 0);
+      const failure = report?.body['failure'] as Record<string, unknown>;
+      assert.equal(failure['type'], 'WorkflowTaskCompletionRefused');
+      // The Server blocks a run for some reasons, so this one is the worker's own.
+      assert.equal(failure['reason'], 'workflow_task_completion_refused');
+      assert.match(failure['message'] as string, new RegExp(String((refusal as { body: Record<string, unknown> }).body['reason'])));
+      assert.deepEqual(lines.map(({ level }) => level), ['warn']);
+    });
+  }
+
+  for (const reason of ['task_not_leased', 'lease_expired', 'lease_owner_mismatch', 'workflow_task_attempt_mismatch', 'conflicting_completion', 'run_closed', 'stale_worker_registration', 'lease_credential_mismatch']) {
+    test(`that is no longer this worker's is not reported: ${reason}`, async () => {
+      const server = new FakeServer();
+      script(server, '/complete', () => outage(409, { reason }));
+      server.workflowTasks.push(startTask('r1', 'test.order'));
+      const { subject, lines } = worker(server, { workflows: [order] });
+      await running(subject, async () => {
+        await server.until('/complete');
+        await settle();
+      });
+      assert.equal(server.calls('/fail').length, 0);
+      assert.equal(lines.filter(({ level }) => level === 'error').length, 1);
+    });
+  }
+
+  test('whose completion and report are both refused is logged with the first refusal', async () => {
+    const server = new FakeServer();
+    script(server, '/complete', () => outage(422, { reason: 'first' }));
+    script(server, '/fail', () => outage(409, { reason: 'second' }));
+    server.workflowTasks.push(startTask('r1', 'test.order'));
+    const { subject, lines } = worker(server, { workflows: [order] });
+    await running(subject, async () => {
+      await server.until('/fail');
+      await settle();
+    });
+    const errors = lines.filter(({ level }) => level === 'error');
+    assert.equal(errors.length, 1);
+    assert.match(JSON.stringify(errors[0]), /first/);
+  });
+
   test('reads a history page again', async () => {
     const server = new FakeServer();
     script(server, '/history', lost, () => ({ status: 200, body: { history_events: [], next_history_page_token: null } }));
