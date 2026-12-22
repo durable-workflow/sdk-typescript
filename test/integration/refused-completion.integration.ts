@@ -62,7 +62,8 @@ describe('a run that is cancelled while its workflow task runs', { skip }, () =>
         const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind, taskQueue] });
         await assert.rejects(handle.result());
         const types = eventTypes(await history(taskQueue, String(handle.runId)));
-        assert.equal(answers[0], 422);
+        // Server 3.75.0 takes the task back itself. Before, it refused the completion.
+        assert.ok(answers[0] === 422 || answers[0] === 409, `the first completion was answered with ${answers[0]}`);
         assert.equal(types.at(-1), 'WorkflowCancelled');
         assert.ok(types.includes('CooperativeCancellationDelivered'));
         assert.equal(cleanups, 1);

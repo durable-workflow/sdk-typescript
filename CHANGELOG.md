@@ -9,8 +9,9 @@
   Two cases are still refused, because the Server has no way to continue them:
   - right after an awaited `ctx.localActivity()`
     ([server#2101](https://github.com/durable-workflow/server/issues/2101)). The
-    run stops there until the code changes. Put an activity or a timer between
-    the two, for example `await ctx.sleep(1)`. The error message now says so.
+    run stops there until the code changes, and every new attempt runs the local
+    activity again. Put an activity or a timer between the two, for example
+    `await ctx.sleep(1)`. The error message now says so.
   - if the cancellation of the first scope was already requested, for example
     because the whole run is being cancelled
     ([server#2100](https://github.com/durable-workflow/server/issues/2100)).
@@ -19,6 +20,10 @@
   routes`. `replay()` threw the same error for changed code that opens a scope
   where history records another step; it now reports `nondeterminism`
   ([#153](https://github.com/durable-workflow/sdk-typescript/issues/153)).
+- **Queries and updates with a validator work while a cancelled scope waits for
+  its work to stop.** With the policy `wait_cancellation_completed`, they failed
+  with `delivering a scope cancellation needs workflow-task routes` until the
+  activity or child had stopped, and the update was refused.
 - A lost connection while the worker opens a scope or saves the steps before it
   now costs 10 seconds, not 30. The cleanup of a cancelled scope has 30 seconds
   by default, so the longer wait could use up all of it.

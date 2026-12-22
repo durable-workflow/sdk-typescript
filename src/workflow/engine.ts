@@ -5407,7 +5407,9 @@ class RunCore {
       }
       const routes = this.#routes;
       if (routes === undefined) {
-        throw new Error('delivering a scope cancellation needs workflow-task routes');
+        // A query, an update check or an offline replay stops where the
+        // workflow task stops while the scope's work comes to an end.
+        return 'waiting';
       }
       const answer = await routes.deliverScope({
         sequence,

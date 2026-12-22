@@ -178,4 +178,36 @@ describe('A replay without routes that reaches a scope', () => {
     assert.ok(result.outcome === 'nondeterminism', JSON.stringify(result));
     assert.deepEqual([result.nondeterminism.at_sequence, result.nondeterminism.recorded_event_type], [2, 'TimerScheduled']);
   });
+
+  test('answers a query while a prepared delivery waits for an activity to stop', async () => {
+    const cancelled = defineWorkflow(
+      'test.reopen',
+      async (ctx) => {
+        let at = 'started';
+        ctx.setQueryHandler(state, () => at);
+        await ctx
+          .cancellationScope((scope) => {
+            ctx.setSignalHandler(stop, () => scope.cancel('stop'));
+            at = 'scope';
+            return scope.activity(work, 'slow');
+          })
+          .catch(() => {
+            at = 'cancelled';
+          });
+        await ctx.activity(work, 'cleanup');
+      },
+      { queries: [state], signals: [stop] },
+    );
+    const { history } = await drive(cancelled, [(h) => h.signal('test.stop'), () => undefined]);
+    const at = (type: string): number => history.events.findIndex((event) => event.event_type === type);
+    const [prepared, delivered] = [at('CancellationScopeDeliveryPrepared'), at('CancellationScopeDelivered')];
+    assert.ok(prepared > 0 && delivered > prepared);
+    for (const [length, value] of [[prepared, 'scope'], [prepared + 1, 'scope'], [delivered, 'scope'], [delivered + 1, 'cancelled']] as const) {
+      const run = new WorkflowRun(cancelled, withoutRoutes());
+      const result = await run.activate(history.events.slice(0, length));
+      assert.equal(result.outcome, 'open');
+      assert.deepEqual(run.query('test.state'), { found: true, value }, `after ${length} events`);
+      run.dispose();
+    }
+  });
 });
