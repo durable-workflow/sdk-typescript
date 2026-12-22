@@ -32,7 +32,7 @@
     <section class="dw-quickstart" id="first-workflow" aria-labelledby="first-workflow-title">
       <div class="dw-section-heading"><p class="dw-kicker">Start here</p><h2 id="first-workflow-title">Run your first workflow</h2><p>It charges for an order, waits 30 seconds and ships it. You need Docker and Node.js 22.18 or newer.</p></div>
       <ol class="dw-steps dw-steps--flow">
-        <li><span class="dw-step-number">01</span><h3>Start a local Server</h3><p>Its token is <code>dev-token</code>.</p><div class="dw-code"><pre><code><span id="dw-command-server">docker rm -f durable-workflow-server &gt;/dev/null 2&gt;&amp;1 || true
+        <li><span class="dw-step-number">01</span><h3>Start a local Server</h3><p>Its token is <code>dev-token</code>.</p><figure class="dw-panel"><figcaption>Terminal <button type="button" class="dw-copy" data-dw-copy="dw-command-server" aria-label="Copy the Server commands">Copy</button></figcaption><pre><code><span id="dw-command-server">docker rm -f durable-workflow-server &gt;/dev/null 2&gt;&amp;1 || true
 docker run -d --pull always --name durable-workflow-server \
   -p 127.0.0.1:8080:8080 \
   -v durable-workflow-quickstart:/app/database \
@@ -42,20 +42,20 @@ docker run -d --pull always --name durable-workflow-server \
   durableworkflow/server:3
 
 until curl -sf http://localhost:8080/api/ready &gt;/dev/null; do sleep 1; done
-echo "The Server is ready."</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-server" aria-label="Copy the Server commands">Copy</button></div></li>
-        <li><span class="dw-step-number">02</span><h3>Create a project</h3><div class="dw-code"><pre><code><span id="dw-command-project">mkdir orders
+echo "The Server is ready."</span></code></pre></figure></li>
+        <li><span class="dw-step-number">02</span><h3>Create a project</h3><figure class="dw-panel"><figcaption>Terminal <button type="button" class="dw-copy" data-dw-copy="dw-command-project" aria-label="Copy the project commands">Copy</button></figcaption><pre><code><span id="dw-command-project">mkdir orders
 cd orders
 npm init -y
 npm pkg set type=module
-npm install @durable-workflow/sdk</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-project" aria-label="Copy the project commands">Copy</button></div></li>
+npm install @durable-workflow/sdk</span></code></pre></figure></li>
         <li><span class="dw-step-number">03</span><h3>Save three files</h3>
           <div class="dw-snippets">
-            <figure><figcaption><code>workflows.ts</code>: the workflow and the names of its activities</figcaption><div class="dw-code"><pre><code id="dw-file-workflows"><!-- dw:snippet workflows.ts --></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-file-workflows" aria-label="Copy workflows.ts">Copy</button></div></figure>
-            <figure><figcaption><code>worker.ts</code>: a worker that runs the workflow and the activities</figcaption><div class="dw-code"><pre><code id="dw-file-worker"><!-- dw:snippet worker.ts --></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-file-worker" aria-label="Copy worker.ts">Copy</button></div></figure>
-            <figure><figcaption><code>client.ts</code>: a client that places an order</figcaption><div class="dw-code"><pre><code id="dw-file-client"><!-- dw:snippet client.ts --></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-file-client" aria-label="Copy client.ts">Copy</button></div></figure>
+            <div><p>The workflow and the names of its activities:</p><figure class="dw-panel"><figcaption>workflows.ts <button type="button" class="dw-copy" data-dw-copy="dw-file-workflows" aria-label="Copy workflows.ts">Copy</button></figcaption><pre><code id="dw-file-workflows"><!-- dw:snippet workflows.ts --></code></pre></figure></div>
+            <div><p>A worker that runs the workflow and the activities:</p><figure class="dw-panel"><figcaption>worker.ts <button type="button" class="dw-copy" data-dw-copy="dw-file-worker" aria-label="Copy worker.ts">Copy</button></figcaption><pre><code id="dw-file-worker"><!-- dw:snippet worker.ts --></code></pre></figure></div>
+            <div><p>A client that places an order:</p><figure class="dw-panel"><figcaption>client.ts <button type="button" class="dw-copy" data-dw-copy="dw-file-client" aria-label="Copy client.ts">Copy</button></figcaption><pre><code id="dw-file-client"><!-- dw:snippet client.ts --></code></pre></figure></div>
           </div></li>
-        <li><span class="dw-step-number">04</span><h3>Start the worker</h3><div class="dw-code"><pre><code><span aria-hidden="true">$ </span><span id="dw-command-worker">node worker.ts</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-worker" aria-label="Copy the worker command">Copy</button></div></li>
-        <li><span class="dw-step-number">05</span><h3>Place an order in a second terminal</h3><div class="dw-code"><pre><code><span aria-hidden="true">$ </span><span id="dw-command-client">node client.ts 1001</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-client" aria-label="Copy the client command">Copy</button></div>
+        <li><span class="dw-step-number">04</span><h3>Start the worker</h3><figure class="dw-panel"><figcaption>Terminal <button type="button" class="dw-copy" data-dw-copy="dw-command-worker" aria-label="Copy the worker command">Copy</button></figcaption><pre><code><span id="dw-command-worker">node worker.ts</span></code></pre></figure></li>
+        <li><span class="dw-step-number">05</span><h3>Place an order in a second terminal</h3><figure class="dw-panel"><figcaption>Terminal <button type="button" class="dw-copy" data-dw-copy="dw-command-client" aria-label="Copy the client command">Copy</button></figcaption><pre><code><span id="dw-command-client">node client.ts 1001</span></code></pre></figure>
           <p>The worker prints <code>Charging for order 1001</code>. <strong>Now stop it with Ctrl+C</strong>, and start it again. It ships the order when the 30 seconds are over, and it doesn't charge a second time.</p>
           <p>Waterline shows every step of the run at <a href="http://localhost:8080/waterline/">localhost:8080/waterline</a>. Sign in with <code>dev-token</code>. Use another number for the next order, because each workflow ID can be used once.</p></li>
       </ol>
@@ -64,7 +64,7 @@ npm install @durable-workflow/sdk</span></code></pre><button type="button" class
 
     <section class="dw-details" aria-labelledby="types-title">
       <div class="dw-section-heading"><h2 id="types-title">Check the types</h2><p>Node.js runs the files as they are. For type checks, run <code>npm install --save-dev typescript @types/node</code> and save this as <code>tsconfig.json</code>.</p></div>
-      <div class="dw-code"><pre><code><span id="dw-command-tsconfig">{
+      <figure class="dw-panel"><figcaption>tsconfig.json <button type="button" class="dw-copy" data-dw-copy="dw-command-tsconfig" aria-label="Copy the tsconfig setting">Copy</button></figcaption><pre><code><span id="dw-command-tsconfig">{
   "compilerOptions": {
     "module": "nodenext",
     "target": "es2023",
@@ -74,7 +74,7 @@ npm install @durable-workflow/sdk</span></code></pre><button type="button" class
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true
   }
-}</span></code></pre><button type="button" class="dw-copy" data-dw-copy="dw-command-tsconfig" aria-label="Copy the tsconfig setting">Copy</button></div>
+}</span></code></pre></figure>
       <p class="dw-after-steps"><code>moduleResolution</code> can also be <code>node16</code> or <code>bundler</code>. If your project has a build that writes JavaScript, replace <code>noEmit</code> with <code>outDir</code> and <code>allowImportingTsExtensions</code> with <code>"rewriteRelativeImportExtensions": true</code>. The package is ES modules; CommonJS code can <code>require()</code> it.</p>
     </section>
 
