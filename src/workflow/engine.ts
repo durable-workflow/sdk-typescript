@@ -191,7 +191,11 @@ type SelectionMode = 'race' | 'any';
 interface ScopeState {
   readonly root: boolean;
   readonly parent: ScopeState | null;
-  readonly shieldParent: boolean;
+  shieldParent: boolean;
+  /** Whether `shieldParent` comes from a cancellation shield around the call, not from its options. */
+  shieldedByBody: boolean;
+  /** Its place in the order in which this run opened scopes and began shields. */
+  openedAt: number;
   readonly controller: AbortController;
   readonly ops: Set<OpState>;
   readonly combinators: Set<CombinatorState>;
@@ -1308,7 +1312,9 @@ class RunCore {
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
   #resettle = false;
   /** How many saga compensation passes are running; while any is, the run's cancellation is not delivered. */
-  #shields = 0;
+  /** The shields that are running, each by its place in the order of scopes and shields. */
+  readonly #shields = new Set<number>();
+  #opened = 0;
   #closed = false;
   #disposed = false;
   #refusal: WorkflowShapeError | null = null;
@@ -1357,11 +1363,12 @@ class RunCore {
    * makes, as the Go, PHP, Python and Rust SDKs shield saga compensation.
    */
   async shielded<T>(body: () => PromiseLike<T> | T): Promise<T> {
-    this.#shields++;
+    const shield = ++this.#opened;
+    this.#shields.add(shield);
     try {
       return await body();
     } finally {
-      this.#shields--;
+      this.#shields.delete(shield);
     }
   }
 
@@ -2552,7 +2559,11 @@ class RunCore {
       settle(handle as DurablePromise<unknown>, false, new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason));
       return handle;
     }
-    const scope = this.#newScope(parent, options.shieldParent === true);
+    // Only a shield that began in the parent scope is between the two. A scope
+    // whose parent is inside the same shield is still cancelled with its parent.
+    const shielded = [...this.#shields].some((shield) => shield > parent.openedAt);
+    const scope = this.#newScope(parent, options.shieldParent === true || shielded);
+    scope.shieldedByBody = options.shieldParent !== true && shielded;
     this.#slots.push({ type: 'scope', scope });
     const context = new ScopeContext(this, scope);
     let result: unknown;
@@ -2577,6 +2588,8 @@ class RunCore {
       root: parent === null,
       parent,
       shieldParent,
+      shieldedByBody: false,
+      openedAt: ++this.#opened,
       controller: new AbortController(),
       ops: new Set(),
       combinators: new Set(),
@@ -4606,6 +4619,10 @@ class RunCore {
     const recorded = this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence);
     if (recorded !== undefined) {
       scope.id = String(recorded.payload['scope_id']);
+      if (scope.shieldedByBody) {
+        // 0.5.0 and earlier opened a scope inside a shield like any other.
+        scope.shieldParent = recorded.payload['shield_parent'] === true;
+      }
     } else {
       const routes = this.#routes;
       if (routes === undefined) {
@@ -4907,7 +4924,7 @@ class RunCore {
 
   /** Whether the run's cancellation is still to be delivered and nothing holds it back. */
   #runCancellationWaits(): boolean {
-    return this.#runRequest !== null && !this.#runRequest.delivered && this.#shields === 0;
+    return this.#runRequest !== null && !this.#runRequest.delivered && this.#shields.size === 0;
   }
 
   /**
@@ -6678,8 +6695,10 @@ export class WorkflowContext {
    * ```
    *
    * The run's cancellation arrives at the first wait after `body`, if it
-   * hasn't yet. A scope's cancellation isn't held back: open the scope with
-   * `shieldParent` for that. The Server's cleanup deadline stays as it is.
+   * hasn't yet. A scope opened while `body` runs isn't cancelled with the run
+   * the scope around the shield either; its own `cancel()` works as always. The
+   * cancellation of a scope around the shield isn't held back. The Server's
+   * cleanup deadline stays as it is.
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
   cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {
