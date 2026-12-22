@@ -16,12 +16,19 @@ const deliveredAt = (history: History): unknown[] => history.events.filter((even
 
 const openings = (history: History) => history.events.filter((event) => event.event_type === 'CancellationScopeOpened');
 
-/** The run's request, which reaches every open scope that isn't shielded from it. */
+/** Passes a request on to the scopes inside `parent`, except those that are shielded from it, as Native does. */
+function passOn(history: History, parent: string): void {
+  for (const { payload } of openings(history)) {
+    if (payload['parent_scope_id'] === parent && payload['shield_parent'] !== true) {
+      history.propagateScopeRequest(String(payload['scope_id']), parent);
+      passOn(history, String(payload['scope_id']));
+    }
+  }
+}
+
 function cancelRun(history: History): void {
   history.requestRunCancellation('stop');
-  for (const event of openings(history).filter(({ payload }) => payload['shield_parent'] !== true)) {
-    history.propagateScopeRequest(String(event.payload['scope_id']), 'root');
-  }
+  passOn(history, 'root');
 }
 
 /** Drives `body` to its result and checks that every task's history replays. */
@@ -101,7 +108,7 @@ describe('ctx.cancellationShield()', () => {
         mode,
       );
       assert.deepEqual(result, ['one', 'two', 'cancelled root']);
-      assert.deepEqual(openings(history).map((event) => event.payload['shield_parent']), [true, true]);
+      assert.deepEqual(openings(history).map((event) => event.payload['shield_parent']), [true, false]);
       assert.deepEqual(deliveredAt(history), [5]);
     });
 
@@ -128,6 +135,38 @@ describe('ctx.cancellationShield()', () => {
         mode,
       );
       assert.deepEqual(result, ['cancelled scope', 'one']);
+    });
+  }
+
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`a scope inside passes its own cancellation on to a scope nested in it, unless a shield is between them, ${mode}`, async () => {
+      const stop = defineSignal<[]>('test.stop');
+      for (const between of [false, true]) {
+        const { result, history } = await outcome(
+          async (ctx) =>
+            await ctx.cancellationShield(async () =>
+              ctx
+                .cancellationScope(async (outer) => {
+                  ctx.setSignalHandler(stop, () => {
+                    outer.cancel('enough');
+                  });
+                  const nested = () => outer.cancellationScope((inner) => inner.activity(work, '1')).catch(isCancelled);
+                  return await (between ? ctx.cancellationShield(nested) : nested());
+                })
+                .catch(isCancelled),
+            ),
+          [
+            (h) => h.signal('test.stop'),
+            (h) => {
+              passOn(h, String(openings(h)[0]?.payload['scope_id']));
+            },
+            ...(between ? [(h: History) => h.complete(3, 'one')] : []),
+          ],
+          mode,
+        );
+        assert.equal(result, between ? 'one' : 'cancelled scope');
+        assert.deepEqual(openings(history).map((event) => event.payload['shield_parent']), [true, between]);
+      }
     });
   }
 

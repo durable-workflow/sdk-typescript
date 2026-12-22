@@ -800,7 +800,10 @@ runs, the run's own cooperative cancellation is not delivered at its awaits.
 It is delivered at the first await after the body, if the workflow makes
 one. A scope opened while the body runs is opened with `shield_parent`, so
 Native does not pass a request of the run or of the parent scope on to it.
-Its own request is delivered as always. SDK 0.5.0 opened such a scope without
+Its own request is delivered as always. That holds only if the shield began
+after the parent scope opened: a scope nested in a scope that is itself inside
+the shield is opened without `shield_parent`, so that it is still cancelled
+with its parent. SDK 0.5.0 opened such a scope without
 `shield_parent`; replay follows what history records. Every scope opened
 during that time counts, also one that concurrent code outside the body opens.
 The cancellation of a scope around the shield is not held back

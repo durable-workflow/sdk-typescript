@@ -60,7 +60,49 @@ const flow = defineWorkflow(
   { signals: [go, stop] },
 );
 
+/** `outer` is in the shield and cancels itself; `inner` is nested in it, with or without a shield between them. */
+const nested = defineWorkflow(
+  'it.shielded.nested',
+  async (ctx, between: boolean) =>
+    await ctx.cancellationShield(() =>
+      ctx
+        .cancellationScope(async (outer) => {
+          ctx.setSignalHandler(stop, () => {
+            outer.cancel('enough');
+          });
+          const open = async () => {
+            try {
+              return await outer.cancellationScope((inner) => inner.sleep(between ? 3 : 600).then(() => 'finished'));
+            } catch (error) {
+              return error instanceof CancelledError ? 'cancelled' : String(error);
+            }
+          };
+          return await (between ? ctx.cancellationShield(open) : open());
+        })
+        .catch((error: unknown) => (error instanceof CancelledError ? 'cancelled' : String(error))),
+    ),
+  { signals: [stop] },
+);
+
 describe('a scope inside a cancellation shield', { skip }, () => {
+  for (const between of [false, true]) {
+    test(`passes its own cancellation on to a scope nested in it${between ? ', unless a shield is between them' : ''}`, { timeout: 60_000 }, async () => {
+      const taskQueue = unique('shielded-nested');
+      await withWorker({ taskQueue, workflows: [nested] }, async () => {
+        const handle = await client().start(nested, { workflowId: taskQueue, taskQueue, args: [between] });
+        const events = () => history(taskQueue, String(handle.runId));
+        await eventually(async () => ((await events()).some(({ event_type }) => event_type === 'TimerScheduled') ? true : undefined));
+        await handle.signal(stop);
+        assert.equal(await handle.result(), between ? 'finished' : 'cancelled');
+        const recorded = await events();
+        assert.deepEqual(
+          recorded.filter(({ event_type }) => event_type === 'CancellationScopeOpened').map(({ payload }) => payload['shield_parent']),
+          [true, between],
+        );
+      });
+    });
+  }
+
   for (const kind of [...Object.keys(waits), 'stopped']) {
     test(kind === 'stopped' ? 'can be cancelled by itself' : `is not cancelled with the run: ${kind}`, { timeout: 60_000 }, async () => {
       const taskQueue = unique('shielded');
