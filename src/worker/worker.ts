@@ -26,7 +26,7 @@ import {
 } from './attempts.ts';
 import { openRejectionScope, RejectionOwner, type RejectionScope } from './rejections.ts';
 import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
-import { classifyFailure, type FailureReport, failureReport } from '../failure.ts';
+import { type CauseLimits, causeLimits, classifyFailure, failureCauses, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
@@ -382,6 +382,9 @@ interface ActivityTask {
   /** How the Server retries the activity. */
   retry_policy?: { max_attempts?: number | null; backoff_seconds?: number[] | null; non_retryable_error_types?: string[] | null } | null;
 }
+
+/** The Server took no causes with a failure: a worker of the workflow's type doesn't read them, or it finds the list invalid. */
+const CAUSES_REFUSED: ReadonlySet<string> = new Set(['activity_failure_causes_reader_unavailable', 'invalid_activity_failure_causes']);
 
 /** What follows a failed attempt under the activity's retry policy, in words, or null when the claim carries none. */
 function afterFailure(task: ActivityTask, failure: FailureReport): string | null {
@@ -1172,6 +1175,8 @@ export class Worker {
   #clusterCapabilities: Record<string, unknown> = {};
   /** Whether the last registration declared `activity_heartbeat_resume`. */
   #heartbeatResume = false;
+  /** The limits of the failure causes the Server takes, or null when it takes none. */
+  #causeLimits: CauseLimits | null = null;
   #running = false;
   #stop: AbortController | null = null;
   #activityControllers = new Set<AbortController>();
@@ -1475,6 +1480,7 @@ export class Worker {
       serverCapabilities: regServerCaps,
     });
     this.#clusterCapabilities = cluster;
+    this.#causeLimits = causeLimits(regServerCaps['activity_failure_cause_chain']);
     this.#heartbeatResume = heartbeatResume;
     this.#stickyHistorySuffix = stickyHistorySuffix;
     this.#workerSessionsNegotiated =
@@ -1593,7 +1599,8 @@ export class Worker {
       (body['capabilities'] as string[]).push('update_validation_tasks');
     }
     if (this.#workflows.size > 0) {
-      (body['capabilities'] as string[]).push('local_activities');
+      // Workflow code reads the causes of a failure as `ActivityFailure.causes`.
+      (body['capabilities'] as string[]).push('local_activities', 'activity_failure_cause_chain_reader');
       // Timeout cleanup arrives as the run's cooperative cancellation, which
       // this worker delivers, so it takes it, as the Go, PHP, Python and Rust
       // SDKs do. Native admits a start that reserves cleanup time only when
@@ -3553,7 +3560,8 @@ export class Worker {
       });
       return;
     }
-    await this.#failActivity(task, failureReport(error, 'TypeScriptActivityFailure'), error);
+    const causes = this.#causeLimits === null ? [] : failureCauses(error, this.#causeLimits);
+    await this.#failActivity(task, { ...failureReport(error, 'TypeScriptActivityFailure'), ...(causes.length === 0 ? {} : { causes }) }, error);
   }
 
   /**
@@ -3786,23 +3794,31 @@ export class Worker {
       message: failure.message,
       ...(typeof stack === 'string' ? { stack } : {}),
     });
-    await this.#reportActivity(task, 'fail', { failure });
+    const { causes, ...bare } = failure;
+    await this.#reportActivity(task, 'fail', { failure }, causes === undefined ? undefined : { failure: bare });
   }
 
-  /** Reports an attempt's outcome, repeating the report until the Server answers it or the lease ends. */
-  async #reportActivity(task: ActivityTask, action: 'complete' | 'fail', fields: Record<string, unknown>): Promise<void> {
+  /**
+   * Reports an attempt's outcome, repeating the report until the Server answers
+   * it or the lease ends. When the Server refuses the causes of a failure, it
+   * recorded nothing, and `withoutCauses` is sent.
+   */
+  async #reportActivity(task: ActivityTask, action: 'complete' | 'fail', fields: Record<string, unknown>, withoutCauses?: Record<string, unknown>): Promise<void> {
     const operation = `${action} activity task`;
     const named = { taskId: task.task_id, activityType: task.activity_type };
-    const body = { ...this.#activityFence(task), ...fields };
+    let body = { ...this.#activityFence(task), ...fields };
     let refused = false;
     try {
       await this.#deliver(operation, this.#claimEnds(task), named, async (signal, repeated) => {
+        const send = () => this.#transport.request(operation, `/worker/activity-tasks/${segment(task.task_id)}/${action}`, { plane: 'worker', body, signal, timeoutMs: REQUEST_TIMEOUT_MS });
         try {
-          await this.#transport.request(operation, `/worker/activity-tasks/${segment(task.task_id)}/${action}`, {
-            plane: 'worker',
-            body,
-            signal,
-            timeoutMs: REQUEST_TIMEOUT_MS,
+          await send().catch((error: unknown) => {
+            if (withoutCauses === undefined || !(error instanceof ServerError) || !CAUSES_REFUSED.has(String(error.reason))) {
+              throw error;
+            }
+            this.#logger.warn?.('the Server refused the causes of an activity failure; the failure is reported without them', { ...named, reason: error.reason });
+            body = { ...body, ...withoutCauses };
+            return send();
           });
         } catch (error) {
           if (!(repeated && error instanceof ServerError && error.status === 409)) {

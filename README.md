@@ -273,7 +273,9 @@ The worker speaks worker protocol 1.20 over the global `fetch`, encodes and
 decodes every payload with the Avro codec at the wire boundary, and on
 shutdown drains running work before it deregisters. Throw
 `ApplicationFailure` from an activity or workflow to report a portable
-failure type, a non-retryable flag and details.
+failure type, a non-retryable flag and details. A `FailureCause` as its `cause`
+tells the workflow why, in `causes` of the `ActivityFailure` it catches; the
+Server takes causes with `DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true`.
 
 The worker prints what happens to it on standard error: its registration, failed
 workflow tasks, failed activity attempts and requests it repeats. Pass your own

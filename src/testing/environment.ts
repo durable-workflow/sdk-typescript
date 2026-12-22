@@ -6,7 +6,7 @@ import { decodeArguments, encodeArguments, fromEnvelope, toEnvelope } from '../t
 import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, NoWorkerSessionError } from '../worker/activity.ts';
 import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
 import { toWireCommand } from '../worker/wire.ts';
-import { failureReport } from '../failure.ts';
+import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
 import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
 import { NondeterminismError, WorkflowShapeError } from '../workflow/errors.ts';
 import type { Command, DeliveryAnswer, HistoryEvent, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, ServerCapabilities, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
@@ -950,7 +950,9 @@ export class WorkflowTestEnvironment {
       }
       const report = (): void => {
         if (current()) {
-          this.#attemptEnded(run, sequence, execution, settledLocalAttempt(settled, false, []), null);
+          const attempt = settledLocalAttempt(settled, false, []);
+          const causes = !settled.ok && attempt.kind === 'failed' ? failureCauses(settled.error, CAUSE_LIMITS) : [];
+          this.#attemptEnded(run, sequence, execution, causes.length === 0 || attempt.kind !== 'failed' ? attempt : { ...attempt, failure: { ...attempt.failure, causes } }, null);
         }
       };
       if (due <= this.#now) {
@@ -1023,7 +1025,7 @@ export class WorkflowTestEnvironment {
       });
       return;
     }
-    const exception = { type: failed.type, message: failed.message, non_retryable: failed.nonRetryable, ...(failed.failure.details === undefined ? {} : { details: failed.failure.details }) };
+    const exception = { type: failed.type, message: failed.message, non_retryable: failed.nonRetryable, ...(failed.failure.details === undefined ? {} : { details: failed.failure.details }), ...(failed.failure.causes === undefined ? {} : { causes: failed.failure.causes }) };
     history.fail(sequence, failed.message, { activity_execution_id: `activity-${sequence}`, exception_type: failed.type, non_retryable: failed.nonRetryable, exception });
   }
 

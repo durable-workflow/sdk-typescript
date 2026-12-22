@@ -30,7 +30,7 @@ import {
 } from '../streams.ts';
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
-import { ApplicationFailure, classifyFailure } from '../failure.ts';
+import { type ActivityFailureCause, ApplicationFailure, classifyFailure } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle, watch } from './durable-promise.ts';
@@ -968,7 +968,8 @@ function recordedActivityFailure(
   if (recordedDetails !== undefined && recordedDetails !== null) {
     failure.details = decode(recordedDetails);
   }
-  return new ActivityFailure(message, activityType, failure);
+  const causes = eventType === 'ActivityFailed' ? (payload['exception'] as Record<string, unknown> | null | undefined)?.['causes'] : undefined;
+  return new ActivityFailure(message, activityType, Array.isArray(causes) ? { ...failure, causes: (causes as ActivityFailureCause[]).map(({ type, message }) => ({ type, message })) } : failure);
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {

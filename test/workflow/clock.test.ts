@@ -3,13 +3,13 @@
 // JavaScript date has their milliseconds.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineQuery, defineSignal, defineWorkflow, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { provedStart } from '../../src/workflow/clock.ts';
 import type { WorkflowContext } from '../../src/workflow/index.ts';
+import { conformanceFixture } from '../conformance/support.ts';
 import { capabilities } from '../corpus/harness.ts';
 
 interface Vectors {
@@ -18,7 +18,7 @@ interface Vectors {
   cases: { id: string; replay_clock?: unknown; expected: Record<string, unknown> }[];
 }
 
-const vectors = (name: string): Vectors => JSON.parse(readFileSync(new URL(`./fixtures/shared/replay-clock/vectors-${name}v1.json`, import.meta.url), 'utf8')) as Vectors;
+const vectors = (name: string): Vectors => conformanceFixture(`replay-clock/vectors-${name}v1.json`);
 /**
  * Fills in what the shared histories leave out and this SDK reads: a group's
  * policy, a condition's fingerprint and occurrence, a signal's id. Their race

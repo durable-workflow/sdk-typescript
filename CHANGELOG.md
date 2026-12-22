@@ -25,6 +25,11 @@
   replay, so code can compare it with a deadline. It is when the run started, and then
   when the latest result was recorded that the workflow received
   ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
+- **Why an activity failed.** Give an `ApplicationFailure` a `FailureCause` as its
+  `cause`, and workflow code in any SDK finds its type and message in the failure's
+  `causes`. The Server takes causes with `DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true`;
+  without it the failure arrives as before
+  ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
 - **A fetched history has its times.** The events of `handle.history()` came without
   `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
   `handle.describe()` now returns `startedAt`, which `replay()` takes for `ctx.now()`.

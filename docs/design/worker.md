@@ -645,7 +645,14 @@ Outcomes:
 
 - a returned value is encoded and sent to `complete`;
 - a thrown `ApplicationFailure` reports its `type`, `message`,
-  `non_retryable` and encoded `details`;
+  `non_retryable` and encoded `details`. The `FailureCause`s below it are its
+  `causes`, within the limits of `activity_failure_cause_chain` in the
+  registration's answer, and not sent without that capability. They end at the
+  first the Server would refuse; none is cut. When the Server refuses them
+  (409 `activity_failure_causes_reader_unavailable`, 422
+  `invalid_activity_failure_causes`) it recorded nothing, and the failure is
+  sent again without them. A worker with workflows declares
+  `activity_failure_cause_chain_reader`;
 - any other `Error` reports its `name` as the type, and a thrown non-error
   reports `TypeScriptActivityFailure`;
 - after a `lease_lost` abort nothing is reported, because the Server has

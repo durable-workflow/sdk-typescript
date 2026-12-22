@@ -2,6 +2,7 @@
 // reports when the authored shape cannot be sent.
 
 import { CodecError } from '../codec/errors.ts';
+import type { ActivityFailureCause } from '../failure.ts';
 
 /**
  * Why the SDK refused an authored shape. Every refusal happens before a
@@ -153,11 +154,13 @@ export class ActivityFailure extends Error {
    * whichever SDK reported it), or `undefined` when none were recorded.
    */
   readonly details: unknown;
+  /** The causes the activity reported with its failure, the immediate one first. Usually empty: see `FailureCause`. */
+  readonly causes: readonly ActivityFailureCause[];
 
   constructor(
     message: string,
     activityType: string,
-    details: { failureType?: string | null; nonRetryable?: boolean; timeoutKind?: string | null; details?: unknown } = {},
+    details: { failureType?: string | null; nonRetryable?: boolean; timeoutKind?: string | null; details?: unknown; causes?: readonly ActivityFailureCause[] } = {},
   ) {
     super(message);
     this.name = 'ActivityFailure';
@@ -166,6 +169,7 @@ export class ActivityFailure extends Error {
     this.nonRetryable = details.nonRetryable === true;
     this.timeoutKind = details.timeoutKind ?? null;
     this.details = details.details;
+    this.causes = details.causes ?? [];
   }
 }
 
