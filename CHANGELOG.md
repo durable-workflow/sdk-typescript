@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.1 - 2026-12-22
+
+**Upgrade if you run a worker with 0.1.1 to 0.4.0.** With default settings,
+those workers start an activity again if it is running when the worker sends
+its heartbeat, every 10 seconds. The copies run at the same time, whatever the
+retry policy says, and the Server refuses the result of an attempt that was
+replaced. An activity that spans several heartbeats might never complete. Any
+activity can be affected, including short ones, so check side effects such as
+payments or emails for duplicates. Upgrading the worker fixes it, and no
+Server upgrade is needed.
+
+- **Cause:** the worker did not tell the Server which process it was, so its
+  own heartbeat made the Server call its open polls stale. The worker then
+  registered again, which puts its running activities back in the queue.
+- **Process identity:** the worker now sends its process ID and start time
+  with its registration and heartbeats.
+- **Server outages:** a worker cut off from the Server for more than 30
+  seconds also registered again and restarted its running activities. It now
+  sends a heartbeat first and keeps its registration when the Server accepts
+  it.
+- **Proxy errors:** a 404 from something other than the Server, such as a
+  proxy, no longer makes the worker register again.
+
 ## 0.4.0 - 2026-12-21
 
 - **Worker sessions:** `ActivityOptions.workerSession` (`id`, `taskQueue`,
