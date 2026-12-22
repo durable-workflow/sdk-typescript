@@ -175,6 +175,7 @@ describe('An activity outcome', () => {
     assert.deepEqual(
       lines.map(({ message }) => message),
       [
+        'activity attempt failed',
         'could not fail activity task; trying again while the claim lasts',
         'the attempt was already closed when its failure was sent again; the Server does not say whether it recorded the first copy',
       ],
@@ -388,7 +389,7 @@ describe('A workflow task', () => {
         await settle();
       });
       assert.equal(server.calls('/fail').length, 0);
-      assert.equal(lines.filter(({ level }) => level === 'error').length, 1);
+      assert.deepEqual(lines.map(({ level }) => level), ['warn']);
     });
   }
 

@@ -1,0 +1,48 @@
+/**
+ * What a worker without a `logger` prints: a newcomer has to see why a run
+ * doesn't go on.
+ */
+import assert from 'node:assert/strict';
+import { type TestContext, test } from 'node:test';
+
+import { defineActivity, defineWorkflow, encodeArguments, implementActivity, Worker, type WorkerOptions } from '../../src/index.ts';
+import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
+
+const charge = defineActivity<[], string>('test.charge');
+const broken = defineWorkflow('test.broken', async (ctx) => Promise.all([ctx.activity(charge), ctx.activity(charge)]));
+
+async function printed(t: TestContext, options: Partial<WorkerOptions>): Promise<string[]> {
+  const lines: string[] = [];
+  for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+    t.mock.method(console, level, (message: string, fields: unknown) => void lines.push(`${level} ${message} ${JSON.stringify(fields)}`));
+  }
+  const server = new FakeServer();
+  server.workflowTasks.push(workflowTask({ run: 'r1', type: 'test.broken', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
+  server.activityTasks.push(activityTask({ id: 'x', type: 'test.charge', arguments: encodeArguments([]) }));
+  const worker = new Worker({
+    endpoint: 'http://server',
+    taskQueue: 'q',
+    fetch: server.fetch,
+    workflows: [broken],
+    activities: [implementActivity(charge, async () => Promise.reject(new Error('card declined')))],
+    ...options,
+  });
+  const stop = new AbortController();
+  const done = worker.run({ signal: stop.signal });
+  await server.until('/fail', 2);
+  stop.abort();
+  await done;
+  return lines;
+}
+
+test('a worker without a logger prints its events on the console', async (t) => {
+  const lines = await printed(t, {});
+  assert.equal(lines.filter((line) => line.startsWith('info [durable-workflow] worker registered')).length, 1);
+  assert.match(lines.join('\n'), /warn \[durable-workflow\] workflow task failed .*ungrouped_concurrent_await.*ctx\.all/);
+  assert.match(lines.join('\n'), /warn \[durable-workflow\] activity attempt failed .*test\.charge.*card declined/);
+  assert.equal(lines.some((line) => line.startsWith('debug')), false);
+});
+
+test('an empty logger prints nothing', async (t) => {
+  assert.deepEqual(await printed(t, { logger: {} }), []);
+});

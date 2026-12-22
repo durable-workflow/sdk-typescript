@@ -125,6 +125,27 @@ describe('HttpTransport', () => {
     });
   });
 
+  test('a 401 says when no token was set', async () => {
+    const server = fakeFetch(() => json(401, { reason: 'unauthorized', message: 'Invalid or missing authentication token.' }));
+    const send = (token?: string): Promise<unknown> => new HttpTransport({ endpoint: 'http://server', fetch: server.fetch, token }).request('start workflow', '/workflows', { plane: 'control', body: {} });
+    await assert.rejects(send(), /missing authentication token\. The request had no token: set the `token` option\.$/);
+    await assert.rejects(send('wrong'), /missing authentication token\.$/);
+  });
+
+  test('a start with a used workflow ID says what to do', async () => {
+    const server = fakeFetch(() => json(409, { reason: 'instance_already_started', workflow_id: 'order-42', message: null }));
+    const transport = new HttpTransport({ endpoint: 'http://server', fetch: server.fetch });
+    await assert.rejects(transport.request('start workflow', '/workflows', { plane: 'control', body: {} }), /already started with the ID order-42; an ID can be used once/);
+  });
+
+  test('a request that never reached the Server names the cause', async () => {
+    const send = (cause: unknown): Promise<unknown> =>
+      new HttpTransport({ endpoint: 'http://server', fetch: async () => Promise.reject(new TypeError('fetch failed', { cause })) }).request('poll', '/worker/x', { plane: 'worker', body: {} });
+    await assert.rejects(send(new Error('connect ECONNREFUSED 127.0.0.1:8080')), /fetch failed \(connect ECONNREFUSED 127\.0\.0\.1:8080\)$/);
+    await assert.rejects(send(Object.assign(new AggregateError([], ''), { code: 'ECONNREFUSED' })), /fetch failed \(ECONNREFUSED\)$/);
+    await assert.rejects(send(undefined), /fetch failed$/);
+  });
+
   test('a refusal without a JSON body still reports its status', async () => {
     const server = fakeFetch(() => new Response('<html>bad gateway</html>', { status: 502 }));
     const transport = new HttpTransport({ endpoint: 'http://server', fetch: server.fetch });

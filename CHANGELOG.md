@@ -11,6 +11,17 @@
 - A workflow that catches a scope's cancellation and goes on in that scope in an
   endless loop no longer blocks the worker. After 2,000 calls that ended at once,
   the workflow task fails with `cancelled_scope_loop`.
+- **The worker prints its events on the console by default:** its registration,
+  failed workflow tasks, failed activity attempts and requests it repeats. Before,
+  a worker without a `logger` printed nothing, even when every workflow task
+  failed. `logger: {}` turns this off.
+- Clearer errors: a request that never reached the Server names the cause, such as
+  `ECONNREFUSED`; a `401` says when no token was set; a start with a used workflow
+  ID says so.
+- A workflow task that the Server gave to another attempt, or whose run was closed,
+  is logged as a warning, not as an error.
+- The README has a complete quickstart: the project, three files, the commands and
+  a `tsconfig.json`.
 - **When you upgrade:** finish or terminate open runs that use cancellation
   scopes first. A run in which such a shielded call ended without running can
   fail with `nondeterminism` on the new version, or make the call twice if the

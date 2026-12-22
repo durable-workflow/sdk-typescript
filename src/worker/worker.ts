@@ -159,7 +159,8 @@ export interface WorkerOptions extends TransportOptions {
   /** How `LongValue`s decode for workflow and activity code (default `number`). */
   longs?: LongDecoding;
   /**
-   * Where worker events are logged (default none). Workflow code's
+   * Where worker events are logged. By default, everything but `debug` goes to
+   * the console; `logger: {}` turns that off. Workflow code's
    * `ctx.logger` writes here too, with the run's `workflowId`, `runId` and
    * `workflowType`, and only while the run executes code for the first time.
    */
@@ -408,7 +409,23 @@ function advertisedVersion(descriptor: unknown, version: number): boolean {
   return block !== null && block['supported'] === true && block['version'] === version;
 }
 
-const NOOP_LOGGER: WorkerLogger = {};
+/** Prints everything but the routine detail, so that a worker never fails without a word. */
+const CONSOLE_LOGGER: WorkerLogger = {
+  info: (message, fields) => print('info', message, fields),
+  warn: (message, fields) => print('warn', message, fields),
+  error: (message, fields) => print('error', message, fields),
+};
+
+function print(level: 'info' | 'warn' | 'error', message: string, fields: Record<string, unknown> | undefined): void {
+  const line = `[durable-workflow] ${message}`;
+  if (fields === undefined || Object.keys(fields).length === 0) {
+    console[level](line);
+  } else {
+    console[level](line, fields);
+  }
+}
+
+const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
 
 /** TypeScript handlers take any arguments: one variadic, optional parameter. */
 const VARIADIC_PARAMETERS = [
@@ -1246,7 +1263,7 @@ export class Worker {
     }
     this.taskQueue = options.taskQueue;
     this.workerId = options.workerId ?? `ts-${randomUUID()}`;
-    this.#logger = options.logger ?? NOOP_LOGGER;
+    this.#logger = options.logger ?? CONSOLE_LOGGER;
     for (const definition of options.workflows ?? []) {
       if (definition === null || typeof definition !== 'object' || definition.kind !== 'workflow') {
         throw new TypeError('options.workflows takes definitions from defineWorkflow(name, run)');
@@ -2036,6 +2053,11 @@ export class Worker {
   #track(kind: string, inflight: Set<Promise<void>>, task: Promise<void>): void {
     const running = task
       .catch((error: unknown) => {
+        if (error instanceof ServerError && error.status === 409) {
+          // The run was closed, or the Server gave the task to another attempt, which finishes it.
+          this.#logger.warn?.(`${kind} task is no longer this worker's; the Server refused its answer`, { error: String(error) });
+          return;
+        }
         this.#logger.error?.(`${kind} task failed`, { error: String(error) });
       })
       .finally(() => {
@@ -2870,7 +2892,7 @@ export class Worker {
       // The workflow waits on something history has not recorded yet. Tell
       // the Server, so it releases the claim without an empty completion.
       this.#rememberWarmRun(task, run, rawHistory);
-      await this.#failWorkflowTask(task, { type: 'WorkflowTaskWaitingForHistory', message: 'Workflow task waiting for scheduled history.' });
+      await this.#failWorkflowTask(task, { type: WAITING_FOR_HISTORY, message: 'Workflow task waiting for scheduled history.' });
       return;
     }
     const completion: Record<string, unknown> = {
@@ -3355,7 +3377,9 @@ export class Worker {
 
   async #failWorkflowTask(task: WorkflowTask, failure: WorkflowTaskFault): Promise<void> {
     const { patch, ...logged } = failure;
-    this.#logger.warn?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...logged });
+    // Routine: the run goes on when the event arrives.
+    const level = failure.type === WAITING_FOR_HISTORY ? 'debug' : 'warn';
+    this.#logger[level]?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...logged });
     const report: Record<string, unknown> = { type: failure.type, message: failure.message === '' ? failure.type : failure.message };
     if (failure.reason !== undefined) {
       report['reason'] = failure.reason;
@@ -3751,6 +3775,7 @@ export class Worker {
   }
 
   async #failActivity(task: ActivityTask, failure: FailureReport): Promise<void> {
+    this.#logger.warn?.('activity attempt failed', { activityType: task.activity_type, workflowId: task.workflow_id, runId: task.run_id, type: failure.type, message: failure.message });
     await this.#reportActivity(task, 'fail', { failure });
   }
 
