@@ -1,21 +1,23 @@
 import { implementActivity, Worker } from '@durable-workflow/sdk/worker';
-import { charge, fulfil } from './workflows.ts';
+import { charge, order, ship } from './workflows.ts';
 
 const worker = new Worker({
   endpoint: 'http://localhost:8080',
-  token: process.env.DW_WORKER_TOKEN,
+  token: 'dev-token',
   taskQueue: 'orders',
-  workflows: [fulfil],
+  workflows: [order],
   activities: [
-    implementActivity(charge, async (ctx, orderId, amount) => {
-      await ctx.heartbeat({ message: 'charging' });
-      ctx.signal.throwIfAborted();
-      return `receipt-${orderId}-${amount}`;
+    implementActivity(charge, (_ctx, id) => {
+      console.log(`Charging for order ${id}`);
+    }),
+    implementActivity(ship, (_ctx, id) => {
+      console.log(`Shipping order ${id}`);
+      return `tracking-${id}`;
     }),
   ],
 });
 
-const shutdown = new AbortController();
-process.once('SIGINT', () => shutdown.abort()); // Ctrl+C
-process.once('SIGTERM', () => shutdown.abort());
-await worker.run({ signal: shutdown.signal });
+const stop = new AbortController();
+process.once('SIGINT', () => stop.abort()); // Ctrl+C
+process.once('SIGTERM', () => stop.abort());
+await worker.run({ signal: stop.signal });

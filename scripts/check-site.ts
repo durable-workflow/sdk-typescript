@@ -15,6 +15,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { fillSnippets } from './build-site.ts';
 import { compareCodeUnits, confineToRepo } from './repo.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -158,12 +159,10 @@ export function checkSite(out: string, root: string = ROOT): string[] {
       problems.push(`${module.path}: the page title must name ${module.name}`);
     }
   }
-  if (landing.includes('<!-- dw:snippet')) problems.push('index.html: a quickstart snippet was not filled');
+  if (/<!-- dw:(snippet|version)/.test(landing)) problems.push('index.html: a quickstart snippet or the version was not filled');
   const snippets = join(root, 'site', 'snippets');
   for (const name of readdirSync(snippets).filter((file) => file.endsWith('.ts'))) {
-    const escaped = readFileSync(join(snippets, name), 'utf8').trimEnd()
-      .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    if (!landing.includes(escaped)) problems.push(`index.html: must show site/snippets/${name}`);
+    if (!landing.includes(fillSnippets(`<!-- dw:snippet ${name} -->`, snippets))) problems.push(`index.html: must show site/snippets/${name}`);
   }
   if (!landing.includes('npm install @durable-workflow/sdk')) problems.push('index.html: must show the npm install command');
 
