@@ -31,6 +31,7 @@ import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, ty
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
+import { provedStart } from '../workflow/clock.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError, UnsupportedWorkflowPatchError } from '../workflow/errors.ts';
 import {
@@ -252,6 +253,8 @@ export interface Registration {
 
 interface WorkflowTask {
   task_id: string;
+  /** When the run started, for `ctx.now()`. Absent when the Server can't prove it. */
+  replay_clock?: unknown;
   workflow_command_id?: string | null;
   workflow_id: string;
   run_id: string;
@@ -285,6 +288,7 @@ interface WorkflowTask {
 }
 
 interface QueryTask {
+  replay_clock?: unknown;
   query_task_id: string;
   query_task_attempt: number;
   workflow_id?: string;
@@ -299,6 +303,7 @@ interface QueryTask {
 }
 
 interface UpdateValidationTask {
+  replay_clock?: unknown;
   task_kind?: string;
   update_validation_task_id: string;
   update_validation_attempt: number;
@@ -2208,6 +2213,7 @@ export class Worker {
         capabilities: this.#engineCapabilities(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
+        startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
         ...this.#patchOptions(),
       });
       const replaying = run;
@@ -2283,6 +2289,7 @@ export class Worker {
         capabilities: this.#engineCapabilities(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
+        startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
         ...this.#patchOptions(),
       });
       const replaying = run;
@@ -2648,7 +2655,7 @@ export class Worker {
     return claim;
   }
 
-  #newRun(definition: WorkflowDefinition<readonly unknown[], unknown>, task: WorkflowTask): WorkflowRun {
+  #newRun(definition: WorkflowDefinition<readonly unknown[], unknown>, task: WorkflowTask, history: readonly HistoryEvent[]): WorkflowRun {
     const longs = this.#options.longs ?? 'number';
     return new WorkflowRun(definition, {
       input: decodeArguments(task.arguments, { longs }),
@@ -2656,6 +2663,7 @@ export class Worker {
       decodePayload: (payload) => fromEnvelope(payload, { longs }),
       workflowId: task.workflow_id,
       runId: task.run_id,
+      startedAt: provedStart(task.replay_clock, task.run_id, history),
       logger: this.#logger,
       ...this.#patchOptions(),
     });
@@ -2782,7 +2790,7 @@ export class Worker {
         }
       }
       for (;;) {
-        run = this.#newRun(definition, task);
+        run = this.#newRun(definition, task, history);
         try {
           return { run, result: await activate(run) };
         } catch (error) {

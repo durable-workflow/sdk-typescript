@@ -176,6 +176,8 @@ export interface WorkflowDescription {
   readonly continuedFromRunId: string | null;
   /** The run's task queue, when reported. */
   readonly taskQueue: string | null;
+  /** When the run started (ISO 8601), when reported. */
+  readonly startedAt: string | null;
   /** The Server's whole describe answer. */
   readonly raw: Record<string, unknown>;
 }
@@ -894,6 +896,7 @@ function describeAnswer(answer: Record<string, unknown>): WorkflowDescription {
     runNumber: typeof answer['run_number'] === 'number' ? answer['run_number'] : null,
     continuedFromRunId: text(answer['continued_from_run_id']),
     taskQueue: text(answer['task_queue']),
+    startedAt: text(answer['started_at']),
     raw: answer,
   });
 }
@@ -1392,7 +1395,8 @@ export class WorkflowHandle<Result = unknown> {
       );
       const batch = page['events'];
       if (Array.isArray(batch)) {
-        events.push(...(batch as HistoryEvent[]));
+        // This route calls the time `timestamp`; a worker's history and an export call it `recorded_at`.
+        events.push(...(batch as (HistoryEvent & { timestamp?: string })[]).map((event) => ({ ...event, recorded_at: event.recorded_at ?? event.timestamp ?? null })));
       }
       pageToken = text(page['next_page_token']);
     } while (pageToken !== null);

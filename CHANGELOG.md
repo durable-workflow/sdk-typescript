@@ -21,6 +21,13 @@
   mocked or real activities and child workflows, and a clock that skips waits. The
   README has an example
   ([#55](https://github.com/durable-workflow/sdk-typescript/issues/55)).
+- **The time in workflow code.** `ctx.now()` returns a `Date` that is the same on every
+  replay, so code can compare it with a deadline. It is when the run started, and then
+  when the latest result was recorded that the workflow received
+  ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
+- **A fetched history has its times.** The events of `handle.history()` came without
+  `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
+  `handle.describe()` now returns `startedAt`, which `replay()` takes for `ctx.now()`.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
   a schedule, such as its triggers and changes, also after it was deleted.
   `historyPage()` returns one page.

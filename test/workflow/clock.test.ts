@@ -1,0 +1,221 @@
+// `ctx.now()`. The vectors are copies of conformance/replay-clock in
+// durable-workflow/.github; every SDK reads the same times from them. A
+// JavaScript date has their milliseconds.
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { describe, test } from 'node:test';
+
+import { defineActivity, defineQuery, defineSignal, defineWorkflow, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
+import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
+import { provedStart } from '../../src/workflow/clock.ts';
+import type { WorkflowContext } from '../../src/workflow/index.ts';
+import { capabilities } from '../corpus/harness.ts';
+
+interface Vectors {
+  workflow: { run_id: string; deadline_at?: string; members?: { key: string; activity_type: string }[]; waits?: { key: string; timeout_seconds: number | null }[] };
+  history: HistoryEvent[];
+  cases: { id: string; replay_clock?: unknown; expected: Record<string, unknown> }[];
+}
+
+const vectors = (name: string): Vectors => JSON.parse(readFileSync(new URL(`./fixtures/shared/replay-clock/vectors-${name}v1.json`, import.meta.url), 'utf8')) as Vectors;
+/**
+ * Fills in what the shared histories leave out and this SDK reads: a group's
+ * policy, a condition's fingerprint and occurrence, a signal's id. Their race
+ * pairs two activities, which the Server doesn't admit; this SDK would call it
+ * `mixed`.
+ */
+const asRecorded = (event: HistoryEvent): HistoryEvent => {
+  const frame = (fields: Record<string, unknown>): Record<string, unknown> => ({
+    ...fields,
+    ...(fields['parallel_group_mode'] === 'select' ? { parallel_group_kind: 'mixed' } : { parallel_group_policy: 'propagate' }),
+  });
+  const path = event.payload['parallel_group_path'] as Record<string, unknown>[] | undefined;
+  const { condition_wait_id: condition, workflow_command_id: command } = event.payload;
+  if (typeof condition === 'string') {
+    const occurrence = condition.replace('condition-', 'ts:condition:v1:');
+    return { ...event, payload: { ...event.payload, condition_definition_fingerprint: 'revision:v1:1', condition_wait_occurrence_id: occurrence } };
+  }
+  if (typeof command === 'string') {
+    return { ...event, payload: { ...event.payload, signal_id: command } };
+  }
+  return path === undefined ? event : { ...event, payload: { ...frame(event.payload), parallel_group_path: path.map(frame) } };
+};
+const milliseconds = (time: unknown): string => new Date(String(time)).toISOString();
+
+/** Runs `body` over the vectors' history and returns the times it read. */
+async function reads(vector: Vectors, carrier: unknown, body: (ctx: WorkflowContext, read: () => void) => Promise<unknown>): Promise<{ times: string[]; answer: string }> {
+  const times: string[] = [];
+  const definition = defineWorkflow('test.clock', async (ctx) => {
+    const read = (): void => {
+      const time = ctx.now().toISOString();
+      assert.equal(ctx.now().toISOString(), time);
+      times.push(time);
+    };
+    return await body(ctx, read);
+  }, { signals: [approve] });
+  const run = new WorkflowRun(definition, { capabilities: { ...capabilities(), selection_member_pairs: [['activity', 'activity']] }, runId: vector.workflow.run_id, startedAt: provedStart(carrier, vector.workflow.run_id, vector.history) });
+  try {
+    const started: HistoryEvent[] = vector.history[0]?.event_type === 'WorkflowStarted' ? [] : [{ sequence: 1, id: 'started', event_type: 'WorkflowStarted', payload: {}, recorded_at: '2026-01-01T00:00:00Z' }];
+    const history = [...started, ...vector.history].map((event, index) => ({ ...asRecorded(event), sequence: index + 1 }));
+    return { times, answer: JSON.stringify(await run.activate(history)) };
+  } finally {
+    run.dispose();
+  }
+}
+
+const approve = defineSignal<[string]>('approve');
+const step = defineActivity<[], unknown>('conformance.step');
+const child = defineWorkflow('conformance.child', async () => null);
+const races = async (ctx: WorkflowContext, vector: Vectors): Promise<void> => {
+  const [first, second] = (vector.workflow.members ?? []).map((member) => defineActivity<[], unknown>(member.activity_type));
+  assert.equal((await ctx.race({ first: ctx.activity(first as typeof step), second: ctx.activity(second as typeof step) })).key, 'first');
+};
+
+describe('ctx.now() reads the times of the shared vectors', () => {
+  const scalar = vectors('');
+  for (const { id, replay_clock: carrier, expected } of scalar.cases) {
+    test(`an activity and timers: ${id}`, async () => {
+      const body = async (ctx: WorkflowContext, read: () => void): Promise<void> => {
+        await ctx.activity(step);
+        read();
+        const deadline = Date.parse(String(scalar.workflow.deadline_at));
+        while (ctx.now().getTime() < deadline) {
+          await ctx.sleep(2);
+          read();
+        }
+      };
+      const { times } = await reads(scalar, carrier, body);
+      assert.deepEqual(times, [expected['after_activity'], ...(expected['timer_reads'] as string[])].map(milliseconds));
+      const entry = await reads(scalar, carrier, async (ctx, read) => {
+        read();
+        await ctx.activity(step);
+      });
+      assert.deepEqual(entry.times, expected['entry'] === null ? [] : [milliseconds(expected['entry'])]);
+      if (expected['entry'] === null) {
+        assert.match(entry.answer, /replay_clock_unavailable.*ctx\.now\(\) has no time yet|ctx\.now\(\) has no time yet.*replay_clock_unavailable/);
+      }
+    });
+  }
+
+  test('groups of child workflows: the latest member counts', async () => {
+    const grouped = vectors('grouped-child-');
+    const { replay_clock: carrier, expected } = grouped.cases[0] as Vectors['cases'][number];
+    const { times } = await reads(grouped, carrier, async (ctx, read) => {
+      read();
+      await ctx.all([ctx.child(child), ctx.child(child)]);
+      read();
+      await ctx.all([ctx.child(child), ctx.child(child)]);
+      read();
+    });
+    assert.deepEqual(times, [expected['entry'], expected['after_distinct_group'], expected['after_tie_group']].map(milliseconds));
+  });
+
+  test('a group of an activity and a timer', async () => {
+    const mixed = vectors('mixed-group-');
+    const { times } = await reads(mixed, undefined, async (ctx, read) => {
+      await ctx.all([ctx.activity(defineActivity<[], unknown>('clock-a')), ctx.sleep(1)]);
+      read();
+    });
+    assert.deepEqual(times, [milliseconds(mixed.cases[0]?.expected['time'])]);
+  });
+
+  test("a race: the time it was decided, not the loser's", async () => {
+    const selection = vectors('selection-');
+    const { times } = await reads(selection, undefined, async (ctx, read) => {
+      await races(ctx, selection);
+      read();
+    });
+    assert.deepEqual(times, [milliseconds(selection.cases[0]?.expected['time'])]);
+  });
+
+  test('conditions: a satisfied one keeps the time, and a timeout reads its timer', async () => {
+    const condition = vectors('condition-');
+    // The Server records the timeout itself only for workers that ask it to
+    // decide timeouts, which this SDK doesn't; the timer's time is the one left.
+    condition.history = condition.history.filter((event) => event.event_type !== 'ConditionWaitTimedOut');
+    const late = condition.history.find((event) => event.event_type === 'TimerFired' && event.payload['condition_wait_id'] === 'condition-4')?.recorded_at;
+    const expected = { ...condition.cases[0]?.expected, after_late_timeout: late, after_second_satisfied: late } as Record<string, unknown>;
+    const results: boolean[] = [];
+    const { times } = await reads(condition, undefined, async (ctx, read) => {
+      await races(ctx, condition);
+      read();
+      for (const { key, timeout_seconds: timeout } of condition.workflow.waits ?? []) {
+        let looks = 0;
+        results.push(await ctx.condition(key, () => timeout === null && looks++ > 0, timeout === null ? {} : { timeout }));
+        read();
+      }
+    });
+    assert.deepEqual(results, expected['results']);
+    assert.deepEqual(times, ['after_selection', 'after_satisfied', 'after_native_timeout', 'after_core_timeout', 'after_late_timeout', 'after_second_satisfied'].map((name) => milliseconds(expected[name])));
+  });
+
+  test('a result without a time makes the clock unavailable, not late', async () => {
+    const untimed = { ...scalar, history: scalar.history.map(({ recorded_at: _time, ...event }) => event) };
+    const { answer } = await reads(untimed, scalar.cases[0]?.replay_clock, async (ctx) => {
+      await ctx.activity(step);
+      ctx.now();
+    });
+    assert.match(answer, /an event of this history has no recorded_at/);
+  });
+
+  test('signals keep the time', async () => {
+    const signal = vectors('signal-');
+    const expected = signal.cases[0]?.expected ?? {};
+    const { times } = await reads(signal, undefined, async (ctx, read) => {
+      await races(ctx, signal);
+      read();
+      for (let wait = 0; wait < 2; wait++) {
+        await ctx.waitForSignal(approve);
+        read();
+      }
+    });
+    assert.deepEqual(times, ['after_selection', 'after_first_signal', 'after_second_signal'].map((name) => milliseconds(expected[name])));
+  });
+});
+
+test('every replay reads the same times, from the start of the run on', async () => {
+  const replays: string[][] = [];
+  const nested = defineWorkflow('test.clock.child', async (ctx) => {
+    await ctx.sleep(30);
+    return ctx.now().toISOString();
+  });
+  const env = new WorkflowTestEnvironment({ startTime: new Date('2026-03-01T00:00:00Z'), workflows: [nested] });
+  env.mockActivity(step, () => 'done');
+  const times = defineQuery<[], string>('times');
+  const handle = await env.start(
+    defineWorkflow(
+      'test.clock.replays',
+      async (ctx) => {
+        const seen: string[] = [];
+        replays.push(seen);
+        const read = (): void => void seen.push(ctx.now().toISOString().slice(11, 19));
+        ctx.setQueryHandler(times, () => ctx.now().toISOString());
+        read();
+        await ctx.sleep(10);
+        read();
+        await ctx.all([ctx.sleep(5), ctx.sleep(20), ctx.activity(step)]);
+        read();
+        await ctx.race({ slow: ctx.child(nested), fast: ctx.sleep(3) });
+        read();
+        await ctx.sideEffect(() => 1);
+        read();
+        assert.equal(await ctx.child(nested), ctx.now().toISOString());
+        read();
+        await ctx.condition('never', () => false, { timeout: 7 });
+        read();
+        await ctx.sleep(1);
+        read();
+      },
+      { queries: [times] },
+    ),
+  );
+  await handle.result();
+  const expected = ['00:00:00', '00:00:10', '00:00:30', '00:00:33', '00:00:33', '00:01:03', '00:01:10', '00:01:11'];
+  assert.deepEqual(replays.at(-1), expected);
+  assert.ok(replays.length > 6);
+  for (const seen of replays) {
+    assert.deepEqual(seen, expected.slice(0, seen.length));
+  }
+  assert.equal(await handle.query(times), '2026-03-01T00:01:11.000Z');
+});

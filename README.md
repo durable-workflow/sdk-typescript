@@ -588,6 +588,9 @@ Workflow code can also:
   reverse order, under a cancellation shield, stopping at the first that
   fails with a `SagaCompensationFailed` that keeps both failures;
 - record a non-deterministic value once with `ctx.sideEffect(fn)`;
+- read the time with `ctx.now()`, which every replay repeats: when the run
+  started, and then when the latest activity, timer, child or timeout ended that
+  the workflow waited for. A signal doesn't move it;
 - branch on code changes with `ctx.patched(changeId)` or
   `ctx.getVersion(changeId, min, max)`, and keep a patch's change point
   with `ctx.deprecatePatch(changeId)` after its old branch is deleted

@@ -34,6 +34,8 @@ export type RefusalKind =
   | 'unsupported_capability'
   /** An operation this SDK does not implement. */
   | 'unsupported_operation'
+  /** `ctx.now()` was read before any time was known. */
+  | 'replay_clock_unavailable'
   /** History holds an event type this SDK does not understand. */
   | 'unsupported_history_event'
   /** An update handler did not settle before the workflow went quiet, or awaited a durable call. */

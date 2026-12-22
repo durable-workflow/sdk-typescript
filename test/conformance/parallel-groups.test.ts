@@ -161,6 +161,8 @@ interface Observed {
   /** Each member's settlement, in the order workflow code saw them. */
   log: Array<{ index: number; status: Status; value: unknown }>;
   successor?: unknown;
+  /** What `ctx.now()` read after the group, and after the successor call. */
+  times: string[];
 }
 
 function statusOf(error: unknown): Status {
@@ -230,15 +232,17 @@ function groupWorkflow(testCase: Case, policy: Policy, observed: Observed): Work
       observed.error = error;
       observed.continuation = 'failed';
     }
+    observed.times.push(ctx.now().toISOString());
     if (testCase.successor !== undefined) {
       observed.successor = await ctx.activity(defineActivity<[], string>(testCase.successor.activity_type));
+      observed.times.push(ctx.now().toISOString());
     }
     return null;
   }) as WorkflowDefinition<readonly unknown[], unknown>;
 }
 
 async function activate(testCase: Case, policy: Policy, history: HistoryEvent[]): Promise<{ result: ActivationResult; observed: Observed }> {
-  const observed: Observed = { continuation: 'not started', log: [] };
+  const observed: Observed = { continuation: 'not started', log: [], times: [] };
   // As the worker does, recorded payload envelopes are decoded for the engine.
   const run = new WorkflowRun(groupWorkflow(testCase, policy, observed), options({ decodePayload: (payload) => fromEnvelope(payload) }));
   try {
@@ -315,6 +319,9 @@ describe('parallel-group cases', () => {
     const policy = recorded as Policy;
     const expected = testCase.expected;
     const last = testCase.history.at(-1)?.sequence ?? 0;
+    const times = [expected.clock_event_sequence, expected.successor_clock_event_sequence]
+      .filter((sequence) => sequence !== undefined)
+      .map((sequence) => new Date(String(testCase.history.find((event) => event.sequence === sequence)?.recorded_at)).toISOString());
     const boundary = expected.transaction_event_sequences?.at(-1) ?? expected.failure_event_sequence ?? last;
 
     test(`${testCase.id}: at the group's outcome (history through ${boundary}) workflow code sees ${expected.continuation}`, async () => {
@@ -327,6 +334,9 @@ describe('parallel-group cases', () => {
         assert.deepEqual(result.steps, []);
       } else {
         assertNoCancellationCommands(testCase, result.steps, true);
+        if (expected.clock_event_sequence !== undefined) {
+          assert.deepEqual(observed.times, times.slice(0, 1), 'ctx.now() reads the time of the event that settled the group');
+        }
       }
       if (expected.failure_member_index !== undefined) {
         assert.equal(failedMember(observed), expected.failure_member_index, 'the first recorded failure is the group failure');
@@ -363,6 +373,7 @@ describe('parallel-group cases', () => {
         assert.equal(observed.continuation, expected.continuation);
         assert.equal(failedMember(observed), failedMember(atBoundary.observed));
         assertNoCancellationCommands(testCase, result.steps, false);
+        assert.deepEqual(observed.times, times);
         for (const sequence of expected.late_sibling_event_sequences ?? []) {
           const event = testCase.history.find((candidate) => candidate.sequence === sequence) as FixtureEvent;
           const index = event.payload['parallel_group_index'] as number;

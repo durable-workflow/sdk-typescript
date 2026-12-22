@@ -456,6 +456,7 @@ export class WorkflowTestEnvironment {
       decodePayload: (payload) => fromEnvelope(payload),
       workflowId: run.workflowId,
       runId: run.runId,
+      startedAt: run.history.events[0]?.recorded_at ?? null,
       ...(this.#logger === undefined ? {} : { logger: this.#logger }),
     });
   }

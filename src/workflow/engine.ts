@@ -32,6 +32,7 @@ import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { ApplicationFailure, classifyFailure } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
+import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
@@ -85,6 +86,21 @@ import {
 } from './references.ts';
 import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
+
+/** The outcomes that move `ctx.now()`. */
+const CLOCK_EVENTS: ReadonlySet<string> = new Set([
+  'ActivityCompleted',
+  'ActivityFailed',
+  'ActivityTimedOut',
+  'TimerFired',
+  'ChildRunCompleted',
+  'ChildRunFailed',
+  'ChildRunCancelled',
+  'ChildRunTerminated',
+  'ServiceCallStarted',
+  'ServiceCallCompleted',
+  'ServiceCallFailed',
+]);
 
 const MAX_GROUP_SIZE = 1000;
 /** How many calls in a row may end at once in a cancelled scope. A whole group fits twice. */
@@ -246,6 +262,8 @@ interface OpState {
   combinator: CombinatorState | null;
   identity: string | null;
   cancelRequested: boolean;
+  /** When its recorded outcome happened, or null while there is none, and for a cancellation. */
+  at: number | null;
   /** For a condition wait: the logical wait this opening belongs to. */
   condition: ConditionState | null;
   /** A condition wait reopened after a false wake; its timeout is the remaining time. */
@@ -261,6 +279,8 @@ interface ConditionState {
   readonly timeout: number | null;
   /** When the wait times out (ms since the epoch), from its timeout timer's `fire_at`. */
   deadline: number | null;
+  /** When its timeout timer fired, once it has. */
+  firedAt: number | null;
   /** The opening history has not closed yet. */
   current: OpState | null;
   /** The first opening, whose frame a combinator member's reopenings repeat. */
@@ -308,6 +328,10 @@ interface CombinatorState {
   id: string | null;
   winner: number | null;
   done: boolean;
+  /** When history records that the selection was decided. */
+  decidedAt: number | null;
+  /** Whether it is a member of a selection. */
+  nested: boolean;
 }
 
 type Slot =
@@ -417,6 +441,12 @@ export interface WorkflowRunOptions {
    * old branch, unless the task's {@link WorkflowTurns} let it decide.
    */
   stagedPatchIds?: readonly string[];
+  /**
+   * When the run started, which `ctx.now()` returns before the first result.
+   * It is `startedAt` of the run's description; for a redriven run, of the
+   * original run's. Without it, `ctx.now()` is refused until the first result.
+   */
+  startedAt?: Date | string | null;
 }
 
 /**
@@ -1322,6 +1352,8 @@ class RunCore {
   #history: HistoryEvent[] = [];
   #cursor = 0;
   #startIndex = 0;
+  /** What `ctx.now()` returns: the latest time of a result the workflow has received, or null while no time is known. */
+  #now: number | null = null;
   /**
    * The history sequences of the activity results a redrive copied from the
    * failed run without their `ActivityScheduled`. Each records its step and
@@ -2148,6 +2180,7 @@ class RunCore {
 
   #start(): void {
     const definition = this.#definition as WorkflowDefinition<readonly unknown[], unknown>;
+    this.#now = instant(this.#options.startedAt);
     const ctx = new WorkflowContext(this, this.rootScope);
     // The executor turns a synchronous throw from a non-async workflow
     // function into a rejection, so both end in #finish as a failure.
@@ -2318,6 +2351,7 @@ class RunCore {
       combinator: null,
       identity: null,
       cancelRequested: false,
+      at: null,
       condition: null,
       reopen: false,
     };
@@ -2391,6 +2425,8 @@ class RunCore {
       span: 0,
       id: null,
       winner: null,
+      decidedAt: null,
+      nested: false,
       done: false,
     };
     this.#slots.push({ type: 'combinator', combinator });
@@ -2441,6 +2477,8 @@ class RunCore {
       span: 0,
       id: null,
       winner: null,
+      decidedAt: null,
+      nested: false,
       done: false,
     };
     const handle = this.#track(
@@ -2655,6 +2693,7 @@ class RunCore {
     }
     group.scope.combinators.delete(group);
     state.group = group;
+    group.nested = true;
     listen(group.handle, (fulfilled, value) => this.#memberSettled(combinator, state, fulfilled, value));
   }
 
@@ -2996,6 +3035,7 @@ class RunCore {
       label: `condition ${key}`,
       timeout,
       deadline: null,
+      firedAt: null,
       current: null,
       origin: null,
       done: false,
@@ -3068,6 +3108,14 @@ class RunCore {
     }
     if (holds || timedOut || (timeout !== null && timeout <= 0)) {
       condition.done = true;
+      if (!holds) {
+        const opening = condition.origin;
+        if (opening?.role === 'member') {
+          opening.at = condition.firedAt;
+        } else {
+          this.#advance(condition.firedAt);
+        }
+      }
       settle(condition.promise, true, holds);
       this.#resettle = true;
       return;
@@ -3087,6 +3135,7 @@ class RunCore {
       combinator: origin?.combinator ?? null,
       identity: null,
       cancelRequested: false,
+      at: null,
       condition,
       reopen: true,
     };
@@ -3594,6 +3643,10 @@ class RunCore {
     if (op !== undefined && op.kind === 'signal') {
       // A timed signal wait resolves with null when its timeout fires first.
       if (event.event_type === 'TimerFired' && !inspect(op.promise).settled) {
+        op.at = outcomeInstant(event);
+        if (op.role === 'standalone') {
+          this.#advance(op.at);
+        }
         settle(op.promise, true, null);
       }
       return;
@@ -3607,6 +3660,7 @@ class RunCore {
         condition.deadline = fireAt;
       }
     } else if (event.event_type === 'TimerFired' && condition.current === op) {
+      condition.firedAt = outcomeInstant(event);
       this.#wakeCondition(condition, null, true);
     }
   }
@@ -3720,6 +3774,7 @@ class RunCore {
     }
     if (combinator.policy !== 'settle' && !fulfilled) {
       combinator.done = true;
+      this.#advanceTo(combinator);
       settle(combinator.handle, false, value);
       return;
     }
@@ -3727,6 +3782,7 @@ class RunCore {
     // before the members after it are attached.
     if (combinator.members.length === combinator.size && combinator.members.every((candidate) => candidate.settled)) {
       combinator.done = true;
+      this.#advanceTo(combinator);
       settle(
         combinator.handle,
         true,
@@ -3770,11 +3826,13 @@ class RunCore {
     }
     if (winner.fulfilled) {
       combinator.done = true;
+      this.#advanceTo(combinator);
       settle(combinator.handle, true, this.#selectionResult(combinator, winner));
       return;
     }
     if (combinator.mode === 'race') {
       combinator.done = true;
+      this.#advanceTo(combinator);
       settle(combinator.handle, false, winner.value);
       return;
     }
@@ -3784,6 +3842,7 @@ class RunCore {
       return;
     }
     combinator.done = true;
+    this.#advanceTo(combinator);
     if (remaining.fulfilled) {
       settle(combinator.handle, true, this.#selectionResult(combinator, remaining));
     } else {
@@ -3869,6 +3928,9 @@ class RunCore {
         type,
       );
       return;
+    }
+    if (combinator.winner === null) {
+      combinator.decidedAt = outcomeInstant(event);
     }
     this.#selectWinner(combinator, index);
     this.#finishSelection(combinator);
@@ -4025,10 +4087,54 @@ class RunCore {
     }
   }
 
+  /** The clock moves on to a result's time, never back. */
+  #advance(at: number | null): void {
+    this.#now = later(this.#now, at);
+  }
+
+  /**
+   * The clock moves on when a group or selection settles, not with each member:
+   * a group to its latest member, a selection to the time it was decided. The
+   * losing member's result doesn't count.
+   */
+  #advanceTo(combinator: CombinatorState): void {
+    if (!combinator.nested) {
+      this.#advance(this.#settledAt(combinator));
+    }
+  }
+
+  #settledAt(combinator: CombinatorState): number | null {
+    const memberAt = (member: MemberState | undefined): number | null => (member?.group ? this.#settledAt(member.group) : (member?.op?.at ?? null));
+    if (combinator.type === 'group') {
+      return combinator.members.map(memberAt).reduce(later, null);
+    }
+    const winner = combinator.members[combinator.winner as number];
+    const decided = combinator.decidedAt ?? memberAt(winner);
+    return combinator.mode === 'race' || winner?.fulfilled === true ? decided : later(decided, memberAt(combinator.members[1 - (combinator.winner as number)]));
+  }
+
+  /** Reads the replay-safe clock. */
+  now(): Date {
+    if (this.#now === null || Number.isNaN(this.#now)) {
+      const problem =
+        this.#now === null
+          ? "ctx.now() has no time yet: nothing says when the run started. In a worker, the Server didn't prove it: read the time after the first result, or pass it in as an argument. In replay(), pass startedAt"
+          : 'ctx.now() has no time: an event of this history has no recorded_at';
+      throw this.#poison(new WorkflowShapeError('replay_clock_unavailable', problem));
+    }
+    return new Date(this.#now);
+  }
+
   /** Settles an activity, child or timer at the outcome its event records. */
   #settleRecordedOp(event: HistoryEvent, op: OpState): void {
     const type = event.event_type;
     const payload = event.payload;
+    if (CLOCK_EVENTS.has(type)) {
+      op.at = outcomeInstant(event);
+      if (op.role === 'standalone') {
+        this.#advance(op.at);
+      }
+    }
     switch (type) {
       case 'ActivityCompleted': {
         settle(op.promise, true, this.#recordedValue(payload['result'], event));
@@ -7089,6 +7195,22 @@ export class WorkflowContext {
       () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1, true), () => undefined),
       () => run.inert(),
     ) as DurablePromise<void>;
+  }
+
+  /**
+   * The time, the same on every replay. `Date.now()` isn't: a replay would see
+   * another time and could take another branch.
+   *
+   * It is when the run started, and then when the latest result was recorded
+   * that the workflow received: an activity's, a timer's, a child workflow's,
+   * a service operation's or a timeout's. After a group it is the latest
+   * member's time, and after a race the time it was decided. It doesn't move
+   * while the code runs. A signal or a condition that became true, a side
+   * effect, a local activity and a cancellation leave it unchanged. To record
+   * the time after one of those, use `ctx.sideEffect(() => Date.now())`.
+   */
+  now(): Date {
+    return core(this).now();
   }
 
   /**
