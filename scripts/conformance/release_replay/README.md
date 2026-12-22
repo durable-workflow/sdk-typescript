@@ -69,7 +69,7 @@ from durable-workflow/.github at `corpus_revision`, the commit pinned in
 the tarball SHA-256 the registry serves, the `vVERSION` tag commit and the
 same Native image, and every export and the control match the manifest's
 digests. Move `corpus_revision` to the commit that retained the predecessor's
-set before each release. It now names the commit that retained 0.5.4. Then, on the same Native image:
+set before each release. It now names the commit that retained 0.5.5. Then, on the same Native image:
 
 - **offline**: the release replays the predecessor's six retained exports to
   their results with no new commands, and reports the retained control's
@@ -161,3 +161,5 @@ holds the same for 0.5.2, with predecessor 0.5.1.
 holds the same for 0.5.3, with predecessor 0.5.2.
 [`conformance/receipts/0.5.4/release-replay`](../../../conformance/receipts/0.5.4/release-replay)
 holds the same for 0.5.4, with predecessor 0.5.3.
+[`conformance/receipts/0.5.5/release-replay`](../../../conformance/receipts/0.5.5/release-replay)
+holds the same for 0.5.5, with predecessor 0.5.4.
