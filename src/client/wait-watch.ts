@@ -42,7 +42,7 @@ export class WaitWatch {
     this.#client = client;
     this.#workflowId = workflowId;
     this.#runId = runId;
-    const end = timeoutMs === undefined ? Number.POSITIVE_INFINITY : timeoutMs - (timeoutMs < 5_000 ? timeoutMs / 5 : 1_000);
+    const end = timeoutMs === undefined ? Number.POSITIVE_INFINITY : timeoutMs - Math.min(timeoutMs / 5, 1_000);
     this.#timers = ASKS_AFTER_MS.filter((ms) => ms < end).map((ms) => setTimeout(() => void this.#ask(true), ms));
     if (timeoutMs !== undefined) {
       this.#timers.push(setTimeout(() => void this.#ask(false), end));
@@ -76,17 +76,18 @@ export class WaitWatch {
       return null;
     }
     const answer = await this.#read(`/task-queues/${segment(queue)}`);
-    const reasonWords = String(run['wait_reason'] ?? '').split(/\s+/);
-    for (const { task_kind: kind, type, reason } of list(fields(fields(answer['stats'])['type_coverage'])['by_type']).map(fields)) {
+    const reason = run['wait_reason'];
+    const reasonWords = new Set(typeof reason === 'string' ? reason.split(/\s+/) : []);
+    for (const { task_kind: kind, type, reason: missing } of list(fields(fields(answer['stats'])['type_coverage'])['by_type']).map(fields)) {
       const isTask = kind === 'workflow' && run['wait_kind'] === 'workflow-task' && type === run['workflow_type'];
-      const isActivity = kind === 'activity' && typeof type === 'string' && reasonWords.includes(type);
+      const isActivity = kind === 'activity' && typeof type === 'string' && reasonWords.has(type);
       if (!isTask && !isActivity) {
         continue;
       }
-      if (reason === 'no_active_pollers') {
+      if (missing === 'no_active_pollers') {
         return `no worker polls the task queue ${quoted(queue)} yet`;
       }
-      if (reason === 'unsupported_type') {
+      if (missing === 'unsupported_type') {
         return `no worker on the task queue ${quoted(queue)} runs the ${kind} type ${quoted(type)} yet; its workers run ${known(answer['pollers'], isTask ? 'workflow' : 'activity')}`;
       }
     }
@@ -101,10 +102,11 @@ export class WaitWatch {
 /** The types that the queue's workers run, or that they run none. */
 function known(pollers: unknown, kind: 'workflow' | 'activity'): string {
   const active = list(pollers).map(fields).filter((poller) => poller['status'] === 'active');
-  const names = [...new Set(active.flatMap((poller) => list(poller[`supported_${kind}_types`])).map(String))].sort();
+  const names = [...new Set(active.flatMap((poller) => list(poller[`supported_${kind}_types`])).map(String))].sort((a, b) => (a < b ? -1 : 1));
   if (names.length === 0) {
     return kind === 'workflow' ? 'no workflows' : 'no activities';
   }
+  const shown = names.slice(0, MOST_NAMES).map(quoted).join(', ');
   const more = names.length - MOST_NAMES;
-  return `${names.slice(0, MOST_NAMES).map(quoted).join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+  return more > 0 ? `${shown} and ${more} more` : shown;
 }

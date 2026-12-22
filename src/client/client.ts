@@ -278,7 +278,8 @@ export class ResultTimeoutError extends Error {
   readonly waitingFor: string | null;
 
   constructor(workflowId: string, timeoutMs: number, waitingFor: string | null) {
-    super(`workflow ${JSON.stringify(workflowId)} was still open after ${timeoutMs / 1000} seconds${waitingFor === null ? '' : `: ${waitingFor}`}`);
+    const message = `workflow "${workflowId}" was still open after ${timeoutMs / 1000} seconds`;
+    super(waitingFor === null ? message : `${message}: ${waitingFor}`);
     this.name = 'ResultTimeoutError';
     this.workflowId = workflowId;
     this.timeoutMs = timeoutMs;

@@ -9,7 +9,7 @@ import { serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
 
 const greet = defineActivity<[], string>('it.watch.greet');
 const mistyped = defineActivity<[], string>('it.watch.gret');
-const greeter = defineWorkflow('it.watch.greeter', async (ctx, right: boolean) => ctx.activity(right ? greet : mistyped));
+const greeter = defineWorkflow('it.watch.greeter', async (ctx, right: boolean) => await ctx.activity(right ? greet : mistyped));
 const worker = { workflows: [greeter], activities: [implementActivity(greet, async () => 'hi')] };
 
 function watching(fetching: typeof fetch = fetch) {
