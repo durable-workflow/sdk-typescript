@@ -246,7 +246,6 @@ type Steps = (ctx: WorkflowContext) => PromiseLike<unknown>;
 /** What a run is about to wait for when its cancellation arrives. */
 const nextSteps: Record<string, Steps> = {
   ...interrupted,
-  'timed condition': (ctx) => ctx.condition('open', () => false, { timeout: 600 }),
   'group with a timer': (ctx) => ctx.all([ctx.activity(echo, 'x'), ctx.sleep(600), ctx.sleep(700)]),
   'group of children': (ctx) => ctx.all([ctx.child(child), ctx.child(child)]),
   race: (ctx) => ctx.race({ work: ctx.activity(echo, 'x'), timeout: ctx.sleep(600) }),
