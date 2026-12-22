@@ -175,6 +175,10 @@ The worker prints what happens to it on the console: its registration, failed
 workflow tasks, failed activity attempts and requests it repeats. Pass your own
 `logger` to send that elsewhere, or `logger: {}` to print nothing.
 
+If the Server refuses the token when the worker starts, `run()` rejects at once.
+A running worker keeps trying, and stops when the Server has refused one kind of
+request for `refusedTokenTimeout` seconds (300 by default).
+
 The worker keeps up to `stickyCacheSize` runs in memory between tasks (100
 by default), and the Server then sends it only the new events. Another
 worker, or the same one after a restart, replays the whole history to the

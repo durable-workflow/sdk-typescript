@@ -79,6 +79,7 @@ import {
   WorkerSessionManager,
   type WorkerSessionsOptions,
 } from './sessions.ts';
+import { TokenRefusals, tokenRefused } from './token-refusals.ts';
 
 /** A structured logger for worker events. Every method is optional; `console` fits. */
 export interface WorkerLogger {
@@ -138,6 +139,16 @@ export interface WorkerOptions extends TransportOptions {
    * Bun, and has no effect if the process sets `--unhandled-rejections`.
    */
   unhandledRejections?: 'task' | 'process';
+  /**
+   * How long a running worker keeps trying when the Server refuses its token
+   * with 401 or 403, in seconds (default 300). It counts separately for each
+   * kind of request, such as workflow polls or worker heartbeats, and starts
+   * again when the Server accepts one of that kind. After it, `run()` stops the
+   * worker and rejects with a {@link ServerError} that names the request and the
+   * status. 0 stops at the first refusal. A worker that is refused when it
+   * starts always stops at once.
+   */
+  refusedTokenTimeout?: number;
   /** Warm workflow runs kept between tasks (default 100; 0 always replays cold). */
   stickyCacheSize?: number;
   /** Sticky affinity TTL reported on completions, in seconds (1 to 3600; default 300). */
@@ -567,7 +578,7 @@ function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number
 
 /** Whether a report failed without the Server deciding about it. */
 function undelivered(error: unknown): boolean {
-  return transient(error) || (error instanceof TransportError && error.code === 'aborted');
+  return transient(error) || tokenRefused(error) || (error instanceof TransportError && error.code === 'aborted');
 }
 
 /** Whether a refusal answers the repeat of a report the Server had already recorded for this attempt. */
@@ -742,15 +753,9 @@ async function waitForSlot(inflight: ReadonlySet<Promise<void>>, slots: number, 
   }
 }
 
-/** Whether a poll failure is a refusal that will not change: authentication or protocol. */
+/** Whether a poll failure is a refusal that will not change: the protocol. For a refused token, {@link TokenRefusals} decides. */
 function permanentPollRefusal(error: unknown): boolean {
-  return (
-    error instanceof ServerError &&
-    !retryable(error) &&
-    error.status !== 409 &&
-    error.status !== 404 &&
-    (error.status === 401 || error.status === 403 || error.reason === 'unsupported_protocol_version')
-  );
+  return error instanceof ServerError && !retryable(error) && error.status !== 409 && error.status !== 404 && error.reason === 'unsupported_protocol_version';
 }
 
 /** A validation rejection for a failure of this worker rather than of the update. */
@@ -1197,6 +1202,9 @@ export class Worker {
   /** The task queue this worker polls. */
   readonly taskQueue: string;
   readonly #transport: HttpTransport;
+  readonly #refusedTokenTimeout: number;
+  /** Set while the worker runs with a registration. */
+  #refusals: TokenRefusals | null = null;
   readonly #options: WorkerOptions;
   readonly #workflows = new Map<string, WorkflowDefinition<readonly unknown[], unknown>>();
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
@@ -1256,7 +1264,7 @@ export class Worker {
   readonly #leases = new WeakMap<object, number>();
 
   constructor(options: WorkerOptions) {
-    this.#transport = new HttpTransport(options);
+    this.#transport = new HttpTransport(options, (operation, status, refusal) => this.#refusals?.note(operation, status, refusal));
     this.#options = options;
     if (typeof options.taskQueue !== 'string' || options.taskQueue === '') {
       throw new TypeError('a worker needs a task queue');
@@ -1264,6 +1272,10 @@ export class Worker {
     this.taskQueue = options.taskQueue;
     this.workerId = options.workerId ?? `ts-${randomUUID()}`;
     this.#logger = options.logger ?? CONSOLE_LOGGER;
+    this.#refusedTokenTimeout = options.refusedTokenTimeout ?? 300;
+    if (!Number.isFinite(this.#refusedTokenTimeout) || this.#refusedTokenTimeout < 0) {
+      throw new TypeError('refusedTokenTimeout must be a number of seconds of at least 0');
+    }
     for (const definition of options.workflows ?? []) {
       if (definition === null || typeof definition !== 'object' || definition.kind !== 'workflow') {
         throw new TypeError('options.workflows takes definitions from defineWorkflow(name, run)');
@@ -1340,6 +1352,15 @@ export class Worker {
       if (stop.signal.aborted) {
         return;
       }
+      let refused: ServerError | null = null;
+      this.#refusals = new TokenRefusals(
+        this.#refusedTokenTimeout,
+        (error) => this.#logger.error?.("the Server refuses the worker's token; trying again", { error: String(error), stopsAfterSeconds: this.#refusedTokenTimeout }),
+        (error) => {
+          refused ??= error;
+          stop.abort();
+        },
+      );
       const loops: Promise<void>[] = [this.#heartbeatLoop(stop.signal)];
       if (this.#workflows.size > 0) {
         loops.push(
@@ -1404,10 +1425,11 @@ export class Worker {
       );
       drained.abort();
       await renewals;
-      if (failures.length > 0) {
-        throw failures[0];
+      if (refused !== null || failures.length > 0) {
+        throw refused ?? failures[0];
       }
     } finally {
+      this.#refusals = null;
       external?.removeEventListener('abort', onAbort);
       this.#cache.clear();
       this.#sticky.clear();
@@ -1440,7 +1462,8 @@ export class Worker {
       try {
         return await this.#registerOnce(signal);
       } catch (error) {
-        if (signal.aborted || !retryable(error)) {
+        // A worker that already ran waits for its token to work again.
+        if (signal.aborted || !(retryable(error) || (this.#refusals !== null && tokenRefused(error)))) {
           throw error;
         }
         this.#logger.warn?.('worker registration failed; retrying', { error: String(error) });
@@ -1728,7 +1751,7 @@ export class Worker {
         await this.#sendHeartbeat(signal, token);
         return;
       } catch (error) {
-        if (signal.aborted || retryable(error)) {
+        if (signal.aborted || retryable(error) || tokenRefused(error)) {
           throw error;
         }
       }
@@ -1928,7 +1951,7 @@ export class Worker {
       if (signal.aborted) {
         return;
       }
-      if (error instanceof ServerError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+      if (error instanceof ServerError && error.status >= 400 && error.status < 500 && error.status !== 429 && !tokenRefused(error)) {
         this.#sessions.drop(held);
         this.#logger.warn?.('worker no longer holds worker session', { workerId: this.workerId, sessionId: held.id, status: error.status, reason: error.reason });
         return;
@@ -2026,7 +2049,7 @@ export class Worker {
         }
         failures++;
         this.#logger.warn?.(`${kind} poll failed`, { error: String(error) });
-        // A refusal that will not change (authentication, protocol) stops the loop.
+        // A refusal that will not change (the protocol) stops the loop.
         // The whole worker stops, and tasks it already took still finish.
         if (permanentPollRefusal(error)) {
           refusal = { error };
@@ -2137,11 +2160,12 @@ export class Worker {
           if (over.signal.aborted) {
             throw last ?? error;
           }
-          if (!transient(error)) {
+          if (!transient(error) && !tokenRefused(error)) {
             throw error;
           }
           last = error;
-          const delayMs = Math.round(repeatDelay(++failures, error));
+          failures++;
+          const delayMs = Math.round(tokenRefused(error) ? backoff(failures) : repeatDelay(failures, error));
           if (performance.now() + delayMs >= ends) {
             throw error;
           }
@@ -2954,7 +2978,7 @@ export class Worker {
         });
         return;
       }
-      if (error instanceof ServerError && !transient(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
+      if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
         return;
       }
       if (error instanceof ServerError && error.reason === 'task_not_leased' && error.body?.['task_status'] === 'ready') {
@@ -3050,7 +3074,7 @@ export class Worker {
             answer = await route('heartbeat workflow task', 'heartbeat', {});
           } catch (error) {
             // The local activity goes on while the lease it was given lasts.
-            if (transient(error) && performance.now() + LOCAL_LEASE_MARGIN_MS < (this.#leases.get(task) ?? 0)) {
+            if ((transient(error) || tokenRefused(error)) && performance.now() + LOCAL_LEASE_MARGIN_MS < (this.#leases.get(task) ?? 0)) {
               return;
             }
             throw new LocalClaimLost(`the workflow task lease could not be renewed: ${error instanceof Error ? error.message : String(error)}`);

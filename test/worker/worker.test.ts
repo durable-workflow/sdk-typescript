@@ -96,6 +96,7 @@ describe('Worker registration and lifecycle', () => {
     server.handlers.set('/worker/workflow-tasks/poll', () => (refuse ? { status: 401, body: { reason: 'unauthenticated', message: 'no' } } : undefined));
     server.activityTasks.push({ ...activityTask({ id: 'last', type: 'test.greet', arguments: encodeArguments(['ada']) }) });
     const subject = worker(server, {
+      refusedTokenTimeout: 0,
       activities: [
         implementActivity(greet, async (_ctx, _name: string) => {
           refuse = true;

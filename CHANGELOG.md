@@ -15,6 +15,12 @@
   failed workflow tasks, failed activity attempts and requests it repeats. Before,
   a worker without a `logger` printed nothing, even when every workflow task
   failed. `logger: {}` turns this off.
+- **A running worker no longer stops at the first 401 or 403.** It logs an error
+  and keeps trying, and activity results wait until the token works again. It
+  stops when one kind of request has been refused for 5 minutes. The new option
+  `refusedTokenTimeout` sets the time in seconds, and 0 stops at the first
+  refusal, as before. A worker that is refused when it starts still stops at once
+  ([.github#911](https://github.com/durable-workflow/.github/issues/911)).
 - Clearer errors: a request that never reached the Server names the cause, such as
   `ECONNREFUSED`; a `401` says when no token was set; a start with a used workflow
   ID says so.

@@ -181,7 +181,11 @@ export class HttpTransport {
   readonly #avroJson: AvroJsonState | null;
   readonly #capabilities = new CapabilitiesDigest();
 
-  constructor(options: TransportOptions) {
+  readonly #answered: ((operation: string, status: number, refusal: ServerError | null) => void) | undefined;
+
+  /** `answered` hears of every answer, and of the refusal if it was one. */
+  constructor(options: TransportOptions, answered?: (operation: string, status: number, refusal: ServerError | null) => void) {
+    this.#answered = answered;
     this.endpoint = checkEndpoint(options.endpoint);
     this.namespace = options.namespace ?? 'default';
     if (this.namespace === '') {
@@ -502,8 +506,11 @@ export class HttpTransport {
       throw unreadBody(operation, response.status, ok, signal, error);
     }
     if (!ok) {
-      throw refusal(operation, response.status, bytes, this.#token === undefined || this.#token === '');
+      const refused = refusal(operation, response.status, bytes, this.#token === undefined || this.#token === '');
+      this.#answered?.(operation, response.status, refused);
+      throw refused;
     }
+    this.#answered?.(operation, response.status, null);
     return { status: response.status, headers: response.headers, bytes };
   }
 }
