@@ -3,6 +3,14 @@
   "version": "0.6.0",
   "private": false,
   "description": "TypeScript client and worker SDK for Durable Workflow",
+  "keywords": [
+    "workflow",
+    "durable-execution",
+    "workflow-engine",
+    "saga",
+    "orchestration",
+    "background-jobs"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
