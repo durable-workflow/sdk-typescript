@@ -1470,8 +1470,7 @@ class RunCore {
       if (step === 'next' && (this.#outbox.length === 0 || this.#cancellationAhead())) {
         const next = this.#history[this.#cursor];
         const recorded = this.#deliveryBefore(next) ?? next;
-        const overtaken = this.#overtakenScope(next);
-        step = this.#deliveryStep(await (overtaken === null ? this.#deliverCancellation(recorded) : this.#deliverScope(overtaken.scope, overtaken.boundary, null)));
+        step = this.#deliveryStep(await (this.#deliverOvertaken(next) ?? this.#deliverCancellation(recorded)));
         if (step === 'settle') {
           this.#enterTurnOf(recorded);
         }
@@ -3625,7 +3624,7 @@ class RunCore {
     }
     // Native records the run delivery's fence before the delivery itself;
     // the workflow observes the cancellation at the delivery.
-    return RUN_DELIVERY_FENCES.has(type) && this.#fencedByRunDelivery(event);
+    return RUN_DELIVERY_FENCES.has(type) && (this.#fencedByRunDelivery(event) || this.#fencedByHeldDelivery(event));
   }
 
   /** Applies a recorded `SelectionResolved`: the winner it names must be this workflow's. */
@@ -5072,6 +5071,57 @@ class RunCore {
     return null;
   }
 
+  /** Delivers the scope's or the run's cancellation at the wait that `event` would end, if the workflow must see it there. */
+  #deliverOvertaken(event: HistoryEvent | undefined): Promise<Delivery> | null {
+    const overtaken = this.#overtakenScope(event);
+    if (overtaken !== null) {
+      return this.#deliverScope(overtaken.scope, overtaken.boundary, null);
+    }
+    if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#outbox.length > 0 || !isOutsideOutcome(event)) {
+      return null;
+    }
+    const held = this.#heldRunBoundary(this.#cursor + 1);
+    return held !== null && this.#ends(held, event) ? this.#deliverRun(held, null) : null;
+  }
+
+  /**
+   * The wait at which Native holds the run's delivery, until an activity or a
+   * child with the policy `wait_cancellation_completed` has stopped. Native
+   * asked it to stop because the workflow was waiting there, so the workflow
+   * sees the cancellation at that wait, not the outcome that follows.
+   *
+   * `from` is the index of the first event to look at for a later step. SDK
+   * 0.4.8 and earlier went on with the outcome, and a run that did keeps that
+   * order: its history records a later step, or the delivery elsewhere.
+   */
+  #heldRunBoundary(from: number): Boundary | null {
+    const boundary = this.#runCancellationWaits() ? this.#boundary(this.rootScope, false) : null;
+    if (boundary === null || !boundaryOps(boundary).some((op) => op.fields['cancellation_policy'] === 'wait_cancellation_completed' && this.#askedToStop(op))) {
+      return null;
+    }
+    const later = this.#history.slice(from).find((event) => this.#isRecord(event));
+    if (later === undefined) {
+      return boundary;
+    }
+    return later.event_type === 'CooperativeCancellationDelivered' && this.#boundaryMatches(later.payload, boundary, boundary.sequence ?? (later.payload['sequence'] as number)) ? boundary : null;
+  }
+
+  /** Whether history records that the run's cancellation asked the activity or child to stop. */
+  #askedToStop(op: OpState): boolean {
+    const requestId = this.#runRequest?.requestId;
+    return this.#history.some(
+      ({ event_type: type, payload }) =>
+        payload['sequence'] === op.seq &&
+        ((type === 'ActivityCancelled' && payload['workflow_command_id'] === requestId) || (type === 'ChildCancellationRequested' && payload['parent_request_id'] === requestId)),
+    );
+  }
+
+  /** Whether `event`, just taken from history, fences the wait at which Native holds the run's delivery. */
+  #fencedByHeldDelivery(event: HistoryEvent): boolean {
+    const held = event.payload['cancellation_scope'] === undefined ? this.#heldRunBoundary(this.#cursor) : null;
+    return held !== null && boundaryOps(held).some((op) => op.seq === event.payload['sequence']);
+  }
+
   /** The boundary that `delivery` names, if the workflow waits there now with that cancellation pending. */
   #awaitedDelivery(delivery: HistoryEvent): Boundary | null {
     const { payload } = delivery;
@@ -5764,6 +5814,12 @@ function combinatorBoundary(combinator: CombinatorState): Boundary | null {
   return combinator.type === 'group'
     ? { call_kind: 'parallel', sequence: combinator.base, sequence_span: span, operation_sequence: null, operation_sequence_span: 1, op: null, combinator }
     : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: combinator.base, operation_sequence_span: span, op: null, combinator };
+}
+
+/** The calls that `boundary` waits for, those of nested groups included. */
+function boundaryOps(boundary: Boundary): OpState[] {
+  const of = (combinator: CombinatorState): OpState[] => combinator.members.flatMap((member) => (member.group !== null ? of(member.group) : member.op !== null ? [member.op] : []));
+  return boundary.combinator === null ? (boundary.op === null ? [] : [boundary.op]) : of(boundary.combinator);
 }
 
 /** How the recorded scheduling of an op differs from the op in what its kind schedules, or null. */

@@ -2059,9 +2059,14 @@ export class Worker {
     return (this.#options.pollTimeoutSeconds ?? MAX_POLL_WAIT_SECONDS) * 1_000 + POLL_ANSWER_MARGIN_MS;
   }
 
-  /** Notes when the lease of a task a poll was given ends. */
-  #leased<T extends WorkflowTask | ActivityTask>(task: T, sentAt: number, answer: Record<string, unknown>): T {
-    this.#holdLease(task, leaseEnd(sentAt, task.lease_expires_at, answer['server_time']));
+  /**
+   * Notes when the lease of a task a poll was given ends. It counts from the
+   * answer: the poll can have waited for the task longer than the lease lasts.
+   * A repeat that is late by the time the answer travelled does no harm,
+   * because the Server refuses it.
+   */
+  #leased<T extends WorkflowTask | ActivityTask>(task: T, receivedAt: number, answer: Record<string, unknown>): T {
+    this.#holdLease(task, leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']));
     return task;
   }
 
@@ -2135,7 +2140,6 @@ export class Worker {
   async #pollWorkflowTask(signal: AbortSignal, poll: PollIdentity): Promise<WorkflowTask | null> {
     const token = this.#token();
     const body = this.#pollBody(poll, token);
-    const sentAt = performance.now();
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
     }
@@ -2146,18 +2150,18 @@ export class Worker {
       timeoutMs: this.#pollTimeoutMs(),
       ...this.#workflowProtocol(),
     });
+    const receivedAt = performance.now();
     this.#observeCapabilities(answer);
     if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
     const task = answer['task'];
-    return task !== null && typeof task === 'object' ? this.#leased(task as WorkflowTask, sentAt, answer) : null;
+    return task !== null && typeof task === 'object' ? this.#leased(task as WorkflowTask, receivedAt, answer) : null;
   }
 
   async #pollActivityTask(signal: AbortSignal, poll: PollIdentity): Promise<ActivityTask | null> {
     const token = this.#token();
     const body = this.#pollBody(poll, token);
-    const sentAt = performance.now();
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
     }
@@ -2167,11 +2171,12 @@ export class Worker {
       signal,
       timeoutMs: this.#pollTimeoutMs(),
     });
+    const receivedAt = performance.now();
     if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
     const task = answer['task'];
-    return task !== null && typeof task === 'object' ? this.#leased(task as ActivityTask, sentAt, answer) : null;
+    return task !== null && typeof task === 'object' ? this.#leased(task as ActivityTask, receivedAt, answer) : null;
   }
 
   async #pollQueryTask(signal: AbortSignal, poll: PollIdentity): Promise<QueryTask | null> {
@@ -2922,6 +2927,12 @@ export class Worker {
         return;
       }
       if (error instanceof ServerError && !transient(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
+        return;
+      }
+      if (error instanceof ServerError && error.reason === 'task_not_leased' && error.body?.['task_status'] === 'ready') {
+        // Server 3.75.0 and later take a task back themselves when a
+        // cancellation overtook it, and offer it again with the request.
+        this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] });
         return;
       }
       throw error;

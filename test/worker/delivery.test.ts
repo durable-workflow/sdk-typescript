@@ -285,6 +285,40 @@ describe('An activity outcome', () => {
   });
 });
 
+describe('A poll that waited longer than the lease lasts', () => {
+  for (const kind of ['workflow', 'activity'] as const) {
+    test(`leaves the whole lease for repeating a lost ${kind} completion`, async () => {
+      const server = new FakeServer();
+      const leased: Record<string, unknown> = kind === 'workflow' ? startTask('r1', 'test.order') : task();
+      const poll = `/worker/${kind}-tasks/poll`;
+      let offered = false;
+      server.handlers.set(poll, () => {
+        if (offered) {
+          return undefined;
+        }
+        offered = true;
+        return { status: 200, body: { task: { ...leased, lease_expires_at: inMs(1_000) }, server_time: inMs(0) } };
+      });
+      script(server, `/${String(leased['task_id'])}/complete`, lost, lost);
+      const { subject, lines } = worker(server, {
+        workflows: [order],
+        // The Server has nothing to hand out for longer than the lease lasts.
+        fetch: async (input, init) => {
+          if (String(input).endsWith(poll) && !offered) {
+            await settle(1_200);
+          }
+          return server.fetch(input, init);
+        },
+      });
+      await running(subject, async () => {
+        await server.until(`/${String(leased['task_id'])}/complete`, 3);
+        await settle();
+      });
+      assert.deepEqual(lines.map(({ level }) => level), ['warn']);
+    });
+  }
+});
+
 describe('A workflow task', () => {
   test('sends the same completion again, and takes `already_completed` for an answer', async () => {
     const server = new FakeServer();
@@ -357,6 +391,19 @@ describe('A workflow task', () => {
       assert.equal(lines.filter(({ level }) => level === 'error').length, 1);
     });
   }
+
+  test('that the Server took back and offers again is neither reported nor logged as an error', async () => {
+    const server = new FakeServer();
+    script(server, '/complete', () => outage(409, { reason: 'task_not_leased', task_status: 'ready', workflow_task_attempt: 1, refused_reason: 'cancellation_requested' }));
+    server.workflowTasks.push(startTask('r1', 'test.order'));
+    const { subject, lines } = worker(server, { workflows: [order] });
+    await running(subject, async () => {
+      await server.until('/complete');
+      await settle();
+    });
+    assert.equal(server.calls('/fail').length, 0);
+    assert.deepEqual(lines, []);
+  });
 
   test('whose completion and report are both refused is logged with the first refusal', async () => {
     const server = new FakeServer();

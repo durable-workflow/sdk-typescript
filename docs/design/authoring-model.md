@@ -455,6 +455,14 @@ late activity acknowledgement (durable-workflow/server#1946), so an activity
 should stop within one workflow-task lease. An `abandon` activity is not fenced
 and runs on, but the workflow sees the cancellation at the call it waited on.
 
+The run's own delivery is held in the same way. What Native records meanwhile
+(`ActivityCancelled`, `ChildCancellationRequested`, the child's close) doesn't end
+the wait: when the work has stopped, the engine asks again and the workflow sees
+the cancellation at that wait. SDK 0.4.8 and earlier took the outcome for the end
+of the wait, so the cancellation interrupted the next step instead
+(https://github.com/durable-workflow/sdk-typescript/issues/140). A run that went on
+that way has a later step or the delivery in its history, and keeps that order.
+
 **An outcome recorded before the delivery.** Native refuses a delivery only at a
 wait that closed before the request. An activity, a timer or a child can
 therefore finish while the task that delivers is running, and history then lists

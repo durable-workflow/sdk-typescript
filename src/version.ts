@@ -2,7 +2,7 @@
 // checks this), and a worker advertises it to the Server at registration.
 
 /** The `@durable-workflow/sdk` version, as published in its package.json. */
-export const SDK_VERSION = '0.4.8';
+export const SDK_VERSION = '0.4.9';
 
 /** The `sdk_version` a worker registers with, for example `durable-workflow-typescript/1.2.3`. */
 export const SDK_IDENTITY = `durable-workflow-typescript/${SDK_VERSION}`;
