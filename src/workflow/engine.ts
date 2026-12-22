@@ -256,10 +256,15 @@ interface CombinatorState {
   readonly policy: GroupPolicy | null;
   readonly mode: SelectionMode | null;
   readonly scope: ScopeState;
+  /** The members attached so far; `size` of them once the call that builds the combinator returns. */
   readonly members: MemberState[];
+  /** How many members the workflow passed. */
+  readonly size: number;
   readonly handle: DurablePromise<unknown>;
   readonly label: string;
+  /** The first sequence of the members sent, and how many sequences they take. A held condition takes none. */
   base: number | null;
+  span: number;
   id: string | null;
   winner: number | null;
   done: boolean;
@@ -2092,9 +2097,11 @@ class RunCore {
       mode: null,
       scope,
       members: [],
+      size: members.length,
       handle,
       label: policy === 'settle' ? 'ctx.allSettled()' : 'ctx.all()',
       base: null,
+      span: 0,
       id: null,
       winner: null,
       done: false,
@@ -2139,9 +2146,11 @@ class RunCore {
       mode,
       scope,
       members: [],
+      size: entries.length,
       handle: undefined as unknown as DurablePromise<unknown>,
       label,
       base: null,
+      span: 0,
       id: null,
       winner: null,
       done: false,
@@ -2353,7 +2362,7 @@ class RunCore {
         throw this.#poison(
           new WorkflowShapeError(
             'unsupported_group_member',
-            `${combinator.label} member ${member.index} is a group of ${leaf.op?.label ?? 'a branch with no durable call'}; a group member of a selection is a group of child workflows`,
+            `${combinator.label} member ${member.index} is a group of ${leaf.held ? 'a condition' : (leaf.op?.label ?? 'a branch with no durable call')}; a group member of a selection is a group of child workflows`,
           ),
         );
       }
@@ -3348,7 +3357,9 @@ class RunCore {
       settle(combinator.handle, false, value);
       return;
     }
-    if (combinator.members.every((candidate) => candidate.settled)) {
+    // A condition that already holds settles while the group is being built,
+    // before the members after it are attached.
+    if (combinator.members.length === combinator.size && combinator.members.every((candidate) => candidate.settled)) {
       combinator.done = true;
       settle(
         combinator.handle,
@@ -4418,6 +4429,7 @@ class RunCore {
         memberBase += width;
       });
     }
+    combinator.span = ops.length;
     ops.forEach((op, index) => {
       this.#commitOp(op, index === 0 ? base : this.#allocate());
     });
@@ -5229,10 +5241,10 @@ function combinatorBoundary(combinator: CombinatorState): Boundary | null {
   if (combinator.base === null || combinator.done || !consumed(combinator.handle)) {
     return null;
   }
-  const size = combinator.members.length;
+  const { span } = combinator;
   return combinator.type === 'group'
-    ? { call_kind: 'parallel', sequence: combinator.base, sequence_span: size, operation_sequence: null, operation_sequence_span: 1, op: null, combinator }
-    : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: combinator.base, operation_sequence_span: size, op: null, combinator };
+    ? { call_kind: 'parallel', sequence: combinator.base, sequence_span: span, operation_sequence: null, operation_sequence_span: 1, op: null, combinator }
+    : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: combinator.base, operation_sequence_span: span, op: null, combinator };
 }
 
 /** How the recorded scheduling of an op differs from the op in what its kind schedules, or null. */

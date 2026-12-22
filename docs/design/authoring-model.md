@@ -144,6 +144,15 @@ is explicit, as in Go.
 | `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). |
 | `ctx.child(workflow, { cancellationPolicy })` | `cancellation_policy` on `start_child_workflow`: what a scope cancellation does to the child. |
 
+A condition that already holds settles as soon as it is attached and sends
+nothing. Its group still waits for every other member, wherever the condition
+stands, and the group's size, its frames and the span a cancellation is
+delivered at count only the members that were sent. SDK 0.4.2 and earlier
+finished the group at once, with one value, when that condition was the first
+member. A run that recorded a step on that path stops as nondeterministic
+under a later SDK, because the group is still waiting where history has the
+step.
+
 Group ids, kinds (`activity`, `timer` or `mixed`), indexes, `parallel_group_path`
 and the `selection_member_*` fields are derived exactly as in the corpus.
 Selections are admitted only for pairs in `server_capabilities.selection_member_pairs`

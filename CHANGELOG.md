@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.4.3 - 2026-12-22
+
+**Check your workflows if you use `ctx.all()` or `ctx.allSettled()` with a
+condition as the first member.** In 0.1.1 to 0.4.2, a group finished at once
+when its first member was a condition that already held. The workflow carried
+on without waiting for the other members and got one value instead of one per
+member, with no error.
+
+```ts
+// 0.4.2 returned [true] at once. It now waits for the activity.
+await ctx.all([ctx.condition('ready', () => ready), ctx.activity(charge, order)]);
+```
+
+- **The fix:** a group now waits for every member, wherever such a condition
+  stands. Groups with the condition in another position were right, and so were
+  `ctx.race()` and `ctx.any()`. Their runs replay as before.
+- **Open runs that already carried on too early stop after the upgrade** if
+  they recorded a further step, such as an activity or a timer. Their history
+  has a step that the group should have held back, so replay reports
+  `NondeterminismError` and the Server holds the run until you act. A run that
+  recorded nothing after the group carries on correctly.
+- **Find them before you upgrade:** replay the history of each open run of an
+  affected workflow with `replay()` from 0.4.3 and look for the outcome
+  `nondeterminism`.
+- **Find them after you upgrade:** the worker logs `workflow task failed` with
+  the run ID and `workflow_nondeterministic`, and the Server's health check
+  `replay_blocked_runs` counts them.
+- **Finish or replace them:** to let such a run finish on the path it took,
+  run its worker on 0.4.2 and repair the run with
+  `client.handle(workflowId).repair()`. Otherwise terminate it and start it
+  again. Check first what it already did without waiting.
+- **Cancellation:** a run or scope could not be cancelled while it waited for
+  a group in which a condition had already held. The Server refused each
+  attempt with `cancellation_delivery_shape_mismatch`. A cancelled run carries
+  on after the upgrade. A cancelled scope does so only within its cleanup
+  timeout of 30 seconds. After that, terminate the run.
+
 ## 0.4.2 - 2026-12-22
 
 - **Activities now survive a longer outage.** After more than 30 seconds
