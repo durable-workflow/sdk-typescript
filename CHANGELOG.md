@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.9 - 2026-12-22
+
+- **A completion that the network lost is sent again for as long as the task's
+  lease really lasts.** The worker counted the lease from the moment it sent the
+  poll, but a poll can wait up to a minute for its task. After a long poll, it
+  sent a lost completion again for too short a time, or not at all
+  ([#137](https://github.com/durable-workflow/sdk-typescript/issues/137)).
+  - **What could happen:** an activity's result was lost, and the activity ran
+    again when its lease ended. A workflow task came again after its lease, 10
+    seconds later for a run that was being cancelled and 60 seconds otherwise.
+  - **Are you affected?** With 0.4.4 to 0.4.8, if a worker waits for work for a
+    while and the connection to the Server then fails just as it reports a
+    result. Earlier versions lose more results in an outage.
+- **A workflow task that a cancellation overtook isn't logged as an error** on
+  Server 3.75.0 and later. That Server takes the task back itself and offers it
+  again with the cancellation.
+
 ## 0.4.8 - 2026-12-22
 
 - **Cancelling a run no longer loses its cleanup when one of its workflow tasks

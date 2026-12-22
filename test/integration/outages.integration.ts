@@ -242,4 +242,28 @@ describe('outages against a real Native Server', { skip }, () => {
     assert.ok(errors.some((message) => message.includes('activity')), errors.join('\n'));
     await client().handle(queue).terminate('test over');
   });
+
+  test('a completion lost after a long poll is sent again while the lease lasts', { timeout: 60_000 }, async () => {
+    const queue = unique('outage');
+    let lose = false;
+    const sent: number[] = [];
+    const fetching: Fetch = async (url, init) => {
+      if (lose && /\/workflow-tasks\/[^/]+\/complete$/.test(String(url))) {
+        sent.push(Date.now());
+        if (sent.length === 1) {
+          throw new TypeError('fetch failed');
+        }
+      }
+      return fetch(url, init);
+    };
+    await withWorker({ taskQueue: queue, workflows: [scoped], activities: [implementActivity(work, async (_context, _duration) => 'done')], pollTimeoutSeconds: 30, fetch: fetching }, async () => {
+      const handle = await client().start(scoped, { workflowId: queue, taskQueue: queue, args: [] });
+      // The Server leases the tasks of a run that is being cancelled for 10 seconds. The poll waits longer.
+      await new Promise((resolve) => setTimeout(resolve, 12_000));
+      lose = true;
+      await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 60 });
+      await assert.rejects(handle.result());
+      assert.ok((sent[1] as number) - (sent[0] as number) < 5_000, `sent again after ${(sent[1] as number) - (sent[0] as number)} ms`);
+    });
+  });
 });
