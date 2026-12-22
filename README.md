@@ -269,6 +269,14 @@ The worker prints what happens to it on standard error: its registration, failed
 workflow tasks, failed activity attempts and requests it repeats. Pass your own
 `logger` to send that elsewhere, or `logger: {}` to print nothing.
 
+When its signal aborts, the worker takes no new work and gives running activities
+25 seconds to finish. Then their `ctx.signal` aborts. An activity that stops for
+it fails, and runs again if its retry policy allows another attempt; without one,
+the workflow sees the failure, and a saga compensates. `activityShutdownGraceMs`
+changes the time. Keep it a few seconds below the time after which your platform
+kills the process, 30 seconds in Kubernetes by default
+(`terminationGracePeriodSeconds`).
+
 If the Server refuses the token when the worker starts, `run()` rejects at once.
 A running worker keeps trying, and stops when the Server has refused one kind of
 request for `refusedTokenTimeout` seconds (300 by default).

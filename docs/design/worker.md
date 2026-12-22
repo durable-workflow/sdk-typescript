@@ -719,7 +719,7 @@ Aborting the run signal:
 
 1. aborts the in-flight long polls;
 2. lets running workflow tasks finish;
-3. waits up to `activityShutdownGraceMs` (default 10 s) for running
+3. waits up to `activityShutdownGraceMs` (default 25 s) for running
    activities, then aborts their signals with `worker_shutdown`. An activity
    that then rejects is reported as the retryable `worker_lost` failure Go
    reports, so the Server retries it on another worker;

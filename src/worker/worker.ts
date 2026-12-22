@@ -162,9 +162,11 @@ export interface WorkerOptions extends TransportOptions {
   pollTimeoutSeconds?: number;
   /**
    * On shutdown, how long running activities may finish before their signal
-   * aborts with reason `worker_shutdown` (default 10,000 ms). A result that
-   * cannot be delivered is also tried again for this long, and for at least
-   * 5 seconds.
+   * aborts with reason `worker_shutdown` (default 25,000 ms). Then an activity
+   * that watches its signal fails, and its retry policy decides whether it runs
+   * again. Give the process a few seconds more than this before it's killed. A
+   * result that cannot be delivered is also tried again for this long, and for
+   * at least 5 seconds.
    */
   activityShutdownGraceMs?: number;
   /** How `LongValue`s decode for workflow and activity code (default `number`). */
@@ -534,6 +536,8 @@ const CALLER_WAITS_MS = 10_000;
 const PAYLOAD_RETRY_MS = 30_000;
 /** The least time an activity's stop is reported again. The Server takes it after the claim's end too. */
 const STOP_RETRY_MS = 60_000;
+/** How long running activities may finish at shutdown. Kubernetes gives a container 30 seconds, and the worker still has to report. */
+const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
 /** The least time a stopping worker keeps trying to deliver a report. */
 const MIN_REPORT_DRAIN_MS = 5_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
@@ -2147,7 +2151,7 @@ export class Worker {
         () => {
           over.abort();
         },
-        Math.max(MIN_REPORT_DRAIN_MS, this.#options.activityShutdownGraceMs ?? 10_000),
+        Math.max(MIN_REPORT_DRAIN_MS, this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS),
       );
     };
     if (stop?.aborted === true) {
@@ -3311,7 +3315,7 @@ export class Worker {
 
   /** On shutdown, gives running local attempts the activity grace period, then stops them and abandons their tasks. */
   async #drainLocalActivities(): Promise<void> {
-    const grace = this.#options.activityShutdownGraceMs ?? 10_000;
+    const grace = this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     const deadline = Date.now() + grace;
     while (this.#localControllers.size > 0 && Date.now() < deadline) {
       await sleep(Math.min(50, deadline - Date.now()));
@@ -3445,7 +3449,7 @@ export class Worker {
   // ----------------------------------------------------------- activity tasks
 
   async #drainActivities(): Promise<void> {
-    const grace = this.#options.activityShutdownGraceMs ?? 10_000;
+    const grace = this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     if (this.#activeActivityTasks > 0 && grace > 0) {
       const deadline = Date.now() + grace;
       while (this.#activeActivityTasks > 0 && Date.now() < deadline) {
