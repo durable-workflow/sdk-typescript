@@ -22,7 +22,11 @@
   ([#145](https://github.com/durable-workflow/sdk-typescript/issues/145)).
   - **Are you affected?** If you cancel runs with `requestCancellation()` or use
     `timeoutCleanupSeconds`, and the last thing a workflow waits for can end
-    while its workers are busy or down. @145@
+    while its workers are busy or down. We tested 0.1.1, 0.2.0 and 0.4.3 to
+    0.4.9, and all of them have the fault.
+  - **If you can't upgrade yet** and use 0.4.5 or later, give such a workflow one
+    more step after its last wait, for example `ctx.sleep(1)`. It sees the
+    cancellation there. `ctx.saga()` alone doesn't help, because nothing fails.
   - **What changes for your code:** a result that arrives after the request is
     no longer returned to the workflow. It is in the run's history.
   - A `ctx.all()` or `ctx.race()` with a child or a condition still returns its
@@ -35,7 +39,10 @@
   reported that, and the run stayed open until its cleanup deadline or for good.
   Now it does, and it repeats the report if the network fails
   ([#144](https://github.com/durable-workflow/sdk-typescript/issues/144)).
-  - **Are you affected?** Only with that policy. @144@
+  - **Are you affected?** Only with that policy. The same versions have the
+    fault.
+  - **If you can't upgrade yet,** let the activity send heartbeats, or use the
+    policy `try_cancel`.
 - **When you upgrade,** existing runs continue. Replace all workers of a task
   queue: 0.4.4 and earlier can't replay a run that 0.5.0 cancelled at such a
   wait. 0.4.5 and later can.
