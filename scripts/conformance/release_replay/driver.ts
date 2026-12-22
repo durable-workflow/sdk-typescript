@@ -322,7 +322,8 @@ async function mismatchOffline(path: string): Promise<void> {
 /**
  * A fresh worker reads the reordered checkpoint. It must fail the workflow
  * task as nondeterministic with the offline replayer's divergence, and
- * Native must keep the run open with the checkpoint prefix unchanged.
+ * Native must keep the run open with the checkpoint prefix unchanged. From
+ * 0.5.5 on, a worker's message goes on with what to do about the divergence.
  */
 async function mismatchLive(directory: string): Promise<void> {
   const fixture = caseNamed(REORDER);
@@ -347,7 +348,9 @@ async function mismatchLive(directory: string): Promise<void> {
   });
   const failure = (faults[0]?.['failure'] ?? {}) as Record<string, unknown>;
   const offline = await mismatchReport(join(directory, 'reordered.json'));
-  if (failure['type'] !== 'NondeterminismError' || failure['reason'] !== 'workflow_nondeterministic' || failure['message'] !== offline.message) {
+  const message = failure['message'];
+  const sameDivergence = message === offline.message || (typeof message === 'string' && message.startsWith(`${offline.message}. `));
+  if (failure['type'] !== 'NondeterminismError' || failure['reason'] !== 'workflow_nondeterministic' || !sameDivergence) {
     throw new Error(`the live reader reported ${JSON.stringify(failure)}; offline replay reported ${offline.message}`);
   }
   const bundle = await exportHistory(checkpoint.workflow_id, checkpoint.run_id, join(directory, 'live-history.json'));
