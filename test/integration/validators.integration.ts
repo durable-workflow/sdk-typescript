@@ -16,6 +16,7 @@ import {
   type HistoryEvent,
   replay,
   type WorkflowDefinition,
+  ServerError,
   WorkflowUpdateFailedError,
 } from '../../src/index.ts';
 import { client, eventually, registered, skip, unique, withWorker } from './support.ts';
@@ -65,6 +66,7 @@ describe('update validators against a real Native Server', { skip }, () => {
       assert.equal(await handle.update(withdraw, [20]), 10);
       await assert.rejects(handle.update(withdraw, [11]), (error: unknown) => {
         assert.ok(error instanceof WorkflowUpdateFailedError, String(error));
+        assert.ok(error.runId !== null && error.cause instanceof ServerError);
         assert.equal(error.reason, 'update_validator_rejected');
         assert.match(error.message, /insufficient funds: 10 < 11/);
         return true;

@@ -153,7 +153,8 @@ describe('service operations', { skip }, () => {
             await new Promise((resolve) => setTimeout(resolve, 200));
           }
           await new Promise((resolve) => setTimeout(resolve, 1_000));
-          await handle.requestCancellation('enough');
+          const { requestedAt, cleanupDeadlineAt } = await handle.requestCancellation('enough');
+          assert.equal(Date.parse(cleanupDeadlineAt as string) - Date.parse(requestedAt as string), 600_000);
           await assert.rejects(handle.result({ timeoutMs: 40_000 }), /cancel/i);
           assert.equal((await handle.describe()).status, 'cancelled');
           assert.equal(released.length, before + 1);

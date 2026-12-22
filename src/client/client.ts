@@ -310,15 +310,19 @@ export class WorkflowContinuedAsNewError extends Error {
 export class WorkflowUpdateFailedError extends Error {
   /** The workflow id. */
   readonly workflowId: string;
+  /** The run that got the update, when the Server named it. */
+  readonly runId: string | null;
   /** The Server's update id, when it assigned one. */
   readonly updateId: string | null;
   /** The Server's rejection reason (for example `invalid_update_arguments`), when it sent one. */
   readonly reason: string | null;
 
-  constructor(workflowId: string, updateId: string | null, message: string, reason: string | null) {
-    super(message);
+  /** `cause` is the Server's answer, a {@link ServerError}, when it refused the request itself. */
+  constructor(workflowId: string, updateId: string | null, message: string, reason: string | null, options: { runId?: string | null; cause?: unknown } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'WorkflowUpdateFailedError';
     this.workflowId = workflowId;
+    this.runId = options.runId ?? null;
     this.updateId = updateId;
     this.reason = reason;
   }
@@ -370,6 +374,10 @@ export interface CancellationRequestReceipt {
   requestId: string | null;
   /** True when the run already had a cancellation request; this one joined it. */
   duplicate: boolean;
+  /** When the cancellation was first requested (ISO 8601). */
+  requestedAt: string | null;
+  /** When the run's cleanup time is over (ISO 8601): the Server then closes the run. */
+  cleanupDeadlineAt: string | null;
 }
 
 /** The Server's receipt for a signal. */
@@ -1219,7 +1227,7 @@ export class WorkflowHandle<Result = unknown> {
   /** A refusal that reports a failed or rejected update as `WorkflowUpdateFailedError`; any other error as is. */
   #updateError(error: unknown): unknown {
     if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'rejected' || error.body['update_status'] === 'failed')) {
-      return this.#updateFailure(error.body);
+      return this.#updateFailure(error.body, error);
     }
     return error;
   }
@@ -1235,10 +1243,10 @@ export class WorkflowHandle<Result = unknown> {
     return { done: false };
   }
 
-  #updateFailure(answer: Record<string, unknown>): WorkflowUpdateFailedError {
+  #updateFailure(answer: Record<string, unknown>, cause?: ServerError): WorkflowUpdateFailedError {
     const reason = text(answer['rejection_reason']) ?? text(answer['reason']);
     const message = text(answer['failure_message']) ?? text(answer['message']) ?? reason ?? 'the update failed';
-    return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason);
+    return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason, { runId: text(answer['run_id']) ?? this.runId, cause });
   }
 
   /** Cancels the run. Native closes it as cancelled and cancels its open activities and timers. */
@@ -1264,9 +1272,14 @@ export class WorkflowHandle<Result = unknown> {
       body['cleanup_timeout_seconds'] = options.cleanupTimeoutSeconds;
     }
     const answer = await this.#request('request workflow cancellation', this.#path('/request-cancellation'), body);
-    const request = answer['cancellation_request'];
-    const requestId = request !== null && typeof request === 'object' ? text((request as Record<string, unknown>)['request_id']) : null;
-    return { requestId, duplicate: answer['duplicate'] === true };
+    const recorded = answer['cancellation_request'];
+    const request = recorded !== null && typeof recorded === 'object' ? (recorded as Record<string, unknown>) : {};
+    return {
+      requestId: text(request['request_id']),
+      duplicate: answer['duplicate'] === true,
+      requestedAt: text(request['requested_at']),
+      cleanupDeadlineAt: text(request['cleanup_deadline_at']),
+    };
   }
 
   /** Terminates the run immediately. */

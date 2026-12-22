@@ -250,9 +250,21 @@ describe('Client', () => {
     await assert.rejects(failed.client.handle('w').update('bump', []), (error: unknown) => error instanceof WorkflowUpdateFailedError && error.message === 'bad input');
 
     const rejected = server({
-      'POST /workflows/w/update/bump': () => ({ status: 422, body: { update_id: 'u3', update_status: 'rejected', reason: 'invalid_update_arguments' } }),
+      'POST /workflows/w/update/bump': () => ({ status: 422, body: { update_id: 'u3', run_id: 'r9', update_status: 'rejected', reason: 'invalid_update_arguments' } }),
     });
-    await assert.rejects(rejected.client.handle('w').update('bump', []), (error: unknown) => error instanceof WorkflowUpdateFailedError && error.reason === 'invalid_update_arguments');
+    await assert.rejects(rejected.client.handle('w').update('bump', []), (error: unknown) => {
+      assert.ok(error instanceof WorkflowUpdateFailedError && error.cause instanceof ServerError);
+      assert.deepEqual([error.reason, error.runId, error.cause.status], ['invalid_update_arguments', 'r9', 422]);
+      return true;
+    });
+  });
+
+  test('a cancellation request says until when the run can clean up', async () => {
+    const times = { requested_at: '2026-01-01T00:00:00Z', cleanup_deadline_at: '2026-01-01T00:10:00Z' };
+    const { client } = server({ 'POST /workflows/w/request-cancellation': () => ({ body: { duplicate: false, cancellation_request: { request_id: 'c1', ...times } } }) });
+    assert.deepEqual(await client.handle('w').requestCancellation('stop'), {
+      requestId: 'c1', duplicate: false, requestedAt: times.requested_at, cleanupDeadlineAt: times.cleanup_deadline_at,
+    });
   });
 
   test('a refused query is a WorkflowQueryFailedError', async () => {

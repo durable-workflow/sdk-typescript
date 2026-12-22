@@ -39,6 +39,9 @@
 - **Waiting for an update survives a Server that is away.** Once the Server had accepted
   an update, one failed read still ended `handle.update()` with an error. It now waits
   on for up to 5 minutes, as `handle.result()` does.
+- **More in two answers.** A `WorkflowUpdateFailedError` has the `runId`, and the Server's
+  answer as its `cause` when the request was refused. `requestCancellation()` also returns
+  `requestedAt` and `cleanupDeadlineAt`, the time until which the run can clean up.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
   a schedule, such as its triggers and changes, also after it was deleted.
   `historyPage()` returns one page.
