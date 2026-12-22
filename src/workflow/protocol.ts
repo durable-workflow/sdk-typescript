@@ -181,6 +181,10 @@ export interface ServerCapabilities {
   signal_external_workflow?: boolean;
   /** Whether the Server applies the workflow stream directives of `record_side_effect`. */
   workflow_stream_directives?: boolean;
+  /** Whether the Server takes `start_service_operation`, a call of a service operation. */
+  service_operations?: boolean;
+  /** Whether the Server delivers a run's cancellation while the workflow waits for a service operation. */
+  service_operation_cancellation?: boolean;
   /** Whether the Server retries a failed child run under the `retry_policy` of `start_child_workflow` (`capabilities.child_workflow_retry_policy` of the cluster info). */
   child_workflow_retry_policy?: boolean;
   /**
@@ -427,6 +431,7 @@ export const RECORD_EVENTS: ReadonlySet<string> = new Set([
   'SearchAttributesUpserted',
   'MemoUpserted',
   'ExternalSignalRequested',
+  'ServiceCallStarted',
   'WorkflowCompleted',
   'WorkflowFailed',
   'WorkflowContinuedAsNew',
@@ -452,7 +457,20 @@ export function isRecordEvent(event: HistoryEvent): boolean {
     // workflow's own terminal command, and records that command's outcome.
     return timeoutCleanupOutcome(event) !== null;
   }
+  if (event.event_type === 'ServiceCallStarted') {
+    return !resumesAtAdmission(event);
+  }
   return RECORD_EVENTS.has(event.event_type);
+}
+
+/** Whether a `ServiceCallStarted` is also the call's outcome: the caller asked only for its admission. */
+export function resumesAtAdmission(event: HistoryEvent): boolean {
+  const resumes = event.payload['workflow_resume_on_admission'];
+  if (typeof resumes === 'boolean') {
+    return resumes;
+  }
+  const lower = (field: string): string => String(event.payload[field] ?? '').toLowerCase();
+  return lower('wait_for') === 'accepted' || lower('operation_mode') === 'async';
 }
 
 /**
@@ -497,6 +515,11 @@ export const WAKE_EVENTS: ReadonlySet<string> = new Set([
   'CooperativeCancellationRequested',
   'ExternalSignalDelivered',
   'ExternalSignalFailed',
+  // The outcome of a call that asks only for its admission; otherwise a step's record.
+  'ServiceCallStarted',
+  'ServiceCallCompleted',
+  'ServiceCallFailed',
+  'ServiceCallCancelled',
 ]);
 
 /** Events that carry no decision for the workflow. */
@@ -564,10 +587,6 @@ export const FOREIGN_EVENTS: ReadonlySet<string> = new Set([
   'FailureHandled',
   'SdkBehaviorFlagsActivated',
   'SelectionCandidateReady',
-  'ServiceCallStarted',
-  'ServiceCallCompleted',
-  'ServiceCallFailed',
-  'ServiceCallCancelled',
   'ServiceOperationScheduled',
 ]);
 

@@ -321,6 +321,24 @@ export class History {
     return this.add('ChildRunFailed', { sequence, message, exception_type: exceptionType, non_retryable: true });
   }
 
+  /** What Native records about a service operation call with its admission and with its outcome. */
+  serviceCall(sequence: number): Record<string, unknown> {
+    const command = this.#scheduled(sequence);
+    return {
+      sequence,
+      service_call_id: `call-${String(sequence)}`,
+      ...Object.fromEntries(['endpoint_name', 'service_name', 'operation_name', 'wait_for'].map((field) => [field, command[field]])),
+      operation_mode: command['mode_override'],
+      linked_workflow_instance_id: 'target-1',
+      service_call: { namespace: command['namespace'] ?? 'default', caller_namespace: 'default' },
+    };
+  }
+
+  /** The end of a service operation call. */
+  serviceCallEnded(sequence: number, outcome: 'Completed' | 'Failed' | 'Cancelled', fields: Record<string, unknown> = {}): this {
+    return this.add(`ServiceCall${outcome}`, { ...this.serviceCall(sequence), status: outcome.toLowerCase(), ...fields });
+  }
+
   /** Records the steps one task sent, as Native would. */
   record(steps: readonly Step[]): this {
     this.meanwhile?.(this);
@@ -520,6 +538,17 @@ export class History {
             ...scoped(command),
           });
           break;
+        case 'start_service_operation': {
+          this.#commands.set(sequence as number, command);
+          const refused = command['operation_name'] === 'missing';
+          this.add(refused ? 'ServiceCallFailed' : 'ServiceCallStarted', {
+            ...this.serviceCall(sequence as number),
+            status: refused ? 'failed' : 'started',
+            outcome: refused ? 'rejected_not_found' : 'accepted',
+            ...(refused ? { exception_type: 'unknown_target', message: 'no such operation' } : {}),
+          });
+          break;
+        }
         case 'record_side_effect':
           this.add('SideEffectRecorded', { sequence, result: command['result'] });
           break;

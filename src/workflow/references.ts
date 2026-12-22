@@ -376,6 +376,33 @@ export function defineActivity<Args extends readonly unknown[] = readonly unknow
     : Object.freeze({ kind: 'activity', name: checked, options: checkActivityOptions(options) });
 }
 
+/** A service operation that a namespace publishes, from {@link defineServiceOperation}. */
+export interface ServiceOperationReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  readonly kind: 'service-operation';
+  readonly endpoint: string;
+  readonly service: string;
+  readonly operation: string;
+  /** Types only: never set. */
+  readonly __types?: (...args: Args) => Result;
+}
+
+/**
+ * An operation in a namespace's service catalog, called from workflow code
+ * with `ctx.serviceOperation(reference, { namespace, args })`.
+ */
+export function defineServiceOperation<Args extends readonly unknown[] = readonly unknown[], Result = unknown>(
+  endpoint: string,
+  service: string,
+  operation: string,
+): ServiceOperationReference<Args, Result> {
+  return Object.freeze({
+    kind: 'service-operation',
+    endpoint: wireName('service endpoint', endpoint),
+    service: wireName('service', service),
+    operation: wireName('service operation', operation),
+  });
+}
+
 /** The same activity with `options` merged over the reference's own. */
 export function withActivityOptions<Args extends readonly unknown[], Result>(
   reference: ActivityReference<Args, Result>,

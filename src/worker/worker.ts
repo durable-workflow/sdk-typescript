@@ -652,6 +652,9 @@ export function toWireCommand(command: Command, taskIdentity?: string): Record<s
       // envelopes the worker encoded when it ran the activity.
       wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
       break;
+    case 'start_service_operation':
+      wire['request_payload'] = encodeArguments((command['request_payload'] as unknown[] | undefined) ?? []);
+      break;
     case 'complete_workflow':
     case 'complete_update':
     case 'record_side_effect':
@@ -739,6 +742,12 @@ function engineCapabilities(server: Record<string, unknown>, cluster: Record<str
   const commands = server['supported_workflow_task_commands'];
   if ((external === true || objectBlock(external)?.['supported'] === true) && (!Array.isArray(commands) || commands.includes('signal_external_workflow'))) {
     capabilities.signal_external_workflow = true;
+  }
+  if (Array.isArray(commands) && commands.includes('start_service_operation')) {
+    capabilities.service_operations = true;
+    if (server['nexus_cooperative_cancellation'] === true && server['cooperative_cancellation'] === true) {
+      capabilities.service_operation_cancellation = true;
+    }
   }
   const cleanup = objectBlock(server['timeout_cleanup']);
   if (cleanup !== null && cleanup['supported'] === true && cleanup['version'] === 1) {
@@ -1562,6 +1571,10 @@ export class Worker {
     const body = this.#registrationBody(stickyHistorySuffix);
     if (heartbeatResume) {
       (body['capabilities'] as string[]).push('activity_heartbeat_resume');
+    }
+    if (this.#workflows.size > 0 && serverCaps?.['nexus_cooperative_cancellation'] === true && serverCaps['cooperative_cancellation'] === true) {
+      // A run's cancellation may arrive while the run waits for a service operation.
+      (body['capabilities'] as string[]).push('nexus_cooperative_cancellation');
     }
     const offerPatches = this.#workflows.size > 0 && this.#supportedPatches !== null && servesTurns(serverCaps?.[WORKFLOW_TURNS]) && servesTurns(serverCaps?.[STAGED_PATCHES]);
     if (offerPatches) {

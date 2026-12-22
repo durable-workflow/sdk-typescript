@@ -40,6 +40,7 @@ import {
   HistoryPayloadError,
   NondeterminismError,
   type Refusal,
+  ServiceOperationFailure,
   WorkflowShapeError,
 } from './errors.ts';
 import {
@@ -56,6 +57,7 @@ import {
   NON_BLOCKING_COMMANDS,
   observableEvents,
   passesOver,
+  resumesAtAdmission,
   START_PREFIX_EVENTS,
   selectionKind,
   type ServerCapabilities,
@@ -73,6 +75,7 @@ import {
   checkRetryPolicy,
   type QueryReference,
   retryPolicyField,
+  type ServiceOperationReference,
   type SignalReference,
   type UpdateReference,
   activityOptionFields,
@@ -111,7 +114,7 @@ const DEFAULT_LOCAL_START_TO_CLOSE_SECONDS = 3600;
 const MAX_LOCAL_ATTEMPTS = 100;
 const MAX_LOCAL_BACKOFF_SECONDS = 86_400;
 
-type OpKind = 'activity' | 'timer' | 'signal' | 'condition' | 'child';
+type OpKind = 'activity' | 'timer' | 'signal' | 'condition' | 'child' | 'service';
 
 /** The version `getVersion` returns for a change made before the marker existed. */
 export const DEFAULT_VERSION = -1;
@@ -122,6 +125,7 @@ const RECORDED_EVENT: Record<OpKind, string> = {
   signal: 'SignalWaitOpened',
   condition: 'ConditionWaitOpened',
   child: 'ChildWorkflowScheduled',
+  service: 'ServiceCallStarted',
 };
 
 const COMMAND_TYPE: Record<OpKind, string> = {
@@ -130,6 +134,7 @@ const COMMAND_TYPE: Record<OpKind, string> = {
   signal: 'open_signal_wait',
   condition: 'open_condition_wait',
   child: 'start_child_workflow',
+  service: 'start_service_operation',
 };
 
 const IDENTITY_FIELD: Record<OpKind, string> = {
@@ -138,6 +143,7 @@ const IDENTITY_FIELD: Record<OpKind, string> = {
   signal: 'signal_wait_id',
   condition: 'condition_wait_id',
   child: 'child_workflow_instance_id',
+  service: 'service_call_id',
 };
 const CALL_KIND: Record<OpKind, string> = {
   activity: 'activity',
@@ -145,6 +151,7 @@ const CALL_KIND: Record<OpKind, string> = {
   signal: 'signal',
   condition: 'condition',
   child: 'child',
+  service: 'service_operation',
 };
 
 /** The scope member kind of each operation, as `cancellation_scopes.member_kinds` names it. */
@@ -154,6 +161,7 @@ const MEMBER_KIND: Record<OpKind, string> = {
   signal: 'signal_wait',
   condition: 'condition_wait',
   child: 'child_workflow',
+  service: 'service_operation',
 };
 
 /** A Server whose capability has no `delivery_call_kinds` delivers at every kind except `selection_handle`. */
@@ -172,6 +180,7 @@ const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
   'continue_as_new',
   'cancel_selection_operation',
   'signal_external_workflow',
+  'start_service_operation',
   'request_scope_cancellation',
   'complete_update',
   'fail_update',
@@ -641,6 +650,40 @@ export interface ConditionOptions {
   revision?: string;
 }
 
+/** Options for `ctx.serviceOperation()` and `ctx.startServiceOperation()`. */
+export interface ServiceOperationOptions {
+  /** The operation's arguments. */
+  args?: readonly unknown[];
+  /** The namespace that publishes the operation. Default: the workflow's own. */
+  namespace?: string;
+  /** Names the call: a second call of this run with the same key takes the first one's outcome. Default: one key per call. */
+  idempotencyKey?: string;
+  /** The workflow that an operation signals, updates or queries, when the operation doesn't name one itself. */
+  targetWorkflowId?: string;
+  /** A run of `targetWorkflowId`. Default: its current run. */
+  targetRunId?: string;
+  /** The task queue of the workflow or activity the operation starts, when the operation doesn't name one itself. */
+  taskQueue?: string;
+  /** Start options of the workflow the operation starts. The operation's own values come first. */
+  businessKey?: string;
+  labels?: Readonly<Record<string, string>>;
+  memo?: Readonly<Record<string, unknown>>;
+  searchAttributes?: Readonly<Record<string, unknown>>;
+  /** What to do when the workflow the operation starts is running already: fail (the default), or wait for that run. */
+  duplicateStartPolicy?: 'reject_duplicate' | 'return_existing_active';
+}
+
+/** A service operation call the target namespace has admitted. */
+export interface ServiceCall {
+  /** The call's id, for the target namespace's service-call routes. */
+  readonly serviceCallId: string;
+  /** `accepted`, `started`, or `completed` for a call that ended at once. */
+  readonly status: string;
+  /** The workflow the call started or addressed, if any. */
+  readonly linkedWorkflowId: string | null;
+  readonly linkedRunId: string | null;
+}
+
 /** Options for `ctx.child()`. */
 export interface ChildWorkflowOptions {
   /** The child's arguments (default none). */
@@ -924,6 +967,38 @@ function recordedChildFailure(eventType: string, payload: Record<string, unknown
   });
 }
 
+/** The admitted call a `ServiceCallStarted` records. */
+function serviceCall(event: HistoryEvent): ServiceCall {
+  const payload = event.payload;
+  return Object.freeze({
+    serviceCallId: String(payload['service_call_id']),
+    status: text(payload['status']) ?? 'started',
+    linkedWorkflowId: text(payload['linked_workflow_instance_id']),
+    linkedRunId: text(payload['linked_workflow_run_id']),
+  });
+}
+
+/** The failure a `ServiceCallFailed` or `ServiceCallCancelled` event records. */
+function serviceOperationFailure(event: HistoryEvent, op: OpState): ServiceOperationFailure {
+  const payload = event.payload;
+  const cancelled = event.event_type === 'ServiceCallCancelled';
+  return new ServiceOperationFailure(
+    text(payload['message']) ?? `${op.label} ${cancelled ? 'was cancelled' : 'failed'}`,
+    {
+      endpoint: String(op.fields['endpoint_name']),
+      service: String(op.fields['service_name']),
+      operation: String(op.fields['operation_name']),
+      namespace: text(op.fields['namespace']),
+    },
+    {
+      failureType: text(payload['exception_type']),
+      closedReason: cancelled ? 'cancelled' : 'failed',
+      outcome: text(payload['outcome']),
+      serviceCallId: text(payload['service_call_id']),
+    },
+  );
+}
+
 /** The reason a recorded cancellation request carries, if any. */
 function recordedReason(payload: Record<string, unknown>): string | null {
   const direct = text(payload['reason']);
@@ -983,6 +1058,9 @@ const OUTSIDE_OUTCOMES: ReadonlySet<string> = new Set([
   'ChildRunFailed',
   'ChildRunCancelled',
   'ChildRunTerminated',
+  'ServiceCallCompleted',
+  'ServiceCallFailed',
+  'ServiceCallCancelled',
   'SelectionResolved',
 ]);
 
@@ -1331,6 +1409,8 @@ class RunCore {
   /** Signals sent to other workflows, by sequence, until their recorded outcome settles them. */
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
+  /** The sequences of the service operation calls history records as admitted and still open. */
+  #serviceCalls = new Set<unknown>();
   /** How many workflow stream directives the run has made. */
   #streamDirectives = 0;
   #resettle = false;
@@ -1764,6 +1844,7 @@ class RunCore {
     this.#versions.clear();
     this.#locals.clear();
     this.#externalSignals.clear();
+    this.#serviceCalls.clear();
     this.#reusedResults.clear();
     this.#reusedMatched.clear();
     this.#claim = null;
@@ -1820,6 +1901,9 @@ class RunCore {
         this.#checkReused(event, index, redrivenFrom, events);
       }
       this.#history.push(event);
+      if (this.#settlesAtAdmission(event)) {
+        this.#reusedResults.add(event.sequence);
+      }
       if (writtenByTask(event) || this.#reusedResults.has(event.sequence)) {
         this.#horizon = index + 1;
       }
@@ -1990,6 +2074,21 @@ class RunCore {
     if (!scheduled) {
       this.#reusedResults.add(event.sequence);
     }
+  }
+
+  /**
+   * Whether `event` both records a service operation call and settles it: the
+   * workflow waits only for the admission, or the call ended with it.
+   */
+  #settlesAtAdmission(event: HistoryEvent): boolean {
+    if (event.event_type === 'ServiceCallStarted') {
+      if (!resumesAtAdmission(event)) {
+        this.#serviceCalls.add(event.payload['sequence']);
+        return false;
+      }
+      return true;
+    }
+    return event.event_type.startsWith('ServiceCall') && !this.#serviceCalls.has(event.payload['sequence']);
   }
 
   /**
@@ -2454,6 +2553,11 @@ class RunCore {
 
   /** Refuses an operation that cannot be a member of the combinator. */
   #checkMemberOp(combinator: CombinatorState, index: number, op: OpState): void {
+    if (op.kind === 'service') {
+      throw this.#poison(
+        new WorkflowShapeError('unsupported_group_member', `${combinator.label} member ${index} is ${op.label}; Native runs a service operation only by itself. Await each one, or call it from a child workflow`),
+      );
+    }
     if (op.kind === 'signal') {
       this.#checkSignalMember(combinator, index, op);
     }
@@ -3023,6 +3127,21 @@ class RunCore {
       fields['timeout_cleanup_seconds'] = options.timeoutCleanupSeconds;
     }
     return this.createOp(scope, member, 'child', fields, `child workflow ${workflowType}`);
+  }
+
+  createServiceOperation(scope: ScopeState, fields: Record<string, unknown>): DurablePromise<unknown> {
+    this.#assertCanSchedule();
+    scope = this.#target(scope);
+    const label = `service operation ${String(fields['endpoint_name'])}/${String(fields['service_name'])}/${String(fields['operation_name'])}`;
+    const refusal = !scope.root
+      ? 'was called in a cancellation scope; Native does not admit start_service_operation as a scope member. Call it outside the scope'
+      : this.#runRequest?.delivered === true
+        ? 'was called while the run cleans up after its cancellation; Native does not accept start_service_operation then'
+        : null;
+    if (refusal !== null) {
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} ${refusal}`, 'start_service_operation'));
+    }
+    return this.createOp(scope, null, 'service', fields, label);
   }
 
   createSideEffect(fn: () => unknown): DurablePromise<unknown> {
@@ -3936,6 +4055,16 @@ class RunCore {
       case 'ChildRunTerminated':
         settle(op.promise, false, recordedChildFailure(type, payload, op));
         break;
+      case 'ServiceCallStarted':
+        settle(op.promise, true, serviceCall(event));
+        break;
+      case 'ServiceCallCompleted':
+        settle(op.promise, true, op.fields['wait_for'] === 'accepted' ? serviceCall(event) : this.#recordedValue(payload['response_payload'] ?? null, event));
+        break;
+      case 'ServiceCallFailed':
+      case 'ServiceCallCancelled':
+        settle(op.promise, false, serviceOperationFailure(event, op));
+        break;
       default:
         settle(op.promise, false, new CancelledError(`${op.label} was cancelled`, op.scope.id, op.scope.reason));
         break;
@@ -4589,13 +4718,23 @@ class RunCore {
         ),
       );
     }
+    if (op.kind === 'service' && this.#options.capabilities?.service_operations !== true && this.#nextRecord() === undefined) {
+      // A recorded call replays on any Server; a new one needs the command.
+      throw this.#poison(
+        new WorkflowShapeError(
+          'unsupported_capability',
+          `${op.label} needs the start_service_operation command, which the Server does not advertise`,
+          'start_service_operation',
+        ),
+      );
+    }
     op.seq = sequence;
     this.#ops.set(sequence, op);
     const scopeId = op.scope.root ? null : op.scope.id;
     const command: Command = { type: COMMAND_TYPE[op.kind], ...op.fields, ...this.#scopeField(op.scope), ...(op.frame ?? {}) };
     const eventType = RECORDED_EVENT[op.kind];
     this.#push({ kind: 'command', sequence, command }, sequence, (event) => {
-      const reused = op.kind === 'activity' && this.#reusedResults.has(event.sequence);
+      const reused = (op.kind === 'activity' || (op.kind === 'service' && event.event_type.startsWith('ServiceCall'))) && this.#reusedResults.has(event.sequence);
       if ((event.event_type !== eventType && !reused) || event.payload['sequence'] !== sequence) {
         return `the workflow scheduled ${op.label} at sequence ${sequence}, where history records ${event.event_type}`;
       }
@@ -5047,7 +5186,11 @@ class RunCore {
   #admitBoundary(boundary: Boundary, owner: string): void {
     const kinds = this.#options.capabilities?.cancellation_scopes?.delivery_call_kinds ?? DEFAULT_DELIVERY_CALL_KINDS;
     let refusal: string | null = null;
-    if (!kinds.includes(boundary.call_kind)) {
+    if (boundary.call_kind === 'service_operation') {
+      if (this.#options.capabilities?.service_operation_cancellation !== true) {
+        refusal = 'the Server does not advertise nexus_cooperative_cancellation';
+      }
+    } else if (!kinds.includes(boundary.call_kind)) {
       refusal = `the Server does not deliver at a ${boundary.call_kind} await (delivery_call_kinds)`;
     } else if (boundary.combinator?.type === 'group' && boundary.combinator.members.some((member) => member.op?.kind === 'child')) {
       refusal = 'Native does not deliver at a parallel group that holds a child workflow';
@@ -6035,6 +6178,9 @@ function settledKind(type: string): OpKind {
   if (type.startsWith('Activity')) {
     return 'activity';
   }
+  if (type.startsWith('ServiceCall')) {
+    return 'service';
+  }
   return type.startsWith('Child') ? 'child' : 'timer';
 }
 
@@ -6114,9 +6260,28 @@ function opKindMismatch(op: OpState, sequence: number, payload: Record<string, u
       return (payload['child_workflow_type'] ?? payload['workflow_type']) === op.fields['workflow_type']
         ? null
         : `the workflow started ${op.label}, where history records child workflow ${String(payload['child_workflow_type'] ?? payload['workflow_type'])}`;
+    case 'service':
+      return serviceOperationMismatch(op, payload);
     default:
       return null;
   }
+}
+
+/** How a recorded service operation call differs from the call op, or null. */
+function serviceOperationMismatch(op: OpState, payload: Record<string, unknown>): string | null {
+  for (const field of ['endpoint_name', 'service_name', 'operation_name']) {
+    if (payload[field] !== op.fields[field]) {
+      return `the workflow called ${op.label}, where history records service operation ${['endpoint_name', 'service_name', 'operation_name'].map((name) => String(payload[name])).join('/')}`;
+    }
+  }
+  const surface = isRecord(payload['service_call']) ? payload['service_call'] : {};
+  const recorded = text(surface['namespace']);
+  const target = text(op.fields['namespace'])?.toLowerCase() ?? text(surface['caller_namespace']);
+  if (recorded !== null && target !== null && recorded !== target) {
+    return `the workflow called ${op.label} in namespace ${target}, where history records namespace ${recorded}`;
+  }
+  const waitFor = text(payload['wait_for'])?.toLowerCase() ?? op.fields['wait_for'];
+  return waitFor === op.fields['wait_for'] ? null : `the workflow waits until ${op.label} is ${String(op.fields['wait_for'])}, where history records a wait until it is ${String(waitFor)}`;
 }
 
 /** How a recorded activity scheduling differs from the activity op, or null. */
@@ -6311,6 +6476,60 @@ function childWorkflowType(workflow: { kind: string; name: string } | string, op
   const workflowType = childWorkflowName(workflow);
   checkChildOptions(options);
   return workflowType;
+}
+
+/** Checks a service operation call, and returns the fields of its command. */
+function serviceOperationFields(call: string, operation: Omit<ServiceOperationReference, '__types'>, options: ServiceOperationOptions, waitFor: 'completed' | 'accepted'): Record<string, unknown> {
+  if (operation === null || typeof operation !== 'object' || operation.kind !== 'service-operation') {
+    throw new TypeError(`${call} takes a reference from defineServiceOperation(endpoint, service, operation)`);
+  }
+  if (options === null || typeof options !== 'object') {
+    throw new TypeError(`${call} options is an object`);
+  }
+  if (options.args !== undefined && !Array.isArray(options.args)) {
+    throw new TypeError(`${call} args is an array`);
+  }
+  if (options.duplicateStartPolicy !== undefined && !['reject_duplicate', 'return_existing_active'].includes(options.duplicateStartPolicy)) {
+    throw new TypeError(`${call} duplicateStartPolicy is 'reject_duplicate' or 'return_existing_active'`);
+  }
+  const fields: Record<string, unknown> = {
+    endpoint_name: operation.endpoint,
+    service_name: operation.service,
+    operation_name: operation.operation,
+    request_payload: [...(options.args ?? [])],
+    mode_override: waitFor === 'completed' ? 'sync' : 'async',
+    wait_for: waitFor,
+    metadata: { caller_sdk_language: 'sdk-typescript' },
+  };
+  for (const [option, field] of [
+    ['namespace', 'namespace'],
+    ['idempotencyKey', 'idempotency_key'],
+    ['targetWorkflowId', 'target_workflow_instance_id'],
+    ['targetRunId', 'target_workflow_run_id'],
+    ['taskQueue', 'queue'],
+    ['businessKey', 'business_key'],
+  ] as const) {
+    if (options[option] !== undefined) {
+      fields[field] = wireName(option, options[option]);
+    }
+  }
+  for (const [option, field] of [
+    ['labels', 'labels'],
+    ['memo', 'memo'],
+    ['searchAttributes', 'search_attributes'],
+  ] as const) {
+    const value = options[option];
+    if (value !== undefined) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        throw new TypeError(`${call} ${option} is an object`);
+      }
+      fields[field] = { ...value };
+    }
+  }
+  if (options.duplicateStartPolicy !== undefined) {
+    fields['duplicate_start_policy'] = options.duplicateStartPolicy;
+  }
+  return fields;
 }
 
 /** The wire name of the workflow a child call names. */
@@ -6711,6 +6930,45 @@ export class WorkflowContext {
       () => run.createChild(scopeOf.get(this) as ScopeState, null, workflowType, options),
       () => run.inert(),
     ) as DurablePromise<Result>;
+  }
+
+  /**
+   * Calls an operation in the service catalog, usually of another namespace,
+   * and resolves with its result, or rejects with a `ServiceOperationFailure`.
+   * The target namespace runs its handler: it starts, signals, updates or
+   * queries a workflow, or runs an activity.
+   *
+   * The operation's `deadline_policy` in the catalog bounds the call. Replay
+   * returns the recorded outcome and never calls again. If the run is
+   * cancelled meanwhile, the Server asks the workflow the call started to
+   * cancel and the call rejects with a `CancelledError` once that workflow
+   * has closed; the operation's `cancellation_policy` has to allow it.
+   *
+   * It can't be called in a cancellation scope, while the run cleans up after
+   * its cancellation, or as a member of `ctx.all`, `ctx.race` and the like.
+   */
+  serviceOperation<Args extends readonly unknown[], Result>(
+    operation: ServiceOperationReference<Args, Result>,
+    options: ServiceOperationOptions & { args?: Args } = {},
+  ): DurablePromise<Result> {
+    const fields = serviceOperationFields('ctx.serviceOperation()', operation, options, 'completed');
+    const run = core(this);
+    return guarded(run, () => run.createServiceOperation(scopeOf.get(this) as ScopeState, fields), () => run.inert()) as DurablePromise<Result>;
+  }
+
+  /**
+   * Calls an operation in the service catalog and resolves once the target
+   * namespace has admitted the call and started its handler, with the call's
+   * id. The call goes on by itself: its result or failure doesn't reach this
+   * workflow. Rejects with a `ServiceOperationFailure` if the call is refused.
+   */
+  startServiceOperation<Args extends readonly unknown[], Result>(
+    operation: ServiceOperationReference<Args, Result>,
+    options: ServiceOperationOptions & { args?: Args } = {},
+  ): DurablePromise<ServiceCall> {
+    const fields = serviceOperationFields('ctx.startServiceOperation()', operation, options, 'accepted');
+    const run = core(this);
+    return guarded(run, () => run.createServiceOperation(scopeOf.get(this) as ScopeState, fields), () => run.inert()) as DurablePromise<ServiceCall>;
   }
 
   /**

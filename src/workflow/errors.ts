@@ -228,6 +228,49 @@ export class ChildWorkflowFailure extends Error {
 }
 
 /**
+ * A service operation called with `ctx.serviceOperation()` failed or was
+ * cancelled, or the target namespace refused the call.
+ */
+export class ServiceOperationFailure extends Error {
+  /** The endpoint, service and operation as the workflow named them. */
+  readonly endpoint: string;
+  readonly service: string;
+  readonly operation: string;
+  /** The target namespace the workflow named, or null for its own. */
+  readonly namespace: string | null;
+  /**
+   * What failed: the target's failure type, or the Server's reason, such as
+   * `unknown_target` (no such operation), `ServiceCallTimedOut` (the
+   * operation's deadline passed), `service_call_cancelled` or
+   * `caller_namespace_denied`.
+   */
+  readonly failureType: string;
+  /** `failed` or `cancelled`. */
+  readonly closedReason: 'failed' | 'cancelled';
+  /** The Server's outcome, such as `handler_failed`, `rejected_not_found` or `timed_out`. */
+  readonly outcome: string | null;
+  /** The call's id, for the target namespace's service-call routes. */
+  readonly serviceCallId: string | null;
+
+  constructor(
+    message: string,
+    call: { endpoint: string; service: string; operation: string; namespace?: string | null },
+    details: { failureType?: string | null; closedReason?: 'failed' | 'cancelled'; outcome?: string | null; serviceCallId?: string | null } = {},
+  ) {
+    super(message);
+    this.name = 'ServiceOperationFailure';
+    this.endpoint = call.endpoint;
+    this.service = call.service;
+    this.operation = call.operation;
+    this.namespace = call.namespace ?? null;
+    this.closedReason = details.closedReason ?? 'failed';
+    this.failureType = details.failureType ?? (this.closedReason === 'cancelled' ? 'service_call_cancelled' : 'service_operation_failed');
+    this.outcome = details.outcome ?? null;
+    this.serviceCallId = details.serviceCallId ?? null;
+  }
+}
+
+/**
  * A saga compensation failed while the saga undid an earlier failure. It
  * keeps both: `initiatingFailure` is what `compensate()` was given (the
  * failure that started compensation), and `compensationFailure` (also the
