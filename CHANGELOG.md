@@ -5,6 +5,15 @@
 - **The first example survives a worker that dies.** Its activity had no
   `retryPolicy`, so it had one attempt, and a killed worker failed the run. The
   README and the site now set `startToCloseTimeout` and `retryPolicy`.
+- **A short fault of the Server no longer fails a running activity.** One
+  `ctx.heartbeat()` without an answer (a lost connection, a timeout, a 5xx) threw in the
+  activity, and with the default single attempt that failed the workflow. The heartbeat
+  is now lost with a warning, and the activity goes on until its lease ends.
+- **A cancelled run keeps its cleanup through a longer outage.** With
+  `wait_cancellation_completed`, the run waits until the worker confirms that the
+  activity has stopped. The worker repeated that only while its claim lasted (a minute
+  at least), and not after every kind of 5xx. It now does so until the run's cleanup
+  time is over.
 - **A failed activity attempt says what follows.** The worker logs the attempt's
   number, the error's stack, and `next`, for example `attempt 2 of 5 follows in 1 s`
   or `no retry: it was the last of 5 attempts`.

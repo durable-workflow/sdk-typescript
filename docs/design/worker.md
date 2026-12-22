@@ -288,8 +288,15 @@ SDKs share these rules.
 | --- | --- |
 | Activity result or failure | The attempt's lease ends. The end is the time between two times of the Server's clock, counted from when the request was sent, and each accepted heartbeat moves it. |
 | Workflow task completion or failure, history page | The task's lease ends. |
+| Status of a cancelled attempt | The attempt's lease ends, and for at least a minute. |
+| Confirmation that a cancelled activity stopped | The run's cleanup time ends, and for at least 5 seconds. Without it, the run closes without its cleanup. |
 | Query answer, update validation | 10 seconds, because a caller is waiting. |
 | External payload read or upload | 30 seconds. |
+
+An activity's `ctx.heartbeat()` isn't sent again, because the next one follows. When
+it gets no answer, it resolves, the worker warns once per outage, and the activity
+goes on until the lease ends that the Server last confirmed. An answer that the claim
+is gone stops it at once.
 
 - **An answer that was lost:** the Server may have recorded the first copy.
   It answers a repeated workflow task completion with `already_completed`. A
@@ -653,8 +660,8 @@ Outcomes:
   notice, so the worker then reads `/status` and acknowledges the stop in the
   same way. SDK 0.4.9 and earlier didn't, and the run waited for good
   (https://github.com/durable-workflow/sdk-typescript/issues/144). Both requests
-  are sent again after a network failure, for a minute or until the lease ends,
-  whichever is later: Native accepts the acknowledgement after the lease too.
+  are sent again after every answer that decides nothing, also a 5xx with its own
+  reason: Native accepts the acknowledgement after the lease too.
 
 ### Heartbeat resume
 

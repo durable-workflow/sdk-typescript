@@ -525,8 +525,10 @@ const UNKNOWN_LEASE_MS = 60_000;
 const CALLER_WAITS_MS = 10_000;
 /** How long a payload transfer is tried again before the task fails. */
 const PAYLOAD_RETRY_MS = 30_000;
-/** The least time an activity's stop is reported again. The Server takes it after the claim's end too. */
+/** The least time an activity's stop is asked about again, and reported when the run's cleanup time is unknown. The Server takes it after the claim's end too. */
 const STOP_RETRY_MS = 60_000;
+/** How long it is repeated at least when the run's cleanup time is known. The other SDKs share it. */
+const STOP_CONFIRM_MS = 5_000;
 /** How long running activities may finish at shutdown. Kubernetes gives a container 30 seconds, and the worker still has to report. */
 const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
 /** The least time a stopping worker keeps trying to deliver a report. */
@@ -573,6 +575,38 @@ function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number
   const now = parse(serverTime);
   const left = parse(expires) - (Number.isFinite(now) ? now : Date.now());
   return Number.isFinite(left) && left > 0 ? sentAt + left : null;
+}
+
+/** Whether a request about a claimed task is repeated after this failure. */
+const undecided = (error: unknown): boolean => transient(error) || tokenRefused(error);
+
+/**
+ * Whether the Server didn't decide about a request of a running or stopped
+ * activity: the network lost it, the Server or a proxy before it failed, or
+ * the token was refused.
+ */
+function unanswered(error: unknown): boolean {
+  return transient(error) || tokenRefused(error) || (error instanceof ServerError && (error.status >= 500 || error.status === 429 || error.status === 408));
+}
+
+/** What a run waits for when it cancelled an activity: the request to confirm, and until when, on this process's monotonic clock. */
+interface StopRequest {
+  readonly id: string;
+  readonly ends: number;
+}
+
+/** The stop that the status of an attempt asks to confirm, or null when the run waits for none. */
+function stopRequest(answer: Record<string, unknown>): StopRequest | null {
+  const receipt = answer['cancellation_acknowledgement'];
+  if (receipt === null || typeof receipt !== 'object') {
+    return null;
+  }
+  const { request_id: id, callback_state: state, cleanup_deadline_at: deadline } = receipt as Record<string, unknown>;
+  if (typeof id !== 'string' || state !== 'unknown') {
+    return null;
+  }
+  const left = typeof deadline === 'string' ? Date.parse(deadline) - Date.now() : Number.NaN;
+  return { id, ends: performance.now() + (Number.isFinite(left) ? Math.max(left, STOP_CONFIRM_MS) : STOP_RETRY_MS) };
 }
 
 /** Whether a report failed without the Server deciding about it. */
@@ -1265,6 +1299,8 @@ export class Worker {
   #activeActivityTasks = 0;
   /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
   readonly #leases = new WeakMap<object, number>();
+  /** Activities whose last heartbeat got no answer. */
+  readonly #missedHeartbeats = new WeakSet<ActivityTask>();
 
   constructor(options: WorkerOptions) {
     this.#transport = new HttpTransport(options, (operation, status, refusal) => this.#refusals?.note(operation, status, refusal));
@@ -2146,7 +2182,13 @@ export class Worker {
    * `send` gets the signal to pass on and whether this is a repeat. Throws
    * the last failure.
    */
-  async #deliver<T>(operation: string, ends: number, fields: Record<string, unknown>, send: (signal: AbortSignal, repeated: boolean) => Promise<T>): Promise<T> {
+  async #deliver<T>(
+    operation: string,
+    ends: number,
+    fields: Record<string, unknown>,
+    send: (signal: AbortSignal, repeated: boolean) => Promise<T>,
+    repeatable: (error: unknown) => boolean = undecided,
+  ): Promise<T> {
     const over = new AbortController();
     const stop = this.#stop?.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2172,7 +2214,7 @@ export class Worker {
           if (over.signal.aborted) {
             throw last ?? error;
           }
-          if (!transient(error) && !tokenRefused(error)) {
+          if (!repeatable(error)) {
             throw error;
           }
           last = error;
@@ -3750,7 +3792,14 @@ export class Worker {
         this.#stopActivityForReason(controller, heldSession, error.reason, `the Server refused the heartbeat (${error.reason})`);
         return;
       }
-      throw error;
+      if (!unanswered(error)) {
+        throw error;
+      }
+      this.#missedHeartbeat(task, controller, error);
+      return;
+    }
+    if (this.#missedHeartbeats.delete(task)) {
+      this.#logger.info?.('activity heartbeats reach the Server again', { taskId: task.task_id, activityType: task.activity_type });
     }
     if (answer['cancel_requested'] === true) {
       this.#stopActivity(controller, 'cancelled', 'the activity was cancelled');
@@ -3773,12 +3822,12 @@ export class Worker {
    * the delivery of the cancellation until the worker reports that the
    * function stopped. That is also so if the function finished before it could
    * notice, and the Server refused its outcome. The attempt's status names the
-   * request to acknowledge, and whether it still waits.
+   * request to acknowledge and the end of the run's cleanup time. The report is
+   * repeated until then: without it, the run closes without its cleanup.
    */
   async #acknowledgeStop(task: ActivityTask): Promise<void> {
     const named = { taskId: task.task_id, activityType: task.activity_type };
-    const ends = Math.max(this.#claimEnds(task), performance.now() + STOP_RETRY_MS);
-    const send = async (operation: string, route: string, fields: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+    const send = async (operation: string, route: string, ends: number, fields: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
       await this.#deliver(
         operation,
         ends,
@@ -3788,21 +3837,36 @@ export class Worker {
             plane: 'worker',
             body: { ...this.#activityFence(task), ...fields },
             signal,
-            timeoutMs: REQUEST_TIMEOUT_MS,
+            timeoutMs: HEARTBEAT_TIMEOUT_MS,
           }),
+        unanswered,
       );
     try {
-      const receipt = (await send('read activity status', 'status'))['cancellation_acknowledgement'];
-      if (receipt === null || typeof receipt !== 'object') {
-        return;
+      const request = stopRequest(await send('read activity status', 'status', Math.max(this.#claimEnds(task), performance.now() + STOP_RETRY_MS)));
+      if (request !== null) {
+        await send('acknowledge activity cancellation', 'acknowledge-cancellation', request.ends, { request_id: request.id });
       }
-      const { request_id: requestId, callback_state: state } = receipt as Record<string, unknown>;
-      if (typeof requestId !== 'string' || state !== 'unknown') {
-        return;
-      }
-      await send('acknowledge activity cancellation', 'acknowledge-cancellation', { request_id: requestId });
     } catch (error) {
       this.#logger.warn?.('could not acknowledge the activity stop', { ...named, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  /**
+   * A heartbeat got no answer. That says nothing about the claim, so the
+   * activity goes on until the lease ends that the Server last confirmed.
+   */
+  #missedHeartbeat(task: ActivityTask, controller: AbortController, error: unknown): void {
+    if (performance.now() >= this.#claimEnds(task)) {
+      this.#stopActivity(controller, 'lease_lost', `the Server answered no heartbeat until the lease ended (${String(error)})`);
+      return;
+    }
+    if (!this.#missedHeartbeats.has(task)) {
+      this.#missedHeartbeats.add(task);
+      this.#logger.warn?.('an activity heartbeat got no answer; the activity goes on while its lease lasts', {
+        taskId: task.task_id,
+        activityType: task.activity_type,
+        error: String(error),
+      });
     }
   }
 

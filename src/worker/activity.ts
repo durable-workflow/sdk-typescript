@@ -150,9 +150,10 @@ export interface ActivityContext {
   readonly signal: AbortSignal;
   /**
    * Records a heartbeat. The Server's answer tells the worker whether the
-   * attempt was cancelled, which aborts `signal`. Resolves once the Server
-   * has answered, and rejects if the Server cannot be reached within 10
-   * seconds or is unavailable: catch that to go on through a short outage. A
+   * attempt was cancelled, which aborts `signal`. When the Server doesn't
+   * answer within 10 seconds or is unavailable, this heartbeat is lost and the
+   * worker logs a warning: the activity goes on until its lease ends, which
+   * aborts `signal`. It rejects when the Server refuses what you report. A
    * local activity's heartbeat is kept with its attempt and
    * recorded with its outcome; it resolves at once, and rejects once the
    * activity has recorded 1,000 heartbeats.
