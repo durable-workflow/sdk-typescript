@@ -3,26 +3,28 @@
 ## 0.4.8 - 2026-12-22
 
 - **Cancelling a run no longer loses its cleanup when one of its workflow tasks
-  is running.** If such a task ended in a wait for a signal or a condition, a
+  is running.** The same goes for a run that reaches its work deadline with
+  `timeoutCleanupSeconds`. If such a task ended in a wait for a signal or a condition, a
   child workflow, a group or a `ctx.race()`, the Server refused its completion,
   as it should: the cancellation has to be delivered first. But the worker only
   logged the refusal and kept the task until its lease ended, 60 seconds later.
-  If the run had less time than that for its cleanup, it was closed as cancelled
-  and no cleanup step ran. All earlier versions do this. Now the worker reports
+  If the run had less time than that for its cleanup, it was closed and no
+  cleanup step ran. All earlier versions do this. Now the worker reports
   the task as failed, and the cleanup starts within seconds
   ([#134](https://github.com/durable-workflow/sdk-typescript/issues/134)).
-  - **Are you affected?** Only if you call `requestCancellation()` with
-    `cleanupTimeoutSeconds` of 60 or less. The Server's default is 600 seconds.
+  - **Are you affected?** You are if a run can get 60 seconds or less for its
+    cleanup: `cleanupTimeoutSeconds` on `requestCancellation()`, where the
+    Server's default is 600, or `timeoutCleanupSeconds` on a start or a child.
     With 0.4.5 to 0.4.7 and a longer time, the cleanup ran, but up to 60 seconds
-    late. With 0.4.4 and earlier, a longer time doesn't help.
-  - **If you can't upgrade yet,** use 0.4.5 or later and leave out
-    `cleanupTimeoutSeconds`, or set it well above 60.
-  - **To find runs that lost their cleanup,** look for a `WorkflowCancelled`
-    event with the cleanup outcome `deadline_expired` and no
-    `CooperativeCancellationDelivered` before it. Do their cleanup by hand where
-    it matters.
-  - `cleanupTimeoutSeconds` counts from the request, not from the delivery as its
-    description said.
+    late. With 0.4.4, a longer time doesn't help.
+  - **If you can't upgrade yet,** use 0.4.5 or later and set both times well
+    above 60, for example to 300.
+  - **To find runs that lost their cleanup,** look for closed runs with a
+    `CooperativeCancellationRequested` event and no
+    `CooperativeCancellationDelivered`. Do their cleanup by hand where it
+    matters.
+  - `cleanupTimeoutSeconds` counts from the request. Its description said from the
+    delivery.
   - **Every other refused completion is reported too,** for example one with a
     command that the Server doesn't know. `/debug` shows the Server's reason, and
     the task comes back with a growing delay instead of once a minute.
