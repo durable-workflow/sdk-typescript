@@ -19,6 +19,11 @@
   activity has stopped. The worker repeated that only while its claim lasted (a minute
   at least), and not after every kind of 5xx. It now does so until the run's cleanup
   time is over.
+- **`cancelLosers()` no longer leaves a run stuck.** The loser of a race can end before
+  the worker's cancellation reaches the Server, for example a timer that fires while the
+  worker is restarted. Every later task of the run then failed as changed workflow code.
+  To free a run that is stuck, start a worker with this version and repair the run:
+  `dw workflow:repair <workflow id>`.
 - **A failed activity attempt says what follows.** The worker logs the attempt's
   number, the error's stack, and `next`, for example `attempt 2 of 5 follows in 1 s`
   or `no retry: it was the last of 5 attempts`.
