@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.5 - 2026-12-22
+
+- **The first example survives a worker that dies.** Its activity had no
+  `retryPolicy`, so it had one attempt, and a killed worker failed the run. The
+  README and the site now set `startToCloseTimeout` and `retryPolicy`.
+- **A failed activity attempt says what follows.** The worker logs the attempt's
+  number, the error's stack, and `next`, for example `attempt 2 of 5 follows in 1 s`
+  or `no retry: it was the last of 5 attempts`.
+- **The message about changed workflow code names the remedy:** `ctx.patched()`, and
+  then repairing the run. The message about `setTimeout` or `fetch` in a workflow
+  names `ctx.sleep()` and activities.
+- Printing a `ServerError` no longer prints the Server's whole answer, about 600 lines
+  for a refused token. `error.body` still has it.
+- A request that gets no answer names the Server's address. A worker that is stopped
+  while it still waits for the Server ends without an error.
+- A worker that is stopped says how many activities it waits for. The lines it prints
+  start with the time.
+- The README's Server also starts Waterline, its web page.
+
 ## 0.5.4 - 2026-12-22
 
 - **A client that waits for a run says when no worker can take its next task.** A

@@ -2056,7 +2056,7 @@ class RunCore {
       this.#refuse(
         new WorkflowShapeError(
           'operation_outside_activation',
-          'the workflow function settled while no workflow task was running; workflow code awaited something outside history',
+          'the workflow function settled while no workflow task was running; workflow code awaited something outside history. Wait with ctx.sleep(), and use an activity for fetch and other I/O',
         ),
       );
       return;
@@ -2127,7 +2127,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'operation_outside_activation',
-          'a durable call was made while no workflow task was running; workflow code awaited something outside history',
+          'a durable call was made while no workflow task was running; workflow code awaited something outside history. Wait with ctx.sleep(), and use an activity for fetch and other I/O',
         ),
       );
     }

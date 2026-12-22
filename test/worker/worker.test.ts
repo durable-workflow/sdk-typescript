@@ -703,6 +703,7 @@ describe('Workflow tasks', () => {
     await running(worker(server, { activities: [] }), async () => {
       const [failure] = await server.until('/fail');
       assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'NondeterminismError');
+      assert.match(String((failure?.body['failure'] as Record<string, unknown>)['message']), /[^.]\. The workflow code no longer .*ctx\.patched\(\).*dw workflow:repair/);
       assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'workflow_nondeterministic');
     });
   });

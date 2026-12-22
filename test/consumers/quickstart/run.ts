@@ -121,7 +121,11 @@ try {
   await run('docker', ['run', '-d', '--rm', '--memory', '4g', '--name', PROJECT, '--network', 'host', '--user', user, '-e', 'HOME=/tmp', IMAGE, 'sleep', '600']);
   await run('docker', ['exec', PROJECT, 'bash', '-c', `mkdir /tmp/empty && echo /tmp/empty > /tmp/cwd && echo '@durable-workflow:registry=http://127.0.0.1:${port}/' > /tmp/.npmrc && node --version`]);
   const all = blocks(readFileSync(README, 'utf8'));
-  cleanUp = all.find(({ text }) => text.startsWith('docker rm -f'))?.text ?? null;
+  // The block that starts the Server removes an old container too, but not its data.
+  cleanUp = all.find(({ text }) => text.includes('docker volume rm'))?.text ?? null;
+  if (cleanUp === null) {
+    throw new Error("the README's quickstart no longer says how to remove the Server and its data");
+  }
   const done: string[] = [];
   for (const { text, file } of all) {
     if (text === cleanUp) {
@@ -138,7 +142,7 @@ try {
     if (first.endsWith('node worker.ts')) {
       await twoTerminals(first, second);
     } else if (text.includes('docker run')) {
-      expect(await run('bash', ['-e', '-c', text]), /"implementation":"rust"/);
+      expect(await run('bash', ['-e', '-c', text]), /^The Server is ready\.$/m);
     } else {
       const output = await run('docker', terminal(text));
       if (text === 'node main.ts\n') {

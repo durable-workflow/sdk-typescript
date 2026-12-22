@@ -362,6 +362,25 @@ interface ActivityTask {
   lease_expires_at?: string | null;
   /** The worker session Native admitted this activity attempt into, when present. */
   worker_session?: unknown;
+  /** How the Server retries the activity. */
+  retry_policy?: { max_attempts?: number | null; backoff_seconds?: number[] | null; non_retryable_error_types?: string[] | null } | null;
+}
+
+/** What follows a failed attempt under the activity's retry policy, in words, or null when the claim carries none. */
+function afterFailure(task: ActivityTask, failure: FailureReport): string | null {
+  const attempts = task.retry_policy?.max_attempts;
+  if (typeof attempts !== 'number') {
+    return null;
+  }
+  if (failure.non_retryable || task.retry_policy?.non_retryable_error_types?.includes(failure.type) === true) {
+    return 'no retry: the failure is non-retryable';
+  }
+  if (task.attempt_number >= attempts) {
+    return attempts === 1 ? "no retry: the activity has one attempt; set its retryPolicy to allow more" : `no retry: it was the last of ${attempts} attempts`;
+  }
+  const backoff = task.retry_policy?.backoff_seconds ?? [];
+  const wait = backoff[Math.min(task.attempt_number, backoff.length) - 1] ?? 0;
+  return `attempt ${task.attempt_number + 1} of ${attempts} follows${wait === 0 ? '' : ` in ${wait} s`}`;
 }
 
 /** What an activity claim says about heartbeat resume: nothing, a checkpoint or none, or a claim that does not hold together. */
@@ -1156,6 +1175,10 @@ const MAX_CONFIRMED_STALE_POLLS = 10;
 
 const MAX_REREGISTRATION_DELAY_MS = 60_000;
 
+/** What to do about a run that replay can't follow, which the Server holds until it is repaired. */
+const CHANGED_CODE_ADVICE =
+  'The workflow code no longer does what this run already did. Keep the old steps for such runs with ctx.patched() (https://durable-workflow.com/docs/features/versioning/), restart the worker, and then repair the run: dw workflow:repair <workflow id>';
+
 /**
  * The wait before the nth registration in a row that replaces a lost one:
  * none, then 1 second doubling to a minute, less up to 20% of jitter. The PHP
@@ -1328,7 +1351,15 @@ export class Worker {
     const rejections = this.#options.unhandledRejections === 'process' ? null : openRejectionScope();
     this.#rejections = rejections;
     try {
-      await this.#register(stop.signal);
+      try {
+        await this.#register(stop.signal);
+      } catch (error) {
+        if (stop.signal.aborted && retryable(error)) {
+          // Stopped while it still waited for the Server: nothing is left to do.
+          return;
+        }
+        throw error;
+      }
       if (stop.signal.aborted) {
         return;
       }
@@ -1541,7 +1572,8 @@ export class Worker {
       if (signal.aborted || retryable(error)) {
         throw error;
       }
-      this.#logger.warn?.('reading the cluster info failed; registering without the capabilities it advertises', { error: String(error) });
+      // A refused token stops the registration next, with the same message.
+      this.#logger[tokenRefused(error) ? 'debug' : 'warn']?.('reading the cluster info failed; registering without the capabilities it advertises', { error: String(error) });
       return {};
     }
   }
@@ -2870,7 +2902,7 @@ export class Worker {
       return;
     }
     // The Server holds a replay-blocked run for repair instead of retrying it.
-    await this.#failWorkflowTask(task, { type: 'NondeterminismError', message: result.nondeterminism.message, reason: 'workflow_nondeterministic' });
+    await this.#failWorkflowTask(task, { type: 'NondeterminismError', message: `${result.nondeterminism.message}. ${CHANGED_CODE_ADVICE}`, reason: 'workflow_nondeterministic' });
   }
 
   /** Sends the activation's commands as the workflow task's completion, keeping the run warm while it stays open. */
@@ -3423,6 +3455,8 @@ export class Worker {
   async #drainActivities(): Promise<void> {
     const grace = this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     if (this.#activeActivityTasks > 0 && grace > 0) {
+      const running = this.#activeActivityTasks;
+      this.#logger.info?.(`stopping: waiting for ${running} running ${running === 1 ? 'activity' : 'activities'} to finish`, { forAtMostSeconds: grace / 1000 });
       const deadline = Date.now() + grace;
       while (this.#activeActivityTasks > 0 && Date.now() < deadline) {
         await sleep(Math.min(50, deadline - Date.now()));
@@ -3581,7 +3615,7 @@ export class Worker {
       });
       return;
     }
-    await this.#failActivity(task, failureReport(error, 'TypeScriptActivityFailure'));
+    await this.#failActivity(task, failureReport(error, 'TypeScriptActivityFailure'), error);
   }
 
   /**
@@ -3778,8 +3812,20 @@ export class Worker {
     }
   }
 
-  async #failActivity(task: ActivityTask, failure: FailureReport): Promise<void> {
-    this.#logger.warn?.('activity attempt failed', { activityType: task.activity_type, workflowId: task.workflow_id, runId: task.run_id, type: failure.type, message: failure.message });
+  /** Logs and reports a failed attempt. `thrown` is the error its function threw. */
+  async #failActivity(task: ActivityTask, failure: FailureReport, thrown?: unknown): Promise<void> {
+    const next = afterFailure(task, failure);
+    const stack = thrown instanceof Error ? thrown.stack : undefined;
+    this.#logger.warn?.('activity attempt failed', {
+      activityType: task.activity_type,
+      attempt: task.attempt_number,
+      ...(next === null ? {} : { next }),
+      workflowId: task.workflow_id,
+      runId: task.run_id,
+      type: failure.type,
+      message: failure.message,
+      ...(typeof stack === 'string' ? { stack } : {}),
+    });
     await this.#reportActivity(task, 'fail', { failure });
   }
 
