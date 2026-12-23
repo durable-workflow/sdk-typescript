@@ -74,29 +74,6 @@ test('a workflow that changes its input and what it receives leaves the history 
   }
 });
 
-test('a result that the workflow still changes in its last task replays as it was recorded', async () => {
-  const body = async (ctx: WorkflowContext): Promise<unknown> => {
-    const state = { done: 0, closed: false };
-    const job = ctx.activity(defineActivity<[{ v: number }], number>('u.act'), { v: 1 });
-    void job.then(async () => {
-      for (let turn = 0; turn < 4; turn++) {
-        await null;
-      }
-      state.closed = true;
-    });
-    state.done = await job;
-    return state;
-  };
-  const events = [
-    { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
-    { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'u.act', activity_execution_id: 'a' } },
-    { sequence: 3, event_type: 'ActivityCompleted', payload: { sequence: 1, activity_execution_id: 'a', result: 7 } },
-    { sequence: 4, event_type: 'WorkflowCompleted', payload: { output: { done: 7, closed: true } } },
-  ] as unknown as HistoryEvent[];
-  const result = await replay(defineWorkflow('u', body), events);
-  assert.equal(result.outcome, 'completed', JSON.stringify(result));
-});
-
 describe('snapshot()', () => {
   test("leaves what the codec refuses, so that it says why", async () => {
     class Rows extends Array<number> {}

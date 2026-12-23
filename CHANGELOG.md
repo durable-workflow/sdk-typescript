@@ -31,6 +31,9 @@ sentence that names both versions if the Server is older.
   the caller, the reason, the time and the deadline for the cleanup, and for a child
   workflow the parent's request
   ([#171](https://github.com/durable-workflow/sdk-typescript/issues/171)).
+- **A workflow's result is copied when the workflow returns it,** as arguments are. If a
+  signal's handler changed the returned object in the same task, a replay reported a
+  different result.
 - **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
   0.6.2 go on.
 - **Removed:** the option `capabilities` of `replay()` and `WorkflowRun`, the types

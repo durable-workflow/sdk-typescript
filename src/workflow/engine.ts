@@ -2311,7 +2311,7 @@ class RunCore {
       resolve(definition.run(ctx, ...snapshot([...(this.#options.input ?? [])])));
     });
     promise.then(
-      (result) => this.#finish({ kind: 'completed', result: result === undefined ? null : result }),
+      (result) => this.#finish({ kind: 'completed', result: result === undefined ? null : snapshot(result) }),
       (error: unknown) => this.#finish({ kind: 'failed', error }),
     );
   }
