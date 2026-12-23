@@ -252,6 +252,8 @@ interface ConditionState {
   current: OpState | null;
   /** The first opening, whose frame a combinator member's reopenings repeat. */
   origin: OpState | null;
+  /** The next opening, if history records it before the check that needs it. See `#reopenAsRecorded`. */
+  reopened: OpState | null;
   done: boolean;
 }
 
@@ -2968,6 +2970,7 @@ class RunCore {
       deadline: null,
       current: null,
       origin: null,
+      reopened: null,
       done: false,
     };
     this.createOp(scope, null, 'condition', timeout === null ? fields : { ...fields, timeout_seconds: timeout }, condition.label, promise);
@@ -3053,9 +3056,15 @@ class RunCore {
       this.#resettle = true;
       return;
     }
-    // A false wake: reopen the same logical wait at the next sequence. A
-    // combinator member's reopening keeps the member's original frame.
-    const origin = condition.origin;
+    // A false wake: the same logical wait opens again, at the next sequence
+    // or where history records it.
+    condition.current = condition.reopened ?? this.#reopen(condition, timeout);
+    condition.reopened = null;
+  }
+
+  /** Opens a condition again at the next sequence. A combinator member keeps its original frame. */
+  #reopen(condition: ConditionState, timeout: number | null): OpState {
+    const { origin } = condition;
     const op: OpState = {
       kind: 'condition',
       promise: condition.promise,
@@ -3073,8 +3082,31 @@ class RunCore {
       replaced: false,
     };
     condition.scope.ops.add(op);
-    condition.current = op;
     this.#commitOp(op, this.#allocate());
+    return op;
+  }
+
+  /**
+   * A signal's or update's task opens a condition again if it finds it still
+   * false. Another step can end while that task runs. History then records the
+   * end first, and the workflow goes on from it before replay reaches the
+   * signal. The opening keeps the sequence that history gives it: it comes
+   * before the workflow's next step.
+   */
+  #reopenAsRecorded(): void {
+    for (;;) {
+      const recorded = this.#nextRecord();
+      if (recorded?.event_type !== 'ConditionWaitOpened') {
+        return;
+      }
+      const occurrence = recorded.payload['condition_wait_occurrence_id'];
+      const condition = [...this.#messageWaits].find((op) => op.condition?.fields['condition_wait_occurrence_id'] === occurrence)?.condition;
+      if (condition === undefined || condition === null || condition.done || condition.reopened !== null || condition.current === null || condition.current.identity === null) {
+        return;
+      }
+      const timeout = recorded.payload['timeout_seconds'];
+      condition.reopened = this.#reopen(condition, typeof timeout === 'number' ? timeout : null);
+    }
   }
 
   createChild(
@@ -4282,6 +4314,7 @@ class RunCore {
     const slots = this.#slots;
     this.#slots = [];
     for (const [index, slot] of slots.entries()) {
+      this.#reopenAsRecorded();
       if (slot.type === 'op' && slot.op.kind === 'signal' && !this.#opensAsRecorded() && this.#takeSignalAhead(slot.op)) {
         this.#decidedAhead = true;
         continue;
