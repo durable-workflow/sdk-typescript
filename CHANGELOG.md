@@ -8,13 +8,16 @@
   wait now gets that signal. A run that already waits is not freed by the upgrade alone:
   send it a signal. With one of another name, the wait gets the signal it missed. With one
   of the same name, the wait gets the new signal, and the next wait gets the missed one.
+  With two waits for the same signal open at once, the second signal could be lost in the
+  same way. Each wait now gets its signal.
 - **`ctx.race()` sees what has already happened.** A race with a signal that had arrived
   was refused or missed the signal, and one with a condition that such a signal makes true
   could miss it too. Now the member that is already decided wins at once and the race
   starts nothing, so a payment that races with a cancellation doesn't start if the
-  cancellation is there. If both are decided, the first one wins. Awaiting the other
-  member rejects with an error that says it was not started. A race that an earlier
+  cancellation is there. If both are decided, the first one wins. A race that an earlier
   release started goes on as recorded.
+- **You can await the member that lost a race.** If it never started, it starts then. A
+  `waitForSignal()` or `condition()` that lost waits anew; before, awaiting it never ended.
 - **A stopping worker also reports results it could not store.** With `externalPayloads`, a
   worker that couldn't reach the Server to store a result lost it without an error, or
   waited longer than its shutdown time. It now rejects with an

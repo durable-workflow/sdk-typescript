@@ -233,11 +233,15 @@ interface OpState {
   condition: ConditionState | null;
   /** A condition wait reopened after a false wake; its timeout is the remaining time. */
   reopen: boolean;
+  /** A member that lost its race and that workflow code awaited afterwards: another operation has its promise now. */
+  replaced: boolean;
 }
 
 interface ConditionState {
   readonly promise: DurablePromise<unknown>;
+  readonly key: string;
   readonly predicate: () => boolean;
+  readonly options: ConditionOptions;
   readonly scope: ScopeState;
   readonly fields: Record<string, unknown>;
   readonly label: string;
@@ -1513,6 +1517,7 @@ class RunCore {
     this.#active = true;
     try {
       await this.#runTask();
+      this.#holdRace();
       this.#checkLocalOutcomes();
     } catch (error) {
       if (error instanceof WorkflowShapeError) {
@@ -2253,6 +2258,7 @@ class RunCore {
       cancelRequested: false,
       condition: null,
       reopen: false,
+      replaced: false,
     };
     this.#opsByPromise.set(promise, op);
     scope.ops.add(op);
@@ -2393,6 +2399,7 @@ class RunCore {
     if (combinator.members.every((member) => member.op !== null || member.group !== null)) {
       this.#checkPair(combinator);
     }
+    this.#watchLosers(combinator);
     return handle;
   }
 
@@ -2762,18 +2769,18 @@ class RunCore {
 
   // ------------------------------------------------------------ messages
 
-  createSignalWait(scope: ScopeState, name: string, timeout: number | null = null): DurablePromise<unknown> {
+  createSignalWait(scope: ScopeState, name: string, timeout: number | null = null, existing?: DurablePromise<unknown>): DurablePromise<unknown> {
     this.#assertCanSchedule();
     const buffered = this.#signalBuffer.get(name);
     if (buffered !== undefined && buffered.length > 0) {
       // Native already applied this signal while no wait could take it.
-      const promise = this.#track(new DurablePromise<unknown>());
+      const promise = existing ?? this.#track(new DurablePromise<unknown>());
       settle(promise, true, buffered.shift());
       this.#heldWaits.set(promise, { kind: 'signal', name, label: `the wait for signal ${name}`, timed: timeout !== null });
       return promise;
     }
     const fields: Record<string, unknown> = timeout === null ? { signal_name: name } : { signal_name: name, timeout_seconds: timeout };
-    const promise = this.createOp(scope, null, 'signal', fields, `the wait for signal ${name}`);
+    const promise = this.createOp(scope, null, 'signal', fields, `the wait for signal ${name}`, existing);
     const op = this.#opsByPromise.get(promise);
     if (op !== undefined) {
       this.#messageWaits.add(op);
@@ -2926,10 +2933,10 @@ class RunCore {
     return (op.seq !== null && this.#releasedWaits.has(op.seq)) || (race !== null && race.winner !== null && race.members[race.winner]?.op !== op);
   }
 
-  createCondition(scope: ScopeState, key: string, predicate: () => boolean, options: ConditionOptions): DurablePromise<unknown> {
+  createCondition(scope: ScopeState, key: string, predicate: () => boolean, options: ConditionOptions, existing?: DurablePromise<unknown>): DurablePromise<unknown> {
     this.#assertCanSchedule();
     const ordinal = ++this.#conditionOrdinal;
-    const promise = this.#track(new DurablePromise<unknown>());
+    const promise = existing ?? this.#track(new DurablePromise<unknown>());
     if (predicate()) {
       settle(promise, true, true);
       this.#heldWaits.set(promise, { kind: 'condition', name: key, label: `condition ${key}`, timed: false });
@@ -2943,7 +2950,9 @@ class RunCore {
     };
     const condition: ConditionState = {
       promise,
+      key,
       predicate,
+      options,
       scope,
       fields,
       label: `condition ${key}`,
@@ -2988,7 +2997,6 @@ class RunCore {
         condition.current = null;
         condition.done = true;
         settle(condition.promise, true, true);
-        this.#rejectNotStarted(pending.combinator);
         this.#resettle = true;
         return;
       }
@@ -3054,6 +3062,7 @@ class RunCore {
       cancelRequested: false,
       condition,
       reopen: true,
+      replaced: false,
     };
     condition.scope.ops.add(op);
     condition.current = op;
@@ -3858,6 +3867,36 @@ class RunCore {
   }
 
   #finishSelection(combinator: CombinatorState): void {
+    this.#settleSelection(combinator);
+    this.#watchLosers(combinator);
+  }
+
+  /**
+   * Starts a loser of a finished selection when workflow code awaits it: a
+   * member that never started, because the selection was decided when it
+   * began, or a wait. The Server may still have the wait of a member that
+   * lost, but the workflow no longer follows it.
+   */
+  #watchLosers(selection: CombinatorState): void {
+    if (!selection.done || selection.members.length < selection.size) {
+      return;
+    }
+    for (const { op, group } of selection.members) {
+      if (op !== null && !inspect(op.promise).settled) {
+        if (op.seq === null) {
+          op.scope.ops.delete(op);
+          this.#messageWaits.delete(op);
+        } else if (op.kind !== 'signal' && op.kind !== 'condition') {
+          continue;
+        }
+        watch(op.promise, () => this.#startLoser(op));
+      } else if (group !== null && group.base === null && !group.done) {
+        watch(group.handle, () => this.#startLosingGroup(group));
+      }
+    }
+  }
+
+  #settleSelection(combinator: CombinatorState): void {
     if (combinator.done || combinator.winner === null) {
       return;
     }
@@ -4234,9 +4273,6 @@ class RunCore {
       const waits = unsentSignalWaits(slot);
       if (!this.#opensAsRecorded(slot) && this.#takeSignalAhead(waits)) {
         this.#decidedAhead = true;
-        if (slot.type === 'combinator') {
-          this.#rejectNotStarted(slot.combinator);
-        }
         continue;
       }
       if (slot.type === 'scope') {
@@ -4866,7 +4902,7 @@ class RunCore {
    * race that is already decided starts nothing. Returns false for a race
    * that history records as sent.
    */
-  #withdrawRace(race: CombinatorState): boolean {
+  #withdrawRace(race: CombinatorState, decided = true): boolean {
     const { base, span, before } = race;
     if (race.type !== 'selection' || race.winner !== null || base === null || before === null) {
       return false;
@@ -4897,24 +4933,103 @@ class RunCore {
         }
       }
     }
-    this.#decidedAhead = true;
+    this.#decidedAhead ||= decided;
     return true;
   }
 
-  /** Rejects the members that a decided race never started, so that code that awaits one of them doesn't wait forever. */
-  #rejectNotStarted(race: CombinatorState): void {
-    for (const { op, group } of race.type === 'selection' && race.done ? race.members : []) {
-      const promise = op?.promise ?? group?.handle;
-      if (promise === undefined || inspect(promise).settled) {
-        continue;
-      }
-      if (group !== null) {
-        group.done = true;
-      }
-      const label = op?.label ?? (group as CombinatorState).label;
-      settle(promise, false, new Error(`${label} was not started, because ${race.label} was already decided when it began`));
-      this.#resettle = true;
+  /**
+   * A signal that this task's history has, but that a later task applies, may
+   * decide the race that the workflow waits for. Then the race isn't sent: the
+   * signal's own task follows at once, and the race begins there.
+   */
+  #holdRace(): void {
+    if (this.#heldSlots.length > 0 || this.#completion !== null || this.#closed || this.halted) {
+      return;
     }
+    const race = [...this.#selections.values()].at(-1);
+    if (race === undefined || race.done || race.winner !== null || !this.#awaitsSignal(race)) {
+      return;
+    }
+    if (this.#withdrawRace(race, false)) {
+      this.#heldSlots = [{ type: 'combinator', combinator: race }];
+    }
+  }
+
+  /** Whether history has a signal that a member of the race can use, and that isn't applied yet. */
+  #awaitsSignal(race: CombinatorState): boolean {
+    const waiting = new Set<unknown>();
+    for (const { event_type: type, payload } of this.#history) {
+      if (type === 'UpdateAccepted') {
+        waiting.add(payload['update_id']);
+      } else if (type === 'UpdateApplied' || type === 'UpdateCompleted' || type === 'UpdateFailed') {
+        waiting.delete(payload['update_id']);
+      }
+    }
+    if (waiting.size > 0) {
+      // The Server delivers an update first, and it takes a sequence of its own.
+      return false;
+    }
+    return this.#history.some((event) => {
+      if (event.event_type !== 'SignalReceived' || this.#appliedSignals.has(String(event.payload['signal_id']))) {
+        return false;
+      }
+      const name = String(event.payload['signal_name']);
+      if (this.#definition?.signals.includes(name) !== true) {
+        // The Server delivers only a declared signal without an open wait.
+        return false;
+      }
+      if (this.#signalHandlers.has(name)) {
+        return race.members.some(({ op }) => op?.kind === 'condition');
+      }
+      const wait = this.#waitForClaim(event);
+      return race.members.some(({ op }) => op?.fields['signal_name'] === name) && (wait === undefined || this.#passesSignalOn(wait) || wait.combinator === race);
+    });
+  }
+
+  /** Workflow code awaits a member that lost its race and never started, or a wait that lost: it starts now, as a call of its own. */
+  #startLoser(op: OpState): void {
+    watch(op.promise, null);
+    const next = this.#nextRecord()?.payload;
+    if (inspect(op.promise).settled || this.halted || (op.seq !== null && next?.['operation_sequence'] === op.seq)) {
+      // SDK 0.5.6 and earlier waited for a wait that lost, and the run's cancellation was delivered there.
+      return;
+    }
+    op.replaced = true;
+    op.scope.ops.delete(op);
+    this.#messageWaits.delete(op);
+    guarded(
+      this,
+      () => {
+        if (op.condition !== null) {
+          op.condition.done = true;
+          return this.createCondition(op.scope, op.condition.key, op.condition.predicate, op.condition.options, op.promise);
+        }
+        return op.kind === 'signal' ? this.createSignalWait(op.scope, String(op.fields['signal_name']), null, op.promise) : this.createOp(op.scope, null, op.kind, op.fields, op.label, op.promise);
+      },
+      () => op.promise,
+    );
+  }
+
+  #startLosingGroup(group: CombinatorState): void {
+    watch(group.handle, null);
+    if (this.halted) {
+      return;
+    }
+    guarded(
+      this,
+      () => {
+        this.#assertCanSchedule();
+        if (this.#delivered(group.scope)) {
+          group.done = true;
+          settle(group.handle, false, new CancelledError(`${group.label} was not started: its cancellation scope was cancelled`, group.scope.id, group.scope.reason));
+          return;
+        }
+        this.#slots.push({ type: 'combinator', combinator: group });
+        group.scope.combinators.add(group);
+        this.#waitables.add({ promise: group.handle, label: group.label });
+      },
+      () => undefined,
+    );
   }
 
   #commitCombinator(combinator: CombinatorState): void {
@@ -4922,7 +5037,6 @@ class RunCore {
     if (sent.length === 0 || (combinator.type === 'selection' && sent.length < combinator.members.length)) {
       // A wait that already held settled the selection (or the whole group)
       // without a command; the other members are never sent.
-      this.#rejectNotStarted(combinator);
       return;
     }
     if (combinator.policy === 'cancel_remaining') {
@@ -6332,7 +6446,7 @@ function isSent(entry: OutboxEntry): boolean {
 
 /** The boundary at an op workflow code awaits: a standalone call, or a losing member awaited after its selection resolved. */
 function opBoundary(op: OpState): Boundary | null {
-  if (op.seq === null || inspect(op.promise).settled || !consumed(op.promise)) {
+  if (op.seq === null || op.replaced || inspect(op.promise).settled || !consumed(op.promise)) {
     return null;
   }
   if (op.role === 'standalone') {
@@ -6767,8 +6881,9 @@ export class WorkflowContext {
    * If a member is already decided when the race begins (a signal that has
    * arrived, a condition that is true), it wins at once and the race starts
    * nothing: a payment that races with a cancellation doesn't start if the
-   * cancellation is there. If both are decided, the first one wins. Awaiting
-   * a member that wasn't started rejects with an error that says so.
+   * cancellation is there. If both are decided, the first one wins. You can
+   * await the member that lost: one that wasn't started starts then, and a
+   * signal or condition wait begins anew.
    */
   race<const M extends SelectionMembers>(members: M): SelectionHandle<SelectionValue<M>> {
     const run = core(this);

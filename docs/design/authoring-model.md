@@ -595,10 +595,19 @@ recorded shapes:
   not evaluated again.
 - **Already decided member.** A signal that has arrived, or a condition whose
   predicate holds, wins at once when the race is made, and nothing for that
-  race is sent; the other member never starts, and awaiting it rejects. If
-  both are decided, the first in the list wins, and the signal of the other
-  goes to the next wait. In an all-group such a condition is a member that has
-  already settled, and only the other members are sent.
+  race is sent. If both are decided, the first in the list wins, and the
+  signal of the other goes to the next wait. In an all-group such a condition
+  is a member that has already settled, and only the other members are sent.
+- **Received signal.** A signal can be in history before the Server applies it,
+  for example after a signal-with-start. If a member of the race could use it,
+  the task ends without the race. The signal's own task follows at once, and
+  the race begins there. The SDK sends the race all the same if an update is
+  waiting too, because the Server delivers that first.
+- **Awaited loser.** Awaiting a member that never started starts it, once, as
+  a call of its own. An activity, a timer, a child or a group that did start
+  settles with its own outcome. A signal or condition wait that lost gets a new
+  wait. So the code doesn't depend on whether the signal came just before the
+  race or just after it.
 - **Child group member.** `ctx.race({ kids: ctx.all([...children]), ... })`
   sends the children as the member's leaves: each carries the selection
   frame (`selection_member_kind: group`, `selection_member_size` = the child
