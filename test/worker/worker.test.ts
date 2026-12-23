@@ -492,6 +492,41 @@ describe('Worker registration and lifecycle', () => {
     });
   }
 
+  test('waits longer before each new registration while polls stay refused, also when heartbeats are accepted', async () => {
+    const server = new FakeServer();
+    for (const kind of ['workflow', 'query']) {
+      server.handlers.set(`/worker/${kind}-tasks/poll`, () => ({ status: 409, body: { reason: 'worker_not_registered' } }));
+    }
+    const delays: unknown[] = [];
+    const logger = { warn: (message: string, fields: Record<string, unknown> = {}) => void (message.includes('was lost') && delays.push(fields['attempt'])) };
+    await running(worker(server, { activities: [], logger }), async () => {
+      await server.until('/worker/register', 5, 20_000);
+    });
+    assert.deepEqual(delays.slice(0, 4), [1, 2, 3, 4]);
+    assert.ok(server.calls('/worker/heartbeat').length > 0, 'a heartbeat was accepted meanwhile');
+  });
+
+  test('ends with the error when the Server refuses the new registration, but not for the answer of a proxy', async () => {
+    for (const [body, ends] of [[{ reason: 'invalid_registration', message: 'no' }, true], [{ message: 'no such page' }, false]] as const) {
+      const server = new FakeServer();
+      const lost = server.token;
+      server.handlers.set('/worker/workflow-tasks/poll', (request) => {
+        if (request['registration_token'] !== lost) {
+          return undefined;
+        }
+        server.handlers.set('/worker/register', () => ({ status: ends ? 422 : 404, body }));
+        return { status: 409, body: { reason: 'worker_not_registered' } };
+      });
+      const stop = new AbortController();
+      const run = worker(server, { logger: {} }).run({ signal: stop.signal }).then(() => 'stopped', (error: unknown) => String(error));
+      await server.until('/worker/register', ends ? 2 : 3, 10_000);
+      if (!ends) {
+        stop.abort();
+      }
+      assert.match(await run, ends ? /invalid_registration/ : /^stopped$/);
+    }
+  });
+
   test("a 404 that is not the Server's leaves the registration alone; an unknown worker registers again", async () => {
     const server = new FakeServer();
     const answers: Array<{ status: number; body: unknown }> = [

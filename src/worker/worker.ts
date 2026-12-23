@@ -843,6 +843,11 @@ function permanentPollRefusal(error: unknown): boolean {
   return error instanceof ServerError && !retryable(error) && error.status !== 409 && error.status !== 404 && error.reason === 'unsupported_protocol_version';
 }
 
+/** Whether the Server itself refuses a registration, so that trying again changes nothing. A proxy's answer names no reason. */
+function registrationRefused(error: unknown): boolean {
+  return error instanceof ServerError && !retryable(error) && !tokenRefused(error) && error.reason !== 'request_refused';
+}
+
 /** A validation rejection for a failure of this worker rather than of the update. */
 function validationWorkerFailure(message: string): Record<string, unknown> {
   return { reason: 'update_validation_worker_failed', message: message.slice(0, 4096) };
@@ -1237,6 +1242,10 @@ export class Worker {
   /** Lost registrations replaced in a row; a heartbeat accepted a full interval after the last one resets it. */
   #recoveries = 0;
   #recoveredAt = 0;
+  /** Whether the last poll was refused: accepted heartbeats alone don't show that the registration works. */
+  #pollRefused = false;
+  /** The Server's refusal of a new registration, which ends the worker as it does at its start. */
+  #registrationRefusal: unknown = null;
   /** The heartbeat that checks a registration a poll called stale. */
   #confirming: Promise<void> | null = null;
   /** Stale answers since a poll was last held or given a task. */
@@ -1774,6 +1783,7 @@ export class Worker {
   async #staleRegistration(answer: Record<string, unknown>, signal: AbortSignal, token: string): Promise<boolean> {
     if (answer['poll_status'] !== 'stale_worker_registration') {
       this.#confirmedStalePolls = 0;
+      this.#pollRefused = false;
       return false;
     }
     if (this.#registration?.registrationToken === token) {
@@ -1840,8 +1850,14 @@ export class Worker {
     this.#cache.clear();
     this.#sticky.clear();
     this.#sessions?.clear();
-    const { registrationToken } = await this.#register(signal);
+    const { registrationToken } = await this.#register(signal).catch((error: unknown) => {
+      if (registrationRefused(error)) {
+        this.#registrationRefusal = error;
+      }
+      throw error;
+    });
     this.#recoveredAt = performance.now();
+    this.#pollRefused = false;
     this.#logger.warn?.('worker replaced its lost registration', {
       workerId: this.workerId,
       attempt,
@@ -1949,7 +1965,7 @@ export class Worker {
     }
     await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
     const registration = this.#registration;
-    if (registration?.registrationToken === token && performance.now() - this.#recoveredAt >= registration.heartbeatIntervalSeconds * 1000) {
+    if (!this.#pollRefused && registration?.registrationToken === token && performance.now() - this.#recoveredAt >= registration.heartbeatIntervalSeconds * 1000) {
       this.#recoveries = 0;
     }
   }
@@ -2111,6 +2127,7 @@ export class Worker {
           break;
         }
         if (workerUnknown(error)) {
+          this.#pollRefused = true;
           try {
             await this.#reregister(stop, identity.token);
             continue;
@@ -2126,9 +2143,10 @@ export class Worker {
         }
         failures++;
         this.#logger.warn?.(`${kind} poll failed`, { error: String(error) });
-        // A refusal that will not change (the protocol) stops the loop.
-        // The whole worker stops, and tasks it already took still finish.
-        if (permanentPollRefusal(error)) {
+        // A refusal that will not change (the protocol, or a new registration)
+        // stops the loop. The whole worker stops, and tasks it already took
+        // still finish.
+        if (permanentPollRefusal(error) || (error !== null && error === this.#registrationRefusal)) {
           refusal = { error };
           this.#stop?.abort();
           break;
