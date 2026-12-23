@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { avroDouble, defineActivity, defineSignal, defineWorkflow, encodeValue, type HistoryEvent, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { avroDouble, defineActivity, defineSignal, defineWorkflow, encodeValue, type HistoryEvent, replay, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
 import { EVERY_CAPABILITY } from '../../src/workflow/engine.ts';
 import { snapshot } from '../../src/workflow/snapshot.ts';
 import { options } from './support.ts';
@@ -54,6 +54,25 @@ describe('a value that the workflow changes after the call', () => {
       assert.deepEqual(sent.find((command) => command['type'] === type)?.[field], type === 'upsert_memo' ? { box: { n: 1 } } : [{ n: 1 }], type);
     }
   });
+});
+
+test('a workflow that changes its input and what it receives leaves the history and the input of the caller alone', async () => {
+  const change = defineWorkflow('snap', async (ctx, box: Box) => {
+    box.n++;
+    const got = (await ctx.activity(act, box)) as unknown as Box;
+    got.n++;
+    return [box.n, got.n];
+  });
+  const input = [{ n: 1 }] as const;
+  const events = [
+    { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+    { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'snap.act', activity_execution_id: 'a' } },
+    { sequence: 3, event_type: 'ActivityCompleted', payload: { sequence: 1, activity_execution_id: 'a', result: { n: 10 } } },
+  ] as unknown as HistoryEvent[];
+  for (const round of [1, 2]) {
+    const result = await replay(change, events, { input });
+    assert.deepEqual(result.outcome === 'completed' && result.result, [2, 11], `round ${round}`);
+  }
 });
 
 describe('snapshot()', () => {

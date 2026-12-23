@@ -4,6 +4,9 @@
  * to a command, or got from `ctx.sideEffect()`. History must hold what the
  * command was given.
  *
+ * `replay()` also hands the workflow copies of a history's plain values and of
+ * its input, so that a second replay reads the same ones.
+ *
  * It copies what the codec takes: arrays, plain objects, maps with string keys
  * and bytes. Everything else stays as it is, and the codec refuses it with its
  * own message.

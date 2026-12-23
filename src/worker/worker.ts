@@ -33,6 +33,7 @@ import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEn
 import { RunCache } from '../workflow/cache.ts';
 import { provedStart } from '../workflow/clock.ts';
 import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
+import { snapshot } from '../workflow/snapshot.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError, UnsupportedWorkflowPatchError } from '../workflow/errors.ts';
 import {
@@ -1059,7 +1060,7 @@ function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: nu
   const details: Record<string, unknown> = {};
   for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
     if (progress[key] !== undefined) {
-      details[key] = progress[key];
+      details[key] = snapshot(progress[key]);
     }
   }
   beats.reports.push(Object.keys(details).length === 0 ? { elapsed_ms: beats.elapsed } : { elapsed_ms: beats.elapsed, details });

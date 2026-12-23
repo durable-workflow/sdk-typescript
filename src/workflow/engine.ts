@@ -2268,10 +2268,10 @@ class RunCore {
     // The executor turns a synchronous throw from a non-async workflow
     // function into a rejection, so both end in #finish as a failure.
     const promise = new Promise<unknown>((resolve) => {
-      resolve(definition.run(ctx, ...(this.#options.input ?? [])));
+      resolve(definition.run(ctx, ...snapshot([...(this.#options.input ?? [])])));
     });
     promise.then(
-      (result) => this.#finish({ kind: 'completed', result: result === undefined ? null : result }),
+      (result) => this.#finish({ kind: 'completed', result: result === undefined ? null : snapshot(result) }),
       (error: unknown) => this.#finish({ kind: 'failed', error }),
     );
   }
@@ -3687,7 +3687,7 @@ class RunCore {
           (value) => {
             outcome.settled = true;
             outcome.ok = true;
-            outcome.value = value;
+            outcome.value = snapshot(value);
           },
           (error: unknown) => {
             outcome.settled = true;
@@ -3697,7 +3697,7 @@ class RunCore {
       } else {
         outcome.settled = true;
         outcome.ok = true;
-        outcome.value = result;
+        outcome.value = snapshot(result);
       }
     }
   }
@@ -3718,7 +3718,7 @@ class RunCore {
     }
     const sequence = this.#allocate(true);
     const command: Command = outcome.ok
-      ? { type: 'complete_update', update_id: slot.updateId, result: outcome.value === undefined ? null : snapshot(outcome.value) }
+      ? { type: 'complete_update', update_id: slot.updateId, result: outcome.value === undefined ? null : outcome.value }
       : failUpdateCommand(slot.updateId, outcome.value);
     this.#pushReply({ kind: 'command', sequence, command }, sequence);
     return true;
@@ -8452,7 +8452,7 @@ export async function replay(
     // The question is whether the code fits the history, not what some Server can do.
     capabilities: EVERY_CAPABILITY,
     // A history written by hand may hold plain values. An external or foreign payload is refused, not passed on as it is.
-    decodePayload: (payload) => (typeof (payload as Record<string, unknown> | null)?.['codec'] === 'string' ? fromEnvelope(payload) : payload),
+    decodePayload: (payload) => (typeof (payload as Record<string, unknown> | null)?.['codec'] === 'string' ? fromEnvelope(payload) : snapshot(payload)),
     onChangedArguments: (change) =>
       acceptChangedArguments.includes(change.name)
         ? null
