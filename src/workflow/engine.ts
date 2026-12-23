@@ -4851,14 +4851,23 @@ class RunCore {
    * Refuses to complete a workflow that never awaited an activity or a timer
    * it started in this task: the Server would cancel it before it began, and
    * the run would look like a success. A run that ended this way still replays.
+   * A step it never awaited in an earlier task may have run, so the log says
+   * what was lost with it: its failure, or the step itself if it is still open.
    */
   #refuseForgotten(): void {
     if (this.#nextRecord() !== undefined) {
       return;
     }
-    for (const { sequence, activation } of this.#outbox) {
-      const op = sequence === null ? undefined : this.#ops.get(sequence);
-      if (op === undefined || activation !== this.#activation || (op.kind !== 'activity' && op.kind !== 'timer') || op.cancelRequested || awaited(op)) {
+    const fresh = new Set(this.#outbox.filter(({ activation }) => activation === this.#activation).map(({ sequence }) => sequence));
+    for (const [sequence, op] of this.#ops) {
+      if ((op.kind !== 'activity' && op.kind !== 'timer') || op.cancelRequested || awaited(op)) {
+        continue;
+      }
+      if (!fresh.has(sequence)) {
+        const { settled, fulfilled, value } = inspect(op.promise);
+        if (!fulfilled) {
+          this.log('warn', `the workflow completed without awaiting ${op.label}, which ${settled ? `had failed: ${errorMessage(value)}` : 'was still open and is cancelled'}`, { sequence });
+        }
         continue;
       }
       const line = callLine(op.call);

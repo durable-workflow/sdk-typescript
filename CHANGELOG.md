@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1 - Unreleased
+
+- **A forgotten `await` no longer looks like a success.** A workflow that returned right
+  after `ctx.activity(…)` without `await` completed, and the activity never ran. The
+  workflow task now fails and names the call and its line. Once the code is corrected, the
+  run goes on. The same holds for `ctx.sleep()`, and for a group of them. A step that was
+  forgotten before others does run. If it failed, or is still open when the workflow
+  completes, the worker logs a warning
+  ([#187](https://github.com/durable-workflow/sdk-typescript/issues/187)).
+
 ## 0.6.0 - 2026-12-23
 
 - **Workflow streams.** A workflow shows its progress or a model's tokens while it

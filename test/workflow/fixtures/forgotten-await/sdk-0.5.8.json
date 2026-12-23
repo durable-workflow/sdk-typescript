@@ -1,0 +1,747 @@
+{
+ "only": [
+  {
+   "sequence": 1,
+   "event_type": "StartAccepted",
+   "timestamp": "2026-12-23T06:14:53.681000Z",
+   "principal": {
+    "type": "auth:token",
+    "id": "legacy-token",
+    "label": "Admin"
+   },
+   "payload": {
+    "workflow_instance_id": "forgotten-only",
+    "workflow_run_id": "01MAGRKMFHJWF1YJNBYJRR0DVG",
+    "workflow_type": "only",
+    "workflow_class": "only",
+    "workflow_command_id": "01MAGRKMFHJWF1YJNBYJRR0DVH",
+    "memo": null,
+    "business_key": null,
+    "visibility_labels": null,
+    "search_attributes": null,
+    "outcome": "started_new",
+    "command": {
+     "id": "01MAGRKMFHJWF1YJNBYJRR0DVH",
+     "sequence": 1,
+     "type": "start",
+     "target_scope": "instance",
+     "resolved_run_id": "01MAGRKMFHJWF1YJNBYJRR0DVG",
+     "payload_codec": "avro",
+     "payload": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwA"
+     },
+     "source": "control_plane",
+     "context": {
+      "principal": {
+       "type": "auth:token",
+       "id": "legacy-token",
+       "label": "Admin"
+      }
+     },
+     "caller_label": "Standalone Server",
+     "principal_type": "auth:token",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "auth_status": "authorized",
+     "auth_method": "token",
+     "request_method": "POST",
+     "request_path": "/api/workflows",
+     "request_fingerprint": "sha256:fde27849605adeb28d7251976a9a2dc1645daa575e142900379ae5943d0bc7e9",
+     "status": "accepted",
+     "outcome": "started_new",
+     "accepted_at": "2026-12-23T06:14:53.681000Z",
+     "applied_at": "2026-12-23T06:14:53.681000Z"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.681000Z"
+  },
+  {
+   "sequence": 2,
+   "event_type": "WorkflowStarted",
+   "timestamp": "2026-12-23T06:14:53.681000Z",
+   "principal": {
+    "type": "auth:token",
+    "id": "legacy-token",
+    "label": "Admin"
+   },
+   "payload": {
+    "workflow_instance_id": "forgotten-only",
+    "workflow_run_id": "01MAGRKMFHJWF1YJNBYJRR0DVG",
+    "workflow_type": "only",
+    "workflow_class": "only",
+    "workflow_command_id": "01MAGRKMFHJWF1YJNBYJRR0DVH",
+    "command": {
+     "id": "01MAGRKMFHJWF1YJNBYJRR0DVH",
+     "sequence": 1,
+     "type": "start",
+     "target_scope": "instance",
+     "resolved_run_id": "01MAGRKMFHJWF1YJNBYJRR0DVG",
+     "payload_codec": "avro",
+     "payload": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwA"
+     },
+     "source": "control_plane",
+     "context": {
+      "principal": {
+       "type": "auth:token",
+       "id": "legacy-token",
+       "label": "Admin"
+      }
+     },
+     "caller_label": "Standalone Server",
+     "principal_type": "auth:token",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "auth_status": "authorized",
+     "auth_method": "token",
+     "request_method": "POST",
+     "request_path": "/api/workflows",
+     "request_fingerprint": "sha256:fde27849605adeb28d7251976a9a2dc1645daa575e142900379ae5943d0bc7e9",
+     "status": "accepted",
+     "outcome": "started_new",
+     "accepted_at": "2026-12-23T06:14:53.681000Z",
+     "applied_at": "2026-12-23T06:14:53.681000Z"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.681000Z"
+  },
+  {
+   "sequence": 3,
+   "event_type": "ActivityScheduled",
+   "timestamp": "2026-12-23T06:14:53.721000Z",
+   "principal": null,
+   "payload": {
+    "activity_execution_id": "01MAGRKMGR2B710EKJH55M4MNC",
+    "activity_type": "step",
+    "activity_class": "step",
+    "sequence": 1,
+    "activity": {
+     "id": "01MAGRKMGR2B710EKJH55M4MNC",
+     "idempotency_key": "01MAGRKMGR2B710EKJH55M4MNC",
+     "sequence": 1,
+     "type": "step",
+     "class": "step",
+     "local_activity": false,
+     "activity_type": "step",
+     "arguments": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwCCghvbmx5AA=="
+     },
+     "retry_policy": {
+      "snapshot_version": 1,
+      "max_attempts": 1,
+      "backoff_seconds": [],
+      "non_retryable_error_types": [],
+      "start_to_close_timeout": 20,
+      "schedule_to_start_timeout": null,
+      "schedule_to_close_timeout": null,
+      "heartbeat_timeout": null
+     },
+     "status": "pending",
+     "attempt_count": 0,
+     "closed_at": null,
+     "attempt_id": null,
+     "exception": null,
+     "payload_codec": "avro",
+     "queue": "forgotten"
+    },
+    "task": {
+     "id": "01MAGRKMFHJWF1YJNBYJRR0DVM",
+     "type": "workflow",
+     "status": "leased",
+     "attempt_count": 1,
+     "repair_count": 0,
+     "queue": "forgotten",
+     "connection": "sqlite",
+     "available_at": "2026-12-23T06:14:53.681000Z",
+     "leased_at": "2026-12-23T06:14:53.706000Z",
+     "lease_expires_at": "2026-12-23T06:15:53.706000Z",
+     "last_dispatch_attempt_at": "2026-12-23T06:14:53.681000Z",
+     "last_dispatched_at": "2026-12-23T06:14:53.681000Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.721000Z"
+  },
+  {
+   "sequence": 4,
+   "event_type": "ActivityCancelled",
+   "timestamp": "2026-12-23T06:14:53.722000Z",
+   "principal": null,
+   "payload": {
+    "activity_execution_id": "01MAGRKMGR2B710EKJH55M4MNC",
+    "activity_type": "step",
+    "activity_class": "step",
+    "sequence": 1,
+    "activity": {
+     "id": "01MAGRKMGR2B710EKJH55M4MNC",
+     "idempotency_key": "01MAGRKMGR2B710EKJH55M4MNC",
+     "sequence": 1,
+     "type": "step",
+     "class": "step",
+     "local_activity": false,
+     "activity_type": "step",
+     "arguments": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwCCghvbmx5AA=="
+     },
+     "retry_policy": {
+      "snapshot_version": 1,
+      "max_attempts": 1,
+      "backoff_seconds": [],
+      "non_retryable_error_types": [],
+      "start_to_close_timeout": 20,
+      "schedule_to_start_timeout": null,
+      "schedule_to_close_timeout": null,
+      "heartbeat_timeout": null
+     },
+     "status": "cancelled",
+     "attempt_count": 0,
+     "closed_at": "2026-12-23T06:14:53.721Z",
+     "attempt_id": null,
+     "exception": null,
+     "payload_codec": "avro",
+     "queue": "forgotten"
+    },
+    "workflow_command_id": null,
+    "activity_attempt_id": null,
+    "attempt_number": 0,
+    "cancelled_at": "2026-12-23T06:14:53.721Z",
+    "activity_attempt": null,
+    "cancellation_reason": "run_closed"
+   },
+   "recorded_at": "2026-12-23T06:14:53.722000Z"
+  },
+  {
+   "sequence": 5,
+   "event_type": "WorkflowCompleted",
+   "timestamp": "2026-12-23T06:14:53.722000Z",
+   "principal": {
+    "type": "auth:token",
+    "id": "legacy-token",
+    "label": "Admin"
+   },
+   "payload": {
+    "output": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNwoIZG9uZQ=="
+    },
+    "payload_codec": "avro",
+    "task": {
+     "id": "01MAGRKMFHJWF1YJNBYJRR0DVM",
+     "type": "workflow",
+     "status": "leased",
+     "attempt_count": 1,
+     "repair_count": 0,
+     "queue": "forgotten",
+     "connection": "sqlite",
+     "available_at": "2026-12-23T06:14:53.681000Z",
+     "leased_at": "2026-12-23T06:14:53.706000Z",
+     "lease_expires_at": "2026-12-23T06:15:53.706000Z",
+     "last_dispatch_attempt_at": "2026-12-23T06:14:53.681000Z",
+     "last_dispatched_at": "2026-12-23T06:14:53.681000Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015"
+    },
+    "command": {
+     "type": "complete_workflow",
+     "source": "worker_protocol",
+     "principal_type": "auth:token",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.722000Z"
+  }
+ ],
+ "last": [
+  {
+   "sequence": 1,
+   "event_type": "StartAccepted",
+   "timestamp": "2026-12-23T06:14:53.753000Z",
+   "principal": {
+    "type": "auth:token",
+    "id": "legacy-token",
+    "label": "Admin"
+   },
+   "payload": {
+    "workflow_instance_id": "forgotten-last",
+    "workflow_run_id": "01MAGRKMHS9XCBMN29GNKK6NWZ",
+    "workflow_type": "last",
+    "workflow_class": "last",
+    "workflow_command_id": "01MAGRKMHS9XCBMN29GNKK6NX0",
+    "memo": null,
+    "business_key": null,
+    "visibility_labels": null,
+    "search_attributes": null,
+    "outcome": "started_new",
+    "command": {
+     "id": "01MAGRKMHS9XCBMN29GNKK6NX0",
+     "sequence": 1,
+     "type": "start",
+     "target_scope": "instance",
+     "resolved_run_id": "01MAGRKMHS9XCBMN29GNKK6NWZ",
+     "payload_codec": "avro",
+     "payload": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwA"
+     },
+     "source": "control_plane",
+     "context": {
+      "principal": {
+       "type": "auth:token",
+       "id": "legacy-token",
+       "label": "Admin"
+      }
+     },
+     "caller_label": "Standalone Server",
+     "principal_type": "auth:token",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "auth_status": "authorized",
+     "auth_method": "token",
+     "request_method": "POST",
+     "request_path": "/api/workflows",
+     "request_fingerprint": "sha256:1564433240eaf780f72195a3215bcbd3a6fbfbc39904e5485ec7e2230e9b4fdb",
+     "status": "accepted",
+     "outcome": "started_new",
+     "accepted_at": "2026-12-23T06:14:53.753000Z",
+     "applied_at": "2026-12-23T06:14:53.753000Z"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.753000Z"
+  },
+  {
+   "sequence": 2,
+   "event_type": "WorkflowStarted",
+   "timestamp": "2026-12-23T06:14:53.754000Z",
+   "principal": {
+    "type": "auth:token",
+    "id": "legacy-token",
+    "label": "Admin"
+   },
+   "payload": {
+    "workflow_instance_id": "forgotten-last",
+    "workflow_run_id": "01MAGRKMHS9XCBMN29GNKK6NWZ",
+    "workflow_type": "last",
+    "workflow_class": "last",
+    "workflow_command_id": "01MAGRKMHS9XCBMN29GNKK6NX0",
+    "declared_signals": [],
+    "declared_signal_contracts": [],
+    "declared_queries": [],
+    "declared_query_contracts": [],
+    "declared_updates": [],
+    "declared_update_contracts": [],
+    "declared_update_validators": [],
+    "declared_entry_method": "handle",
+    "declared_entry_mode": "canonical",
+    "declared_entry_declaring_class": "external:last",
+    "command": {
+     "id": "01MAGRKMHS9XCBMN29GNKK6NX0",
+     "sequence": 1,
+     "type": "start",
+     "target_scope": "instance",
+     "resolved_run_id": "01MAGRKMHS9XCBMN29GNKK6NWZ",
+     "payload_codec": "avro",
+     "payload": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwA"
+     },
+     "source": "control_plane",
+     "context": {
+      "principal": {
+       "type": "auth:token",
+       "id": "legacy-token",
+       "label": "Admin"
+      }
+     },
+     "caller_label": "Standalone Server",
+     "principal_type": "auth:token",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "auth_status": "authorized",
+     "auth_method": "token",
+     "request_method": "POST",
+     "request_path": "/api/workflows",
+     "request_fingerprint": "sha256:1564433240eaf780f72195a3215bcbd3a6fbfbc39904e5485ec7e2230e9b4fdb",
+     "status": "accepted",
+     "outcome": "started_new",
+     "accepted_at": "2026-12-23T06:14:53.753000Z",
+     "applied_at": "2026-12-23T06:14:53.753000Z"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.754000Z"
+  },
+  {
+   "sequence": 3,
+   "event_type": "ActivityScheduled",
+   "timestamp": "2026-12-23T06:14:53.766000Z",
+   "principal": null,
+   "payload": {
+    "activity_execution_id": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+    "activity_type": "step",
+    "activity_class": "step",
+    "sequence": 1,
+    "activity": {
+     "id": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+     "idempotency_key": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+     "sequence": 1,
+     "type": "step",
+     "class": "step",
+     "local_activity": false,
+     "activity_type": "step",
+     "arguments": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwCCgJhAA=="
+     },
+     "retry_policy": {
+      "snapshot_version": 1,
+      "max_attempts": 1,
+      "backoff_seconds": [],
+      "non_retryable_error_types": [],
+      "start_to_close_timeout": 20,
+      "schedule_to_start_timeout": null,
+      "schedule_to_close_timeout": null,
+      "heartbeat_timeout": null
+     },
+     "status": "pending",
+     "attempt_count": 0,
+     "closed_at": null,
+     "attempt_id": null,
+     "exception": null,
+     "payload_codec": "avro",
+     "queue": "forgotten"
+    },
+    "task": {
+     "id": "01MAGRKMHTV3HSH2J8AFGEQX7M",
+     "type": "workflow",
+     "status": "leased",
+     "attempt_count": 1,
+     "repair_count": 0,
+     "queue": "forgotten",
+     "connection": "sqlite",
+     "available_at": "2026-12-23T06:14:53.754000Z",
+     "leased_at": "2026-12-23T06:14:53.756000Z",
+     "lease_expires_at": "2026-12-23T06:15:53.756000Z",
+     "last_dispatch_attempt_at": "2026-12-23T06:14:53.754000Z",
+     "last_dispatched_at": "2026-12-23T06:14:53.754000Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.766000Z"
+  },
+  {
+   "sequence": 4,
+   "event_type": "ActivityStarted",
+   "timestamp": "2026-12-23T06:14:53.769000Z",
+   "principal": null,
+   "payload": {
+    "activity_execution_id": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+    "activity_type": "step",
+    "activity_class": "step",
+    "sequence": 1,
+    "activity": {
+     "id": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+     "idempotency_key": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+     "sequence": 1,
+     "type": "step",
+     "class": "step",
+     "local_activity": false,
+     "activity_type": "step",
+     "arguments": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwCCgJhAA=="
+     },
+     "retry_policy": {
+      "snapshot_version": 1,
+      "max_attempts": 1,
+      "backoff_seconds": [],
+      "non_retryable_error_types": [],
+      "start_to_close_timeout": 20,
+      "schedule_to_start_timeout": null,
+      "schedule_to_close_timeout": null,
+      "heartbeat_timeout": null
+     },
+     "status": "running",
+     "attempt_count": 1,
+     "closed_at": null,
+     "attempt_id": "01MAGRKMJ9JCVEG52DB28272EY",
+     "exception": null,
+     "payload_codec": "avro",
+     "queue": "forgotten",
+     "started_at": "2026-12-23T06:14:53.769Z"
+    },
+    "activity_attempt_id": "01MAGRKMJ9JCVEG52DB28272EY",
+    "attempt_number": 1,
+    "task": {
+     "id": "01MAGRKMJ6HF5SQ111E8W5PDFF",
+     "type": "activity",
+     "status": "leased",
+     "repair_count": 0,
+     "available_at": "2026-12-23T06:14:53.766Z",
+     "leased_at": "2026-12-23T06:14:53.769Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015",
+     "lease_expires_at": "2026-12-23T06:19:53.769Z",
+     "attempt_count": 1,
+     "queue": "forgotten",
+     "connection": "sqlite"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.769000Z"
+  },
+  {
+   "sequence": 5,
+   "event_type": "ActivityCompleted",
+   "timestamp": "2026-12-23T06:14:53.776000Z",
+   "principal": null,
+   "payload": {
+    "activity_execution_id": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+    "activity_type": "step",
+    "activity_class": "step",
+    "sequence": 1,
+    "activity": {
+     "id": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+     "idempotency_key": "01MAGRKMJ6HF5SQ111E8W5PDFD",
+     "sequence": 1,
+     "type": "step",
+     "class": "step",
+     "local_activity": false,
+     "activity_type": "step",
+     "arguments": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwCCgJhAA=="
+     },
+     "retry_policy": {
+      "snapshot_version": 1,
+      "max_attempts": 1,
+      "backoff_seconds": [],
+      "non_retryable_error_types": [],
+      "start_to_close_timeout": 20,
+      "schedule_to_start_timeout": null,
+      "schedule_to_close_timeout": null,
+      "heartbeat_timeout": null
+     },
+     "status": "completed",
+     "attempt_count": 1,
+     "closed_at": "2026-12-23T06:14:53.776Z",
+     "attempt_id": "01MAGRKMJ9JCVEG52DB28272EY",
+     "exception": null,
+     "payload_codec": "avro",
+     "queue": "forgotten",
+     "started_at": "2026-12-23T06:14:53.769Z"
+    },
+    "activity_attempt_id": "01MAGRKMJ9JCVEG52DB28272EY",
+    "attempt_number": 1,
+    "result": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNwoCYQ=="
+    },
+    "payload_codec": "avro",
+    "task": {
+     "id": "01MAGRKMJ6HF5SQ111E8W5PDFF",
+     "type": "activity",
+     "status": "leased",
+     "repair_count": 0,
+     "available_at": "2026-12-23T06:14:53.766Z",
+     "leased_at": "2026-12-23T06:14:53.769Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015",
+     "lease_expires_at": "2026-12-23T06:19:53.769Z",
+     "attempt_count": 1,
+     "queue": "forgotten",
+     "connection": "sqlite"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.776000Z"
+  },
+  {
+   "sequence": 6,
+   "event_type": "ActivityScheduled",
+   "timestamp": "2026-12-23T06:14:53.786000Z",
+   "principal": null,
+   "payload": {
+    "activity_execution_id": "01MAGRKMJT23FB3J29WEDWX6FX",
+    "activity_type": "step",
+    "activity_class": "step",
+    "sequence": 2,
+    "activity": {
+     "id": "01MAGRKMJT23FB3J29WEDWX6FX",
+     "idempotency_key": "01MAGRKMJT23FB3J29WEDWX6FX",
+     "sequence": 2,
+     "type": "step",
+     "class": "step",
+     "local_activity": false,
+     "activity_type": "step",
+     "arguments": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwCCgJiAA=="
+     },
+     "retry_policy": {
+      "snapshot_version": 1,
+      "max_attempts": 1,
+      "backoff_seconds": [],
+      "non_retryable_error_types": [],
+      "start_to_close_timeout": 20,
+      "schedule_to_start_timeout": null,
+      "schedule_to_close_timeout": null,
+      "heartbeat_timeout": null
+     },
+     "status": "pending",
+     "attempt_count": 0,
+     "closed_at": null,
+     "attempt_id": null,
+     "exception": null,
+     "payload_codec": "avro",
+     "queue": "forgotten"
+    },
+    "task": {
+     "id": "01MAGRKMJHA6GM4XFBSZ88932S",
+     "type": "workflow",
+     "status": "leased",
+     "attempt_count": 1,
+     "repair_count": 0,
+     "queue": "forgotten",
+     "connection": "sqlite",
+     "available_at": "2026-12-23T06:14:53.777000Z",
+     "leased_at": "2026-12-23T06:14:53.779000Z",
+     "lease_expires_at": "2026-12-23T06:15:53.779000Z",
+     "last_dispatch_attempt_at": "2026-12-23T06:14:53.777000Z",
+     "last_dispatched_at": "2026-12-23T06:14:53.777000Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.786000Z"
+  },
+  {
+   "sequence": 7,
+   "event_type": "TimerScheduled",
+   "timestamp": "2026-12-23T06:14:53.787000Z",
+   "principal": null,
+   "payload": {
+    "timer_id": "01MAGRKMJV295BNA6P8X148Q7G",
+    "sequence": 3,
+    "delay_seconds": 3,
+    "fire_at": "2026-12-23T06:14:56.787000Z",
+    "task": {
+     "id": "01MAGRKMJHA6GM4XFBSZ88932S",
+     "type": "workflow",
+     "status": "leased",
+     "attempt_count": 1,
+     "repair_count": 0,
+     "queue": "forgotten",
+     "connection": "sqlite",
+     "available_at": "2026-12-23T06:14:53.777000Z",
+     "leased_at": "2026-12-23T06:14:53.779000Z",
+     "lease_expires_at": "2026-12-23T06:15:53.779000Z",
+     "last_dispatch_attempt_at": "2026-12-23T06:14:53.777000Z",
+     "last_dispatched_at": "2026-12-23T06:14:53.777000Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.787000Z"
+  },
+  {
+   "sequence": 8,
+   "event_type": "ActivityCancelled",
+   "timestamp": "2026-12-23T06:14:53.787000Z",
+   "principal": null,
+   "payload": {
+    "activity_execution_id": "01MAGRKMJT23FB3J29WEDWX6FX",
+    "activity_type": "step",
+    "activity_class": "step",
+    "sequence": 2,
+    "activity": {
+     "id": "01MAGRKMJT23FB3J29WEDWX6FX",
+     "idempotency_key": "01MAGRKMJT23FB3J29WEDWX6FX",
+     "sequence": 2,
+     "type": "step",
+     "class": "step",
+     "local_activity": false,
+     "activity_type": "step",
+     "arguments": {
+      "codec": "avro",
+      "blob": "wwHioz3/VYAiNwwCCgJiAA=="
+     },
+     "retry_policy": {
+      "snapshot_version": 1,
+      "max_attempts": 1,
+      "backoff_seconds": [],
+      "non_retryable_error_types": [],
+      "start_to_close_timeout": 20,
+      "schedule_to_start_timeout": null,
+      "schedule_to_close_timeout": null,
+      "heartbeat_timeout": null
+     },
+     "status": "cancelled",
+     "attempt_count": 0,
+     "closed_at": "2026-12-23T06:14:53.787Z",
+     "attempt_id": null,
+     "exception": null,
+     "payload_codec": "avro",
+     "queue": "forgotten"
+    },
+    "workflow_command_id": null,
+    "activity_attempt_id": null,
+    "attempt_number": 0,
+    "cancelled_at": "2026-12-23T06:14:53.787Z",
+    "activity_attempt": null,
+    "cancellation_reason": "run_closed"
+   },
+   "recorded_at": "2026-12-23T06:14:53.787000Z"
+  },
+  {
+   "sequence": 9,
+   "event_type": "TimerCancelled",
+   "timestamp": "2026-12-23T06:14:53.787000Z",
+   "principal": null,
+   "payload": {
+    "timer_id": "01MAGRKMJV295BNA6P8X148Q7G",
+    "sequence": 3,
+    "delay_seconds": 3,
+    "fire_at": "2026-12-23T06:14:56.787000Z",
+    "cancelled_at": "2026-12-23T06:14:53.787Z"
+   },
+   "recorded_at": "2026-12-23T06:14:53.787000Z"
+  },
+  {
+   "sequence": 10,
+   "event_type": "WorkflowCompleted",
+   "timestamp": "2026-12-23T06:14:53.788000Z",
+   "principal": {
+    "type": "auth:token",
+    "id": "legacy-token",
+    "label": "Admin"
+   },
+   "payload": {
+    "output": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNwoIZG9uZQ=="
+    },
+    "payload_codec": "avro",
+    "task": {
+     "id": "01MAGRKMJHA6GM4XFBSZ88932S",
+     "type": "workflow",
+     "status": "leased",
+     "attempt_count": 1,
+     "repair_count": 0,
+     "queue": "forgotten",
+     "connection": "sqlite",
+     "available_at": "2026-12-23T06:14:53.777000Z",
+     "leased_at": "2026-12-23T06:14:53.779000Z",
+     "lease_expires_at": "2026-12-23T06:15:53.779000Z",
+     "last_dispatch_attempt_at": "2026-12-23T06:14:53.777000Z",
+     "last_dispatched_at": "2026-12-23T06:14:53.777000Z",
+     "lease_owner": "ts-88fa10d8-5d66-47d6-a24c-04f6eaff9015"
+    },
+    "command": {
+     "type": "complete_workflow",
+     "source": "worker_protocol",
+     "principal_type": "auth:token",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin"
+    }
+   },
+   "recorded_at": "2026-12-23T06:14:53.788000Z"
+  }
+ ]
+}

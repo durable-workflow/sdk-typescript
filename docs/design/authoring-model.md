@@ -223,6 +223,7 @@ The refusal kinds are:
 - `group_member_scope_mismatch`
 - `cancelled_scope_loop`
 - `ungrouped_concurrent_await`
+- `step_never_awaited`
 - `operation_outside_activation`
 - `operation_after_completion`
 - `unsupported_delivery_boundary`

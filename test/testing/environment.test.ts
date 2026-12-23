@@ -12,6 +12,7 @@ import {
   defineUpdate,
   defineWorkflow,
   implementActivity,
+  type WorkflowContext,
   WorkflowFailedError,
 } from '../../src/index.ts';
 import { NondeterminismError, replay, WorkflowTestEnvironment } from '../../src/testing/index.ts';
@@ -372,38 +373,40 @@ test('signals that arrive while the workflow ends are applied first', async () =
 });
 
 describe('mistakes show up in the test', () => {
-  // The same on a Server: https://github.com/durable-workflow/.github/issues/959
-  for (const [end, last] of [
-    ['returns', 'WorkflowCompleted'],
-    ['throws', 'WorkflowFailed'],
-    ['continues as new', null],
-  ] as const) {
-    test(`an activity without await does not run when the workflow ${end} at once`, async () => {
+  // https://github.com/durable-workflow/.github/issues/959
+  describe('a missing await', () => {
+    const greets = async (run: (ctx: WorkflowContext) => unknown): Promise<{ result: unknown; ran: number; types: string[] }> => {
       let ran = 0;
       const env = new WorkflowTestEnvironment().mockActivity(greet, () => String(++ran));
-      const forgets = defineWorkflow('forgets', async (ctx, again: boolean) => {
-        if (again) {
-          return;
-        }
-        void ctx.sleep(50);
-        void ctx.activity(greet, 'ada');
-        if (end === 'throws') {
-          throw new Error('no');
-        }
-        if (end === 'continues as new') {
-          await ctx.continueAsNew([true]);
-        }
+      const handle = await env.start(defineWorkflow('greets', async (ctx) => run(ctx)));
+      return { result: await handle.result(), ran, types: (await handle.history()).map((event) => event.event_type) };
+    };
+
+    for (const [what, run, label] of [
+      ['on the only step', (ctx) => void ctx.activity(greet, 'ada'), 'activity greet'],
+      ['on the last step', async (ctx) => (await ctx.activity(greet, 'ada'), ctx.activity(greet, 'bob'), 'done'), 'activity greet'],
+      ['on a timer', (ctx) => void ctx.sleep(3), 'a 3-second timer'],
+      ['on a group', (ctx) => void ctx.all([ctx.activity(greet, 'ada'), ctx.activity(greet, 'bob')]), 'activity greet'],
+      ['in a scope', (ctx) => ctx.cancellationShield(async () => void ctx.activity(greet, 'ada')), 'activity greet'],
+    ] as Array<[string, (ctx: WorkflowContext) => unknown, string]>) {
+      test(`${what} is an error that names the line`, async () => {
+        await assert.rejects(greets(run), (error: Error) => {
+          assert.match(error.message, new RegExp(`^the workflow returned without awaiting ${label}, so it would never run\\. It was called at .*environment\\.test\\.ts:\\d+:\\d+\\)?\\. Add the missing`));
+          return true;
+        });
       });
-      const handle = await env.start(forgets, { args: [false], workflowId: 'forgets' });
-      await handle.result().catch(() => undefined);
-      assert.equal(ran, 0);
-      if (last === null) {
-        return; // The history is the new run's.
-      }
-      const types = (await handle.history()).map((event) => event.event_type);
-      assert.deepEqual(types, ['WorkflowStarted', 'TimerScheduled', 'ActivityScheduled', 'ActivityCancelled', 'TimerCancelled', last]);
+    }
+
+    test('is no error for a wait, or once the promise was used', async () => {
+      const { result, types } = await greets((ctx) => {
+        void ctx.condition('never', () => false);
+        void ctx.activity(greet, 'ada').catch(() => {});
+        return 'done';
+      });
+      assert.equal(result, 'done');
+      assert.deepEqual(types.slice(-2), ['ActivityCancelled', 'WorkflowCompleted']);
     });
-  }
+  });
 
   test('an activity that runs when its workflow ends is cancelled', async () => {
     const env = new WorkflowTestEnvironment().mockActivity(greet, (ctx, name) => (name === 'slow' ? new Promise((_, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason))) : name));

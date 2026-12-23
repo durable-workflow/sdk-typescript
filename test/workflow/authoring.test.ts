@@ -516,6 +516,7 @@ describe('outcomes', () => {
   test('cancelLosers() before the selection resolves is a usage error', async () => {
     const result = await firstTask(async (ctx) => {
       const s = ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) });
+      s.catch(() => {});
       try {
         s.cancelLosers();
       } catch (error) {
