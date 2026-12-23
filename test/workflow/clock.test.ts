@@ -160,9 +160,14 @@ describe('ctx.now() reads the times of the shared vectors', () => {
     assert.match(answer, /an event of this history has no recorded_at/);
   });
 
-  test('signals keep the time', async () => {
+  // The rule of https://github.com/durable-workflow/.github/issues/957. The shared
+  // vector still names the time before each wait.
+  test('a signal moves the time to when it arrived', async () => {
     const signal = vectors('signal-');
-    const expected = signal.cases[0]?.expected ?? {};
+    const [first, second] = signal.history.filter((event) => event.event_type === 'SignalReceived').map((event) => event.recorded_at);
+    const before = signal.cases[0]?.expected['after_selection'];
+    const expected: Record<string, unknown> = { after_selection: before, after_first_signal: [before, first].sort().at(-1), after_second_signal: [before, first, second].sort().at(-1) };
+    assert.notEqual(expected['after_second_signal'], before);
     const { times } = await reads(signal, undefined, async (ctx, read) => {
       await races(ctx, signal);
       read();
