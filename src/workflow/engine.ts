@@ -274,6 +274,8 @@ interface OpState {
   reopen: boolean;
   /** A member that lost its race and that workflow code awaited afterwards: another operation has its promise now. */
   replaced: boolean;
+  /** Holds the stack of a new step's call, to name its line. */
+  readonly call: { stack?: string } | null;
 }
 
 interface ConditionState {
@@ -2440,6 +2442,7 @@ class RunCore {
       condition: null,
       reopen: false,
       replaced: false,
+      call: (kind === 'activity' || kind === 'timer') && this.#nextRecord() === undefined ? callSite(kind) : null,
     };
     this.#opsByPromise.set(promise, op);
     scope.ops.add(op);
@@ -3337,6 +3340,7 @@ class RunCore {
       condition,
       reopen: true,
       replaced: false,
+      call: null,
     };
     condition.scope.ops.add(op);
     this.#commitOp(op, this.#allocate());
@@ -4843,8 +4847,33 @@ class RunCore {
     );
   }
 
+  /**
+   * Refuses to complete a workflow that never awaited an activity or a timer
+   * it started in this task: the Server would cancel it before it began, and
+   * the run would look like a success. A run that ended this way still replays.
+   */
+  #refuseForgotten(): void {
+    if (this.#nextRecord() !== undefined) {
+      return;
+    }
+    for (const { sequence, activation } of this.#outbox) {
+      const op = sequence === null ? undefined : this.#ops.get(sequence);
+      if (op === undefined || activation !== this.#activation || (op.kind !== 'activity' && op.kind !== 'timer') || op.cancelRequested || awaited(op)) {
+        continue;
+      }
+      const line = callLine(op.call);
+      throw this.#poison(
+        new WorkflowShapeError(
+          'step_never_awaited',
+          `the workflow returned without awaiting ${op.label}, so it would never run${line === null ? '' : `. It was called ${line}`}. Add the missing \`await\``,
+        ),
+      );
+    }
+  }
+
   /** Completes the workflow with `result`. */
   #commitComplete(result: unknown): void {
+    this.#refuseForgotten();
     this.#push(
       { kind: 'command', sequence: null, command: { type: 'complete_workflow', result } },
       null,
@@ -6848,6 +6877,27 @@ function activityCall(
   }
   const name = wireName('activity', reference.name);
   return run.createOp(scope, member, 'activity', { activity_type: name, arguments: snapshot([...args]), ...activityOptionFields(reference.options) }, `activity ${name}`);
+}
+
+/** Whether workflow code awaited the step, or the call that groups it. */
+function awaited(op: OpState): boolean {
+  return op.combinator === null ? consumed(op.promise) : op.combinator.nested || consumed(op.combinator.handle);
+}
+
+/** Remembers where workflow code called a step. The stack is only formatted when it is read. */
+function callSite(kind: 'activity' | 'timer'): { stack?: string } | null {
+  const holder: { stack?: string } = {};
+  if (typeof Error.captureStackTrace !== 'function') {
+    return null;
+  }
+  Error.captureStackTrace(holder, kind === 'activity' ? WorkflowContext.prototype.activity : WorkflowContext.prototype.sleep);
+  return holder;
+}
+
+/** The first line of a remembered call: `at …/order.ts:12:9`. */
+function callLine(call: { stack?: string } | null): string | null {
+  const line = call?.stack?.split('\n').find((each) => /^\s*at /.test(each));
+  return line === undefined ? null : line.trim();
 }
 
 function timerCall(
