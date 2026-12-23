@@ -4214,7 +4214,7 @@ class RunCore {
    */
   #separate(): void {
     const recorded = this.#decidedAhead ? this.#nextRecord() : undefined;
-    if (recorded?.event_type === 'SideEffectRecorded') {
+    if (recorded?.event_type === 'SideEffectRecorded' && this.#recordedValue(recorded.payload['result'] ?? null, recorded) === null) {
       const sequence = this.#allocate();
       this.#push({ kind: 'command', sequence, command: { type: 'record_side_effect', result: null } }, sequence, () => null);
     }
@@ -4794,6 +4794,10 @@ class RunCore {
    * anything is sent, a scope this task would open after one.
    */
   #checkScopeOpenings(): void {
+    if (this.#lookahead('CancellationScopeOpened', () => true) !== undefined) {
+      // Replay: an earlier task opened it.
+      return;
+    }
     let closer: string | null = null;
     // The checkpoint of a task that ended a condition may open other waits.
     const waits = this.#resolvesCondition() || this.#foundTrueAt === this.#cursor;
@@ -6015,7 +6019,7 @@ class RunCore {
       event.payload['selection_group_id'] === combinator.id &&
       event.payload['member_key'] === member.key &&
       event.payload['member_index'] === member.index &&
-      event.payload['operation_identity'] === op.identity;
+      (op.identity === null || event.payload['operation_identity'] === op.identity);
     // The Server records nothing for a loser that ended before the command
     // arrived: history then has the loser's own outcome and no receipt.
     const unrecorded = (): boolean =>
