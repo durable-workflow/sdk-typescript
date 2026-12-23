@@ -6,12 +6,12 @@ import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 
 import { fromEnvelope, type HistoryEvent, replay } from '../../src/index.ts';
-import { upgraded } from './fixtures/replay/upgrade.ts';
+import { upgraded } from './fixtures/upgrade/workflows.ts';
 
 interface Recorded {
   runs: Record<string, { recorded_by_0_6_2: number; result: unknown; history: HistoryEvent[] }>;
 }
-const { runs } = JSON.parse(readFileSync(new URL('./fixtures/replay/upgrade-3.76.json', import.meta.url), 'utf8')) as Recorded;
+const { runs } = JSON.parse(readFileSync(new URL('./fixtures/upgrade/runs.json', import.meta.url), 'utf8')) as Recorded;
 const decodePayload = (payload: unknown): unknown => fromEnvelope(payload);
 
 describe('runs that began with SDK 0.6.2 on Server 3.76.0', () => {
@@ -27,6 +27,10 @@ describe('runs that began with SDK 0.6.2 on Server 3.76.0', () => {
 
     test(`${name}: replays from every point of its history`, async () => {
       for (let length = 2; length < history.length; length++) {
+        const from = history.findLastIndex((event, index) => index < length && event.event_type === 'CancellationScopeOpened');
+        if (history[from + 1]?.event_type === 'MessageCursorAdvanced' && length < from + 3) {
+          continue; // The task was still running: its worker had opened the scope, and the vote wasn't recorded.
+        }
         const replayed = await replay(definition, history.slice(0, length), { decodePayload });
         const at = `${length} events: ${JSON.stringify(replayed)}`;
         assert.ok(replayed.outcome === 'open' || replayed.outcome === 'completed', at);
@@ -41,4 +45,16 @@ describe('runs that began with SDK 0.6.2 on Server 3.76.0', () => {
       assert.deepEqual(replayed.steps, []);
     });
   }
+
+  test('a scope after a signal: goes on if the worker died after it opened the scope', async () => {
+    const { history } = runs['a scope after a signal'] as Recorded['runs'][string];
+    const opened = history.findIndex((event) => event.event_type === 'CancellationScopeOpened');
+    const { value: _, ...payload } = history.find((event) => event.event_type === 'SignalApplied')?.payload ?? {};
+    // The task comes again, and Server 3.77.0 applies the signal when it hands the task out.
+    const again = [...history.slice(0, opened + 1), { ...history[opened + 2], sequence: opened + 2, payload }, { ...history[opened + 1], sequence: opened + 3 }] as HistoryEvent[];
+    assert.deepEqual(again.slice(-2).map((event) => event.event_type), ['SignalApplied', 'MessageCursorAdvanced']);
+    const replayed = await replay(upgraded['a scope after a signal'] as (typeof upgraded)[string], again, { decodePayload });
+    assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
+    assert.deepEqual(replayed.steps.map((step) => (step.kind === 'command' ? step.command.type : step.route)), ['open_condition_wait']);
+  });
 });

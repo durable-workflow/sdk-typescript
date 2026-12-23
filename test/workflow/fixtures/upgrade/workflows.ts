@@ -1,10 +1,12 @@
 // Workflows whose runs began with SDK 0.6.2 on Server 3.76.0 and went on with
-// this SDK on Server 3.77.0. upgrade-3.76.json has what the Servers recorded.
+// this SDK on Server 3.77.0. runs.json has what the Servers recorded.
 // Both go when runs from 0.6.2 no longer matter.
 
 import { defineActivity, defineSignal, defineWorkflow, type WorkflowContext, type WorkflowDefinition } from '../../../../src/index.ts';
 
 export const vote = defineSignal<[amount: number]>('vote');
+/** Sent once, before the upgrade. */
+export const approve = defineSignal('approve');
 export const work = defineActivity<[name: string], string>('it.upgrade.work');
 
 function voting(name: string, run: (ctx: WorkflowContext, reached: (votes: number) => () => boolean) => Promise<unknown>): WorkflowDefinition<readonly unknown[], unknown> {
@@ -17,7 +19,7 @@ function voting(name: string, run: (ctx: WorkflowContext, reached: (votes: numbe
       });
       return await run(ctx, (needed) => () => votes >= needed);
     },
-    { signals: [vote] },
+    { signals: [vote, approve] },
   ) as unknown as WorkflowDefinition<readonly unknown[], unknown>;
 }
 
@@ -60,5 +62,14 @@ export const upgraded: Record<string, WorkflowDefinition<readonly unknown[], unk
     const one = await ctx.activity(work, 'one');
     const race = await ctx.race({ approved: ctx.condition('three', reached(3)), late: ctx.sleep(600) });
     return [one, race.key];
+  }),
+  // Server 3.76.0 recorded the scope before the vote that led to it.
+  'a scope after a condition': voting('condition-then-scope', async (ctx, reached) => {
+    await ctx.condition('one', reached(1));
+    return await ctx.cancellationScope(async () => [await ctx.condition('three', reached(3)), await ctx.activity(work, 'after')]);
+  }),
+  'a scope after a signal': voting('signal-then-scope', async (ctx, reached) => {
+    await ctx.waitForSignal(approve);
+    return await ctx.cancellationScope(async () => [await ctx.condition('two', reached(2)), await ctx.activity(work, 'after')]);
   }),
 };

@@ -1799,7 +1799,7 @@ class RunCore {
       }
       if (step === 'apply') {
         let event = this.#history[this.#cursor] as HistoryEvent;
-        const ahead = this.#applicationAhead(event);
+        const ahead = this.#applicationAhead(event) ?? this.#applicationBehindScope(event);
         if (ahead !== null) {
           this.#appliedAhead.add(ahead.sequence);
           event = ahead;
@@ -2170,6 +2170,9 @@ class RunCore {
     if (this.#isRecord(event)) {
       if (this.#replayRelease(event) || (this.#unsentSteps().length === 0 && this.#rejectConditions(this.#throwingConditions()))) {
         return 'settle';
+      }
+      if (this.#applicationBehindScope(event) !== null) {
+        return 'apply';
       }
       this.#nondeterministic(
         `history records ${event.event_type} at sequence ${String(event.payload['sequence'] ?? 'none')}, which this workflow did not produce`,
@@ -3905,6 +3908,36 @@ class RunCore {
   }
 
   /**
+   * The message or the end of a wait that led to `event`, a step that no wait
+   * of the workflow has produced yet. Server 3.76.0 recorded a scope when the
+   * worker opened it, and what the task had applied when it completed. If its
+   * worker died in between, Server 3.77.0 applied that for the next worker.
+   * Null when `event` isn't such a scope, or a step sent before one.
+   */
+  #applicationBehindScope(event: HistoryEvent): HistoryEvent | null {
+    if (!this.#isRecord(event)) {
+      return null;
+    }
+    let last: HistoryEvent = event;
+    for (const later of this.#history.slice(this.#cursor)) {
+      if (isApplication(later)) {
+        if (last.event_type !== 'CancellationScopeOpened') {
+          return null;
+        }
+        if (!this.#appliedAhead.has(later.sequence)) {
+          return later;
+        }
+      } else if (isRecordEvent(later)) {
+        if (this.#appliedAhead.has(later.sequence - 1)) {
+          return null;
+        }
+        last = later;
+      }
+    }
+    return null;
+  }
+
+  /**
    * The message that a turn applied before `event`, an outcome recorded while
    * the turn held its lease: Server 3.76.0 recorded the message after it.
    * Null for any other event, and for a run without turns.
@@ -4794,10 +4827,6 @@ class RunCore {
    * anything is sent, a scope this task would open after one.
    */
   #checkScopeOpenings(): void {
-    if (this.#lookahead('CancellationScopeOpened', () => true) !== undefined) {
-      // Replay: an earlier task opened it.
-      return;
-    }
     let closer: string | null = null;
     // The checkpoint of a task that ended a condition may open other waits.
     const waits = this.#resolvesCondition() || this.#foundTrueAt === this.#cursor;
@@ -4807,9 +4836,13 @@ class RunCore {
         closer = type;
       }
     }
+    // Scopes that history has were opened by an earlier task.
+    let recorded = this.#history.filter((event) => event.event_type === 'CancellationScopeOpened').length - this.#scopes.filter((scope) => scope.seq !== null).length;
     for (const slot of this.#slots) {
       if (slot.type === 'scope') {
-        this.#checkScopeAfter(closer);
+        if (recorded-- <= 0) {
+          this.#checkScopeAfter(closer);
+        }
         continue;
       }
       const type = this.#endsAtOnce(slot) ? null : slotCommandType(slot);
