@@ -221,6 +221,32 @@ for (const mode of ['warm', 'cold'] as const) {
       await replayed(definition as Definition, history);
     });
 
+    test('a local activity runs before the update of its task is applied', async () => {
+      const definition = defineWorkflow('test.local.update', async (ctx) => {
+        const order: string[] = [];
+        ctx.setUpdateHandler('note', (text: string) => {
+          order.push(text);
+          return null;
+        });
+        await ctx.activity(ship, 1);
+        await ctx.localActivity(charge, 1);
+        order.push('charged');
+        await ctx.sleep(1);
+        return order;
+      });
+      const routes = localRoutes((request) => completed(request.arguments[0]));
+      const { results, history } = await drive(
+        definition as Definition,
+        [(h) => h.complete(1, 'one').update('note', ['noted']), (h) => h.fire(Number(h.events.findLast((event) => event.event_type === 'TimerScheduled')?.payload['sequence']))],
+        runOptions(routes),
+        mode,
+      );
+      const expected = ['charged', 'noted'];
+      assert.deepEqual(results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: unknown }).result : null, expected);
+      const replay = await replayed(definition as Definition, history);
+      assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, expected);
+    });
+
     // The Server records what a task applies before the local activities the
     // task ran, so workflow code has to see them in that order too.
     test('a local activity runs after the signal of its task is applied', async () => {

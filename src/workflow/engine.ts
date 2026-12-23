@@ -5257,15 +5257,16 @@ class RunCore {
   /**
    * Whether this task still has something to apply that history lists before
    * the outcome of a local activity it runs: events that arrived with the
-   * task, and the signal or update it was leased for. A replay applies them
-   * first, so the activity waits for them too.
+   * task, and the signal it was leased for. A replay applies them first, so the
+   * activity waits for them too. An update isn't among them: it's recorded with
+   * the task's commands, after the activity.
    */
   #aheadOfLocals(): boolean {
     const rest = this.#history.slice(this.#cursor);
     if (this.#runRequest !== null || rest.some((event) => event.event_type.includes('Cancel'))) {
       return false; // a cancellation is delivered at the step that waits for it
     }
-    return rest.length > 0 || this.#claim !== null;
+    return rest.length > 0 || this.#claim?.kind === 'signal';
   }
 
   /** Runs the local activity that was called first, and settles it; false when the run was disposed meanwhile. */
