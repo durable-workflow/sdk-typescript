@@ -775,7 +775,8 @@ export class WorkflowTestEnvironment {
     const sequence = Number(payload['sequence']);
     switch (event.event_type) {
       case 'ActivityScheduled':
-        if (payload['execution_mode'] !== 'local') {
+        // A workflow that ends in the same task cancels the activity before it starts.
+        if (payload['execution_mode'] !== 'local' && !run.history.events.some((other) => other.event_type === 'ActivityCancelled' && other.payload['sequence'] === sequence)) {
           this.#schedule(run, sequence);
         }
         break;

@@ -372,6 +372,50 @@ test('signals that arrive while the workflow ends are applied first', async () =
 });
 
 describe('mistakes show up in the test', () => {
+  // The same on a Server: https://github.com/durable-workflow/.github/issues/959
+  for (const [end, last] of [
+    ['returns', 'WorkflowCompleted'],
+    ['throws', 'WorkflowFailed'],
+    ['continues as new', null],
+  ] as const) {
+    test(`an activity without await does not run when the workflow ${end} at once`, async () => {
+      let ran = 0;
+      const env = new WorkflowTestEnvironment().mockActivity(greet, () => String(++ran));
+      const forgets = defineWorkflow('forgets', async (ctx, again: boolean) => {
+        if (again) {
+          return;
+        }
+        void ctx.sleep(50);
+        void ctx.activity(greet, 'ada');
+        if (end === 'throws') {
+          throw new Error('no');
+        }
+        if (end === 'continues as new') {
+          await ctx.continueAsNew([true]);
+        }
+      });
+      const handle = await env.start(forgets, { args: [false], workflowId: 'forgets' });
+      await handle.result().catch(() => undefined);
+      assert.equal(ran, 0);
+      if (last === null) {
+        return; // The history is the new run's.
+      }
+      const types = (await handle.history()).map((event) => event.event_type);
+      assert.deepEqual(types, ['WorkflowStarted', 'TimerScheduled', 'ActivityScheduled', 'ActivityCancelled', 'TimerCancelled', last]);
+    });
+  }
+
+  test('an activity that runs when its workflow ends is cancelled', async () => {
+    const env = new WorkflowTestEnvironment().mockActivity(greet, (ctx, name) => (name === 'slow' ? new Promise((_, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason))) : name));
+    const handle = await env.start(defineWorkflow('leaves', async (ctx) => {
+      void ctx.activity(greet, 'slow');
+      return ctx.activity(greet, 'ada');
+    }));
+    assert.equal(await handle.result(), 'ada');
+    const types = (await handle.history()).map((event) => event.event_type);
+    assert.deepEqual(types.slice(-3), ['ActivityCompleted', 'ActivityCancelled', 'WorkflowCompleted']);
+  });
+
   test('code that is not deterministic', async () => {
     let runs = 0;
     const env = new WorkflowTestEnvironment().mockActivity(greet, () => 'x').mockActivity('other', () => 'y');

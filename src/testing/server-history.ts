@@ -177,13 +177,19 @@ export class ServerHistory {
     }
   }
 
-  /** The timers still open when the run closes. */
-  #closeTimers(): void {
+  /** What is still open when the run closes: Native cancels the activities, then the timers. */
+  #closeOpen(): void {
     if (!this.#whole) {
       return;
     }
-    for (const [sequence, command] of this.#commands) {
-      if (command['type'] === 'start_timer' && !this.#settled(sequence)) {
+    const open = [...this.#commands].filter(([sequence]) => !this.#settled(sequence));
+    for (const [sequence, command] of open) {
+      if (command['type'] === 'schedule_activity') {
+        this.cancelActivity(sequence);
+      }
+    }
+    for (const [sequence, command] of open) {
+      if (command['type'] === 'start_timer') {
         this.cancelTimer(sequence);
       }
     }
@@ -197,7 +203,7 @@ export class ServerHistory {
 
   /** Closes the run as cancelled or terminated. */
   close(type: 'WorkflowCancelled' | 'WorkflowTerminated', reason: string | null): this {
-    this.#closeTimers();
+    this.#closeOpen();
     const word = type === 'WorkflowCancelled' ? 'cancelled' : 'terminated';
     return this.add(type, { closed_reason: word, reason, message: `Workflow ${word}${reason === null ? '.' : `: ${reason}`}` });
   }
@@ -208,7 +214,7 @@ export class ServerHistory {
       this.close('WorkflowCancelled', 'Cooperative cancellation completed.');
       return;
     }
-    this.#closeTimers();
+    this.#closeOpen();
     this.add(type, payload);
   }
 
@@ -689,6 +695,7 @@ export class ServerHistory {
           });
           break;
         case 'continue_as_new':
+          this.#closeOpen();
           this.add('WorkflowContinuedAsNew', {
             sequence,
             continued_to_run_id: this.nextRunId,
