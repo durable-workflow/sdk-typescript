@@ -46,6 +46,16 @@
   a schedule, such as its triggers and changes, also after it was deleted.
   `historyPage()` returns one page.
 
+## 0.5.8 - 2026-12-23
+
+- **A correct workflow could stop with a nondeterminism error** if it left a
+  `ctx.condition()` open, went on with other steps, and signals arrived in the meantime.
+  This affects every release up to 0.5.7. It also happened with two open conditions, and
+  when the workflow ended with a condition still open. Such a run doesn't go on by itself
+  after the upgrade: send it any signal that the workflow declares, or run
+  `dw workflow:repair` until it goes on. If one condition was open while another one lost
+  a race, the run may stay stuck: terminate it and start it again.
+
 ## 0.5.7 - 2026-12-23
 
 - **A workflow could wait forever for a signal that had already arrived.** This affects

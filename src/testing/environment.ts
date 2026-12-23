@@ -669,7 +669,9 @@ export class WorkflowTestEnvironment {
     const history = this.#at(run);
     history.nextRunId = `run-${this.#ids + 1}`;
     history.claimed(entry?.claim);
-    history.record(result.steps.map((step) => this.#wire(run, step)));
+    // The Server applies the signals that wait before it lets a workflow end.
+    const goesOn = run.claims.some(({ claim }) => claim.kind === 'signal');
+    history.record(result.steps.filter((step) => !(goesOn && step.kind === 'command' && step.command.type === 'complete_workflow')).map((step) => this.#wire(run, step)));
     this.#react(run);
     if (entry?.claim.kind === 'update' && !run.closed) {
       const { updateId } = entry.claim;

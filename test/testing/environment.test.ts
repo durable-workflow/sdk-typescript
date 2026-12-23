@@ -340,6 +340,37 @@ describe('cancellation and timeouts', () => {
   });
 });
 
+test('signals that arrive while the workflow ends are applied first', async () => {
+  const env = new WorkflowTestEnvironment().mockActivity(greet, async () => sent);
+  const paid = defineSignal<[]>('paid');
+  let finish = (_greeting: string): void => undefined;
+  const sent = new Promise<string>((resolve) => {
+    finish = resolve;
+  });
+  const handle = await env.start(
+    defineWorkflow(
+      'ends',
+      async (ctx) => {
+        let payments = 0;
+        ctx.setSignalHandler(paid, () => {
+          payments++;
+        });
+        void ctx.condition('never', () => payments >= 100);
+        await ctx.activity(greet, 'ada');
+        return 'done';
+      },
+      { signals: [paid] },
+    ),
+  );
+  const signals = [handle.signal(paid), handle.signal(paid), handle.signal(paid)];
+  finish('x');
+  await Promise.all(signals);
+  assert.equal(await handle.result(), 'done');
+  const types = (await handle.history()).map((event) => event.event_type);
+  assert.equal(types.filter((type) => type === 'SignalApplied').length, 3);
+  assert.equal(types.at(-1), 'WorkflowCompleted');
+});
+
 describe('mistakes show up in the test', () => {
   test('code that is not deterministic', async () => {
     let runs = 0;
@@ -359,7 +390,7 @@ describe('mistakes show up in the test', () => {
 
   test('a wait outside history, and what the environment does not have', async () => {
     const env = new WorkflowTestEnvironment();
-    const waits = await env.start(defineWorkflow('waits', async () => new Promise<void>((resolve) => setTimeout(resolve, 5))));
+    const waits = await env.start(defineWorkflow('waits', async () => new Promise<void>((resolve) => setTimeout(resolve, 500))));
     await assert.rejects(waits.result(), /no durable call settles, such as one from setTimeout\(\)/);
     await assert.rejects(env.start(defineWorkflow('streams', async (ctx) => ctx.closeWorkflowStream('log'))), /the test environment does not have this, so test it against a Server/);
     const reads = await new WorkflowTestEnvironment().start(defineWorkflow('reads', async (ctx) => ctx.messageStream('mail').receive()));
