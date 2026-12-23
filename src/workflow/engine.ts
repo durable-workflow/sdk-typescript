@@ -6259,11 +6259,12 @@ class RunCore {
     if (event !== undefined) {
       return this.#deliverRecorded(event);
     }
-    // The frontier. A query replays without routes and leaves the delivery to
-    // a task. So does a task that ended a condition, which the Server doesn't
-    // know yet.
-    if (this.#completion !== null || this.#routes === undefined || this.#resolvesCondition()) {
+    // The frontier. A query replays without routes and leaves the delivery to a task.
+    if (this.#completion !== null || this.#routes === undefined) {
       return 'none';
+    }
+    if (this.#resolvesCondition()) {
+      return this.#deliverAfterCondition();
     }
     return this.#unsentSteps().length > 0 ? this.#deliverBeforeSteps() : this.#deliverPending();
   }
@@ -6307,6 +6308,16 @@ class RunCore {
       return 'none';
     }
     return this.#deliverRun(boundary, null, true);
+  }
+
+  /**
+   * This task ended a condition, which the Server doesn't know yet. So the
+   * task sends that by itself, and the next one delivers the cancellation in
+   * place of the step that the workflow waits on now.
+   */
+  #deliverAfterCondition(): 'none' {
+    const waiting = this.#runCancellationWaits() ? this.#runBoundary() : null;
+    return waiting === null || waiting.at < 0 || waiting.boundary.op?.condition?.done === true ? 'none' : this.#holdFrom(waiting.at);
   }
 
   /** Sends the steps before the wait by themselves and delivers in this task, because Native won't offer another one. */

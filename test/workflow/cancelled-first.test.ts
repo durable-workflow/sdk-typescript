@@ -26,13 +26,6 @@ const waits: Record<string, [Wait, Boundary]> = {
   condition: [(ctx) => ctx.condition('open', () => false), { call_kind: 'condition' }],
   'timed condition': [(ctx) => ctx.condition('open', () => false, { timeout: 600 }), { call_kind: 'condition' }],
   'signal wait': [(ctx) => ctx.waitForSignal(never), { call_kind: 'signal' }],
-  'timer after a condition that holds': [
-    async (ctx) => {
-      await ctx.condition('held', () => true);
-      await ctx.sleep(600);
-    },
-    { call_kind: 'condition' },
-  ],
   'group of three': [(ctx) => ctx.all([ctx.activity(step), ctx.sleep(600), ctx.sleep(700)]), { call_kind: 'parallel', sequence_span: 3 }],
   'group of children': [(ctx) => ctx.all([ctx.child(child), ctx.child(child)]), { call_kind: 'parallel', sequence_span: 2 }],
   'group with a condition': [(ctx) => ctx.all([ctx.sleep(600), ctx.condition('open', () => false)]), { call_kind: 'parallel', sequence_span: 2 }],
@@ -107,6 +100,23 @@ for (const mode of ['warm', 'cold'] as const) {
         assert.deepEqual(results[1]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 2, ...boundary });
         assert.equal(results[3]?.outcome === 'failed' ? results[3].failure.type : JSON.stringify(results[3]), 'CancelledError');
         assert.equal(ran, 1);
+      });
+    }
+
+    // The Server records a condition that is true at once, so the next wait observes the cancellation.
+    for (const [kind, [wait, boundary]] of Object.entries({ activity: waits['activity'], timer: waits['timer'], 'group of three': waits['group of three'] } as Record<string, [Wait, Boundary]>)) {
+      test(`${kind}: after a condition that is true at once`, async () => {
+        const { results } = await drive(
+          workflow(wait, (ctx) => ctx.condition('true', () => true)),
+          [() => undefined, (h) => h.complete(3, 'ok'), (h) => h.complete(4, 'ok')],
+          undefined,
+          mode,
+          (h) => h.requestRunCancellation(),
+        );
+        // Nothing starts beside the condition; the next task delivers.
+        assert.deepEqual(names(results[0]?.steps ?? []), ['open_condition_wait', 'resolve_condition_wait']);
+        assert.deepEqual(results[1]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 2, ...boundary });
+        assert.equal(results[3]?.outcome === 'failed' ? results[3].failure.type : JSON.stringify(results[3]), 'CancelledError');
       });
     }
 
