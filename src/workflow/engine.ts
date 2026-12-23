@@ -4863,7 +4863,7 @@ class RunCore {
     const say = (): string => `the workflow used ${label} as a value without awaiting it${calledAt(call)}. Add the missing \`await\``;
     promiseHints.set(promise, say);
     onText(promise, () => {
-      if (!consumed(promise) && this.#nextRecord() === undefined) {
+      if (!consumed(promise) && this.#cursor >= this.#history.length) {
         this.#madeText = { say, activation: this.#activation };
       }
     });
@@ -4871,8 +4871,8 @@ class RunCore {
 
   /**
    * Text made from a promise is harmless in a log or an error, but no step or
-   * result may carry it. Text that an earlier task made was sent already, or
-   * wasn't recognised by a worker that replayed the run, so it passes.
+   * result may carry it. Only text that this task made at the end of history
+   * counts: a worker that replays the run can't tell which task made the rest.
    */
   #refuseMadeText(sent: unknown): boolean {
     if (this.#madeText?.activation !== this.#activation || this.#nextRecord() !== undefined || !holdsText(sent, PROMISE_TEXT, new Set())) {

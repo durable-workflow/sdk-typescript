@@ -140,6 +140,20 @@ describe('a step without await', () => {
     }
   });
 
+  test('a text that a task without steps made is judged alike, warm and cold', async () => {
+    const texts = defineWorkflow('texts', async (ctx) => {
+      const [name, second, third] = [ctx.activity(step, 'a'), ctx.activity(step, 'b'), ctx.activity(step, 'c')];
+      await second;
+      const text = `Hello ${name}`;
+      await third;
+      return ctx.activity(step, text);
+    }) as Definition;
+    for (const mode of ['warm', 'cold'] as const) {
+      const { results } = await drive(texts, [(history) => history.complete(2, 'B'), (history) => history.complete(3, 'C'), (history) => history.complete(4, 'D')], options(), mode);
+      assert.equal(results.at(-1)?.outcome, 'completed', mode);
+    }
+  });
+
   test('an application that formats stacks itself still gets the message', async () => {
     const format = Error.prepareStackTrace;
     Error.prepareStackTrace = (_error, sites) => sites;
