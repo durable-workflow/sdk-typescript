@@ -116,7 +116,23 @@ export class UnsupportedWorkflowPatchError extends Error {
   }
 }
 
-/** A durable operation was cancelled: a selection loser, a group sibling, or a scope member. */
+/**
+ * A durable operation was cancelled: a selection loser, a group sibling, or a scope member.
+ *
+ * It also ends the wait at which the run's cancellation, or its timeout cleanup,
+ * arrives. Clean up and throw it again:
+ *
+ * ```ts
+ * try {
+ *   await ctx.sleep(86_400);
+ * } catch (error) {
+ *   if (error instanceof CancelledError && error.cancellationCause === 'timeout') {
+ *     await ctx.activity(releaseHold, orderId);
+ *   }
+ *   throw error;
+ * }
+ * ```
+ */
 export class CancelledError extends Error {
   /** The id of the cancellation scope that was cancelled, when a scope caused it. */
   readonly scopeId: string | null;

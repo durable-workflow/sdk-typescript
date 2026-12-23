@@ -198,6 +198,14 @@ export interface ActivityContext {
    * the claim of every retry. Throws {@link ActivityHeartbeatResumeUnavailable}
    * when the claim carries no checkpoint information, which is always the
    * case for a local activity, as in the Go and Rust SDKs.
+   *
+   * ```ts
+   * const details = ctx.lastHeartbeatCheckpoint()?.details();
+   * const start = details !== undefined && !Array.isArray(details) && typeof details['next'] === 'number' ? details['next'] : 0;
+   * for (let index = start; index < rows.length; index++) {
+   *   await ctx.heartbeat({ details: { next: index + 1 } });
+   * }
+   * ```
    */
   lastHeartbeatCheckpoint(): ActivityHeartbeatCheckpoint | null;
   /**
@@ -229,6 +237,24 @@ export interface ActivityImplementation<Args extends readonly unknown[] = readon
 /**
  * Pairs an activity reference (or an explicit wire name) with its
  * implementation. The reference's type parameters type the implementation.
+ *
+ * Pass `ctx.signal` on to calls that can be cancelled, and throw an
+ * `ApplicationFailure` to give the workflow a type and details:
+ *
+ * ```ts
+ * const chargeActivity = implementActivity(charge, async (ctx, orderId, amount) => {
+ *   const response = await fetch('https://payments.example.com/charges', {
+ *     method: 'POST',
+ *     headers: { 'Idempotency-Key': ctx.info.idempotencyKey ?? ctx.info.activityExecutionId },
+ *     body: JSON.stringify({ orderId, amount }),
+ *     signal: ctx.signal,
+ *   });
+ *   if (response.status === 402) {
+ *     throw ApplicationFailure.nonRetryable('the card was declined', 'CardDeclined', { orderId });
+ *   }
+ *   return ((await response.json()) as { receipt: string }).receipt;
+ * });
+ * ```
  */
 // The reference alone gives the types, so an implementation may leave out arguments it doesn't use.
 export function implementActivity<Args extends readonly unknown[], Result>(

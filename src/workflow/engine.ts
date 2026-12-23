@@ -7365,6 +7365,9 @@ export class WorkflowContext {
    * cancellation policy `abandon`. With no timeout set, each attempt gets a
    * one-hour start-to-close timeout. A local activity cannot be called in a
    * cancellation scope or be a combinator member; those shapes are refused.
+   *
+   * The wait before a retry also holds the workflow task, so use an activity
+   * for long retry schedules.
    */
   localActivity<Args extends readonly unknown[], Result>(
     reference: ActivityReference<Args, Result>,
@@ -7398,6 +7401,10 @@ export class WorkflowContext {
    * with `{ onFailure: 'cancel_remaining' }`). Members take consecutive
    * sequences in array position. Resolves with the values in member order,
    * or rejects with the first failure history records.
+   *
+   * ```ts
+   * const [ups, dhl] = await ctx.all([ctx.activity(quote, 'ups', orderId), ctx.activity(quote, 'dhl', orderId)]);
+   * ```
    */
   all<const M extends readonly Member[]>(
     members: M,
@@ -7443,6 +7450,12 @@ export class WorkflowContext {
    * cancellation is there. If both are decided, the first one wins. You can
    * await the member that lost: one that wasn't started starts then, and a
    * signal or condition wait begins anew.
+   *
+   * ```ts
+   * const first = await ctx.race({ shipped: ctx.activity(ship, orderId), timeout: ctx.sleep(3_600) });
+   * await first.cancelLosers();
+   * return first.key;
+   * ```
    */
   race<const M extends SelectionMembers>(members: M): SelectionHandle<SelectionValue<M>> {
     const run = core(this);
@@ -7479,6 +7492,17 @@ export class WorkflowContext {
    * call outside it rejects with the run's, whose `scopeId` is `'root'`. Clean
    * up with {@link WorkflowContext.saga}, which holds the second one back, or
    * make the interrupted call again.
+   *
+   * ```ts
+   * const enrichment = ctx.cancellationScope(async (scope) => {
+   *   ctx.setSignalHandler(skip, () => scope.cancel('skipped by operator'));
+   *   await scope.activity(enrich, orderId);
+   * });
+   * ```
+   *
+   * A scope can't open after a signal or condition wait or a local activity in
+   * the same workflow task, and a child workflow inside a group can't belong to
+   * one. The Server must advertise `cancellation_scopes`.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,
@@ -7498,6 +7522,10 @@ export class WorkflowContext {
    * whenever Native wakes the wait: after a signal is applied outside a
    * signal wait, or after an update. Resolves `true` once it holds, or
    * `false` when `timeout` seconds pass first.
+   *
+   * ```ts
+   * const paid = await ctx.condition('order-paid', () => payments > 0, { timeout: 3_600 });
+   * ```
    */
   condition(key: string, predicate: () => boolean, options: ConditionOptions = {}): DurablePromise<boolean> {
     wireName('condition', key);
@@ -7542,6 +7570,13 @@ export class WorkflowContext {
    * cancellation, or as a combinator member, and two signals are not
    * awaited at once with native `Promise.all`; await each one. Those shapes
    * are refused before anything is sent.
+   *
+   * ```ts
+   * const sent = await ctx.signalExternalWorkflow(ticketId, escalated, orderId, 'payment declined');
+   * if (!sent.delivered) {
+   *   ctx.logger.warn('escalation not delivered', { outcome: sent.outcome, reason: sent.reason });
+   * }
+   * ```
    */
   signalExternalWorkflow<Args extends readonly unknown[]>(
     target: string | ExternalWorkflowTarget,
@@ -7568,6 +7603,11 @@ export class WorkflowContext {
    * may be open at once; Native gives a signal to the newest open wait of
    * its name. With `timeout` (whole seconds) the wait resolves with `null`
    * if no signal arrives in time.
+   *
+   * ```ts
+   * const approval = await ctx.waitForSignal(approve, { timeout: 86_400 });
+   * const approver = approval?.[0] ?? null;
+   * ```
    */
   waitForSignal<Payload extends readonly unknown[]>(signal: SignalReference<Payload> | string): DurablePromise<Payload>;
   waitForSignal<Payload extends readonly unknown[]>(
@@ -7598,6 +7638,13 @@ export class WorkflowContext {
    * Handles each signal of this name Native applies outside a signal wait.
    * Signals that arrived before the handler was set are passed to it now, in
    * order. A handler that throws fails the workflow.
+   *
+   * ```ts
+   * const notes: string[] = [];
+   * ctx.setSignalHandler(addNote, (note) => {
+   *   notes.push(note);
+   * });
+   * ```
    */
   setSignalHandler<Payload extends readonly unknown[]>(
     signal: string,
@@ -7614,7 +7661,15 @@ export class WorkflowContext {
     setMessageHandler(this, 'signal', signal, handler as HandlerFunction | undefined);
   }
 
-  /** Answers a query from the workflow's state. The handler returns its answer synchronously and must not change state. */
+  /**
+   * Answers a query from the workflow's state. The handler returns its answer synchronously and must not change state.
+   *
+   * A query replays the run in a fresh copy and calls the handler there.
+   *
+   * ```ts
+   * ctx.setQueryHandler(itemCount, () => items.length);
+   * ```
+   */
   setQueryHandler<Args extends readonly unknown[], Result>(
     query: string,
     handler: ((...args: Args) => Result) | undefined,
@@ -7635,6 +7690,17 @@ export class WorkflowContext {
    * result, or throws to fail it. It may be async, but it cannot await a
    * durable call: it must settle before the workflow goes quiet. An optional
    * `validator` can reject the update before Native accepts it.
+   *
+   * A handler that waits for a durable call is refused with
+   * `update_handler_not_settled`. Change state in it, and let the workflow
+   * wait for that state with `ctx.condition()`:
+   *
+   * ```ts
+   * ctx.setUpdateHandler(close, () => {
+   *   closed = true;
+   * });
+   * await ctx.condition('order-closed', () => closed);
+   * ```
    */
   setUpdateHandler<Args extends readonly unknown[], Result>(
     update: string,
@@ -7657,7 +7723,18 @@ export class WorkflowContext {
     setMessageHandler(this, 'update', update, handler as HandlerFunction | undefined, options.validator as HandlerFunction | undefined);
   }
 
-  /** Starts a child workflow and resolves with its result, or rejects with a ChildWorkflowFailure. */
+  /**
+   * Starts a child workflow and resolves with its result, or rejects with a ChildWorkflowFailure.
+   *
+   * A child in another language is called by its wire name. The Server refuses a
+   * workflow ID that was used before (`child_workflow_id_unavailable`), so derive
+   * it from something unique to the run, or leave it out.
+   *
+   * ```ts
+   * const parcel = await ctx.child(shipParcel, { args: [`${orderId}-1`], workflowId: `${orderId}-parcel-1` });
+   * const invoice = await ctx.child<[string], string>('billing.invoice', { args: [orderId], taskQueue: 'billing' });
+   * ```
+   */
   child<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
     ...[options = {}]: CallOptions<ChildWorkflowOptions, Args>
@@ -7726,6 +7803,10 @@ export class WorkflowContext {
    * Sets or clears (with `null`) the run's search attributes, which workflow
    * listing can filter on. Each name must be a search attribute registered in
    * the namespace. `types` optionally declares each attribute's type.
+   *
+   * ```ts
+   * ctx.upsertSearchAttributes({ OrderTotal: 42.5 }, { OrderTotal: 'float' });
+   * ```
    */
   upsertSearchAttributes(attributes: Record<string, unknown>, types?: Record<string, SearchAttributeType>): void {
     const checked = namedValues('upsertSearchAttributes', attributes);
@@ -7776,6 +7857,10 @@ export class WorkflowContext {
   /**
    * Runs `fn` once and records its result. Replay returns the recorded value
    * without calling `fn` again. `fn` must return its value synchronously.
+   *
+   * ```ts
+   * const quoteId = await ctx.sideEffect(() => crypto.randomUUID());
+   * ```
    */
   sideEffect<T>(fn: () => T): DurablePromise<T> {
     if (typeof fn !== 'function') {
@@ -7807,6 +7892,10 @@ export class WorkflowContext {
    * Server decides instead. The run takes the old branch until every live
    * workflow worker on the task queue declares the id and an operator
    * activates it, and keeps its first decision from then on.
+   *
+   * ```ts
+   * const total = (await ctx.patched('pricing-v2')) ? await ctx.activity(priceV2, orderId) : await ctx.activity(priceV1, orderId);
+   * ```
    */
   patched(changeId: string): DurablePromise<boolean> {
     wireName('change', changeId);
@@ -7868,6 +7957,12 @@ export class WorkflowContext {
    * `handle.appendMessage(name, messageId, ...args)`. Native orders the
    * messages, drops a repeated message id, and carries unconsumed messages
    * and the consumed position across continue-as-new.
+   *
+   * ```ts
+   * for (const message of await ctx.messageStream('chat-turns').receive(5)) {
+   *   transcript.push(message.args[0]);
+   * }
+   * ```
    */
   messageStream(name: string): MessageStream {
     if (typeof name !== 'string' || !MESSAGE_STREAM_NAME.test(name)) {
@@ -7966,6 +8061,14 @@ export class WorkflowContext {
    * step fails. Compensations are ordinary durable calls made in the root
    * scope under a cancellation shield, so they run even when the run, or
    * the scope this context belongs to, was cancelled.
+   *
+   * ```ts
+   * return await ctx.saga().run(async (saga) => {
+   *   const reservationId = await ctx.activity(reserve, orderId);
+   *   saga.addCompensation(release, reservationId);
+   *   return await ctx.activity(ship, orderId);
+   * });
+   * ```
    */
   saga(): Saga {
     const run = core(this);
@@ -8098,6 +8201,10 @@ const memberOf = new WeakMap<object, { combinator: CombinatorState; member: Memb
  * The context a member branch receives. Its one durable call is the member;
  * it takes the member's position in the group, whenever the branch reaches
  * it.
+ *
+ * A second durable call is refused with `group_member_extra_call`, because the
+ * Server admits a group's calls together. For a member of several steps, use a
+ * child workflow.
  */
 export class MemberContext {
   constructor(run: unknown, scope: unknown, combinator: unknown, member: unknown) {

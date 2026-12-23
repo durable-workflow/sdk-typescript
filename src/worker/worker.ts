@@ -1196,7 +1196,23 @@ function cancelledOperations(answer: Record<string, unknown>): ReadonlySet<numbe
   return new Set(receipts.filter((receipt) => receipt['fenced'] === true || receipt['cancelled'] === true).map((receipt) => receipt['sequence'] as number));
 }
 
-/** A worker for one task queue. Call `run()` and abort its signal to stop. */
+/**
+ * A worker for one task queue. Call `run()` and abort its signal to stop.
+ *
+ * ```ts
+ * const worker = new Worker({
+ *   endpoint: 'http://localhost:8080',
+ *   token: process.env.DW_WORKER_TOKEN,
+ *   taskQueue: 'orders',
+ *   workflows: [fulfil],
+ *   activities: [chargeActivity],
+ * });
+ * const shutdown = new AbortController();
+ * process.once('SIGINT', () => shutdown.abort());
+ * process.once('SIGTERM', () => shutdown.abort());
+ * await worker.run({ signal: shutdown.signal });
+ * ```
+ */
 export class Worker {
   /** The worker id (the `workerId` option, or a random `ts-` id). */
   readonly workerId: string;
