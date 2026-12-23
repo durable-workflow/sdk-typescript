@@ -105,7 +105,7 @@
   "end": {
    "result": {
     "error": {
-     "failureType": "Workflow\\V2\\Exceptions\\ActivityTimeoutException",
+     "failureType": "activity_timed_out",
      "message": "Activity env.slow start-to-close deadline expired at TIME.",
      "name": "ActivityFailure",
      "nonRetryable": false,

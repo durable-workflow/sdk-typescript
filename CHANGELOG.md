@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
+  Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.
+
 ## 0.6.2 - 2026-12-23
 
 - **A wait with its own time limit in a race no longer stands still after a signal.** Take a
