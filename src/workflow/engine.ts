@@ -89,6 +89,7 @@ import {
 } from './references.ts';
 import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
+import { snapshot } from './snapshot.ts';
 
 /** The outcomes that move `ctx.now()`. */
 const CLOCK_EVENTS: ReadonlySet<string> = new Set([
@@ -690,7 +691,7 @@ function namedValues(label: string, values: Record<string, unknown>): Record<str
     if (!MEMO_KEY.test(key)) {
       throw new TypeError(`${label}() key ${JSON.stringify(key)} must be 1 to 64 letters, digits or _.:- and not a number`);
     }
-    copy[key] = value === undefined ? null : value;
+    copy[key] = value === undefined ? null : snapshot(value);
   }
   if (Object.keys(copy).length === 0) {
     throw new TypeError(`${label}() needs at least one entry`);
@@ -3366,7 +3367,7 @@ class RunCore {
     workflowType: string,
     options: ChildWorkflowOptions,
   ): DurablePromise<unknown> {
-    const fields: Record<string, unknown> = { workflow_type: workflowType, arguments: [...(options.args ?? [])] };
+    const fields: Record<string, unknown> = { workflow_type: workflowType, arguments: snapshot([...(options.args ?? [])]) };
     if (options.workflowId !== undefined) {
       fields['workflow_id'] = options.workflowId;
     }
@@ -3504,7 +3505,7 @@ class RunCore {
     }
     const promise = this.#track(new DurablePromise<unknown>());
     this.#externalPromises.add(promise);
-    const command: Command = { type: 'signal_external_workflow', workflow_id: workflowId, run_id: runId, signal_name: signalName, arguments: [...args] };
+    const command: Command = { type: 'signal_external_workflow', workflow_id: workflowId, run_id: runId, signal_name: signalName, arguments: snapshot([...args]) };
     this.#slots.push({ type: 'external-signal', promise, command, label });
     this.#waitables.add({ promise, label });
     return promise;
@@ -3534,7 +3535,7 @@ class RunCore {
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
       return promise;
     }
-    this.#slots.push({ type: 'local', promise, activityType, args: [...args], fields: checked.fields, label });
+    this.#slots.push({ type: 'local', promise, activityType, args: snapshot([...args]), fields: checked.fields, label });
     this.#waitables.add({ promise, label });
     return promise;
   }
@@ -3569,7 +3570,7 @@ class RunCore {
 
   continueAsNew(args: readonly unknown[], options: ContinueAsNewOptions): DurablePromise<unknown> {
     this.#assertCanSchedule();
-    const command: Command = { type: 'continue_as_new', arguments: [...args] };
+    const command: Command = { type: 'continue_as_new', arguments: snapshot([...args]) };
     if (options.workflowType !== undefined) {
       command['workflow_type'] = options.workflowType;
     }
@@ -3717,7 +3718,7 @@ class RunCore {
     }
     const sequence = this.#allocate(true);
     const command: Command = outcome.ok
-      ? { type: 'complete_update', update_id: slot.updateId, result: outcome.value === undefined ? null : outcome.value }
+      ? { type: 'complete_update', update_id: slot.updateId, result: outcome.value === undefined ? null : snapshot(outcome.value) }
       : failUpdateCommand(slot.updateId, outcome.value);
     this.#pushReply({ kind: 'command', sequence, command }, sequence);
     return true;
@@ -4901,7 +4902,7 @@ class RunCore {
       }
     }
     const sequence = this.#allocate();
-    this.#push({ kind: 'command', sequence, command: { type: 'record_side_effect', result: value } }, sequence, (event) =>
+    this.#push({ kind: 'command', sequence, command: { type: 'record_side_effect', result: snapshot(value) } }, sequence, (event) =>
       event.event_type === 'SideEffectRecorded' && event.payload['sequence'] === sequence
         ? null
         : `the workflow recorded a side effect at sequence ${sequence}, where history records ${event.event_type}`,
@@ -6824,7 +6825,7 @@ function activityCall(
     throw new TypeError('ctx.activity() takes a reference from defineActivity(name)');
   }
   const name = wireName('activity', reference.name);
-  return run.createOp(scope, member, 'activity', { activity_type: name, arguments: [...args], ...activityOptionFields(reference.options) }, `activity ${name}`);
+  return run.createOp(scope, member, 'activity', { activity_type: name, arguments: snapshot([...args]), ...activityOptionFields(reference.options) }, `activity ${name}`);
 }
 
 function timerCall(
@@ -7227,7 +7228,7 @@ function serviceOperationFields(call: string, operation: ServiceOperationReferen
     endpoint_name: operation.endpoint,
     service_name: operation.service,
     operation_name: operation.operation,
-    request_payload: [...(options.args ?? [])],
+    request_payload: snapshot([...(options.args ?? [])]),
     mode_override: waitFor === 'completed' ? 'sync' : 'async',
     wait_for: waitFor,
     metadata: { caller_sdk_language: 'sdk-typescript' },

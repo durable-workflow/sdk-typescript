@@ -1,0 +1,62 @@
+/**
+ * A copy of a value as it is now. The worker encodes a task's commands when
+ * the task ends, and until then workflow code may change an object that it gave
+ * to a command, or got from `ctx.sideEffect()`. History must hold what the
+ * command was given.
+ *
+ * It copies what the codec takes: arrays, plain objects, maps with string keys
+ * and bytes. Everything else stays as it is, and the codec refuses it with its
+ * own message.
+ */
+export function snapshot<T>(value: T): T {
+  return copy(value, new Map(), 0) as T;
+}
+
+/** Deeper than the codec goes. */
+const DEEPEST = 1_100;
+
+function copy(value: unknown, seen: Map<object, unknown>, depth: number): unknown {
+  if (typeof value !== 'object' || value === null || depth > DEEPEST) {
+    return value;
+  }
+  const known = seen.get(value);
+  if (known !== undefined) {
+    return known;
+  }
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (Array.isArray(value)) {
+    if (Reflect.ownKeys(value).length !== value.length + 1) {
+      return value; // sparse, or with other properties
+    }
+    const items: unknown[] = [];
+    seen.set(value, items);
+    for (const item of value) {
+      items.push(copy(item, seen, depth + 1));
+    }
+    return items;
+  }
+  if (value instanceof Uint8Array) {
+    return Uint8Array.from(value);
+  }
+  if (prototype === Map.prototype) {
+    const entries = new Map<unknown, unknown>();
+    seen.set(value, entries);
+    for (const [key, item] of value as Map<unknown, unknown>) {
+      entries.set(key, copy(item, seen, depth + 1));
+    }
+    return entries;
+  }
+  if (prototype !== Object.prototype && prototype !== null) {
+    return value;
+  }
+  const fields = Object.create(prototype) as object;
+  seen.set(value, fields);
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor;
+    if ('value' in field) {
+      field.value = copy(field.value, seen, depth + 1);
+    }
+    Object.defineProperty(fields, key, field);
+  }
+  return fields;
+}

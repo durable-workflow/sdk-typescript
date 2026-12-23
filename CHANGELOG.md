@@ -49,6 +49,11 @@
   ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
 - **`replay()` needs no `capabilities`.** Without them it called a workflow with a
   cancellation scope nondeterministic. It now assumes a Server that has every feature.
+- **History holds what a call was given.** If a workflow changed the object that
+  `ctx.sideEffect()` returned before the task ended, the changed value was recorded, and a
+  worker that replayed the run changed it again. Arguments that changed after the call were
+  sent with the change. The SDK now copies the value at the call
+  ([#182](https://github.com/durable-workflow/sdk-typescript/issues/182)).
 - **Smaller things.** `ApplicationFailure` can be imported from the workflow and worker
   entry points too, and the package contains this changelog.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
