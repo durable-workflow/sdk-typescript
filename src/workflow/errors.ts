@@ -121,12 +121,22 @@ export class UnsupportedWorkflowPatchError extends Error {
 
 /** Who cancelled a run, and why, as the Server recorded it with the request. */
 export interface CancellationRequest {
+  /** The ID that the Server gave the request. */
   readonly requestId: string;
+  /** The reason that the caller named, or null. */
   readonly reason: string | null;
   /** The caller. Its fields depend on how the caller signed in; `type` is `system` for the Server's own requests. */
-  readonly requester: { readonly type?: string; readonly id?: string; readonly label?: string };
+  readonly requester: {
+    /** How the caller signed in, for example `auth:token`. */
+    readonly type?: string;
+    /** The caller's ID. */
+    readonly id?: string;
+    /** The caller's name for people. */
+    readonly label?: string;
+  };
   /** Where the request came from, for example `control_plane` for a client, or `system`. */
   readonly source: string;
+  /** When the Server took the request. */
   readonly requestedAt: Date;
   /** When the Server closes the run, whether its cleanup is done or not. */
   readonly cleanupDeadlineAt: Date;
@@ -134,7 +144,14 @@ export interface CancellationRequest {
    * The first request and those that followed from it, ending with this run's own. There
    * is more than one entry if a cancelled parent workflow passed its cancellation on.
    */
-  readonly lineage: readonly { readonly requestId: string; readonly workflowId: string; readonly runId: string }[];
+  readonly lineage: readonly {
+    /** The request's ID. */
+    readonly requestId: string;
+    /** The workflow that the request cancelled. */
+    readonly workflowId: string;
+    /** The run that the request cancelled. */
+    readonly runId: string;
+  }[];
 }
 
 /**
