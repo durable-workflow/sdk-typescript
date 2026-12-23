@@ -32,6 +32,7 @@ import { HttpTransport, segment, ServerError, TransportError, type TransportOpti
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { provedStart } from '../workflow/clock.ts';
+import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError, UnsupportedWorkflowPatchError } from '../workflow/errors.ts';
 import {
@@ -155,6 +156,20 @@ export interface WorkerOptions extends TransportOptions {
    * starts always stops at once.
    */
   refusedTokenTimeout?: number;
+  /**
+   * What the worker does when changed workflow code gives a recorded activity,
+   * local activity or signal to another workflow other arguments than history
+   * has. The run would go on with the result that belongs to the old arguments.
+   *
+   * - `'off'` (default): nothing.
+   * - `'warn'`: logs the step and the places that differ, once per run and step.
+   * - `'block'`: fails the workflow task. The Server holds the run until you
+   *   deploy code that passes the recorded arguments and repair the run.
+   *
+   * Logs and failures name no values. `replay()` always compares, so a replay
+   * test finds such a change before you deploy it.
+   */
+  changedArguments?: 'off' | 'warn' | 'block';
   /** Warm workflow runs kept between tasks (default 100; 0 always replays cold). */
   stickyCacheSize?: number;
   /** Sticky affinity TTL reported on completions, in seconds (1 to 3600; default 300). */
@@ -573,6 +588,8 @@ const GOODBYE_TIMEOUT_MS = 5_000;
 /** The same after an outcome got lost: the Server doesn't answer, and the platform soon kills the process. */
 const GOODBYE_AFTER_LOSS_MS = 2_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
+/** For how many steps the worker remembers that it warned about their arguments. */
+const MAX_WARNED_ARGUMENTS = 10_000;
 /** What is reported for an activity that the end of the shutdown time interrupted. */
 const WORKER_LOST: FailureReport = {
   type: 'worker_lost',
@@ -1146,6 +1163,8 @@ const MAX_REREGISTRATION_DELAY_MS = 60_000;
 /** What to do about a run that replay can't follow, which the Server holds until it is repaired. */
 const CHANGED_CODE_ADVICE =
   'The workflow code no longer does what this run already did. Keep the old steps for such runs with ctx.patched() (https://durable-workflow.com/docs/features/versioning/), restart the worker, and then repair the run: dw workflow:repair <workflow id>';
+/** The same if only a step's arguments differ. */
+const CHANGED_ARGUMENTS_ADVICE = 'Deploy workflow code that passes the recorded arguments, and then repair the run: dw workflow:repair <workflow id>';
 
 /**
  * The wait before the nth registration in a row that replaces a lost one:
@@ -1174,6 +1193,9 @@ export class Worker {
   readonly taskQueue: string;
   readonly #transport: HttpTransport;
   readonly #refusedTokenTimeout: number;
+  readonly #changedArguments: 'off' | 'warn' | 'block';
+  /** The steps that `changedArguments: 'warn'` has logged, as run ID and sequence. */
+  readonly #warnedArguments = new Set<string>();
   /** Set while the worker runs with a registration. */
   #refusals: TokenRefusals | null = null;
   readonly #options: WorkerOptions;
@@ -1254,6 +1276,10 @@ export class Worker {
     this.taskQueue = options.taskQueue;
     this.workerId = options.workerId ?? `ts-${randomUUID()}`;
     this.#logger = options.logger ?? CONSOLE_LOGGER;
+    this.#changedArguments = options.changedArguments ?? 'off';
+    if (!['off', 'warn', 'block'].includes(this.#changedArguments)) {
+      throw new TypeError("changedArguments must be 'off', 'warn' or 'block'");
+    }
     this.#refusedTokenTimeout = options.refusedTokenTimeout ?? 300;
     if (!Number.isFinite(this.#refusedTokenTimeout) || this.#refusedTokenTimeout < 0) {
       throw new TypeError('refusedTokenTimeout must be a number of seconds of at least 0');
@@ -2749,8 +2775,31 @@ export class Worker {
       runId: task.run_id,
       startedAt: provedStart(task.replay_clock, task.run_id, history),
       logger: this.#logger,
+      ...(this.#changedArguments === 'off' ? {} : { onChangedArguments: (change: ChangedArguments) => this.#argumentsChanged(task, change) }),
       ...this.#patchOptions(),
     });
+  }
+
+  /** Warns once about a step with changed arguments, or returns the message that blocks its run. */
+  #argumentsChanged(task: WorkflowTask, change: ChangedArguments): string | null {
+    if (this.#changedArguments === 'block') {
+      return `the arguments of ${changedStep(change)} differ from the recorded ones at ${changedPaths(change)}`;
+    }
+    const step = `${task.run_id}:${change.sequence}`;
+    if (!this.#warnedArguments.has(step)) {
+      const oldest = this.#warnedArguments.size >= MAX_WARNED_ARGUMENTS ? this.#warnedArguments.values().next().value : undefined;
+      if (oldest !== undefined) {
+        this.#warnedArguments.delete(oldest);
+      }
+      this.#warnedArguments.add(step);
+      this.#logger.warn?.(`the arguments of ${changedStep(change)} differ from the recorded ones; the run goes on with the recorded result`, {
+        workflowId: task.workflow_id,
+        runId: task.run_id,
+        workflowType: task.workflow_type,
+        differs: changedPaths(change),
+      });
+    }
+    return null;
   }
 
   async #handleWorkflowTask(task: WorkflowTask): Promise<void> {
@@ -2924,6 +2973,10 @@ export class Worker {
       return;
     }
     // The Server holds a replay-blocked run for repair instead of retrying it.
+    if (result.nondeterminism.reason === 'changed_arguments') {
+      await this.#failWorkflowTask(task, { type: 'NondeterminismError', message: `${result.nondeterminism.message}. ${CHANGED_ARGUMENTS_ADVICE}`, reason: 'activity_identity_mismatch' });
+      return;
+    }
     await this.#failWorkflowTask(task, { type: 'NondeterminismError', message: `${result.nondeterminism.message}. ${CHANGED_CODE_ADVICE}`, reason: 'workflow_nondeterministic' });
   }
 

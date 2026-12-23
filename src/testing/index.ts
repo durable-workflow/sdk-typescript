@@ -21,11 +21,13 @@ export {
   type NondeterminismReport,
   replay,
   type ReplayOptions,
+  type ReplayResult,
   WorkflowRun,
   type WorkflowRunOptions,
 } from '../workflow/engine.ts';
 export { HistoryPayloadError, NondeterminismError, type Refusal, type RefusalKind } from '../workflow/errors.ts';
 export type { HistoryEvent, Step } from '../workflow/protocol.ts';
+export type { ArgumentDifference, ChangedArguments } from '../workflow/argument-comparison.ts';
 export { RunCache } from '../workflow/cache.ts';
 export {
   type MockActivityOptions,

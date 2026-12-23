@@ -33,6 +33,7 @@ import { CodecError } from '../codec/errors.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
+import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, consumed, DurablePromise, inspect, listen, settle, watch } from './durable-promise.ts';
 import {
@@ -481,6 +482,13 @@ export interface WorkflowRunOptions {
    * original run's. Without it, `ctx.now()` is refused until the first result.
    */
   startedAt?: Date | string | null;
+  /**
+   * Called for a recorded activity, local activity or signal to another
+   * workflow that the code now gives other arguments. Return null to go on
+   * with the recorded step, or the message of the nondeterminism that ends
+   * the replay. Without it, arguments aren't compared.
+   */
+  onChangedArguments?: (change: ChangedArguments) => string | null;
 }
 
 /**
@@ -570,6 +578,8 @@ export interface NondeterminismReport {
   message: string;
   /** When replay could not express the recorded shape, the refusal that stopped it. */
   cause?: Refusal;
+  /** `changed_arguments` when the step is the recorded one and only its arguments differ. */
+  reason?: 'changed_arguments';
 }
 
 /** What one workflow task produced. `steps` are the new steps to send, in order. */
@@ -1398,6 +1408,9 @@ function localFailurePayload(fields: Record<string, unknown>): Record<string, un
 class RunCore {
   /** Event types this SDK doesn't know, which replay passed over. */
   readonly passedOver = new Set<string>();
+  /** The steps whose recorded arguments can't be read, and why. */
+  readonly notCompared: string[] = [];
+  #argumentsChanged = false;
   readonly #options: WorkflowRunOptions;
   readonly #pairs: ReadonlySet<string>;
   readonly #scheduler: MacrotaskScheduler;
@@ -4979,11 +4992,36 @@ class RunCore {
         }
         return null;
       },
-      () => {
+      (event) => {
         external.acknowledged = true;
+        this.#checkArguments('signal', command['signal_name'], sequence, command['arguments'], event);
       },
     );
     return true;
+  }
+
+  /** Compares the arguments of a recorded step with the ones that the code gives it now. */
+  #checkArguments(kind: ChangedArguments['kind'], stepName: unknown, sequence: number, current: unknown, event: HistoryEvent): void {
+    const { onChangedArguments, decodePayload } = this.#options;
+    if (onChangedArguments === undefined) {
+      return;
+    }
+    const step = { kind, name: String(stepName), sequence };
+    let differences: ChangedArguments['differences'] | null;
+    try {
+      const recorded = kind === 'signal' ? event.payload['arguments'] : record(event.payload['activity'])['arguments'];
+      differences = compareArguments(recorded, current as readonly unknown[], decodePayload);
+    } catch (error) {
+      this.notCompared.push(`${changedStep({ ...step, differences: [] })}: ${errorMessage(error)}`);
+      return;
+    }
+    if (differences !== null && differences.length > 0) {
+      const message = onChangedArguments({ ...step, differences });
+      if (message !== null) {
+        this.#argumentsChanged = true;
+        this.#nondeterministic(message, sequence, event.event_type);
+      }
+    }
   }
 
   /** Settles the signal to another workflow that a recorded outcome resolves. */
@@ -5020,8 +5058,9 @@ class RunCore {
       const sequence = this.#allocate();
       const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
       this.#locals.set(sequence, local);
-      this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), () => {
+      this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), (event) => {
         local.acknowledged = true;
+        this.#checkArguments('local activity', slot.activityType, sequence, slot.args, event);
       });
       return true;
     }
@@ -5253,6 +5292,9 @@ class RunCore {
     }, (event) => {
       const identity = event.payload[IDENTITY_FIELD[op.kind]];
       op.identity = typeof identity === 'string' ? identity : null;
+      if (op.kind === 'activity') {
+        this.#checkArguments('activity', op.fields['activity_type'], sequence, op.fields['arguments'], event);
+      }
       if (op.kind === 'condition') {
         this.#openConditions.set(sequence, op);
       }
@@ -5805,6 +5847,9 @@ class RunCore {
         this.#cursor++;
       }
       entry.onAck?.(event);
+      if (this.#nondeterminism !== null) {
+        return;
+      }
     }
   }
 
@@ -6634,6 +6679,7 @@ class RunCore {
           at_sequence: this.#nondeterminism.atSequence,
           recorded_event_type: this.#nondeterminism.recordedEventType,
           message: this.#nondeterminism.message,
+          ...(this.#argumentsChanged ? { reason: 'changed_arguments' as const } : {}),
         },
       };
     }
@@ -8186,6 +8232,11 @@ export class WorkflowRun {
     return this.#core.passedOver;
   }
 
+  /** The recorded steps whose arguments couldn't be read, so that `onChangedArguments` didn't see them. Each says why. */
+  get notCompared(): readonly string[] {
+    return this.#core.notCompared;
+  }
+
   /** Whether history has recorded the run's completion, failure or continue-as-new. */
   get closed(): boolean {
     return this.#core.closed;
@@ -8200,7 +8251,22 @@ export interface ReplayOptions extends WorkflowRunOptions {
    * was recorded while a workflow task ran after what that task applied.
    */
   turns?: readonly WorkflowTaskTurn[];
+  /**
+   * Activity types and signal names whose arguments may differ from the
+   * recorded ones. Every other difference is a nondeterminism.
+   */
+  acceptChangedArguments?: readonly string[];
 }
+
+/** What {@link replay} found. */
+export type ReplayResult = ActivationResult & {
+  /**
+   * The recorded steps whose arguments couldn't be compared with the ones that
+   * the code gives them now, each with the reason. Their payloads may be
+   * encrypted, or stored outside the history.
+   */
+  readonly notCompared: readonly string[];
+};
 
 /**
  * A run's history export: the parsed JSON file that
@@ -8317,7 +8383,11 @@ function withRecorded(run: RecordedRun, options: ReplayOptions): ReplayOptions {
  * ```
  *
  * The outcome is `completed`, `failed` or `open` when the code still fits the
- * history, and `nondeterminism` when it doesn't. The input and the start time
+ * history, and `nondeterminism` when it doesn't. That includes an activity, a
+ * local activity or a signal to another workflow that gets other arguments than
+ * the recorded ones, as after a renamed input field. If you changed them on
+ * purpose, name the activity or the signal in `acceptChangedArguments`.
+ * The input and the start time
  * come from the export, or from the events if a client started the run. The
  * events of a child, a scheduled run or a run that continued another one lack
  * both. So replay the export of such a run, or give `input` and `startedAt`.
@@ -8336,23 +8406,28 @@ export async function replay(
   definition: WorkflowDefinition<readonly never[], unknown>,
   history: readonly HistoryEvent[] | HistoryExport,
   options: ReplayOptions = {},
-): Promise<ActivationResult> {
+): Promise<ReplayResult> {
   const recorded = recordedRun(history);
   if (recorded.inputUnknown === true && options.input === undefined && takesInput(definition.run)) {
     // Without it, the code would run with other arguments, and look changed.
     throw new TypeError("this history doesn't record the run's input; pass it as the option `input`. An export of the run usually has it");
   }
-  const { turns, ...complete } = withRecorded(recorded, options);
+  const { turns, acceptChangedArguments = [], ...complete } = withRecorded(recorded, options);
   const run = new WorkflowRun(definition, {
     // A history written by hand may hold plain values. An external or foreign payload is refused, not passed on as it is.
     decodePayload: (payload) => (typeof (payload as Record<string, unknown> | null)?.['codec'] === 'string' ? fromEnvelope(payload) : payload),
+    onChangedArguments: (change) =>
+      acceptChangedArguments.includes(change.name)
+        ? null
+        : `the arguments of ${changedStep(change)} differ from the recorded ones (recorded -> now):\n${changedValues(change)}\nA renamed input field that is read as undefined looks like this. If you changed the arguments on purpose, accept it: replay(workflow, history, { acceptChangedArguments: [${JSON.stringify(change.name)}] })`,
     ...complete,
   });
   try {
     if (options.stagedPatchIds !== undefined) {
       refuseUndeclaredPatches(recorded.events, new Set(options.stagedPatchIds));
     }
-    return await run.activate(recorded.events, undefined, undefined, turns === undefined ? undefined : { turns, readOnly: true });
+    const result = await run.activate(recorded.events, undefined, undefined, turns === undefined ? undefined : { turns, readOnly: true });
+    return { ...result, notCompared: [...run.notCompared] };
   } finally {
     run.dispose();
   }

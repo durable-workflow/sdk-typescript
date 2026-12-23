@@ -36,6 +36,7 @@ and [`conformance/receipts/0.1.1`](../../conformance/receipts/0.1.1).
 
 | Suite | TypeScript | Where, or why |
 | --- | --- | --- |
+| `argument-comparison` | pass | `cases-v1.json`, in both directions: `test/workflow/argument-comparison.test.ts`, which also replays a run recorded on Server 3.75.0 with changed arguments. |
 | `async-ordering` | pass | `test/workflow/corpus.test.ts` runs every scenario turn by turn, warm and cold, and each upgrade; `test/workflow/randomized-replay.test.ts` and `test/workflow/unhandled-rejection.test.ts` replay the same corpus. See [authoring-model.md](authoring-model.md). |
 | `cancellation` | not applicable | The fixtures record how published Temporal, Restate and DBOS releases behave under cancellation, with Python workers on each engine. They compare other engines and run no Durable Workflow SDK. |
 | `command-keys` | pass | `test/integration/command-keys.integration.ts` loses the Server's complete answer to a committed signal, update and signal-with-start, as the shared proxy does, and sends each again under its `requestId`: one admission each, the first outcome, and 409 `request_id_conflict` for the key with other arguments. `client.start` sends no key: sent again, it finds its run by the workflow id (409, or `duplicatePolicy: 'use-existing'`). |

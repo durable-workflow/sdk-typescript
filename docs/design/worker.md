@@ -343,6 +343,19 @@ accepted request of the same kind starts that time again, so refused heartbeats
 stop the worker though its polls succeed. Reports about a claimed task are
 repeated until the claim ends.
 
+## Changed arguments
+
+Replay matches a step by its kind, name and position. If changed code gives the
+step other arguments, the run goes on with the result of the old ones.
+`replay()` always compares the arguments of activities, local activities and
+signals to other workflows, and shows both values. In a worker, `changedArguments`
+decides: `off` (the default) compares nothing, `warn` logs a step once per run,
+and `block` fails the task with the reason `activity_identity_mismatch`, for
+which the Server holds the run until it is repaired. Logs and failures name only
+the places that differ, because arguments can be confidential. All SDKs share
+the rules and their cases (`conformance/argument-comparison` in
+durable-workflow/.github). Arguments that can't be read are not compared.
+
 ## Workflow tasks
 
 1. Read the history: the task's `history_events`, then every page from

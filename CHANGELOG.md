@@ -40,6 +40,13 @@
 - **More in two answers.** A `WorkflowUpdateFailedError` has the `runId`, and the Server's
   answer as its `cause` when the request was refused. `requestCancellation()` also returns
   `requestedAt` and `cleanupDeadlineAt`, the time until which the run can clean up.
+- **`replay()` finds changed arguments.** If changed workflow code gives a recorded
+  activity, local activity or signal to another workflow other arguments, `replay()`
+  reports a nondeterminism that shows both values. A renamed input field that old runs
+  don't have is the usual cause. Name a step in `acceptChangedArguments` when you changed
+  its arguments on purpose. Workers compare nothing unless you set `changedArguments` to
+  `'warn'` or `'block'`
+  ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
 - **Smaller things.** `ApplicationFailure` can be imported from the workflow and worker
   entry points too, and the package contains this changelog.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of

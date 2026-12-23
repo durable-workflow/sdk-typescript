@@ -708,6 +708,53 @@ describe('Workflow tasks', () => {
     });
   });
 
+  describe('changedArguments, when an activity gets other arguments than the recorded ones', () => {
+    const changed = (attempt = 1) =>
+      workflowTask({
+        run: 'r9',
+        type: 'test.workflow',
+        attempt,
+        arguments: encodeArguments(['secret-now']),
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet', activity_execution_id: 'ax-1', activity: { arguments: encodeArguments(['secret-then']) } }],
+          ['ActivityCompleted', { sequence: 1, activity_execution_id: 'ax-1', result: toEnvelope('hello') }],
+        ],
+      });
+
+    test('off, the default, and warn go on with the recorded result; warn says so once', async () => {
+      for (const changedArguments of [undefined, 'warn'] as const) {
+        const server = new FakeServer();
+        const warnings: unknown[] = [];
+        server.workflowTasks.push(changed(), changed(2));
+        const logger = { warn: (message: string, fields?: Record<string, unknown>) => warnings.push([message, fields]) };
+        await running(worker(server, { ...(changedArguments && { changedArguments }), stickyCacheSize: 0, logger }), async () => {
+          await server.until('/complete', 2);
+        });
+        const expected = [
+          'the arguments of activity "test.greet" (step 1) differ from the recorded ones; the run goes on with the recorded result',
+          { workflowId: 'wf-r9', runId: 'r9', workflowType: 'test.workflow', differs: '[0]' },
+        ];
+        assert.deepEqual(warnings, changedArguments === 'warn' ? [expected] : []);
+      }
+    });
+
+    test('block fails the task so that the Server holds the run, and names no value', async () => {
+      const server = new FakeServer();
+      server.workflowTasks.push(changed());
+      await running(worker(server, { changedArguments: 'block' }), async () => {
+        const failure = (await server.until('/fail'))[0]?.body['failure'] as Record<string, unknown>;
+        assert.equal(failure['reason'], 'activity_identity_mismatch');
+        assert.match(String(failure['message']), /^the arguments of activity "test\.greet" \(step 1\) differ from the recorded ones at \[0\]\. Deploy .*dw workflow:repair/);
+        assert.doesNotMatch(JSON.stringify(failure), /secret/);
+      });
+    });
+
+    test('refuses another value', () => {
+      assert.throws(() => worker(new FakeServer(), { changedArguments: 'on' as never }), /changedArguments must be 'off', 'warn' or 'block'/);
+    });
+  });
+
   test('an undecodable payload fails the task', async () => {
     const server = new FakeServer();
     server.workflowTasks.push(
