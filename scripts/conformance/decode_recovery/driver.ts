@@ -125,6 +125,7 @@ interface RawFault {
   task_id: string;
   body: Record<string, unknown>;
   status: number;
+  /** When the request was sent. The Server counts the pause from a moment after it. */
   at: number;
 }
 
@@ -143,6 +144,7 @@ class FaultRecorder {
   }
 
   readonly fetch: FetchFunction = async (input, init) => {
+    const sent = Date.now() - this.#started;
     const response = await fetch(input, init);
     const path = new URL(input).pathname;
     if (path.endsWith('/worker/workflow-tasks/poll') && response.ok) {
@@ -162,7 +164,7 @@ class FaultRecorder {
       const failure = (body['failure'] ?? {}) as Record<string, unknown>;
       // A task that only waits for history is not a fault.
       if (failure['type'] !== 'WorkflowTaskWaitingForHistory') {
-        this.faults.push({ task_id: decodeURIComponent(fail[1] as string), body, status: response.status, at: Date.now() - this.#started });
+        this.faults.push({ task_id: decodeURIComponent(fail[1] as string), body, status: response.status, at: sent });
         this.#wake?.();
       }
     }
