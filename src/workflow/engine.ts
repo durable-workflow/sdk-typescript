@@ -324,7 +324,7 @@ type Slot =
   | { type: 'scope'; scope: ScopeState }
   | { type: 'request-cancel'; scope: ScopeState }
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
-  | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean }
+  | { type: 'condition-check'; condition: ConditionState; at: number | null; timedOut: boolean; open: OpState | null }
   | {
       type: 'side-effect';
       promise: DurablePromise<unknown>;
@@ -372,6 +372,13 @@ type Waitable = { readonly promise: DurablePromise<unknown>; readonly label: str
 
 /** Schedules a callback on a later macrotask, after every pending microtask. */
 export type MacrotaskScheduler = (callback: () => void) => void;
+
+/** The outermost `ctx.all()` around a condition wait, or null outside one or in a race. The Server closes its conditions together. */
+function allGroupOf(op: OpState): unknown {
+  const path = op.frame?.['parallel_group_path'];
+  const groups = Array.isArray(path) ? (path as Record<string, unknown>[]) : [];
+  return groups.length === 0 || groups.some((group) => 'selection_member_key' in group) ? null : groups[0]?.['parallel_group_id'];
+}
 
 /** Randomized scheduling for replay tests; see {@link WorkflowRunOptions.chaos}. */
 export interface ChaosOptions {
@@ -1341,6 +1348,8 @@ class RunCore {
   #updateHandlers = new Map<string, HandlerFunction>();
   #updateValidators = new Map<string, HandlerFunction>();
   #messageWaits = new Set<OpState>();
+  /** The condition waits that the Server has open, by sequence. A wait that lost a race stays open there. */
+  readonly #openConditions = new Map<number, OpState>();
   /** Waits that settled as they were created and sent nothing: a condition that already held, or a wait that took a signal applied earlier. */
   #heldWaits = new WeakMap<DurablePromise<unknown>, HeldWait>();
   /** Calls made in a scope that was already cancelled: rejected at once, never sent. */
@@ -1796,6 +1805,7 @@ class RunCore {
     this.#updateHandlers.clear();
     this.#updateValidators.clear();
     this.#messageWaits.clear();
+    this.#openConditions.clear();
     this.#versions.clear();
     this.#locals.clear();
     this.#externalSignals.clear();
@@ -2833,7 +2843,7 @@ class RunCore {
       // Native's reserved delivery goes to the message streams, never to
       // a signal wait or handler, and wakes the conditions receives wait on.
       this.#acceptMessageStream(args, event);
-      this.#wakeConditions(at);
+      this.#wakeConditions(at, event);
       return;
     }
     const handler = this.#signalHandlers.get(name);
@@ -2851,7 +2861,7 @@ class RunCore {
         this.#bufferedByWait.set(waitId, { name, args });
       }
     }
-    this.#wakeConditions(at);
+    this.#wakeConditions(at, event);
   }
 
   /** Gives the signal to a member of the race that this task was about to send, and takes the race back. */
@@ -2908,14 +2918,23 @@ class RunCore {
     this.#resettle = true;
   }
 
-  /** Native closes each open condition wait whenever it applies a signal, bound to a wait or not. */
-  #wakeConditions(at: number | null): void {
+  /**
+   * Checks the open conditions after a signal, bound to a wait or not. The
+   * Server closes only the ones of `#closedConditions`. One of these that is
+   * still false opens again, and any other false one is still open.
+   */
+  #wakeConditions(at: number | null, received?: HistoryEvent): void {
+    const closed = this.#closedConditions(received?.payload['signal_id']);
+    for (const op of closed) {
+      this.#openConditions.delete(op.seq as number);
+    }
     for (const op of this.#messageWaits) {
       if (op.condition !== null) {
         if (op.condition.done) {
           this.#messageWaits.delete(op);
         } else {
-          this.#wakeCondition(op.condition, at, false);
+          const { current } = op.condition;
+          this.#wakeCondition(op.condition, at, false, current === null || closed.has(current) ? null : current);
         }
       } else if (inspect(op.promise).settled) {
         this.#messageWaits.delete(op);
@@ -2924,17 +2943,37 @@ class RunCore {
   }
 
   /**
+   * The condition waits that the Server closes when it applies the signal:
+   * the latest one that is open, and with it the others of its `ctx.all()`.
+   * History names them once the signal is applied.
+   */
+  #closedConditions(signalId: unknown): Set<OpState> {
+    const recorded = this.#history
+      .filter((event) => event.event_type === 'ConditionWaitSatisfied' && signalId !== undefined && event.payload['workflow_signal_id'] === signalId)
+      .map((event) => this.#openConditions.get(event.payload['sequence'] as number));
+    if (recorded.length > 0) {
+      return new Set(recorded.filter((op) => op !== undefined));
+    }
+    const latest = this.#openConditions.get(Math.max(...this.#openConditions.keys()));
+    if (latest === undefined) {
+      return new Set();
+    }
+    const group = allGroupOf(latest);
+    return new Set(group === null ? [latest] : [...this.#openConditions.values()].filter((op) => allGroupOf(op) === group));
+  }
+
+  /**
    * A signal Native bound to the wait `op`. A selection member that lost
    * keeps its wait open, so a signal it takes goes on like one applied
    * outside a wait: to the handler, or to the next `waitForSignal`.
    */
-  #applyBoundSignal(op: OpState, name: string, args: unknown[], at: number | null): void {
+  #applyBoundSignal(op: OpState, name: string, args: unknown[], at: number | null, received?: HistoryEvent): void {
     if (this.#passesSignalOn(op)) {
-      this.#deliverSignal(name, args, at);
+      this.#deliverSignal(name, args, at, null, received);
       return;
     }
     settle(op.promise, true, args);
-    this.#wakeConditions(at);
+    this.#wakeConditions(at, received);
   }
 
   /** Whether the Server still has the wait `op` open although the workflow went on without it: it lost a race, or got an earlier signal. */
@@ -2984,7 +3023,8 @@ class RunCore {
     return promise;
   }
 
-  #wakeCondition(condition: ConditionState, at: number | null, timedOut: boolean): void {
+  /** Checks the predicate. `open` is the wait if the Server still has it open. */
+  #wakeCondition(condition: ConditionState, at: number | null, timedOut: boolean, open: OpState | null = null): void {
     if (condition.done || condition.current === null) {
       return;
     }
@@ -3027,10 +3067,10 @@ class RunCore {
       }
     }
     condition.current = null;
-    this.#slots.push({ type: 'condition-check', condition, at, timedOut });
+    this.#slots.push({ type: 'condition-check', condition, at, timedOut, open });
   }
 
-  #checkCondition(condition: ConditionState, at: number | null, timedOut: boolean): void {
+  #checkCondition({ condition, at, timedOut, open }: Extract<Slot, { type: 'condition-check' }>): void {
     if (condition.done) {
       return;
     }
@@ -3041,6 +3081,10 @@ class RunCore {
       condition.done = true;
       settle(condition.promise, false, error);
       this.#resettle = true;
+      return;
+    }
+    if (!holds && !timedOut && open !== null) {
+      condition.current = open;
       return;
     }
     let timeout: number | null = null;
@@ -3058,7 +3102,7 @@ class RunCore {
     }
     // A false wake: the same logical wait opens again, at the next sequence
     // or where history records it.
-    condition.current = condition.reopened ?? this.#reopen(condition, timeout);
+    condition.current = condition.reopened ?? (this.#completion === null ? this.#reopen(condition, timeout) : this.#reopenAfterEnd(condition, timeout));
     condition.reopened = null;
   }
 
@@ -3083,6 +3127,23 @@ class RunCore {
     };
     condition.scope.ops.add(op);
     this.#commitOp(op, this.#allocate());
+    return op;
+  }
+
+  /**
+   * The workflow has ended, so the condition doesn't open again. The Server
+   * holds the end back while signals wait to be applied. SDK 0.5.7 and earlier
+   * opened the condition again then, and replay follows what they recorded.
+   */
+  #reopenAfterEnd(condition: ConditionState, timeout: number | null): OpState | null {
+    const last = this.#outbox.at(-1);
+    const end = last !== undefined && last.sequence === null && last.auto !== true ? this.#outbox.pop() : undefined;
+    const recorded = this.#nextRecord();
+    const again = recorded?.event_type === 'ConditionWaitOpened' && recorded.payload['condition_wait_occurrence_id'] === condition.fields['condition_wait_occurrence_id'];
+    const op = again ? this.#reopen(condition, timeout) : null;
+    if (end !== undefined) {
+      this.#outbox.push(end);
+    }
     return op;
   }
 
@@ -3626,7 +3687,7 @@ class RunCore {
       return false;
     }
     this.#takenAhead.set(signalId, 'applied');
-    this.#wakeConditions(at);
+    this.#wakeConditions(at, this.#receivedSignal(signalId));
     return true;
   }
 
@@ -3694,7 +3755,7 @@ class RunCore {
         this.#nondeterministic(`SignalApplied resolves sequence ${sequence}, which this workflow did not open as a wait for signal ${name}`, sequence, 'SignalApplied');
         return;
       }
-      this.#applyBoundSignal(op, name, args, recordedTime(received ?? event));
+      this.#applyBoundSignal(op, name, args, recordedTime(received ?? event), received ?? event);
       return;
     }
     const waitId = payload['signal_wait_id'];
@@ -3720,8 +3781,11 @@ class RunCore {
       if (condition.deadline === null && Number.isFinite(fireAt)) {
         condition.deadline = fireAt;
       }
-    } else if (event.event_type === 'TimerFired' && condition.current === op) {
-      this.#wakeCondition(condition, null, true);
+    } else if (event.event_type === 'TimerFired') {
+      this.#openConditions.delete(sequence as number);
+      if (condition.current === op) {
+        this.#wakeCondition(condition, null, true);
+      }
     }
   }
 
@@ -3791,7 +3855,7 @@ class RunCore {
     const args = this.#recordedArgs(received.payload['arguments'], received);
     const op = this.#waitForClaim(received);
     if (op !== undefined && (this.#passesSignalOn(op) || !inspect(op.promise).settled)) {
-      this.#applyBoundSignal(op, String(received.payload['signal_name']), args, recordedTime(received));
+      this.#applyBoundSignal(op, String(received.payload['signal_name']), args, recordedTime(received), received);
       return true;
     }
     this.#deliverSignal(String(received.payload['signal_name']), args, recordedTime(received), null, received);
@@ -4070,6 +4134,7 @@ class RunCore {
         return true;
       case 'SignalWaitCancelled':
       case 'ConditionWaitCancelled':
+        this.#openConditions.delete(sequence as number);
         this.#applyWaitCancelled(payload, sequence);
         return true;
       case 'SignalApplied':
@@ -4165,6 +4230,7 @@ class RunCore {
   /** Wakes the condition wait a recorded `ConditionWaitSatisfied` closes. */
   #applyConditionSatisfied(event: HistoryEvent, sequence: unknown): void {
     const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
+    this.#openConditions.delete(sequence as number);
     if (op === undefined || op.condition === null) {
       this.#nondeterministic(`ConditionWaitSatisfied closes sequence ${String(sequence)}, which this workflow did not open as a condition wait`, typeof sequence === 'number' ? sequence : null, event.event_type);
       return;
@@ -4421,7 +4487,7 @@ class RunCore {
         this.#commitCancelSelection(slot.combinator, slot.member);
         return true;
       case 'condition-check':
-        this.#checkCondition(slot.condition, slot.at, slot.timedOut);
+        this.#checkCondition(slot);
         return true;
       case 'update':
         return this.#commitUpdate(slot);
@@ -4881,6 +4947,9 @@ class RunCore {
     }, (event) => {
       const identity = event.payload[IDENTITY_FIELD[op.kind]];
       op.identity = typeof identity === 'string' ? identity : null;
+      if (op.kind === 'condition') {
+        this.#openConditions.set(sequence, op);
+      }
       this.#takeBufferedSignal(op);
     });
   }
@@ -6210,6 +6279,9 @@ class RunCore {
     if (op.condition !== null) {
       if (op.condition.done) {
         return;
+      }
+      if (op.condition.current !== null) {
+        this.#openConditions.delete(op.condition.current.seq as number);
       }
       op.condition.done = true;
       op.condition.current = null;
