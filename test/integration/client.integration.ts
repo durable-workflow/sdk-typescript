@@ -10,6 +10,7 @@ import {
   WorkflowClosedError,
   WorkflowFailedError,
 } from '../../src/index.ts';
+import { replay } from '../../src/testing/index.ts';
 import { client, eventually, skip, unique, withWorker } from './support.ts';
 
 const add = defineActivity<[number, number], number>('it.client.add');
@@ -39,6 +40,23 @@ describe('client against a real Native Server', { skip }, () => {
         events.map((event) => event.event_type).filter((type) => type !== 'ActivityStarted'),
         ['StartAccepted', 'WorkflowStarted', 'ActivityScheduled', 'ActivityCompleted', 'WorkflowCompleted'],
       );
+    });
+  });
+
+  test('a history of several pages is complete, and replays', async () => {
+    const taskQueue = unique('ts-it-client-long');
+    const long = defineWorkflow('it.client.long', async (ctx) => {
+      let sum = 0;
+      for (let i = 0; i < 250; i++) sum += await ctx.sideEffect(() => i);
+      return sum;
+    });
+    await withWorker({ taskQueue, workflows: [long] }, async () => {
+      const handle = await client().start(long, { workflowId: unique('long'), taskQueue });
+      assert.equal(await handle.result(), 31_125);
+      const events = await handle.history();
+      assert.equal(events.filter((event) => event.event_type === 'SideEffectRecorded').length, 250);
+      assert.equal(new Set(events.map((event) => event.sequence)).size, events.length);
+      assert.equal((await replay(long, events)).outcome, 'completed');
     });
   });
 

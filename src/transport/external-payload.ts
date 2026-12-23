@@ -28,6 +28,8 @@ const SIZE_HEADER = 'X-Durable-Workflow-Payload-Size';
 const DIGEST_HEADER = 'X-Durable-Workflow-Payload-SHA256';
 const REFERENCE_ID = /^ep_[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{26}$/;
 const SHA256_HEX = /^[0-9a-fA-F]{64}$/;
+/** How long the Server may take to answer what its policy is. */
+const DISCOVERY_TIMEOUT_MS = 10_000;
 /** The SDK reuses the Server's storage policy for this long, as the Go, PHP and Rust SDKs do. */
 const POLICY_TTL_MS = 60_000;
 /** Native's ordinary request body limit when discovery names none. */
@@ -588,7 +590,7 @@ export class ExternalPayloads {
     }
     this.#discovering ??= (async () => {
       try {
-        const info = await this.#transport.request<Record<string, unknown>>('discover external payload storage', '/cluster/info', { plane: 'control' });
+        const info = await this.#transport.request<Record<string, unknown>>('discover external payload storage', '/cluster/info', { plane: 'control', timeoutMs: DISCOVERY_TIMEOUT_MS });
         const policy = payloadPolicy(info, this.#transport.namespace, this.#now());
         this.#policy = policy;
         return policy;
