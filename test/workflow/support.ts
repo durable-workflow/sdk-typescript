@@ -27,7 +27,8 @@ export function options(extra: WorkflowRunOptions = {}): WorkflowRunOptions {
 /**
  * Drives a workflow through tasks. Each script entry appends what happens
  * before the next task; the steps of the previous task are recorded first.
- * `prepare` runs before the first task. Returns every task's result.
+ * `prepare` runs before the first task. A `history` with `whole` also has the
+ * events a Server adds by itself. Returns every task's result.
  */
 export async function drive(
   definition: WorkflowDefinition<readonly unknown[], unknown>,
@@ -35,8 +36,8 @@ export async function drive(
   runOptions: WorkflowRunOptions = options(),
   mode: 'warm' | 'cold' = 'warm',
   prepare: (history: History) => unknown = () => undefined,
+  history = new History(),
 ): Promise<{ results: ActivationResult[]; history: History }> {
-  const history = new History();
   prepare(history);
   const results: ActivationResult[] = [];
   let run = new WorkflowRun(definition, runOptions);
