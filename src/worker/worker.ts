@@ -773,6 +773,9 @@ function engineCapabilities(server: Record<string, unknown>, cluster: Record<str
   if (cleanup !== null && cleanup['supported'] === true && cleanup['version'] === 1) {
     capabilities.timeout_cleanup = true;
   }
+  if (server['condition_wait_occurrence_deadline'] === true) {
+    capabilities.condition_wait_occurrence_deadline = true;
+  }
   return capabilities;
 }
 

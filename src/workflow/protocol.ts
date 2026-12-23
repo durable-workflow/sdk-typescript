@@ -199,6 +199,8 @@ export interface ServerCapabilities {
    * `timeout_cleanup_seconds`.
    */
   timeout_cleanup?: boolean;
+  /** Whether a condition wait's first opening can fix the time it ends (`deadline_policy: 'occurrence'`). */
+  condition_wait_occurrence_deadline?: boolean;
   /**
    * Whether this worker opted in to `workerSessions` and the Server supports
    * `worker_sessions`, so `schedule_activity` may carry `worker_session`.

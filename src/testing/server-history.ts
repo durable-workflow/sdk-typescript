@@ -94,6 +94,8 @@ export class ServerHistory {
   #messageCursor = 0;
   #messageSequence = 0;
   #conditions = new Map<number, { waitId: string; timed: boolean; open: boolean }>();
+  /** The time limit of each condition's latest opening, by occurrence. */
+  #deadlines = new Map<string, { due: number; fixed: boolean; timeout: unknown }>();
   #applications: Array<() => void> = [];
   #updates = new Map<string, { name: string; args: unknown[] }>();
   #scopeRequests = new Map<string, string>();
@@ -575,6 +577,14 @@ export class ServerHistory {
             }
           }
           const timeout = command['timeout_seconds'];
+          const occurrence = String(command['condition_wait_occurrence_id']);
+          const earlier = this.#deadlines.get(occurrence);
+          const fixed = command['deadline_policy'] === 'occurrence';
+          if (earlier !== undefined && (earlier.fixed !== fixed || (!fixed && command['parallel_group_path'] !== undefined && earlier.timeout !== timeout))) {
+            throw new Error(`development_parallel_group_unqualified: the condition ${String(command['condition_key'])} opened again with another time limit`);
+          }
+          const due = fixed && earlier !== undefined ? earlier.due : this.now + Number(timeout ?? 0) * 1000;
+          this.#deadlines.set(occurrence, { due, fixed, timeout });
           this.#conditions.set(sequence as number, { waitId, timed: timeout !== undefined, open: true });
           this.#commands.set(sequence as number, command);
           this.add('ConditionWaitOpened', {
@@ -584,6 +594,13 @@ export class ServerHistory {
             condition_definition_fingerprint: command['condition_definition_fingerprint'],
             condition_wait_occurrence_id: command['condition_wait_occurrence_id'],
             ...(timeout === undefined ? {} : { timeout_seconds: timeout }),
+            ...(fixed
+              ? {
+                  deadline_policy: 'occurrence',
+                  condition_wait_timeout_budget_seconds: command['condition_wait_timeout_budget_seconds'],
+                  occurrence_deadline_at: new Date(due).toISOString(),
+                }
+              : {}),
             ...frame(command),
             ...scoped(command),
           });
@@ -593,7 +610,7 @@ export class ServerHistory {
               timer_kind: 'condition_timeout',
               condition_wait_id: waitId,
               delay_seconds: timeout,
-              fire_at: new Date(this.now + timeout * 1000).toISOString(),
+              fire_at: new Date(due).toISOString(),
             });
           }
           break;

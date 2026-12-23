@@ -301,6 +301,8 @@ interface ConditionState {
   deadline: number | null;
   /** When its timeout timer fired, once it has. */
   firedAt: number | null;
+  /** Whether its first opening fixed the time it ends, whatever opens it again. */
+  fixedDeadline: boolean;
   /** The opening history has not closed yet. */
   current: OpState | null;
   /** The first opening, whose frame a combinator member's reopenings repeat. */
@@ -3243,6 +3245,7 @@ class RunCore {
       timeout,
       deadline: null,
       firedAt: null,
+      fixedDeadline: false,
       current: null,
       origin: null,
       reopened: null,
@@ -5475,7 +5478,7 @@ class RunCore {
     op.seq = sequence;
     this.#ops.set(sequence, op);
     const scopeId = op.scope.root ? null : op.scope.id;
-    const command: Command = { type: COMMAND_TYPE[op.kind], ...op.fields, ...this.#scopeField(op.scope), ...(op.frame ?? {}) };
+    const command: Command = { type: COMMAND_TYPE[op.kind], ...op.fields, ...this.#memberDeadline(op), ...this.#scopeField(op.scope), ...(op.frame ?? {}) };
     const eventType = RECORDED_EVENT[op.kind];
     this.#push({ kind: 'command', sequence, command }, sequence, (event) => {
       const reused = (op.kind === 'activity' || (op.kind === 'service' && event.event_type.startsWith('ServiceCall'))) && this.#reusedResults.has(event.sequence);
@@ -5491,9 +5494,31 @@ class RunCore {
       }
       if (op.kind === 'condition') {
         this.#openConditions.set(sequence, op);
+        if (op.condition !== null) {
+          op.condition.fixedDeadline = event.payload['deadline_policy'] === 'occurrence';
+        }
       }
       this.#takeBufferedSignal(op);
     });
+  }
+
+  /**
+   * The time limit of a condition in a combinator. The Server opens such a wait
+   * again with less time only if its first opening fixed the deadline. An
+   * opening without that, from SDK 0.6.1 and earlier or an older Server, opens
+   * again with its whole limit, and the limit starts again.
+   */
+  #memberDeadline(op: OpState): Record<string, unknown> {
+    const { condition } = op;
+    if (condition === null || condition.timeout === null || op.frame === null) {
+      return {};
+    }
+    if (!op.reopen) {
+      condition.fixedDeadline = this.#options.capabilities?.condition_wait_occurrence_deadline === true;
+    }
+    return condition.fixedDeadline
+      ? { deadline_policy: 'occurrence', condition_wait_timeout_budget_seconds: condition.timeout }
+      : { timeout_seconds: condition.timeout };
   }
 
   /**
@@ -8758,6 +8783,7 @@ export const EVERY_CAPABILITY: ServerCapabilities = {
   workflow_stream_directives: true,
   continue_as_new_target_build: true,
   timeout_cleanup: true,
+  condition_wait_occurrence_deadline: true,
   worker_sessions: true,
   cancellation_scopes: {
     supported: true,
