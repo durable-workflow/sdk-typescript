@@ -58,16 +58,27 @@ export function decodeRecoveryProblems(statuses: unknown): string[] {
     .map((name) => `payload decode recovery: ${name} ${recorded[name] === undefined || recorded[name] === 'missing' ? 'did not run' : `is ${String(recorded[name])}`}`);
 }
 
-/** What a release-replay comparison lacks: it replays every case offline and live, each in both directions. */
+/**
+ * What a release-replay comparison lacks. The release replays every case of
+ * its predecessor, offline and live. If both need the same Server, the
+ * predecessor also replays the release's. An older SDK gets no tasks from a
+ * newer Server.
+ */
 export function comparisonProblems(comparison: unknown): string[] {
-  const { offline, live, result } = record(comparison);
+  const { offline, live, result, servers } = record(comparison);
+  const [server, before] = ['candidate', 'predecessor'].map((release) => record(record(servers)[release])['image_index']);
+  const wayBack = typeof server !== 'string' || typeof before !== 'string' || server === before;
   const problems = result === 'pass' ? [] : ['release replay: the comparison did not pass'];
   const parts: Array<readonly [string, unknown]> = [
     ['offline, the release with its predecessor\'s histories', record(record(offline)['candidate_replays_retained'])['cases']],
-    ['offline, the predecessor with the release\'s histories', record(record(offline)['predecessor_replays_candidate'])['cases']],
     ['live, upgrade', Object.keys(record(record(record(live)['upgrade'])['cases']))],
-    ['live, rollback', Object.keys(record(record(record(live)['rollback'])['cases']))],
   ];
+  if (wayBack) {
+    parts.push(
+      ['offline, the predecessor with the release\'s histories', record(record(offline)['predecessor_replays_candidate'])['cases']],
+      ['live, rollback', Object.keys(record(record(record(live)['rollback'])['cases']))],
+    );
+  }
   for (const [part, cases] of parts) {
     const missing = REPLAY_CASES.filter((name) => !Array.isArray(cases) || !cases.includes(name));
     if (missing.length > 0) {

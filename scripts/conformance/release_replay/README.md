@@ -2,10 +2,9 @@
 
 Records the [cross-release replay](https://github.com/durable-workflow/.github/tree/main/conformance/cross-release-replay)
 set of a published `@durable-workflow/sdk` release: the six shared families
-and the reorder-after-restart control, on Native Server 3.68.0 (SQLite,
-image index `sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6`),
-and compares the release with its predecessor's retained set in both
-directions. The workflows in [`cases.ts`](cases.ts) follow the
+and the reorder-after-restart control, on the Native Server that the release
+needs (SQLite, `image_index` in [`run.sh`](run.sh)), and compares the release
+with its predecessor. The workflows in [`cases.ts`](cases.ts) follow the
 [Go fixture](https://github.com/durable-workflow/sdk-go/tree/main/scripts/conformance/release_replay)
 case for case: the same workflow, activity, signal and update names, inputs
 and results, each on its own `qualification-typescript-replay-<case>` queue.
@@ -70,23 +69,30 @@ from durable-workflow/.github at `corpus_revision`, the commit pinned in
 the tarball SHA-256 the registry serves and the `vVERSION` tag commit, and
 every export and the control match the manifest's digests. The set can come
 from an older Native image. Move `corpus_revision` to the commit that retained the predecessor's
-set before each release. Then, on the same Native image:
+set before each release.
+
+`run.sh` also names the Server that the predecessor was published with,
+`predecessor_image_index`. After a release, set it to the current one. Then:
 
 - **offline**: the release replays the predecessor's six retained exports to
   their results with no new commands, and reports the retained control's
-  divergence. The predecessor does the same with the release's new exports
-  and control.
-- **upgrade**: on a new database, the predecessor writes each case and stops
-  at its checkpoint; a new process with the release completes the original
-  run. Both releases replay the completed export offline. The reorder
+  divergence.
+- **upgrade**: on a new database, the predecessor writes each case on its own
+  Server and stops at the checkpoint. The Server is replaced by the one that
+  the release needs, on the same database, and a new process with the release
+  completes the original runs and replays the exports offline. The reorder
   control is written by the predecessor and read live by the release. The
-  predecessor also completes its own runs there, as the record to compare with.
-- **rollback**: the same with the roles swapped.
+  predecessor also completes its own runs on its own Server, as the record to
+  compare with.
+- **the way back**, only if both releases need the same Server: the
+  predecessor replays the release's exports and control offline, and completes
+  runs that the release wrote. A newer Server gives no tasks to a worker of
+  the older SDK, so otherwise there is no way back.
 
-`corpus_set.py compare` requires each resumed run's decision record (the
-checkpoint, every authored decision and the terminal result) to equal the
-producer's: the predecessor's own runs for upgrade, and the release's own for
-rollback. Every reorder report, live and offline, must be the
+`corpus_set.py compare` requires the commands of each resumed run from the
+checkpoint on, and its terminal result, to equal the producer's: the
+predecessor's own runs for upgrade, and the release's own for the way back.
+Options aren't compared, because an open step keeps its recorded ones. Every reorder report, live and offline, must be the
 retained `workflow_history_shape_mismatch` at the same history sequence. It
 writes `OUTPUT/compare/report.json`, and only then does `build` name the
 predecessor in the set.
@@ -104,8 +110,7 @@ the candidate's identity names its HEAD as the source, and VERSION must be the
 tarball's version. The candidate is installed with `install.sh TARBALL`
 instead of from npm. The predecessor is still the published release, with
 its retained set fetched and verified as above. The candidate records its own
-cases, both releases replay each other's exports offline, and the upgrade and
-rollback cases run live with the candidate as reader and as writer.
+cases, and the comparison runs as described there.
 `corpus_set.py compare` writes `OUTPUT/compare/report.json`, whose candidate
 has `"registry": null`, and `OUTPUT/run.json` records the Native image and
 the corpus pin. No set is built: a set is recorded only from the published

@@ -192,9 +192,10 @@ immutable:
    is the newest npm release below the candidate's version (the
    `predecessor` input overrides it), and its retained set is read from
    `.github` at the `corpus_revision` pinned in `run.sh`. Offline and live,
-   in both directions, the candidate must replay and resume the
-   predecessor's runs to the same decisions and results, and the reverse;
-   see [the release comparison](../../scripts/conformance/release_replay/README.md#release-comparison).
+   the candidate must replay and resume the predecessor's runs to the same
+   decisions and results, across the update of the Server if the candidate
+   needs a newer one. If both need the same Server, the reverse must hold
+   too; see [the release comparison](../../scripts/conformance/release_replay/README.md#release-comparison).
    A passing run uploads the `release-candidate-<version>` artifact: the
    tarball and the candidate receipt,
    `conformance/receipts/<version>/release-replay/candidate/` with
@@ -269,8 +270,7 @@ downloaded tarball without them. It lists every problem and exits 1 unless:
   commit itself, because a receipt can't be part of the commit it describes;
 - `comparison.json` has the digest in `evidence.json` and is a passing
   comparison of this tarball, commit and predecessor, with every case offline
-  and live in both directions (`release replay: live, rollback: signal-wait
-  did not run`);
+  and live (`release replay: live, upgrade: signal-wait did not run`);
 - the tarball's SHA-256 and SHA-512 integrity equal the candidate's
   (`the tarball differs from the candidate tarball the evidence was
   recorded for`). The receipt files are not in the tarball, and `npm pack`
