@@ -9,6 +9,12 @@
   forgotten before others does run. If it failed, or is still open when the workflow
   completes, the worker logs a warning
   ([#187](https://github.com/durable-workflow/sdk-typescript/issues/187)).
+- **A wrong token is named.** If the first program stopped its worker because
+  `client.start()` had failed, `worker.run()` ended with `register worker: aborted`, and
+  that hid the real error. A worker that is stopped while it registers now ends without an
+  error, and the 401 says to check the `token` option.
+- **Shorter log lines for failed activities.** The stack in the log shows only your own
+  code, without the calls inside this SDK and Node.js.
 
 ## 0.6.0 - 2026-12-23
 

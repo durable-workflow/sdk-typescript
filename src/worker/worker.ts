@@ -1042,6 +1042,20 @@ function describeReason(reason: unknown): string {
   }
 }
 
+const SDK_FILES = new URL('..', import.meta.url).href;
+
+/** An error's stack without the calls inside this SDK and Node.js, which say nothing about the author's code. */
+function ownStack(stack: unknown): unknown {
+  if (typeof stack !== 'string') {
+    return stack;
+  }
+  const lines = stack.split('\n');
+  const isCall = (line: string): boolean => /^\s+at /.test(line);
+  const own = lines.filter((line) => !isCall(line) || !(line.includes(SDK_FILES) || line.includes('(node:') || line.includes('at node:') || line.includes('async node:') || /\((?:<anonymous>|native)\)$/.test(line)));
+  // Without a line of its own, as in a bundle, the whole stack is worth more.
+  return own.some(isCall) ? own.join('\n') : stack;
+}
+
 /** The stack of a rejection's reason for the log, or its text. */
 function reasonStack(reason: unknown): string {
   return reason instanceof Error && typeof reason.stack === 'string' ? reason.stack : describeReason(reason);
@@ -1398,8 +1412,8 @@ export class Worker {
       try {
         await this.#register(stop.signal);
       } catch (error) {
-        if (stop.signal.aborted && retryable(error)) {
-          // Stopped while it still waited for the Server: nothing is left to do.
+        if (stop.signal.aborted && (retryable(error) || (error instanceof TransportError && error.code === 'aborted'))) {
+          // Stopped before it was registered: nothing is left to do.
           return;
         }
         throw error;
@@ -4004,7 +4018,7 @@ export class Worker {
   /** Logs and reports a failed attempt. `thrown` is the error its function threw. */
   async #failActivity(task: ActivityTask, failure: FailureReport, thrown?: unknown): Promise<void> {
     const next = afterFailure(task, failure);
-    const stack = thrown instanceof Error ? thrown.stack : undefined;
+    const stack = thrown instanceof Error ? ownStack(thrown.stack) : undefined;
     this.#logger.warn?.('activity attempt failed', {
       activityType: task.activity_type,
       attempt: task.attempt_number,

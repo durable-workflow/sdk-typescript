@@ -126,11 +126,11 @@ describe('HttpTransport', () => {
     });
   });
 
-  test('a 401 says when no token was set', async () => {
+  test('a 401 says what to do about the token', async () => {
     const server = fakeFetch(() => json(401, { reason: 'unauthorized', message: 'Invalid or missing authentication token.' }));
     const send = (token?: string): Promise<unknown> => new HttpTransport({ endpoint: 'http://server', fetch: server.fetch, token }).request('start workflow', '/workflows', { plane: 'control', body: {} });
     await assert.rejects(send(), /missing authentication token\. The request had no token: set the `token` option\.$/);
-    await assert.rejects(send('wrong'), /missing authentication token\.$/);
+    await assert.rejects(send('wrong'), /missing authentication token\. The Server does not accept the token of this request: check the `token` option\.$/);
   });
 
   test('a start with a used workflow ID says what to do', async () => {

@@ -44,9 +44,8 @@ docker run -d --pull always --name durable-workflow-server \
   -e DW_AUTH_TOKEN=dev-token \
   -e DW_WATERLINE_ENABLED=true \
   -e DW_WATERLINE_COOKIE_SECURE=false \
-  durableworkflow/server:3
-
-until curl -sf http://localhost:8080/api/ready &gt;/dev/null; do sleep 1; done
+  durableworkflow/server:3 &amp;&amp;
+until curl -sf http://localhost:8080/api/ready &gt;/dev/null; do sleep 1; done &amp;&amp;
 echo "The Server is ready."</span></code></pre></figure></li>
         <li><span class="dw-step-number">02</span><h3>Create a project</h3><figure class="dw-panel"><figcaption>Terminal <button type="button" class="dw-copy" data-dw-copy="dw-command-project" aria-label="Copy the project commands">Copy</button></figcaption><pre><code><span id="dw-command-project">mkdir orders
 cd orders
