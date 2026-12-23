@@ -1257,6 +1257,8 @@ export class Worker {
   #running = false;
   #stop: AbortController | null = null;
   #activityControllers = new Map<AbortController, ActivityTask>();
+  /** Activities that were stopped because the Server has no record of them. */
+  readonly #unknownTasks = new WeakSet<ActivityTask>();
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #localControllers = new Set<AbortController>();
   #localStopping = false;
@@ -1864,7 +1866,12 @@ export class Worker {
           });
         } catch (error) {
           if (error instanceof ServerError && error.reason === 'task_not_found') {
+            this.#unknownTasks.add(task);
             this.#stopActivity(controller, 'lease_lost', 'the Server has no record of this activity');
+            this.#logger.warn?.('stopping an activity: the Server has no record of it any more, so nothing would take its outcome', {
+              taskId: task.task_id,
+              activityType: task.activity_type,
+            });
           }
         }
       }),
@@ -4046,7 +4053,9 @@ export class Worker {
       });
     } catch (error) {
       if (error instanceof ServerError && error.reason === 'task_not_found') {
-        this.#logger.warn?.('the Server has no record of this activity any more, so its outcome is lost', { ...named, activityId: task.activity_execution_id });
+        if (!this.#unknownTasks.has(task)) {
+          this.#logger.warn?.('the Server has no record of this activity any more, so its outcome is lost', named);
+        }
         return;
       }
       if (error instanceof ServerError && error.status === 409) {

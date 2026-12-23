@@ -487,7 +487,7 @@ describe('Worker registration and lifecycle', () => {
       });
       assert.equal(server.calls('/worker/register').length, 2);
       assert.equal(lines.filter((line) => line.includes('registration was lost')).length, 1);
-      assert.equal(lines.filter((line) => line.includes('no record of this activity')).length, 1);
+      assert.equal(lines.filter((line) => line.includes('the Server has no record of')).length, 1);
       assert.equal(lines.filter((line) => line.includes('failed')).length, 0, lines.join('\n'));
     });
   }
