@@ -11,7 +11,9 @@ sentence that names both versions if the Server is older.
   fails for good because a worker was restarted or a service was down for a minute.
   - An activity that must not run twice needs `retryPolicy: { maxAttempts: 1 }`.
   - `ApplicationFailure.nonRetryable()`, `nonRetryableErrorTypes` and
-    `scheduleToCloseTimeout` still end the retries.
+    `scheduleToCloseTimeout` still end the retries. Only then does workflow code see the
+    error. So a saga compensates for a declined card only if the activity reports it as
+    not retryable, or has a limit.
   - A `retryPolicy` without `maxAttempts` has no limit either. It meant one attempt before.
   - Local activities and child workflows still have one attempt unless the policy names
     more.
