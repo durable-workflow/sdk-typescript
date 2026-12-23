@@ -267,7 +267,7 @@ describe('cancellation scopes against a real Native Server', { skip }, () => {
       const workflowId = unique('run-cancel');
       const handle = await client().start(runCancellation, { workflowId, taskQueue });
       await eventually(async () => ((await eventTypes(workflowId)).includes('TimerScheduled') ? true : undefined));
-      const request = await handle.requestCancellation('operator asked');
+      const request = await handle.cancel('operator asked');
       assert.ok(request.requestId !== null);
       const description = await eventually(async () => {
         const current = await handle.describe();

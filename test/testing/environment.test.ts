@@ -312,7 +312,7 @@ describe('cancellation and timeouts', () => {
     }, { signals: [stop] });
     const env = new WorkflowTestEnvironment({ workflows: [child] });
     const handle = await env.start(parent);
-    await handle.requestCancellation('enough');
+    await handle.cancel('enough');
     await handle.signal(stop);
     await assert.rejects(handle.result(), /cancel/i);
   });
@@ -324,7 +324,7 @@ describe('cancellation and timeouts', () => {
       finish = resolve;
     }));
     const handle = await env.start(defineWorkflow('pays', async (ctx) => ctx.serviceOperation(charge)));
-    await handle.requestCancellation();
+    await handle.cancel();
     finish('paid');
     await assert.rejects(handle.result(), /cancel/i);
     assert.deepEqual(kinds(handle.history()).filter((kind) => kind.startsWith('ServiceCall')), ['ServiceCallStarted', 'ServiceCallCancelled']);

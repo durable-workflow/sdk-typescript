@@ -122,7 +122,7 @@ describe('a scope inside a cancellation shield', { skip }, () => {
         await eventually(async () => ((await events()).some(({ event_type }) => /^(ActivityScheduled|TimerScheduled|ChildWorkflowScheduled|ConditionWaitOpened)$/.test(event_type)) ? true : undefined));
         if (kind !== 'stopped') {
           // Native refuses `scope.cancel()` in a run that is being cancelled (server#2073).
-          await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 40 });
+          await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
         }
         if (kind === 'condition' || kind === 'stopped') {
           await handle.signal(kind === 'stopped' ? stop : go);

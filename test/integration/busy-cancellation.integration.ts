@@ -69,7 +69,7 @@ async function cancelledInTask(definition: typeof flow | typeof goesOn, kind: st
     if (cancel !== undefined && /\/workflow-tasks\/[^/]+\/(complete|fail)$/.test(String(input))) {
       const handle = cancel;
       cancel = undefined;
-      await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 30 });
+      await handle.cancel('stop', { cleanupTimeoutSeconds: 30 });
     }
     return fetch(input, init);
   };

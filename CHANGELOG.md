@@ -6,8 +6,8 @@ This version needs Durable Workflow Server 3.77.0 or later. **Update the Server 
 the workers.** A worker checks the Server's version once when it starts and stops with a
 sentence that names both versions if the Server is older.
 
-**Names that are gone.** Workers, clients and workflows don't use them. They concern code
-that calls `replay()` or `WorkflowRun` itself:
+**Names that are gone.** Most of them only matter to code that calls `replay()` or
+`WorkflowRun` itself:
 
 | Gone | Use instead |
 | --- | --- |
@@ -17,6 +17,8 @@ that calls `replay()` or `WorkflowRun` itself:
 | The type `TaskClaim`, the second argument of `WorkflowRun.activate()` | `TaskStart`, with the time at which the task was handed out |
 | `WorkflowTurns.readOnly` | `TaskStart.readOnly` |
 | The refusal `unsupported_delivery_boundary` | Nothing. Such a cancellation is delivered now. |
+| `handle.requestCancellation()`, also in the test environment | `handle.cancel()` |
+| The `parentClosePolicy` `request_cancel` | `request_cancellation`, or `terminate` to close the child at once |
 
 **What changed**
 
@@ -45,6 +47,14 @@ that calls `replay()` or `WorkflowRun` itself:
   - A race that begins with a condition that is already true starts nothing else.
 - **A task handles every signal and update that has arrived.** Each one had a task of its own
   before. Their handlers have all run before the workflow goes on.
+- **`handle.cancel()` lets the workflow clean up.** It closed the run at once before, and the
+  code never got the chance to refund a payment. It now does what `requestCancellation()`
+  did: the workflow gets a `CancelledError`, cleans up and closes as cancelled. Use
+  `handle.terminate()` to close a run at once.
+  - It takes `cleanupTimeoutSeconds` (default 600) and returns a receipt. `closed` in it
+    says that the run closed at once because no worker had begun it.
+  - The meaning changes when you upgrade the Server, also for clients with an older version
+    of this SDK. Their `requestCancellation()` gets a 404 until you upgrade them.
 - **Cancelling a run reaches every wait.** A workflow that waited in `ctx.race()`,
   `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
   cancellation. The Server closed the run at the deadline, without its cleanup. The

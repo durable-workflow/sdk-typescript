@@ -330,13 +330,13 @@ export class WorkflowTestEnvironment {
     signal: (run, name, args) => this.#signal(run, name, args),
     query: (run, name, args) => this.#query(run, name, args),
     update: (run, name, args) => this.#update(run, name, args),
-    requestCancellation: async (run, reason) => {
-      this.#requestCancellation(this.#open_(run, 'request the cancellation of'), reason);
+    cancel: async (run, reason) => {
+      this.#requestCancellation(this.#open_(run, 'cancel'), reason);
       await this.#settle();
     },
-    close: async (run, type, reason) => {
-      const open = this.#open_(run, type === 'WorkflowCancelled' ? 'cancel' : 'terminate');
-      this.#at(open).closeByCommand(type, reason ?? null);
+    terminate: async (run, reason) => {
+      const open = this.#open_(run, 'terminate');
+      this.#at(open).closeByCommand('WorkflowTerminated', reason ?? null);
       this.#react(open);
       await this.#settle();
     },
@@ -1324,7 +1324,7 @@ export class WorkflowTestEnvironment {
         this.#at(run).add('ParentCloseCancellationRequested', { reason });
         this.#requestCancellation(child.run, reason);
       } else {
-        this.#at(child.run).closeByCommand(policy === 'terminate' ? 'WorkflowTerminated' : 'WorkflowCancelled', reason);
+        this.#at(child.run).closeByCommand('WorkflowTerminated', reason);
         this.#react(child.run);
       }
       this.#at(run).add('ParentClosePolicyApplied', { child_instance_id: child.workflowId, child_run_id: child.run.runId, policy, reason });
@@ -1352,8 +1352,8 @@ interface RunControl {
   signal(run: TestRun, name: string, args: readonly unknown[]): Promise<void>;
   query(run: TestRun, name: string, args: readonly unknown[]): Promise<unknown>;
   update(run: TestRun, name: string, args: readonly unknown[]): Promise<unknown>;
-  requestCancellation(run: TestRun, reason: string | undefined): Promise<void>;
-  close(run: TestRun, type: 'WorkflowCancelled' | 'WorkflowTerminated', reason: string | undefined): Promise<void>;
+  cancel(run: TestRun, reason: string | undefined): Promise<void>;
+  terminate(run: TestRun, reason: string | undefined): Promise<void>;
 }
 
 /**
@@ -1402,19 +1402,14 @@ export class WorkflowTestHandle<Result = unknown> {
     return (await this.#control.update(this.#run, nameOf(update), args)) as R;
   }
 
-  /** Requests the run's cancellation; workflow code sees a `CancelledError` and can clean up. */
-  async requestCancellation(reason?: string): Promise<void> {
-    await this.#control.requestCancellation(this.#run, reason);
-  }
-
-  /** Closes the run as cancelled at once, without running workflow code. */
+  /** Cancels the run. The workflow gets a `CancelledError`, can clean up, and closes as cancelled. */
   async cancel(reason?: string): Promise<void> {
-    await this.#control.close(this.#run, 'WorkflowCancelled', reason);
+    await this.#control.cancel(this.#run, reason);
   }
 
   /** Terminates the run at once, without running workflow code. */
   async terminate(reason?: string): Promise<void> {
-    await this.#control.close(this.#run, 'WorkflowTerminated', reason);
+    await this.#control.terminate(this.#run, reason);
   }
 
   /**

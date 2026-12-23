@@ -21,7 +21,6 @@ export interface CaseHandle {
   signal(name: string, ...args: unknown[]): Promise<unknown>;
   query(name: string, ...args: unknown[]): Promise<unknown>;
   update(name: string, args: unknown[]): Promise<unknown>;
-  requestCancellation(reason?: string): Promise<unknown>;
   cancel(reason?: string): Promise<unknown>;
   terminate(reason?: string): Promise<unknown>;
 }
@@ -271,7 +270,7 @@ export const cases: Case[] = [
     }),
     act: async (handle, reached) => {
       await reached('TimerScheduled');
-      await handle.requestCancellation('changed my mind');
+      await handle.cancel('changed my mind');
     },
   },
   {
@@ -290,7 +289,7 @@ export const cases: Case[] = [
     }),
     act: async (handle, reached) => {
       await reached('TimerScheduled');
-      await handle.requestCancellation('changed my mind');
+      await handle.cancel('changed my mind');
     },
   },
   {
@@ -298,7 +297,7 @@ export const cases: Case[] = [
     workflow: defineWorkflow('env.cancelled-activity', async (ctx) => [await attempt(() => ctx.activity(slow)), await ctx.activity(greet, 'after')]),
     act: async (handle, reached) => {
       await reached('ActivityStarted');
-      await handle.requestCancellation('stop');
+      await handle.cancel('stop');
     },
   },
   {
@@ -321,7 +320,7 @@ export const cases: Case[] = [
     }),
     act: async (handle, reached) => {
       await reached('TimerScheduled');
-      await handle.requestCancellation('stop');
+      await handle.cancel('stop');
     },
   },
   {
@@ -330,7 +329,7 @@ export const cases: Case[] = [
     workflow: defineWorkflow('env.cancelled-child', async (ctx) => attempt(() => ctx.child(waitingChild, { cancellationPolicy: 'wait_cancellation_completed' }))),
     act: async (handle, reached) => {
       await reached('ChildRunStarted');
-      await handle.requestCancellation('stop');
+      await handle.cancel('stop');
     },
   },
   {
@@ -339,7 +338,7 @@ export const cases: Case[] = [
     workflow: defineWorkflow('env.abandoned-child', async (ctx) => attempt(() => ctx.child(waitingChild, {}))),
     act: async (handle, reached) => {
       await reached('ChildRunStarted');
-      await handle.requestCancellation('stop');
+      await handle.cancel('stop');
     },
   },
   {
@@ -392,7 +391,7 @@ cases.push(
     }),
     act: async (handle, reached) => {
       await reached('TimerScheduled');
-      await handle.requestCancellation('changed my mind');
+      await handle.cancel('changed my mind');
     },
   },
   {
@@ -403,18 +402,10 @@ cases.push(
     }),
     act: async (handle, reached) => {
       await reached('TimerScheduled');
-      await handle.requestCancellation('stop');
+      await handle.cancel('stop');
     },
   },
-  {
-    name: 'the run is cancelled at once',
-    workflow: defineWorkflow('env.cancelled-at-once', async (ctx) => ctx.sleep(600)),
-    act: async (handle, reached) => {
-      await reached('TimerScheduled');
-      await handle.cancel('enough');
-    },
-  },
-  ...(['request_cancel', 'request_cancellation', 'terminate'] as const).map((parentClosePolicy): Case => ({
+  ...(['request_cancellation', 'terminate'] as const).map((parentClosePolicy): Case => ({
     name: `a parent closes with the policy ${parentClosePolicy}`,
     children: [waitingChild],
     watch: 'child',

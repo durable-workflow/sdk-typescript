@@ -87,7 +87,7 @@ describe('a run cancelled while it waits for work that has to stop first', { ski
         await withWorker({ taskQueue, workflows: [flow, child], activities, ...(cache ? {} : { stickyCacheSize: 0 }) }, async () => {
           const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind] });
           await new Promise((resolve) => setTimeout(resolve, 1500));
-          await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 40 });
+          await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
           const from = performance.now();
           await assert.rejects(handle.result());
           assert.ok(performance.now() - from < 30_000, 'the cleanup had to wait for its deadline or a lease');

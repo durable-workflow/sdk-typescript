@@ -44,7 +44,7 @@ describe('a run that is cancelled while its workflow task runs', { skip }, () =>
       const fetching: typeof fetch = async (input, init) => {
         const completes = /\/workflow-tasks\/[^/]+\/complete$/.test(String(input));
         if (completes && answers.length === 0) {
-          await client().handle(taskQueue).requestCancellation('stop', { cleanupTimeoutSeconds: 20 });
+          await client().handle(taskQueue).cancel('stop', { cleanupTimeoutSeconds: 20 });
         }
         const answer = await fetch(input, init);
         if (completes) {

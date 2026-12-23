@@ -289,7 +289,7 @@ describe('outages against a real Native Server', { skip }, () => {
       // The Server leases the tasks of a run that is being cancelled for 10 seconds. The poll waits longer.
       await new Promise((resolve) => setTimeout(resolve, 12_000));
       lose = true;
-      await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 60 });
+      await handle.cancel('stop', { cleanupTimeoutSeconds: 60 });
       await assert.rejects(handle.result());
       assert.ok((sent[1] as number) - (sent[0] as number) < 5_000, `sent again after ${(sent[1] as number) - (sent[0] as number)} ms`);
     });

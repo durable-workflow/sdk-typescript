@@ -363,18 +363,20 @@ export interface ResultOptions {
   followContinueAsNew?: boolean;
 }
 
-/** Options for {@link WorkflowHandle.requestCancellation}. */
+/** Options for {@link WorkflowHandle.cancel}. */
 export interface CancellationRequestOptions {
-  /** Whole seconds, from the request on, that the run has to receive the cancellation and clean up; then the Server closes it as cancelled. The Server's default when omitted: 600. */
+  /** How many seconds the run has for its cleanup, from the request on: 1 to 3,600 (default 600). Then the Server closes it as cancelled. */
   cleanupTimeoutSeconds?: number;
 }
 
-/** The Server's receipt for a cooperative cancellation request. */
+/** The Server's receipt for a cancellation. */
 export interface CancellationRequestReceipt {
-  /** The request's id, which the run's history records. */
+  /** The request's id, which the run's history records. Null if the run closed at once. */
   requestId: string | null;
-  /** True when the run already had a cancellation request; this one joined it. */
+  /** True when the run was cancelled before. The first request and its time limit stay. */
   duplicate: boolean;
+  /** True when the run closed at once, because it had nothing to clean up: no worker had begun it. */
+  closed: boolean;
   /** When the cancellation was first requested (ISO 8601). */
   requestedAt: string | null;
   /** When the run's cleanup time is over (ISO 8601): the Server then closes the run. */
@@ -1324,18 +1326,13 @@ export class WorkflowHandle<Result = unknown> {
     return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason, { runId: text(answer['run_id']) ?? this.runId, cause });
   }
 
-  /** Cancels the run. Native closes it as cancelled and cancels its open activities and timers. */
-  async cancel(reason?: string): Promise<void> {
-    await this.#request('cancel workflow', this.#path('/cancel'), reason === undefined ? {} : { reason });
-  }
-
   /**
-   * Requests the run's cooperative cancellation. The workflow observes a
-   * `CancelledError` at its current await (and `ctx.signal` aborts), may run
-   * cleanup within the cleanup budget, and the run then closes as cancelled.
-   * Needs a worker that declares cooperative cancellation.
+   * Cancels the run. The workflow gets a `CancelledError` at the call that it
+   * waits in, can clean up, and then closes as cancelled. If the cleanup takes
+   * longer than `cleanupTimeoutSeconds`, the Server closes the run. Use
+   * {@link terminate} to close it at once.
    */
-  async requestCancellation(reason?: string, options: CancellationRequestOptions = {}): Promise<CancellationRequestReceipt> {
+  async cancel(reason?: string, options: CancellationRequestOptions = {}): Promise<CancellationRequestReceipt> {
     const body: Record<string, unknown> = {};
     if (reason !== undefined) {
       body['reason'] = reason;
@@ -1346,18 +1343,19 @@ export class WorkflowHandle<Result = unknown> {
       }
       body['cleanup_timeout_seconds'] = options.cleanupTimeoutSeconds;
     }
-    const answer = await this.#request('request workflow cancellation', this.#path('/request-cancellation'), body);
+    const answer = await this.#request('cancel workflow', this.#path('/cancel'), body);
     const recorded = answer['cancellation_request'];
     const request = recorded !== null && typeof recorded === 'object' ? (recorded as Record<string, unknown>) : {};
     return {
       requestId: text(request['request_id']),
       duplicate: answer['duplicate'] === true,
+      closed: answer['outcome'] === 'cancelled',
       requestedAt: text(request['requested_at']),
       cleanupDeadlineAt: text(request['cleanup_deadline_at']),
     };
   }
 
-  /** Terminates the run immediately. */
+  /** Closes the run at once, without running workflow code. */
   async terminate(reason?: string): Promise<void> {
     await this.#request('terminate workflow', this.#path('/terminate'), reason === undefined ? {} : { reason });
   }

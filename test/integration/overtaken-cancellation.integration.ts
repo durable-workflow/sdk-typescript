@@ -80,7 +80,7 @@ describe('work that ends after the run was cancelled and before the cancellation
           runId = String((await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind, elsewhere] })).runId);
           await eventually(async () => ((await types()).some((type) => /^(ActivityStarted|ChildRunStarted|TimerScheduled|SignalWaitOpened)$/.test(type)) ? true : undefined), 20_000);
         });
-        await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 40 });
+        await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
         release();
         if (kind === 'a signal') {
           await handle.signal(arrive);

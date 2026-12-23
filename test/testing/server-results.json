@@ -752,56 +752,6 @@
    "WorkflowCancelled"
   ]
  },
- "the run is cancelled at once": {
-  "end": {
-   "error": {
-    "name": "WorkflowClosedError",
-    "message": "workflow ID closed as cancelled (cancelled)",
-    "status": "cancelled",
-    "closedReason": "cancelled"
-   }
-  },
-  "seen": null,
-  "events": [
-   "WorkflowStarted",
-   "TimerScheduled",
-   "CancelRequested",
-   "TimerCancelled",
-   "WorkflowCancelled"
-  ]
- },
- "a parent closes with the policy request_cancel": {
-  "end": {
-   "result": "limit"
-  },
-  "seen": null,
-  "events": [
-   "WorkflowStarted",
-   "ChildWorkflowScheduled",
-   "ChildRunStarted",
-   "TimerScheduled",
-   "TimerFired",
-   "SelectionResolved",
-   "WorkflowCompleted",
-   "ParentClosePolicyApplied"
-  ],
-  "child": {
-   "end": {
-    "error": {
-     "name": "WorkflowClosedError",
-     "message": "workflow ID closed as cancelled (cancelled)",
-     "status": "cancelled",
-     "closedReason": "cancelled"
-    }
-   },
-   "events": [
-    "WorkflowStarted",
-    "SignalWaitOpened",
-    "CancelRequested",
-    "WorkflowCancelled"
-   ]
-  }
- },
  "a parent closes with the policy request_cancellation": {
   "end": {
    "result": "limit"

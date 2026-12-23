@@ -540,7 +540,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
             }
           }
           await scoped.signal(poke);
-          await whole.requestCancellation('stop');
+          await whole.cancel('stop');
           assert.deepEqual(await scoped.result({ signal: AbortSignal.timeout(60_000) }), { inScope: 'CancelledError', after: 'echo:after' }, name);
           await eventually(async () => ((await count(whole, 'WorkflowCancelled')) + (await count(whole, 'WorkflowCompleted')) > 0 ? true : undefined), 60_000);
           const events = (await whole.history()) as unknown as HistoryEvent[];
@@ -568,7 +568,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     // No worker runs now, so each request comes before the run's next task.
     await Promise.all(later.map(({ handle }) => opened(handle, 'TimerFired', 1)));
     const runs = [...later, ...(await start(true))];
-    await Promise.all(runs.map(({ handle }) => handle.requestCancellation('stop')));
+    await Promise.all(runs.map(({ handle }) => handle.cancel('stop')));
     await withWorker(definitions, async () => {
       await Promise.all(
         runs.map(async ({ kind, first, handle }) => {
@@ -597,7 +597,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
         const options = { taskQueue, workflows: [overtaken, child], activities, stickyCacheSize: 0, fetch: deliveringAfter(handle, settles) };
         await withWorker(options, async () => {
           await eventually(async () => ((await count(handle, 'ActivityScheduled')) + (await count(handle, 'TimerScheduled')) + (await count(handle, 'ChildWorkflowScheduled')) > 0 ? true : undefined));
-          await (scoped ? handle.signal(poke) : handle.requestCancellation('stop'));
+          await (scoped ? handle.signal(poke) : handle.cancel('stop'));
           await eventually(async () => ((await count(handle, 'WorkflowCompleted')) + (await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000).catch(() =>
             assert.fail(`${name} did not close`),
           );
@@ -630,7 +630,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     });
     await withWorker({ taskQueue, workflows: [undoing], activities: [work, ...activities.slice(1)], stickyCacheSize, fetch: send(handle, finish) }, async () => {
       await opened(handle, 'ActivityStarted', 1);
-      await (scoped ? handle.signal(poke) : handle.requestCancellation('stop'));
+      await (scoped ? handle.signal(poke) : handle.cancel('stop'));
       await eventually(async () => ((await count(handle, 'WorkflowCompleted')) + (await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000);
     });
     const events = (await handle.history()) as unknown as HistoryEvent[];

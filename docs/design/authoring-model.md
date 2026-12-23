@@ -506,7 +506,7 @@ and replays cold if a member finished first. If the read fails, the task fails
 and the next attempt replays from the recorded delivery; no command was sent
 before (https://github.com/durable-workflow/sdk-typescript/issues/120).
 
-**The run's own cancellation.** `handle.requestCancellation()` records
+**The run's own cancellation.** `handle.cancel()` records
 `CooperativeCancellationRequested`. The engine delivers it at the root
 scope's awaited boundary through `deliver-cancellation`, which Native records
 as `CooperativeCancellationDelivered` after fencing that boundary only. The
@@ -515,7 +515,7 @@ awaited call rejects with `CancelledError` (`scopeId` `root`) and
 workflow closes with is recorded as `WorkflowCancelled` with
 `cancellation_cleanup`. If Native releases the task instead (`delivered:
 false`), the result is `outcome: 'released'` and the worker reports nothing.
-`handle.cancel()` is unchanged: Native closes the run at once. The error's
+`handle.terminate()` closes the run at once. The error's
 `cancellationCause` is `cancellation`, and its `request` holds what Native
 recorded with the request: who asked, why, when, until when cleanup may run,
 and the parents' requests that led to this one. The workflow sees it only at
@@ -582,8 +582,8 @@ as completed; any other failure, including an error that wraps it or a new
 cleanup. Native closes the run with `WorkflowTimedOut` and
 `timeout_cleanup.outcome` whatever the workflow sends; replay matches that
 event to the workflow's own terminal command. A `WorkflowTimedOut` without a
-cleanup outcome is the Server's own close, as for a termination, a
-cancellation with `handle.cancel()` or a passed cleanup deadline. Native first
+cleanup outcome is the Server's own close, as for a termination or a
+passed cleanup deadline. Native first
 records `ActivityCancelled` and `TimerCancelled` for what is still open. No
 workflow code observes any of that, so replay ends before it, and a query finds
 the workflow where it was. A child's `timeoutCleanupSeconds` is sent as

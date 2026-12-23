@@ -750,10 +750,11 @@ export interface ChildWorkflowOptions {
   /** The child's task queue; the parent's by default. */
   taskQueue?: string;
   /**
-   * What happens to the child when the parent closes: `abandon` (default),
-   * `request_cancel`, `request_cancellation` (cooperative) or `terminate`.
+   * What happens to the child when the parent closes. By default, `abandon`,
+   * it runs on. `request_cancellation` cancels it, so it can clean up, and
+   * `terminate` closes it at once.
    */
-  parentClosePolicy?: 'abandon' | 'request_cancel' | 'request_cancellation' | 'terminate';
+  parentClosePolicy?: 'abandon' | 'request_cancellation' | 'terminate';
   /**
    * What a cancellation of the child's scope does to it: `abandon` (the
    * Server's default) leaves it running, `try_cancel` requests its
@@ -7108,7 +7109,7 @@ function timerCall(
 const scopeOf = new WeakMap<object, ScopeState>();
 
 const MAX_CONDITION_KEY_LENGTH = 191;
-const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancel', 'request_cancellation', 'terminate']);
+const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancellation', 'terminate']);
 const CHILD_CANCELLATION_POLICIES: ReadonlySet<string> = new Set(['try_cancel', 'wait_cancellation_completed', 'abandon']);
 
 function messageName(kind: 'signal' | 'query' | 'update', reference: { kind: string; name: string } | string): string {
@@ -7575,7 +7576,7 @@ function checkChildOptions(options: ChildWorkflowOptions): void {
     wireName('task queue', options.taskQueue);
   }
   if (options.parentClosePolicy !== undefined && !PARENT_CLOSE_POLICIES.has(options.parentClosePolicy)) {
-    throw new TypeError("ctx.child() parentClosePolicy is 'abandon', 'request_cancel', 'request_cancellation' or 'terminate'");
+    throw new TypeError("ctx.child() parentClosePolicy is 'abandon', 'request_cancellation' or 'terminate'");
   }
   if (options.cancellationPolicy !== undefined && !CHILD_CANCELLATION_POLICIES.has(options.cancellationPolicy)) {
     throw new TypeError("ctx.child() cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
