@@ -23,6 +23,8 @@
   waited longer than its shutdown time. It now rejects with an
   `ActivityOutcomesLostError` as for other results. An activity that the shutdown itself
   interrupted has no result, so it is only a warning.
+- **`handle.history()` of a run with more than 100 events never returned**, and used up the
+  memory of the process. It asked the Server for the first page again and again.
 - **`replay()` takes the export of a run that is still open**, and says what it lacks: it
   asks for `input` if the function has a parameter with a default value or a rest
   parameter, or if the input is stored outside the history. With `longs: 'bigint'`, pass

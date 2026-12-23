@@ -287,7 +287,13 @@ describe('Client', () => {
     assert.deepEqual(events.map((event) => event.event_type), ['StartAccepted', 'WorkflowStarted']);
     assert.deepEqual(events.map((event) => event.recorded_at), ['2026-12-22T00:00:00.000001Z', null]);
     assert.deepEqual(calls[0]?.body, { reason: 'user asked' });
-    assert.equal(calls.at(-1)?.url.searchParams.get('page_token'), 'p2');
+    assert.equal(calls.at(-1)?.url.searchParams.get('next_page_token'), 'p2');
+  });
+
+  test('a history whose pages repeat ends with an error', async () => {
+    const page = () => ({ body: { events: [{ sequence: 1, event_type: 'StartAccepted', payload: {} }], next_page_token: 'p2' } });
+    const { client } = server({ 'GET /workflows/w/runs/r/history': page });
+    await assert.rejects(client.handle('w', 'r').history(), /same page of the history twice/);
   });
 
   test('wire names are checked before anything is sent', async () => {
