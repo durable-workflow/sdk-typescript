@@ -913,6 +913,11 @@ function registrationLost(error: unknown): boolean {
   return error instanceof ServerError && REGISTRATION_LOST.has(error.reason);
 }
 
+/** Whether the Server has no record of this worker, for example because its database is empty. */
+function workerUnknown(error: unknown): boolean {
+  return error instanceof ServerError && error.reason === 'worker_not_registered';
+}
+
 /** Refusals that mean this workflow task claim is no longer the current one. */
 const CLAIM_LOST = new Set(['workflow_task_attempt_mismatch', 'lease_owner_mismatch', 'lease_expired', 'stale_worker_registration', 'run_closed', 'task_not_found']);
 
@@ -1826,7 +1831,7 @@ export class Worker {
         : 'worker registration was lost again; taking no new work until the worker has registered again. Another live process may use this worker id',
       { workerId: this.workerId, attempt, delayMs, runningActivities: this.#activeActivityTasks },
     );
-    await Promise.all([sleep(delayMs, signal), this.#activitiesFinished(signal)]);
+    await Promise.all([sleep(delayMs, signal), this.#stopUnknownActivities(signal).then(() => this.#activitiesFinished(signal))]);
     if (signal.aborted) {
       return;
     }
@@ -1841,6 +1846,29 @@ export class Worker {
       previousRegistration: await registrationLabel(lost),
       registration: await registrationLabel(registrationToken),
     });
+  }
+
+  /**
+   * Stops the running activities that the Server has no record of, because it
+   * now has another database. Nothing would take their outcome.
+   */
+  async #stopUnknownActivities(signal: AbortSignal): Promise<void> {
+    await Promise.all(
+      [...this.#activityControllers].map(async ([controller, task]) => {
+        try {
+          await this.#transport.request('read activity status', `/worker/activity-tasks/${segment(task.task_id)}/status`, {
+            plane: 'worker',
+            body: this.#activityFence(task),
+            signal,
+            timeoutMs: HEARTBEAT_TIMEOUT_MS,
+          });
+        } catch (error) {
+          if (error instanceof ServerError && error.reason === 'task_not_found') {
+            this.#stopActivity(controller, 'lease_lost', 'the Server has no record of this activity');
+          }
+        }
+      }),
+    );
   }
 
   /** Waits until no activity runs whose outcome the Server may still accept, or `signal` aborts. */
@@ -2067,12 +2095,21 @@ export class Worker {
         task = await poll(stop, identity);
         identity.id = null;
         failures = 0;
-      } catch (error) {
+      } catch (refused) {
+        let error: unknown = refused;
         if (!transient(error)) {
           identity.id = null;
         }
         if (stop.aborted) {
           break;
+        }
+        if (workerUnknown(error)) {
+          try {
+            await this.#reregister(stop, identity.token);
+            continue;
+          } catch (cause) {
+            error = cause;
+          }
         }
         if (this.#options.pollTimeoutSeconds === undefined && transient(error) && performance.now() - started >= this.#pollTimeoutMs()) {
           // The Server chose the wait, and an operator can set it higher than
@@ -4008,6 +4045,10 @@ export class Worker {
         }
       });
     } catch (error) {
+      if (error instanceof ServerError && error.reason === 'task_not_found') {
+        this.#logger.warn?.('the Server has no record of this activity any more, so its outcome is lost', { ...named, activityId: task.activity_execution_id });
+        return;
+      }
       if (error instanceof ServerError && error.status === 409) {
         // The attempt was already closed, cancelled or reassigned.
         const replaced = this.#registration?.registrationToken === this.#lostToken || REGISTRATION_LOST.has(error.reason);

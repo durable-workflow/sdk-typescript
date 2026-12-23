@@ -54,11 +54,28 @@
   worker that replayed the run changed it again. Arguments that changed after the call were
   sent with the change. The SDK now copies the value at the call
   ([#182](https://github.com/durable-workflow/sdk-typescript/issues/182)).
+- **A worker finds its way to an emptied Server.** If the Server starts again with an
+  empty database, a running worker registers again within seconds, also while it runs an
+  activity. It stops that activity, because the Server no longer knows it.
 - **Smaller things.** `ApplicationFailure` can be imported from the workflow and worker
   entry points too, and the package contains this changelog.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
   a schedule, such as its triggers and changes, also after it was deleted.
   `historyPage()` returns one page.
+
+### Runs that started with 0.5.x
+
+- **A run goes on after the upgrade if its workflow changes an argument after the call.**
+  Its history holds the changed argument, so the comparison reports a difference although
+  nobody changed the code. Before you set `changedArguments: 'block'`, let such runs
+  finish, or use `'warn'` first and look at the warnings. In a replay test, name the step
+  in `acceptChangedArguments`.
+- **A run can stop with a nondeterminism error if its workflow changes the value of
+  `ctx.sideEffect()`** and then decides by it. Its history holds the changed value, and
+  the replay changes it once more. Every restart of a 0.5.x worker does the same. To let
+  such a run go on, leave the change out for old runs, for example
+  `if (await ctx.patched('count-once')) state.n += 1`. Then restart the worker and run
+  `dw workflow:repair <workflow-id>`. Runs that start with 0.6.0 aren't affected.
 
 ## 0.5.8 - 2026-12-23
 

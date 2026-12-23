@@ -448,6 +448,50 @@ describe('Worker registration and lifecycle', () => {
     assert.equal(server.calls('/worker/register').length, 1);
   });
 
+  /** Puts an empty Server in place of this one: it knows neither the worker nor its activities. */
+  function emptyDatabase(server: FakeServer, queryAnswer: { status: number; body: unknown }): void {
+    const lost = server.token;
+    const isLost = (request: Record<string, unknown>): boolean => request['registration_token'] === lost;
+    server.token = 'c'.repeat(32);
+    const unknown = { status: 409, body: { reason: 'worker_not_registered' } };
+    for (const kind of ['workflow', 'activity']) {
+      server.handlers.set(`/worker/${kind}-tasks/poll`, (request) => (isLost(request) ? unknown : undefined));
+    }
+    server.handlers.set('/worker/query-tasks/poll', (request) => (isLost(request) ? queryAnswer : undefined));
+    server.handlers.set('/worker/heartbeat', (request) => (isLost(request) ? { ...unknown, status: 404 } : undefined));
+    for (const route of ['status', 'complete']) {
+      server.handlers.set(`/at-held/${route}`, () => ({ status: 404, body: { reason: 'task_not_found' } }));
+    }
+  }
+
+  for (const [name, queryAnswer] of [
+    ['as Servers up to 3.75.1 answer', { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } }],
+    ['when every poll names it', { status: 409, body: { reason: 'worker_not_registered' } }],
+  ] as const) {
+    test(`a worker that an empty Server does not know registers again at once, although an activity runs (${name})`, async () => {
+      const server = new FakeServer();
+      const { activity, finish, context } = heldActivity(() => {
+        emptyDatabase(server, queryAnswer);
+      });
+      server.activityTasks.push(held());
+      const lines: string[] = [];
+      const log = (message: string): void => void lines.push(message);
+      await running(worker(server, { activities: [activity], logger: { warn: log, error: log } }), async () => {
+        await server.until('/at-held/status', 1, 5000);
+        server.activityTasks.push(activityTask({ id: 'new', type: 'test.greet', arguments: encodeArguments(['ada']) }));
+        server.wake();
+        await server.until('/worker/register', 2, 5000);
+        assert.equal(context().signal.aborted, true, 'nothing takes the outcome of the old activity');
+        finish();
+        await server.until('/at-new/complete', 1, 5000);
+      });
+      assert.equal(server.calls('/worker/register').length, 2);
+      assert.equal(lines.filter((line) => line.includes('registration was lost')).length, 1);
+      assert.equal(lines.filter((line) => line.includes('no record of this activity')).length, 1);
+      assert.equal(lines.filter((line) => line.includes('failed')).length, 0, lines.join('\n'));
+    });
+  }
+
   test("a 404 that is not the Server's leaves the registration alone; an unknown worker registers again", async () => {
     const server = new FakeServer();
     const answers: Array<{ status: number; body: unknown }> = [
