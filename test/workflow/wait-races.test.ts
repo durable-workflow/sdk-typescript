@@ -454,6 +454,48 @@ describe('a signal applied after the activity that leads to the wait', () => {
       assert.deepEqual((await play(branches, rows)).result, [['first', 'ship'], 'second']);
     });
 
+    test("stands beside another branch's wait without a combinator", async () => {
+      const branches = async (ctx: WorkflowContext): Promise<unknown> => {
+        await ctx.activity(charge);
+        const race = async (): Promise<string> => (await ctx.race({ known: ctx.condition('known', () => true), late: ctx.sleep(60) })).key;
+        return await Promise.all([ctx.activity(ship), ctx.condition('known', () => true), race()]);
+      };
+      assert.deepEqual((await play(branches, charged, [])).sent, ['schedule_activity 2', 'open_condition_wait 3', 'resolve_condition_wait null', 'open_condition_wait 4', 'resolve_condition_wait null']);
+    });
+
+    test('on Server 3.76.0 a cancellation was delivered at the step behind it', async () => {
+      const cancellation = { request_id: 'r1', reason: 'stop' };
+      const rows: Row[] = [
+        ['WorkflowStarted', {}],
+        scheduled(1, 'charge'),
+        completed(1, 'charge'),
+        ['CooperativeCancellationRequested', { workflow_command_id: 'r1', cancellation }],
+        ['CooperativeCancellationDelivered', { workflow_command_id: 'r1', sequence: 2, call_kind: 'activity', cancellation }],
+        scheduled(3, 'ship'),
+        completed(3, 'ship'),
+      ];
+      const waits: Array<(ctx: WorkflowContext) => PromiseLike<unknown>> = [
+        (ctx) => ctx.condition('known', () => true),
+        (ctx) => ctx.race({ known: ctx.condition('known', () => true), late: ctx.sleep(60) }),
+        (ctx) => ctx.all([ctx.condition('known', () => true)]),
+      ];
+      for (const wait of waits) {
+        const cancelled = async (ctx: WorkflowContext): Promise<unknown> => {
+          let at = 'charge';
+          try {
+            await ctx.activity(charge);
+            at = 'condition';
+            await wait(ctx);
+            at = 'next';
+            return await ctx.activity(charge);
+          } catch {
+            return [at, await ctx.activity(ship)];
+          }
+        };
+        assert.deepEqual((await play(cancelled, rows)).result, ['next', 'ship']);
+      }
+    });
+
     test('cancelLosers() has nothing to do for a member that never started', async () => {
       const cancelling = async (ctx: WorkflowContext): Promise<unknown> => {
         let known = false;

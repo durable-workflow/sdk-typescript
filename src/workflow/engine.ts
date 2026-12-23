@@ -403,7 +403,7 @@ interface OutboxEntry {
   readonly unrecorded?: () => boolean;
 }
 
-type Waitable = { readonly promise: DurablePromise<unknown>; readonly label: string };
+type Waitable = { readonly promise: DurablePromise<unknown>; readonly label: string; readonly waitsFor?: CombinatorState };
 
 /** Schedules a callback on a later macrotask, after every pending microtask. */
 export type MacrotaskScheduler = (callback: () => void) => void;
@@ -2754,7 +2754,7 @@ class RunCore {
     };
     this.#slots.push({ type: 'combinator', combinator });
     scope.combinators.add(combinator);
-    this.#waitables.add({ promise: combinator.handle, label: combinator.label });
+    this.#waitables.add({ promise: combinator.handle, label: combinator.label, waitsFor: combinator });
     this.#groupsByHandle.set(handle, combinator);
     members.forEach((member, index) => {
       this.#attachMember(combinator, index, null, member);
@@ -2813,7 +2813,7 @@ class RunCore {
     (combinator as { handle: DurablePromise<unknown> }).handle = handle;
     this.#slots.push({ type: 'combinator', combinator });
     scope.combinators.add(combinator);
-    this.#waitables.add({ promise: combinator.handle, label: combinator.label });
+    this.#waitables.add({ promise: combinator.handle, label: combinator.label, waitsFor: combinator });
     entries.forEach(([key, member], index) => {
       this.#attachMember(combinator, index, key, member);
     });
@@ -3867,11 +3867,11 @@ class RunCore {
     if (recorded === undefined) {
       return this.#reopenedThrough() === 0;
     }
-    const { sequence, call_kind: awaited } = recorded.payload;
     if (DELIVERY_EVENTS.has(recorded.event_type)) {
-      return awaited === (op.combinator?.type === 'group' ? 'parallel' : 'condition');
+      return false;
     }
-    const opening = this.#lookahead('ConditionWaitOpened', (payload) => payload['sequence'] === (sequence as number) + offset);
+    const at = (recorded.payload['sequence'] as number) + offset;
+    const opening = this.#lookahead('ConditionWaitOpened', ({ sequence }) => sequence === at);
     return opening !== undefined && conditionWaitMismatch(op, opening.payload) === null && this.#openedAndNamed(opening);
   }
 
@@ -3881,6 +3881,15 @@ class RunCore {
       ({ event_type: type, payload }) =>
         type === 'ConditionWaitSatisfied' && payload['sequence'] === opening.payload['sequence'] && typeof payload['history_sequence'] === 'number' && payload['history_sequence'] < opening.sequence,
     );
+  }
+
+  /** Whether nothing holds `waitable` up: its condition was true at once, alone or as a member that decides its race. */
+  #endsNow({ promise, waitsFor }: Waitable): boolean {
+    const held = (op: OpState | null | undefined): boolean => op?.condition?.held === true;
+    if (waitsFor === undefined) {
+      return held(this.#opsByPromise.get(promise));
+    }
+    return waitsFor.type === 'selection' ? waitsFor.members.some(({ op }) => held(op)) : waitsFor.members.every(({ op }) => held(op));
   }
 
   /** Whether `promise` waits for conditions that were true at once and left nothing in history. */
@@ -4836,7 +4845,7 @@ class RunCore {
     for (const waitable of this.#waitables) {
       if (inspect(waitable.promise).settled) {
         this.#waitables.delete(waitable);
-      } else if (consumed(waitable.promise) && !this.#passesUnrecorded(waitable.promise)) {
+      } else if (consumed(waitable.promise) && !this.#endsNow(waitable)) {
         waiting.push(waitable.label);
       }
     }
@@ -5797,7 +5806,7 @@ class RunCore {
         }
         this.#slots.push({ type: 'combinator', combinator: group });
         group.scope.combinators.add(group);
-        this.#waitables.add({ promise: group.handle, label: group.label });
+        this.#waitables.add({ promise: group.handle, label: group.label, waitsFor: group });
       },
       () => undefined,
     );
@@ -5915,7 +5924,7 @@ class RunCore {
     const conditions = race.members.flatMap(({ op }) => (op?.condition ? [op] : []));
     const recorded = this.#nextRecord();
     let op: OpState | undefined;
-    if (recorded === undefined ? this.#reopenedThrough() === 0 : DELIVERY_EVENTS.has(recorded.event_type)) {
+    if (recorded === undefined && this.#reopenedThrough() === 0) {
       op = conditions.find((candidate) => (candidate.condition as ConditionState).held || predicateHolds(candidate.condition as ConditionState));
     } else if (recorded?.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && this.#openedAndNamed(recorded)) {
       op = conditions.find((candidate) => conditionWaitMismatch(candidate, recorded.payload) === null);
