@@ -24,7 +24,7 @@ const order = (field: 'amount' | 'total') =>
   );
 
 describe('changed arguments against a real Native Server', { skip }, () => {
-  test('block holds the run until the code is right and the run is repaired', { timeout: 60_000 }, async () => {
+  test('block holds the run until the code is right, and it then goes on by itself', { timeout: 90_000 }, async () => {
     const taskQueue = unique('ts-it-changed');
     const activities = [implementActivity(charge, async (_ctx, { amount }) => `charged ${String(amount)}`)];
     const run = await withWorker({ taskQueue, workflows: [order('amount')], activities }, async () => {
@@ -41,18 +41,15 @@ describe('changed arguments against a real Native Server', { skip }, () => {
     const logger = { warn: (message: string, fields?: Record<string, unknown>) => warnings.push(`${message} ${JSON.stringify(fields)}`) };
     await withWorker({ taskQueue, workflows: [order('total')], activities, changedArguments: 'block', logger }, async () => {
       await run.signal(go);
-      while (warnings.length === 0) {
+      while (warnings.length < 2) {
         await sleep(100);
       }
-      await sleep(2_000);
     });
-    assert.equal(warnings.length, 1, 'the Server gives out the task only once');
     assert.match(warnings[0] as string, /arguments of activity .*it\.changed\.charge.* differ from the recorded ones at \[0\]\.amount/);
     assert.equal((await run.describe()).status, 'waiting');
 
     await withWorker({ taskQueue, workflows: [order('amount')], activities, changedArguments: 'block' }, async () => {
-      await run.repair();
-      assert.equal(await run.result({ timeoutMs: 20_000 }), 'charged 42');
+      assert.equal(await run.result({ timeoutMs: 50_000 }), 'charged 42');
     });
   });
 });

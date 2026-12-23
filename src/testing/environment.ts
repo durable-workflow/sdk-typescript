@@ -1026,7 +1026,7 @@ export class WorkflowTestEnvironment {
         activity_type: type,
         timeout_kind: failed.timeoutKind,
         message: `Activity ${type} ${failed.timeoutKind.replaceAll('_', '-')} deadline expired at ${new Date(deadline ?? this.#now).toISOString().replace(/\.\d+Z$/, '+00:00')}.`,
-        exception_class: 'Workflow\\V2\\Exceptions\\ActivityTimeoutException',
+        exception_type: 'activity_timed_out',
       });
       return;
     }
