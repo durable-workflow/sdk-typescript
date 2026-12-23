@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +19,7 @@ import {
   ReleaseRefused,
 } from '../scripts/check-release.ts';
 import { candidateEvidence } from '../scripts/release-candidate.ts';
+import { DECODE_CASES, receiptVersions, releaseReceiptProblems, REPLAY_CASES } from '../scripts/receipts.ts';
 
 const root = join(import.meta.dirname, '..');
 const released = { name: '@durable-workflow/sdk', version: '1.2.3', private: false };
@@ -103,7 +104,20 @@ interface Candidate {
   run(overrides?: Record<string, unknown>): Record<string, unknown>;
 }
 
-function candidate(options: { version?: string; rehearsal?: boolean } = {}): Candidate {
+/** What a check that ran every case writes. */
+const replays = { cases: REPLAY_CASES };
+const directions = { cases: Object.fromEntries(REPLAY_CASES.map((name) => [name, {}])) };
+const compared = { offline: { candidate_replays_retained: replays, predecessor_replays_candidate: replays }, live: { upgrade: directions, rollback: directions } };
+
+interface CandidateOptions {
+  version?: string;
+  rehearsal?: boolean;
+  /** Replaces the statuses of decode-recovery cases; `null` leaves the report out. */
+  decode?: Record<string, string | null>;
+  comparison?: Record<string, unknown>;
+}
+
+function candidate(options: CandidateOptions = {}): Candidate {
   const version = options.version ?? '1.2.3';
   const root = mkdtempSync(join(tmpdir(), 'release-evidence-'));
   git(root, 'init', '-q', '-b', 'main');
@@ -123,13 +137,22 @@ function candidate(options: { version?: string; rehearsal?: boolean } = {}): Can
     candidate: { registry: null, package: '@durable-workflow/sdk', version, artifact_sha256: identity.tarball_sha256, source_revision: source },
     predecessor: { registry: 'npm', package: '@durable-workflow/sdk', version: '1.2.2', artifact_sha256: predecessor.tarball_sha256, source_revision: predecessor.source_revision },
     retained_predecessor_set: { path: 'sets/typescript/durable-workflow-sdk/1.2.2/sqlite', manifest_sha256: 'd'.repeat(64) },
+    ...compared,
     result: 'pass',
+    ...options.comparison,
   }, null, 2)}\n`);
   writeFileSync(join(output, 'run.json'), `${JSON.stringify({
     runtime: { kind: 'native', backend: 'sqlite', version: '3.68.0', image_index: `sha256:${'e'.repeat(64)}` },
     corpus: { repository: 'durable-workflow/.github', revision: 'f'.repeat(40) },
   })}\n`);
-  const receipt = candidateEvidence({ output, tarball, runId: 42, runAttempt: 1, rehearsal: options.rehearsal ?? false, root });
+  const decodeOutput = join(output, 'decode');
+  mkdirSync(decodeOutput);
+  writeFileSync(join(decodeOutput, 'sdk.json'), JSON.stringify(identity));
+  writeFileSync(join(decodeOutput, 'server-image.txt'), `server@sha256:${'e'.repeat(64)}\n`);
+  for (const [name, status] of Object.entries({ ...DECODE_CASES, ...options.decode })) {
+    if (status !== null) writeFileSync(join(decodeOutput, `${name}.json`), JSON.stringify({ case: name, status }));
+  }
+  const receipt = candidateEvidence({ output, decodeOutput, tarball, runId: 42, runAttempt: 1, rehearsal: options.rehearsal ?? false, root });
   rmSync(output, { recursive: true, force: true });
   return {
     root,
@@ -243,7 +266,7 @@ test('the release is refused on a changed comparison, a failed comparison or ano
   const malformed = tracked(candidate());
   malformed.approve({ ...malformed.receipt, 'evidence.json': Buffer.from('{"schema":"something else"}') });
   assert.match(evidenceRefusal({ root: malformed.root, tagRef: 'v1.2.3', tarball: malformed.tarball }),
-    /^evidence\.json is not a durable-workflow\.typescript-release-candidate\.v1 document$/);
+    /^evidence\.json is not a durable-workflow\.typescript-release-candidate\.v2 document$/);
 });
 
 test('the release is refused unless the candidate run is a successful dispatch on main at the candidate commit', () => {
@@ -265,6 +288,26 @@ test('the receipt is written only for a passing comparison of the packed tarball
   assert.equal(evidence['source_tree'], git(made.root, 'rev-parse', `${made.source}^{tree}`));
   assert.equal(evidence['comparison_sha256'], createHash('sha256').update(made.receipt['comparison.json']!).digest('hex'));
   assert.equal((evidence['tarball'] as Record<string, unknown>)['integrity'], npmIntegrity(made.tarball));
+});
+
+test('a check that did not run every case approves nothing', () => {
+  assert.throws(() => candidate({ decode: { child_result_unsafe_long: null } }), /payload decode recovery: child_result_unsafe_long did not run/);
+  assert.throws(() => candidate({ decode: { update_input: 'fail' } }), /payload decode recovery: update_input is fail/);
+  assert.throws(() => candidate({ comparison: { live: { upgrade: directions } } }), /release replay: live, rollback: single-activity, .* did not run/);
+  const made = tracked(candidate());
+  const evidence = JSON.parse(made.receipt['evidence.json']!.toString('utf8')) as { decode_recovery: { cases: Record<string, string> } };
+  delete evidence.decode_recovery.cases['external_payload'];
+  made.approve({ ...made.receipt, 'evidence.json': Buffer.from(JSON.stringify(evidence)) });
+  assert.equal(evidenceRefusal({ root: made.root, tagRef: 'v1.2.3', tarball: made.tarball }), 'payload decode recovery: external_payload did not run');
+});
+
+test('every earlier release has complete receipts', () => {
+  const current = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: string }).version;
+  const problems = receiptVersions(root)
+    // The receipts of this version come after it is published. 0.1.1 had no predecessor to compare with.
+    .filter((version) => version !== current && version !== '0.1.1')
+    .flatMap((version) => releaseReceiptProblems(join(root, 'conformance', 'receipts', version), version).map((problem) => `${version}: ${problem}`));
+  assert.deepEqual(problems, []);
 });
 
 test('the evidence command exits 1 and names the missing receipt', async () => {

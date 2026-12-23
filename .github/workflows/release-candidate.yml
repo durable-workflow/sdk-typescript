@@ -108,6 +108,15 @@ jobs:
         run: >-
           bash scripts/conformance/release_replay/run.sh --candidate
           test/consumers/.pack/durable-workflow-sdk.tgz "$RUNNER_TEMP/replay" "$VERSION" "$PREDECESSOR"
+      - name: Check the recovery from payloads that can't be decoded
+        env:
+          DR_TARBALL: test/consumers/.pack/durable-workflow-sdk.tgz
+          DR_CONTAINER_PREFIX: sdk-typescript-decode-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          # The Server of the comparison above.
+          index=$(sed -n 's/^image_index=//p' scripts/conformance/release_replay/run.sh)
+          bash scripts/conformance/decode_recovery/run.sh "ghcr.io/durable-workflow/server@$index" "$RUNNER_TEMP/decode"
       - name: Write the candidate receipt
         env:
           VERSION: ${{ steps.candidate.outputs.version }}
@@ -117,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/release-candidate"
-          node scripts/release-candidate.ts "$RUNNER_TEMP/replay" test/consumers/.pack/durable-workflow-sdk.tgz \
+          node scripts/release-candidate.ts "$RUNNER_TEMP/replay" "$RUNNER_TEMP/decode" test/consumers/.pack/durable-workflow-sdk.tgz \
             "$bundle/conformance/receipts/$VERSION/release-replay/candidate" "$RUN_ID" "$RUN_ATTEMPT" "$REHEARSAL"
           cp test/consumers/.pack/durable-workflow-sdk.tgz "$bundle/durable-workflow-sdk-$VERSION.tgz"
           sha256sum "$bundle/durable-workflow-sdk-$VERSION.tgz"
@@ -153,6 +162,7 @@ jobs:
           name: release-candidate-diagnosis
           path: |
             ${{ runner.temp }}/replay
+            ${{ runner.temp }}/decode
             !${{ runner.temp }}/replay/sdk
             !${{ runner.temp }}/replay/.native
           if-no-files-found: ignore

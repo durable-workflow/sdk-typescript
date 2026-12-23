@@ -14,7 +14,8 @@
 // --evidence runs in the repository whose HEAD is the tagged commit. It
 // reads conformance/receipts/<version>/release-replay/candidate/evidence.json,
 // which the Release candidate workflow produced for a commit on main, and
-// refuses the release unless that run passed, the tagged commit adds only
+// refuses the release unless that run passed with every decode-recovery and
+// replay case in it, the tagged commit adds only
 // the candidate receipt to the candidate's commit, and <tarball> is the
 // candidate's tarball byte for byte. <run.json> is the candidate run as the
 // GitHub API returns it (gh api repos/OWNER/REPO/actions/runs/ID); with it,
@@ -33,6 +34,8 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { comparisonProblems, decodeRecoveryProblems } from './receipts.ts';
 
 /** The checked release identity. */
 export interface ReleaseIdentity {
@@ -95,11 +98,11 @@ export const RELEASE_REPOSITORY = 'durable-workflow/sdk-typescript';
 /** The workflow that compares a packed candidate with its predecessor. */
 export const CANDIDATE_WORKFLOW = '.github/workflows/release-candidate.yml';
 /** The schema of `evidence.json`. */
-export const EVIDENCE_SCHEMA = 'durable-workflow.typescript-release-candidate.v1';
+export const EVIDENCE_SCHEMA = 'durable-workflow.typescript-release-candidate.v2';
 /** The files of a candidate receipt, which the tagged commit adds and nothing else. */
 export const CANDIDATE_RECEIPT_FILES = ['comparison.json', 'evidence.json', 'identity.json', 'predecessor-identity.json'] as const;
 const EVIDENCE_KEYS = [
-  'comparison_sha256', 'corpus', 'predecessor', 'rehearsal', 'result', 'run', 'runtime', 'schema',
+  'comparison_sha256', 'corpus', 'decode_recovery', 'predecessor', 'rehearsal', 'result', 'run', 'runtime', 'schema',
   'source_commit', 'source_tree', 'tarball', 'version',
 ];
 const MAX_RECEIPT_BYTES = 1024 * 1024;
@@ -196,6 +199,7 @@ function checkEvidenceFields(evidence: Record<string, unknown>, version: string,
   if (evidence['result'] !== 'pass') {
     problems.push('the release-replay comparison did not pass');
   }
+  problems.push(...decodeRecoveryProblems(isRecord(evidence['decode_recovery']) ? evidence['decode_recovery']['cases'] : undefined));
   if (evidence['rehearsal'] !== false) {
     problems.push('the evidence is a rehearsal: the candidate was compared after its version was published');
   }
@@ -261,6 +265,7 @@ function checkComparison(root: string, directory: string, evidence: Record<strin
     || predecessor['version'] !== evidence['predecessor']) {
     problems.push('comparison.json is not a passing comparison of this candidate with its predecessor');
   }
+  problems.push(...comparisonProblems(report));
 }
 
 /** The candidate run must be a successful dispatch of the candidate workflow on main at the candidate commit. */
