@@ -47,6 +47,8 @@
   its arguments on purpose. Workers compare nothing unless you set `changedArguments` to
   `'warn'` or `'block'`
   ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
+- **`replay()` needs no `capabilities`.** Without them it called a workflow with a
+  cancellation scope nondeterministic. It now assumes a Server that has every feature.
 - **Smaller things.** `ApplicationFailure` can be imported from the workflow and worker
   entry points too, and the package contains this changelog.
 - **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of

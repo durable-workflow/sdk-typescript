@@ -440,7 +440,10 @@ export interface ChaosOptions {
 export interface WorkflowRunOptions {
   /** The workflow's input arguments. */
   input?: readonly unknown[];
-  /** The Server's capabilities, as worker registration or discovery returned them. */
+  /**
+   * The Server's capabilities, as worker registration or discovery returned
+   * them. {@link replay} assumes all of them without this option.
+   */
   capabilities?: ServerCapabilities;
   /** Synchronous workflow-task routes for steps history has not recorded yet. */
   routes?: WorkflowTaskRoutes;
@@ -8369,6 +8372,37 @@ function withRecorded(run: RecordedRun, options: ReplayOptions): ReplayOptions {
   return complete;
 }
 
+/** A Server that has every feature this SDK uses. */
+export const EVERY_CAPABILITY: ServerCapabilities = {
+  selection_member_pairs: [
+    ['activity', 'timer'],
+    ['child', 'signal'],
+    ['child', 'condition'],
+    ['group', 'signal'],
+    ['group', 'condition'],
+    ['signal', 'signal'],
+    ['child', 'timer'],
+    ['group', 'timer'],
+    ['timer', 'condition'],
+  ],
+  memo_upserts: true,
+  search_attribute_upserts: true,
+  child_workflow_retry_policy: true,
+  service_operations: true,
+  service_operation_cancellation: true,
+  local_activities: { supported: true },
+  signal_external_workflow: true,
+  workflow_stream_directives: true,
+  continue_as_new_target_build: true,
+  timeout_cleanup: true,
+  worker_sessions: true,
+  cancellation_scopes: {
+    supported: true,
+    member_kinds: ['activity', 'timer', 'child_workflow', 'local_activity', 'signal_wait', 'condition_wait'],
+    delivery_call_kinds: ['activity', 'local_activity', 'timer', 'condition', 'signal', 'child', 'parallel', 'selection_handle'],
+  },
+};
+
 /**
  * Replays a complete history offline and disposes the run.
  *
@@ -8414,6 +8448,8 @@ export async function replay(
   }
   const { turns, acceptChangedArguments = [], ...complete } = withRecorded(recorded, options);
   const run = new WorkflowRun(definition, {
+    // The question is whether the code fits the history, not what some Server can do.
+    capabilities: EVERY_CAPABILITY,
     // A history written by hand may hold plain values. An external or foreign payload is refused, not passed on as it is.
     decodePayload: (payload) => (typeof (payload as Record<string, unknown> | null)?.['codec'] === 'string' ? fromEnvelope(payload) : payload),
     onChangedArguments: (change) =>

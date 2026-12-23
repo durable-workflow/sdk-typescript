@@ -290,7 +290,7 @@ describe('runs recorded by SDK 0.4.3 that call into a cancelled scope', () => {
     test(`${run.workflow_type}: ${run.outcome === 'completed' ? 'completes with the same result and nothing new' : 'goes on from where it was blocked'}`, async () => {
       const definition = cancelledScopes.get(run.workflow_type);
       assert.ok(definition !== undefined);
-      const replayed = await replay(definition, run.history, { capabilities: capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
+      const replayed = await replay(definition, run.history);
       if (run.outcome === 'completed') {
         assert.equal(replayed.outcome === 'completed' ? 'completed' : JSON.stringify(replayed), 'completed');
         assert.deepEqual(replayed.steps, []);

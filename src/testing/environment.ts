@@ -7,7 +7,7 @@ import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoin
 import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
 import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
-import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
+import { type ActivationResult, EVERY_CAPABILITY, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
 import { NondeterminismError, ServiceOperationFailure, WorkflowShapeError } from '../workflow/errors.ts';
 import type { Command, DeliveryAnswer, HistoryEvent, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, ServerCapabilities, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import type { ActivityReference, CallOptions, QueryReference, ServiceOperationReference, SignalReference, UpdateReference, WorkflowDefinition } from '../workflow/references.ts';
@@ -44,29 +44,11 @@ export interface TestStartOptions<Args extends readonly unknown[]> {
 
 /** The Server features the environment has. */
 const CAPABILITIES: ServerCapabilities = {
-  selection_member_pairs: [
-    ['activity', 'timer'],
-    ['child', 'signal'],
-    ['child', 'condition'],
-    ['group', 'signal'],
-    ['group', 'condition'],
-    ['signal', 'signal'],
-    ['child', 'timer'],
-    ['group', 'timer'],
-    ['timer', 'condition'],
-  ],
-  memo_upserts: true,
-  search_attribute_upserts: true,
-  child_workflow_retry_policy: true,
-  service_operations: true,
-  service_operation_cancellation: true,
-  local_activities: { supported: true },
-  signal_external_workflow: true,
-  cancellation_scopes: {
-    supported: true,
-    member_kinds: ['activity', 'timer', 'child_workflow', 'local_activity', 'signal_wait', 'condition_wait'],
-    delivery_call_kinds: ['activity', 'local_activity', 'timer', 'condition', 'signal', 'child', 'parallel', 'selection_handle'],
-  },
+  ...EVERY_CAPABILITY,
+  workflow_stream_directives: false,
+  continue_as_new_target_build: false,
+  timeout_cleanup: false,
+  worker_sessions: false,
 };
 
 /** How many turns of the event loop work that is under way gets to finish before a call returns. */
