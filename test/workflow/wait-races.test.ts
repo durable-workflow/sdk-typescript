@@ -159,6 +159,44 @@ describe('a signal applied after the activity that leads to the wait', () => {
     });
   }
 
+  describe('while an earlier wait for the signal is open', () => {
+    const forWait = (id: string, value: string, sequence: number, waitId = `wait-${sequence}`): Row => ['SignalApplied', { signal_id: id, signal_name: 'go', signal_wait_id: waitId, sequence, value: toEnvelope(value) }];
+    // The second signal arrives behind the first, so it reserves no wait.
+    const both: Row[] = [
+      ['WorkflowStarted', {}],
+      opened(1),
+      opened(2),
+      ['SignalReceived', { signal_id: 's1', signal_name: 'go', signal_wait_id: 'wait-2', arguments: encodeArguments(['ada']) }],
+      received('go', 's2', 'bob'),
+      forWait('s1', 'ada', 2),
+    ];
+
+    test('the earlier wait gets the next signal, with no record of its own', async () => {
+      const two = async (ctx: WorkflowContext): Promise<unknown> => {
+        const first = ctx.waitForSignal(go);
+        const [second] = await ctx.waitForSignal(go);
+        const [who] = await first;
+        return [who, second, await ctx.activity(ship)];
+      };
+      assert.deepEqual((await play(two, both, 's2')).sent, ['schedule_activity 3']);
+      assert.deepEqual((await play(two, [...both, forWait('s2', 'bob', 1), scheduled(3, 'ship'), completed(3, 'ship')])).result, ['bob', 'ada', 'ship']);
+    });
+
+    test('a wait that begins in the task of that signal opens and does not take it', async () => {
+      const three = async (ctx: WorkflowContext): Promise<unknown> => {
+        const first = ctx.waitForSignal(go);
+        const [second] = await ctx.waitForSignal(go);
+        await ctx.activity(charge);
+        const [third] = await ctx.waitForSignal(go);
+        return [(await first)[0], second, third];
+      };
+      const rows = [...both, scheduled(3, 'charge'), completed(3, 'charge')];
+      assert.deepEqual((await play(three, rows, 's2')).sent, ['open_signal_wait 4']);
+      const third: Row[] = [opened(4), received('go', 's3', 'eve'), forWait('s3', 'eve', 4)];
+      assert.deepEqual((await play(three, [...rows, forWait('s2', 'bob', 1), ...third])).result, ['bob', 'ada', 'eve']);
+    });
+  });
+
   test('each wait of a loop takes one signal, in order', async () => {
     const loop = async (ctx: WorkflowContext): Promise<unknown> => {
       await ctx.activity(charge);

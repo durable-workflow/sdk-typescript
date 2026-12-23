@@ -3540,7 +3540,10 @@ class RunCore {
     }
     const claimed = this.#claim?.kind === 'signal' && index === this.#history.length ? this.#receivedSignal(this.#claim.signalId) : undefined;
     if (claimed !== undefined) {
-      ahead.push(claimed);
+      const wait = this.#waitForClaim(claimed);
+      if (wait === undefined || this.#passesSignalOn(wait)) {
+        ahead.push(claimed);
+      }
     }
     // The first member of a race wins if several are decided.
     return ops.some((op) => ahead.some((event) => this.#takeSignal(op, event)));
@@ -3684,6 +3687,43 @@ class RunCore {
     }
   }
 
+  /**
+   * The recorded wait that Native binds a signal to when its task completes:
+   * the one the signal reserved, or else, for a signal that was received
+   * behind another one of its name, the latest wait of the name that is still
+   * open and that no signal has reserved.
+   */
+  #waitForClaim(received: HistoryEvent): OpState | undefined {
+    const { signal_name: name, signal_wait_id: reserved } = received.payload;
+    const opened = this.#findEvent('SignalWaitOpened', (payload) => payload['signal_name'] === name && payload['signal_wait_id'] === reserved);
+    if (opened !== undefined || typeof reserved !== 'string' || !reserved.startsWith('signal-command:')) {
+      return this.#ops.get(opened?.payload['sequence'] as number);
+    }
+    const open = new Map<unknown, number>();
+    const close = (closes: (sequence: number) => boolean): void => {
+      for (const [id, sequence] of open) {
+        if (closes(sequence)) {
+          open.delete(id);
+        }
+      }
+    };
+    for (const { event_type: type, payload } of this.#history) {
+      const { signal_wait_id: id, sequence } = payload;
+      if (type === 'SignalWaitOpened' && payload['signal_name'] === name && typeof sequence === 'number') {
+        open.set(id, sequence);
+      } else if (type === 'SignalReceived' || type === 'SignalApplied' || type === 'SignalWaitCancelled') {
+        open.delete(id);
+      } else if ((type === 'TimerFired' || type === 'TimerCancelled') && payload['timer_kind'] === 'signal_timeout') {
+        open.delete(id);
+        close((at) => at === sequence);
+      } else if (type === 'SelectionOperationCancelled') {
+        const { member_base_sequence: base, member_size: size } = payload as { member_base_sequence: number; member_size: number };
+        close((at) => at >= base && at < base + size);
+      }
+    }
+    return this.#ops.get(Math.max(...open.values()));
+  }
+
   /** Applies a claimed signal to the wait it is bound to, or delivers it by name. */
   #applySignalClaim(signalId: string): boolean {
     if (this.#appliedSignals.has(signalId)) {
@@ -3696,12 +3736,10 @@ class RunCore {
     }
     this.#appliedSignals.add(signalId);
     const args = this.#recordedArgs(received.payload['arguments'], received);
-    const waitId = received.payload['signal_wait_id'];
-    for (const op of this.#messageWaits) {
-      if (op.kind === 'signal' && op.identity !== null && op.identity === waitId && !inspect(op.promise).settled) {
-        this.#applyBoundSignal(op, String(received.payload['signal_name']), args, recordedTime(received));
-        return true;
-      }
+    const op = this.#waitForClaim(received);
+    if (op !== undefined && (this.#passesSignalOn(op) || !inspect(op.promise).settled)) {
+      this.#applyBoundSignal(op, String(received.payload['signal_name']), args, recordedTime(received));
+      return true;
     }
     this.#deliverSignal(String(received.payload['signal_name']), args, recordedTime(received), null, received);
     return true;
