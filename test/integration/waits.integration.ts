@@ -252,7 +252,7 @@ type Steps = (ctx: WorkflowContext) => PromiseLike<unknown>;
 const nextSteps: Record<string, Steps> = {
   ...interrupted,
   'group with a timer': (ctx) => ctx.all([ctx.activity(echo, 'x'), ctx.sleep(600), ctx.sleep(700)]),
-  'group of children': (ctx) => ctx.all([ctx.child(child), ctx.child(child)]),
+  'group of children': (ctx) => ctx.all([ctx.child(child, { args: [1] }), ctx.child(child, { args: [1] })]),
   race: (ctx) => ctx.race({ work: ctx.activity(echo, 'x'), timeout: ctx.sleep(600) }),
   'side effect, then a condition': async (ctx) => {
     await ctx.sideEffect(() => 'noted');

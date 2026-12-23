@@ -197,6 +197,8 @@ try {
   for (const file of ['workflows.ts', 'worker.ts', 'client.ts']) {
     await run('docker', ['exec', '-i', PROJECT, 'bash', '-c', `cat > "$(cat /tmp/cwd)/${file}"`], readFileSync(join(HERE, '../../../site/snippets', file), 'utf8'));
   }
+  await run('docker', ['exec', '-i', PROJECT, 'bash', '-c', 'cat > "$(cat /tmp/cwd)/order.check.ts"'], readFileSync(join(HERE, 'order.check.ts'), 'utf8'));
+  await run('docker', terminal('node order.check.ts'));
   await placeAnOrder('node worker.ts', 'node client.ts 1001');
   console.log("\nThe landing page's worker and client work as written.");
 } finally {

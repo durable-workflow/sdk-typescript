@@ -1,0 +1,110 @@
+// How an activity attempt ends and whether it is retried: shared by the
+// worker's local activities and the test environment.
+
+import { CodecError } from '../codec/errors.ts';
+import { type FailureReport, failureReport } from '../failure.ts';
+import { phpTrim } from '../php-trim.ts';
+import { toEnvelope } from '../transport/payload.ts';
+import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
+
+/** Native's limit on a local activity's encoded `failure_details`. */
+const MAX_LOCAL_FAILURE_DETAILS_BYTES = 65_536;
+
+/** Native's limit on the heartbeat reports of one `record_local_activity`. */
+export const MAX_LOCAL_HEARTBEATS = 1000;
+
+/** The backoff after attempt `number` (from one): the policy's entry, the last one repeating, or none. */
+export function localBackoff(policy: LocalActivityRequest['retry_policy'], number: number): number {
+  const list = policy?.backoff_seconds ?? [];
+  return list.length === 0 ? 0 : (list[Math.min(number, list.length) - 1] as number);
+}
+
+export type LocalAttempt =
+  | { kind: 'completed'; result: unknown; heartbeats: LocalActivityHeartbeatReport[] }
+  | { kind: 'failed'; failure: FailureReport; heartbeats: LocalActivityHeartbeatReport[] }
+  | { kind: 'timed_out'; timeoutKind: string; heartbeats: LocalActivityHeartbeatReport[] };
+
+export type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
+
+/** Runs the activity on a later microtask and resolves with how it settled. Never rejects. */
+export function settleActivity(run: () => unknown): Promise<Settled> {
+  return new Promise<Settled>((resolve) => {
+    Promise.resolve()
+      .then(run)
+      .then(
+        (value) => {
+          resolve({ ok: true, value });
+        },
+        (error: unknown) => {
+          resolve({ ok: false, error });
+        },
+      );
+  });
+}
+
+/** The attempt a settled local activity ends as: its encoded result, or a failure. */
+export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[]): LocalAttempt {
+  if (overflow) {
+    return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
+  }
+  if (!settled.ok) {
+    return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure'), heartbeats };
+  }
+  try {
+    return { kind: 'completed', result: toEnvelope(settled.value === undefined ? null : settled.value), heartbeats };
+  } catch (error) {
+    if (error instanceof CodecError) {
+      return { kind: 'failed', failure: { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'malformed_output' }, heartbeats };
+    }
+    throw error;
+  }
+}
+
+/** How a failed or timed-out local attempt reports: its failure, trimmed type and message, retryability and timeout. */
+export interface LocalFailure {
+  failure: FailureReport;
+  type: string;
+  message: string;
+  nonRetryable: boolean;
+  timeoutKind: string | null;
+}
+
+/** The report of a failed or timed-out local attempt, trimmed as Native records it. */
+export function localFailure(attempt: Exclude<LocalAttempt, { kind: 'completed' }>, policy: LocalActivityRequest['retry_policy']): LocalFailure {
+  const failure: FailureReport =
+    attempt.kind === 'failed'
+      ? attempt.failure
+      : { type: 'LocalActivityTimeout', message: `local activity exceeded its ${attempt.timeoutKind.replaceAll('_', '-')} timeout`, non_retryable: false };
+  const type = phpTrim(failure.type) === '' ? 'TypeScriptActivityFailure' : phpTrim(failure.type);
+  const message = phpTrim(failure.message) === '' ? type : phpTrim(failure.message);
+  const nonRetryable = failure.non_retryable || (policy?.non_retryable_error_types?.includes(type) ?? false);
+  const timeoutKind = attempt.kind === 'timed_out' ? attempt.timeoutKind : null;
+  return { failure, type, message, nonRetryable, timeoutKind };
+}
+
+/** Writes a failed or timed-out attempt's outcome into its attempt report. */
+export function recordLocalFailure(report: LocalActivityAttemptReport, failed: LocalFailure): void {
+  report.outcome = failed.timeoutKind === null ? 'failed' : 'timed_out';
+  report.message = failed.message;
+  report.exception_type = failed.type;
+  report.non_retryable = failed.nonRetryable;
+  if (failed.timeoutKind !== null) {
+    report.timeout_kind = failed.timeoutKind;
+  }
+}
+
+/** Whether a failed attempt is retried: attempts remain, the failure is retryable, and the schedule-to-close timeout has not passed. */
+export function localRetries(number: number, maxAttempts: number, failed: LocalFailure): boolean {
+  return number < maxAttempts && !failed.nonRetryable && failed.timeoutKind !== 'schedule_to_close';
+}
+
+/** The report of a local activity whose last attempt failed or timed out. */
+export function terminalLocalReport(outcome: LocalActivityReport['outcome'], attempts: LocalActivityAttemptReport[], failed: LocalFailure): LocalActivityReport {
+  const terminal: LocalActivityReport = { outcome, attempts, message: failed.message, exception_type: failed.type, non_retryable: failed.nonRetryable };
+  if (failed.timeoutKind !== null) {
+    terminal.timeout_kind = failed.timeoutKind;
+  } else if (failed.failure.details !== undefined && JSON.stringify(failed.failure.details).length <= MAX_LOCAL_FAILURE_DETAILS_BYTES) {
+    terminal.failure_details = failed.failure.details;
+  }
+  return terminal;
+}

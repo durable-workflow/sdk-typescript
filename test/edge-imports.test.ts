@@ -41,8 +41,8 @@ describe('the exports map', () => {
     }
   });
 
-  test('ships only the build and its sources', () => {
-    assert.deepEqual(manifest.files, ['dist', 'src']);
+  test('ships only the build, its sources and the changelog', () => {
+    assert.deepEqual(manifest.files, ['dist', 'src', 'CHANGELOG.md']);
   });
 });
 

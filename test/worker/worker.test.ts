@@ -448,6 +448,85 @@ describe('Worker registration and lifecycle', () => {
     assert.equal(server.calls('/worker/register').length, 1);
   });
 
+  /** Puts an empty Server in place of this one: it knows neither the worker nor its activities. */
+  function emptyDatabase(server: FakeServer, queryAnswer: { status: number; body: unknown }): void {
+    const lost = server.token;
+    const isLost = (request: Record<string, unknown>): boolean => request['registration_token'] === lost;
+    server.token = 'c'.repeat(32);
+    const unknown = { status: 409, body: { reason: 'worker_not_registered' } };
+    for (const kind of ['workflow', 'activity']) {
+      server.handlers.set(`/worker/${kind}-tasks/poll`, (request) => (isLost(request) ? unknown : undefined));
+    }
+    server.handlers.set('/worker/query-tasks/poll', (request) => (isLost(request) ? queryAnswer : undefined));
+    server.handlers.set('/worker/heartbeat', (request) => (isLost(request) ? { ...unknown, status: 404 } : undefined));
+    for (const route of ['status', 'complete']) {
+      server.handlers.set(`/at-held/${route}`, () => ({ status: 404, body: { reason: 'task_not_found' } }));
+    }
+  }
+
+  for (const [name, queryAnswer] of [
+    ['as Servers up to 3.75.1 answer', { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } }],
+    ['when every poll names it', { status: 409, body: { reason: 'worker_not_registered' } }],
+  ] as const) {
+    test(`a worker that an empty Server does not know registers again at once, although an activity runs (${name})`, async () => {
+      const server = new FakeServer();
+      const { activity, finish, context } = heldActivity(() => {
+        emptyDatabase(server, queryAnswer);
+      });
+      server.activityTasks.push(held());
+      const lines: string[] = [];
+      const log = (message: string): void => void lines.push(message);
+      await running(worker(server, { activities: [activity], logger: { warn: log, error: log } }), async () => {
+        await server.until('/at-held/status', 1, 5000);
+        server.activityTasks.push(activityTask({ id: 'new', type: 'test.greet', arguments: encodeArguments(['ada']) }));
+        server.wake();
+        await server.until('/worker/register', 2, 5000);
+        assert.equal(context().signal.aborted, true, 'nothing takes the outcome of the old activity');
+        finish();
+        await server.until('/at-new/complete', 1, 5000);
+      });
+      assert.equal(server.calls('/worker/register').length, 2);
+      assert.equal(lines.filter((line) => line.includes('registration was lost')).length, 1);
+      assert.equal(lines.filter((line) => line.includes('the Server has no record of')).length, 1);
+      assert.equal(lines.filter((line) => line.includes('failed')).length, 0, lines.join('\n'));
+    });
+  }
+
+  test('waits longer before each new registration while polls stay refused, also when heartbeats are accepted', async () => {
+    const server = new FakeServer();
+    for (const kind of ['workflow', 'query']) {
+      server.handlers.set(`/worker/${kind}-tasks/poll`, () => ({ status: 409, body: { reason: 'worker_not_registered' } }));
+    }
+    const delays: unknown[] = [];
+    const logger = { warn: (message: string, fields: Record<string, unknown> = {}) => void (message.includes('was lost') && delays.push(fields['attempt'])) };
+    await running(worker(server, { activities: [], logger }), async () => {
+      await server.until('/worker/register', 5, 20_000);
+    });
+    assert.deepEqual(delays.slice(0, 4), [1, 2, 3, 4]);
+    assert.ok(server.calls('/worker/heartbeat').length > 0, 'a heartbeat was accepted meanwhile');
+  });
+
+  test('ends with the error when the Server refuses the new registration, but not for the answer of a proxy', async () => {
+    for (const [body, ends] of [[{ reason: 'invalid_registration', message: 'no' }, true], [{ message: 'no such page' }, false]] as const) {
+      const server = new FakeServer();
+      const lost = server.token;
+      server.handlers.set('/worker/workflow-tasks/poll', (request) => {
+        if (request['registration_token'] !== lost) {
+          return undefined;
+        }
+        server.handlers.set('/worker/register', () => ({ status: ends ? 422 : 404, body }));
+        return { status: 409, body: { reason: 'worker_not_registered' } };
+      });
+      const stop = new AbortController();
+      const run = worker(server, { logger: {} }).run({ signal: stop.signal }).then(() => 'stopped', (error: unknown) => String(error));
+      await server.until('/worker/register', ends ? 2 : 3, 10_000);
+      if (!ends) {
+        stop.abort();
+      }
+      assert.match(await run, ends ? /invalid_registration/ : /^stopped$/);
+    }
+  });
+
   test("a 404 that is not the Server's leaves the registration alone; an unknown worker registers again", async () => {
     const server = new FakeServer();
     const answers: Array<{ status: number; body: unknown }> = [
@@ -705,6 +784,53 @@ describe('Workflow tasks', () => {
       assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'NondeterminismError');
       assert.match(String((failure?.body['failure'] as Record<string, unknown>)['message']), /[^.]\. The workflow code no longer .*ctx\.patched\(\).*dw workflow:repair/);
       assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'workflow_nondeterministic');
+    });
+  });
+
+  describe('changedArguments, when an activity gets other arguments than the recorded ones', () => {
+    const changed = (attempt = 1) =>
+      workflowTask({
+        run: 'r9',
+        type: 'test.workflow',
+        attempt,
+        arguments: encodeArguments(['secret-now']),
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.greet', activity_execution_id: 'ax-1', activity: { arguments: encodeArguments(['secret-then']) } }],
+          ['ActivityCompleted', { sequence: 1, activity_execution_id: 'ax-1', result: toEnvelope('hello') }],
+        ],
+      });
+
+    test('off, the default, and warn go on with the recorded result; warn says so once', async () => {
+      for (const changedArguments of [undefined, 'warn'] as const) {
+        const server = new FakeServer();
+        const warnings: unknown[] = [];
+        server.workflowTasks.push(changed(), changed(2));
+        const logger = { warn: (message: string, fields?: Record<string, unknown>) => warnings.push([message, fields]) };
+        await running(worker(server, { ...(changedArguments && { changedArguments }), stickyCacheSize: 0, logger }), async () => {
+          await server.until('/complete', 2);
+        });
+        const expected = [
+          'the arguments of activity "test.greet" (step 1) differ from the recorded ones; the run goes on with the recorded result',
+          { workflowId: 'wf-r9', runId: 'r9', workflowType: 'test.workflow', differs: '[0]' },
+        ];
+        assert.deepEqual(warnings, changedArguments === 'warn' ? [expected] : []);
+      }
+    });
+
+    test('block fails the task so that the Server holds the run, and names no value', async () => {
+      const server = new FakeServer();
+      server.workflowTasks.push(changed());
+      await running(worker(server, { changedArguments: 'block' }), async () => {
+        const failure = (await server.until('/fail'))[0]?.body['failure'] as Record<string, unknown>;
+        assert.equal(failure['reason'], 'activity_identity_mismatch');
+        assert.match(String(failure['message']), /^the arguments of activity "test\.greet" \(step 1\) differ from the recorded ones at \[0\]\. Deploy .*dw workflow:repair/);
+        assert.doesNotMatch(JSON.stringify(failure), /secret/);
+      });
+    });
+
+    test('refuses another value', () => {
+      assert.throws(() => worker(new FakeServer(), { changedArguments: 'on' as never }), /changedArguments must be 'off', 'warn' or 'block'/);
     });
   });
 

@@ -51,6 +51,9 @@ export {
   type ScheduleBackfillResult,
   type ScheduleDescription,
   ScheduleHandle,
+  type ScheduleHistoryEvent,
+  type ScheduleHistoryOptions,
+  type ScheduleHistoryPage,
   type ScheduleInterval,
   type ScheduleListOptions,
   type ScheduleOptions,
@@ -92,3 +95,15 @@ export {
   type ExternalPayloadReference,
 } from '../transport/external-payload.ts';
 export type { Logger } from '../logger.ts';
+export {
+  type WorkflowStreamAppendItem,
+  type WorkflowStreamAppendResult,
+  type WorkflowStreamDescription,
+  WorkflowStreamFailedError,
+  WorkflowStreamHandle,
+  type WorkflowStreamItem,
+  type WorkflowStreamItemsOptions,
+  type WorkflowStreamPage,
+  type WorkflowStreamReadOptions,
+} from './workflow-streams.ts';
+export type { WorkflowStreamAppendOptions, WorkflowStreamCloseOptions, WorkflowStreamItemInput } from '../streams.ts';

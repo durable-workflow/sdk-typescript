@@ -10,6 +10,9 @@
 // the innermost `ApplicationFailure` gives the type, message and details,
 // and the failure is non-retryable when any `ApplicationFailure` in the
 // chain says so.
+//
+// `FailureCause`s below that failure are sent as its ordered causes, to a
+// Server that takes them.
 
 import { CodecError } from './codec/errors.ts';
 import { type PayloadEnvelope, toEnvelope } from './transport/payload.ts';
@@ -22,7 +25,7 @@ export interface ApplicationFailureOptions {
   nonRetryable?: boolean;
   /** Any Avro-encodable value. */
   details?: unknown;
-  /** The underlying error, kept as the standard `Error.cause`; it is not sent to the Server. */
+  /** The underlying error, kept as the standard `Error.cause`. Only a {@link FailureCause} is sent to the Server. */
   cause?: unknown;
 }
 
@@ -56,6 +59,43 @@ export class ApplicationFailure extends Error {
   }
 }
 
+/** Why an activity failed, as a {@link FailureCause} reports it to workflows in every SDK. */
+export interface ActivityFailureCause {
+  /** A stable type, for example `ledger.storage_busy`. */
+  readonly type: string;
+  /** What happened. */
+  readonly message: string;
+}
+
+/**
+ * A cause of an {@link ApplicationFailure} that the workflow gets to see, in
+ * `causes` of its `ActivityFailure`, the immediate cause first. Give it as the
+ * failure's `cause`, and the next one as its own:
+ *
+ * ```ts
+ * throw new ApplicationFailure('The ledger refused the entry', {
+ *   type: 'ledger.refused',
+ *   cause: new FailureCause('Storage is busy', { type: 'ledger.storage_busy' }),
+ * });
+ * ```
+ *
+ * It explains the failure and decides nothing: retries go by the
+ * `ApplicationFailure` alone. The list ends at the first `cause` of another
+ * kind. The Server takes causes with `DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true`
+ * and when every worker of the workflow's type reads them; otherwise the failure
+ * is reported without. A local activity's causes aren't reported.
+ */
+export class FailureCause extends Error {
+  /** The portable type of the cause. */
+  readonly type: string;
+
+  constructor(message: string, options: { type: string; cause?: unknown }) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = 'FailureCause';
+    this.type = options.type;
+  }
+}
+
 /** The failure object an activity task reports (`POST /worker/activity-tasks/{id}/fail`). */
 export interface FailureReport {
   /** The portable failure type, for example `PaymentDeclined` or a thrown error's name. */
@@ -66,6 +106,8 @@ export interface FailureReport {
   non_retryable: boolean;
   /** The Avro-encoded `details` of an {@link ApplicationFailure}, when they encode. */
   details?: PayloadEnvelope;
+  /** The {@link FailureCause}s of an {@link ApplicationFailure}, the immediate cause first. */
+  causes?: readonly ActivityFailureCause[];
   /** A worker-side failure category, for example `decode_failure` or `malformed_output` for an `ActivityCodecError`. */
   kind?: string;
 }
@@ -100,6 +142,53 @@ export function classifyFailure(error: unknown): ClassifiedFailure | null {
     layer = (layer as { cause?: unknown }).cause;
   }
   return innermost === null ? null : { failure: innermost, nonRetryable };
+}
+
+/** The limits of the causes a Server takes. */
+export interface CauseLimits {
+  max_causes: number;
+  max_encoded_bytes: number;
+  max_type_bytes: number;
+  max_message_bytes: number;
+}
+
+/** The most version 1 of the list allows. */
+export const CAUSE_LIMITS: Readonly<CauseLimits> = { max_causes: 8, max_encoded_bytes: 16_384, max_type_bytes: 128, max_message_bytes: 2_048 };
+
+/** The limits a Server's `activity_failure_cause_chain` names, or null when it takes no causes. */
+export function causeLimits(descriptor: unknown): CauseLimits | null {
+  const named = (descriptor ?? {}) as Record<string, unknown>;
+  const limits = { ...CAUSE_LIMITS };
+  for (const field of Object.keys(limits) as (keyof CauseLimits)[]) {
+    const limit = named[field];
+    if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) {
+      return null;
+    }
+    limits[field] = Math.min(limit, limits[field]);
+  }
+  return named['version'] === 1 ? limits : null;
+}
+
+const utf8Length = (value: string): number => new TextEncoder().encode(value).length;
+
+/** Whether the Server takes `value`: some text without NUL or half a surrogate pair, and not too long. It is never cut or trimmed. */
+function sendable(value: unknown, limit: number): boolean {
+  return typeof value === 'string' && value.trim() !== '' && !/[\0\p{Surrogate}]/u.test(value) && utf8Length(value) <= limit;
+}
+
+/** The causes below the failure `error` reports, up to the first that doesn't fit `limits`. */
+export function failureCauses(error: unknown, limits: CauseLimits): ActivityFailureCause[] {
+  const causes: ActivityFailureCause[] = [];
+  let cause = classifyFailure(error)?.failure.cause;
+  while (cause instanceof FailureCause && causes.length < limits.max_causes) {
+    const { type, message } = cause;
+    if (!sendable(type, limits.max_type_bytes) || !sendable(message, limits.max_message_bytes) || utf8Length(JSON.stringify([...causes, { type, message }])) > limits.max_encoded_bytes) {
+      break;
+    }
+    causes.push({ type, message });
+    cause = cause.cause;
+  }
+  return causes;
 }
 
 function boundedMessage(message: string, fallback: string): string {

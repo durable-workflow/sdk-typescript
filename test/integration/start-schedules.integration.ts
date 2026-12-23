@@ -70,6 +70,7 @@ describe('start options, signal-with-start and schedules against a real Native S
     await withWorker({ taskQueue, workflows: [echo] }, async () => {
       await registered(taskQueue);
       const scheduleId = unique('schedule');
+      let started: string | undefined;
       const handle = await client().createSchedule({
         scheduleId,
         spec: { intervals: [{ everySeconds: 3600 }] },
@@ -86,6 +87,7 @@ describe('start options, signal-with-start and schedules against a real Native S
 
         const triggered = await handle.trigger();
         assert.ok(triggered.workflowId !== null, JSON.stringify(triggered));
+        started = triggered.workflowId;
         assert.equal(await client().handle(triggered.workflowId).result({ signal: AbortSignal.timeout(60_000) }), 'echo:tick');
 
         await handle.pause('maintenance');
@@ -104,6 +106,16 @@ describe('start options, signal-with-start and schedules against a real Native S
       } finally {
         await handle.delete();
       }
+      const history = [];
+      for await (const event of handle.history({ pageSize: 2 })) {
+        history.push(event);
+      }
+      assert.deepEqual(history.map((event) => event.sequence), history.map((_, index) => index + 1));
+      const types = history.map((event) => event.eventType);
+      assert.equal(types[0], 'ScheduleCreated');
+      assert.equal(types.at(-1), 'ScheduleDeleted');
+      assert.ok(types.includes('SchedulePaused') && types.includes('ScheduleResumed') && types.includes('ScheduleUpdated'), types.join());
+      assert.equal(history.find((event) => event.eventType === 'ScheduleTriggered')?.workflowId, started);
       await assert.rejects(handle.describe(), (error: unknown) => error instanceof ServerError && error.status === 404);
     });
   });

@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.6.0 - 2026-12-23
+
+- **Workflow streams.** A workflow shows its progress or a model's tokens while it
+  runs: `ctx.appendWorkflowStream(name, items)` writes to a durable output stream of
+  the run, and `ctx.closeWorkflowStream` and `ctx.failWorkflowStream` end it. Clients
+  read it with `handle.workflowStream(name)`: `items()` waits for new items until the
+  stream ends, and throws when it or its workflow failed. `read()` returns one page, and
+  `append()` writes from outside the workflow. Replays and repeated requests write an
+  item once
+  ([#53](https://github.com/durable-workflow/sdk-typescript/issues/53)).
+- **Calls to other namespaces.** `ctx.serviceOperation(operation, { args })` calls an
+  operation that a namespace publishes in its service catalog, and returns its result. A
+  failed, refused or cancelled call is a `ServiceOperationFailure`.
+  `ctx.startServiceOperation()` waits only until the call is admitted. When the run is
+  cancelled, the workflow that the call started is asked to cancel too, if the operation
+  allows it ([#54](https://github.com/durable-workflow/sdk-typescript/issues/54)).
+- **Test workflows without a Server.** `WorkflowTestEnvironment` in
+  `@durable-workflow/sdk/testing` runs a workflow in the test's own process, with
+  mocked or real activities and child workflows, and a clock that skips waits
+  ([#55](https://github.com/durable-workflow/sdk-typescript/issues/55)).
+- **The time in workflow code.** `ctx.now()` returns a `Date` that is the same on every
+  replay, so code can compare it with a deadline. It is when the run started, and then
+  when the latest result was recorded that the workflow received, or the signal arrived
+  that it waited for.
+  `handle.describe()` returns `startedAt`, which `replay()` takes for `ctx.now()`
+  ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
+- **Why an activity failed.** Give an `ApplicationFailure` a `FailureCause` as its
+  `cause`, and workflow code in any SDK finds its type and message in the failure's
+  `causes`. The Server takes causes with `DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true`;
+  without it the failure arrives as before
+  ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
+- **Forgotten arguments no longer compile.** `client.start(workflow, { … })` without the
+  `args` that the workflow requires is a type error now, as are `signalWithStart` and
+  `ctx.child`. So is an activity or a handler whose result lacks a field of the declared
+  type.
+- **Waiting for an update survives a Server that is away.** Once the Server had accepted
+  an update, one failed read still ended `handle.update()` with an error. It now waits
+  on for up to 5 minutes, as `handle.result()` does.
+- **More in two answers.** A `WorkflowUpdateFailedError` has the `runId`, and the Server's
+  answer as its `cause` when the request was refused. `requestCancellation()` also returns
+  `requestedAt` and `cleanupDeadlineAt`, the time until which the run can clean up.
+- **`replay()` finds changed arguments.** If changed workflow code gives a recorded
+  activity, local activity or signal to another workflow other arguments, `replay()`
+  reports a nondeterminism that shows both values. A renamed input field that old runs
+  don't have is the usual cause. Name a step in `acceptChangedArguments` when you changed
+  its arguments on purpose. The result has a new field, `notCompared`, with the steps whose
+  arguments it couldn't compare. A test that compares the whole result has to expect it.
+  Workers compare nothing unless you set `changedArguments` to `'warn'` or `'block'`
+  ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
+- **`replay()` needs no `capabilities`.** Without them it called a workflow with a
+  cancellation scope nondeterministic. It now assumes a Server that has every feature.
+- **History holds what a call was given.** If a workflow changed the object that
+  `ctx.sideEffect()` returned before the task ended, the changed value was recorded, and a
+  worker that replayed the run changed it again. Arguments that changed after the call were
+  sent with the change. The SDK now copies the value at the call
+  ([#182](https://github.com/durable-workflow/sdk-typescript/issues/182)).
+- **A worker finds its way to an emptied Server.** If the Server starts again with an
+  empty database, a running worker registers again within seconds, also while it runs an
+  activity. It stops that activity, because the Server no longer knows it.
+- **Smaller things.** `ApplicationFailure` can be imported from the workflow and worker
+  entry points too, and the package contains this changelog.
+- **A schedule's history.** `client.scheduleHandle(id).history()` goes through the events of
+  a schedule, such as its triggers and changes, also after it was deleted.
+  `historyPage()` returns one page.
+
+### Runs that started with 0.5.x
+
+- **A run goes on after the upgrade if its workflow changes an argument after the call.**
+  Its history holds the changed argument, so the comparison reports a difference although
+  nobody changed the code. Before you set `changedArguments: 'block'`, let such runs
+  finish, or use `'warn'` first and look at the warnings. In a replay test, name the step
+  in `acceptChangedArguments`.
+- **A run can stop with a nondeterminism error if its workflow changes the value of
+  `ctx.sideEffect()`** and then decides by it. Its history holds the changed value, and
+  the replay changes it once more. Every restart of a 0.5.x worker does the same. To let
+  such a run go on, leave the change out for old runs, for example
+  `if (await ctx.patched('count-once')) state.n += 1`. Then restart the worker and run
+  `dw workflow:repair <workflow-id>`. Runs that start with 0.6.0 aren't affected.
+
 ## 0.5.8 - 2026-12-23
 
 - **A correct workflow could stop with a nondeterminism error** if it left a

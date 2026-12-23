@@ -13,11 +13,11 @@ import {
   defineUpdate,
   defineWorkflow,
   type HistoryEvent,
+  replay,
   RunCache,
   type Step,
   type WorkflowContext,
   type WorkflowDefinition,
-  replay,
   WorkflowRun,
   type WorkflowRunOptions,
 } from '../../src/index.ts';

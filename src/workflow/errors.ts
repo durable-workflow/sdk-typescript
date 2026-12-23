@@ -2,6 +2,7 @@
 // reports when the authored shape cannot be sent.
 
 import { CodecError } from '../codec/errors.ts';
+import type { ActivityFailureCause } from '../failure.ts';
 
 /**
  * Why the SDK refused an authored shape. Every refusal happens before a
@@ -34,6 +35,8 @@ export type RefusalKind =
   | 'unsupported_capability'
   /** An operation this SDK does not implement. */
   | 'unsupported_operation'
+  /** `ctx.now()` was read before any time was known. */
+  | 'replay_clock_unavailable'
   /** History holds an event type this SDK does not understand. */
   | 'unsupported_history_event'
   /** An update handler did not settle before the workflow went quiet, or awaited a durable call. */
@@ -167,11 +170,13 @@ export class ActivityFailure extends Error {
    * whichever SDK reported it), or `undefined` when none were recorded.
    */
   readonly details: unknown;
+  /** The causes the activity reported with its failure, the immediate one first. Usually empty: see `FailureCause`. */
+  readonly causes: readonly ActivityFailureCause[];
 
   constructor(
     message: string,
     activityType: string,
-    details: { failureType?: string | null; nonRetryable?: boolean; timeoutKind?: string | null; details?: unknown } = {},
+    details: { failureType?: string | null; nonRetryable?: boolean; timeoutKind?: string | null; details?: unknown; causes?: readonly ActivityFailureCause[] } = {},
   ) {
     super(message);
     this.name = 'ActivityFailure';
@@ -180,6 +185,7 @@ export class ActivityFailure extends Error {
     this.nonRetryable = details.nonRetryable === true;
     this.timeoutKind = details.timeoutKind ?? null;
     this.details = details.details;
+    this.causes = details.causes ?? [];
   }
 }
 
@@ -240,6 +246,51 @@ export class ChildWorkflowFailure extends Error {
     this.closedReason = details.closedReason ?? 'failed';
     this.childWorkflowId = details.childWorkflowId ?? null;
     this.childRunId = details.childRunId ?? null;
+  }
+}
+
+/**
+ * A service operation called with `ctx.serviceOperation()` failed or was
+ * cancelled, or the target namespace refused the call.
+ */
+export class ServiceOperationFailure extends Error {
+  /** The endpoint, service and operation as the workflow named them. */
+  readonly endpoint: string;
+  /** The service's name. */
+  readonly service: string;
+  /** The operation's name. */
+  readonly operation: string;
+  /** The target namespace the workflow named, or null for its own. */
+  readonly namespace: string | null;
+  /**
+   * What failed: the target's failure type, or the Server's reason, such as
+   * `unknown_target` (no such operation), `ServiceCallTimedOut` (the
+   * operation's deadline passed), `service_call_cancelled` or
+   * `caller_namespace_denied`.
+   */
+  readonly failureType: string;
+  /** `failed` or `cancelled`. */
+  readonly closedReason: 'failed' | 'cancelled';
+  /** The Server's outcome, such as `handler_failed`, `rejected_not_found` or `timed_out`. */
+  readonly outcome: string | null;
+  /** The call's id, for the target namespace's service-call routes. */
+  readonly serviceCallId: string | null;
+
+  constructor(
+    message: string,
+    call: { endpoint: string; service: string; operation: string; namespace?: string | null },
+    details: { failureType?: string | null; closedReason?: 'failed' | 'cancelled'; outcome?: string | null; serviceCallId?: string | null } = {},
+  ) {
+    super(message);
+    this.name = 'ServiceOperationFailure';
+    this.endpoint = call.endpoint;
+    this.service = call.service;
+    this.operation = call.operation;
+    this.namespace = call.namespace ?? null;
+    this.closedReason = details.closedReason ?? 'failed';
+    this.failureType = details.failureType ?? (this.closedReason === 'cancelled' ? 'service_call_cancelled' : 'service_operation_failed');
+    this.outcome = details.outcome ?? null;
+    this.serviceCallId = details.serviceCallId ?? null;
   }
 }
 

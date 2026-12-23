@@ -343,6 +343,19 @@ accepted request of the same kind starts that time again, so refused heartbeats
 stop the worker though its polls succeed. Reports about a claimed task are
 repeated until the claim ends.
 
+## Changed arguments
+
+Replay matches a step by its kind, name and position. If changed code gives the
+step other arguments, the run goes on with the result of the old ones.
+`replay()` always compares the arguments of activities, local activities and
+signals to other workflows, and shows both values. In a worker, `changedArguments`
+decides: `off` (the default) compares nothing, `warn` logs a step once per run,
+and `block` fails the task with the reason `activity_identity_mismatch`, for
+which the Server holds the run until it is repaired. Logs and failures name only
+the places that differ, because arguments can be confidential. All SDKs share
+the rules and their cases (`conformance/argument-comparison` in
+durable-workflow/.github). Arguments that can't be read are not compared.
+
 ## Workflow tasks
 
 1. Read the history: the task's `history_events`, then every page from
@@ -650,7 +663,14 @@ Outcomes:
 
 - a returned value is encoded and sent to `complete`;
 - a thrown `ApplicationFailure` reports its `type`, `message`,
-  `non_retryable` and encoded `details`;
+  `non_retryable` and encoded `details`. The `FailureCause`s below it are its
+  `causes`, within the limits of `activity_failure_cause_chain` in the
+  registration's answer, and not sent without that capability. They end at the
+  first the Server would refuse; none is cut. When the Server refuses them
+  (409 `activity_failure_causes_reader_unavailable`, 422
+  `invalid_activity_failure_causes`) it recorded nothing, and the failure is
+  sent again without them. A worker with workflows declares
+  `activity_failure_cause_chain_reader`;
 - any other `Error` reports its `name` as the type, and a thrown non-error
   reports `TypeScriptActivityFailure`;
 - after a `lease_lost` abort nothing is reported, because the Server has
@@ -858,7 +878,7 @@ their work here:
   run, failed for a child, and the refused start), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
-  3.73.0 (SQLite, pinned by digest) as a service container on every pull
+  3.75.1 (SQLite, pinned by digest) as a service container on every pull
   request and push to `main`. A second leg, `(staged patches)`,
   runs the suite with `DW_STAGED_PATCHES=1` against a Server with
   `DW_WORKFLOW_TURN_ENROLLMENT=true`: every worker opts in, so workflow

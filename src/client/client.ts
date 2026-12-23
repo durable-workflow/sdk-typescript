@@ -22,8 +22,9 @@ import {
   type SchedulePage,
   scheduleListQuery,
 } from './schedules.ts';
-import { Patience, RESULT_READ_TIMEOUT_MS } from './away.ts';
+import { Patience, RESULT_READ_TIMEOUT_MS, wait } from './away.ts';
 import { MAX_TIMER_MS, WaitWatch } from './wait-watch.ts';
+import { listStreams, type WorkflowStreamDescription, WorkflowStreamHandle } from './workflow-streams.ts';
 import { type WorkflowListOptions, type WorkflowPage, workflowListQuery, workflowPage, type WorkflowSummary } from './workflows.ts';
 import {
   type WorkerSessionDescription,
@@ -51,6 +52,7 @@ import {
   type UpdateReference,
   type WorkflowDefinition,
   wireName,
+  type RequiredArgs,
 } from '../workflow/references.ts';
 
 /** Options for {@link Client}: the transport options plus how results decode. */
@@ -175,6 +177,8 @@ export interface WorkflowDescription {
   readonly continuedFromRunId: string | null;
   /** The run's task queue, when reported. */
   readonly taskQueue: string | null;
+  /** When the run started (ISO 8601), when reported. */
+  readonly startedAt: string | null;
   /** The Server's whole describe answer. */
   readonly raw: Record<string, unknown>;
 }
@@ -307,15 +311,19 @@ export class WorkflowContinuedAsNewError extends Error {
 export class WorkflowUpdateFailedError extends Error {
   /** The workflow id. */
   readonly workflowId: string;
+  /** The run that got the update, when the Server named it. */
+  readonly runId: string | null;
   /** The Server's update id, when it assigned one. */
   readonly updateId: string | null;
   /** The Server's rejection reason (for example `invalid_update_arguments`), when it sent one. */
   readonly reason: string | null;
 
-  constructor(workflowId: string, updateId: string | null, message: string, reason: string | null) {
-    super(message);
+  /** `cause` is the Server's answer, a {@link ServerError}, when it refused the request itself. */
+  constructor(workflowId: string, updateId: string | null, message: string, reason: string | null, options: { runId?: string | null; cause?: unknown } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'WorkflowUpdateFailedError';
     this.workflowId = workflowId;
+    this.runId = options.runId ?? null;
     this.updateId = updateId;
     this.reason = reason;
   }
@@ -367,6 +375,10 @@ export interface CancellationRequestReceipt {
   requestId: string | null;
   /** True when the run already had a cancellation request; this one joined it. */
   duplicate: boolean;
+  /** When the cancellation was first requested (ISO 8601). */
+  requestedAt: string | null;
+  /** When the run's cleanup time is over (ISO 8601): the Server then closes the run. */
+  cleanupDeadlineAt: string | null;
 }
 
 /** The Server's receipt for a signal. */
@@ -522,24 +534,6 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
-function wait(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted === true) {
-      reject(signal.reason);
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', aborted);
-      resolve();
-    }, ms);
-    function aborted(): void {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    }
-    signal?.addEventListener('abort', aborted, { once: true });
-  });
-}
-
 /** The start request fields shared by `start` and `signalWithStart`. */
 function startFields(workflow: { readonly name: string } | string, options: StartWorkflowOptions<readonly unknown[]>): Record<string, unknown> {
   const body: Record<string, unknown> = {
@@ -673,7 +667,7 @@ export class Client {
    */
   async start<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
-    options: StartWorkflowOptions<Args>,
+    options: StartWorkflowOptions<Args> & RequiredArgs<Args>,
   ): Promise<WorkflowHandle<Result>> {
     const body: Record<string, unknown> = { workflow_id: options.workflowId, ...startFields(workflow, options) };
     await this.offload(body, [{ holder: body, key: 'input' }]);
@@ -698,7 +692,7 @@ export class Client {
   async signalWithStart<Args extends readonly unknown[], Result, SignalArgs extends readonly unknown[]>(
     workflow: WorkflowDefinition<Args, Result> | string,
     signal: Name<SignalReference<SignalArgs>>,
-    options: SignalWithStartOptions<Args, SignalArgs>,
+    options: SignalWithStartOptions<Args, SignalArgs> & RequiredArgs<Args>,
   ): Promise<{
     /** A handle bound to the run that took the signal. */
     handle: WorkflowHandle<Result>;
@@ -931,6 +925,7 @@ function describeAnswer(answer: Record<string, unknown>): WorkflowDescription {
     runNumber: typeof answer['run_number'] === 'number' ? answer['run_number'] : null,
     continuedFromRunId: text(answer['continued_from_run_id']),
     taskQueue: text(answer['task_queue']),
+    startedAt: text(answer['started_at']),
     raw: answer,
   });
 }
@@ -975,6 +970,16 @@ export class WorkflowHandle<Result = unknown> {
   /** Describes the targeted run (or the current run). */
   async describe(signal?: AbortSignal): Promise<WorkflowDescription> {
     return describeAnswer(await this.#request('describe workflow', this.#path(), undefined, signal));
+  }
+
+  /** One of the run's output streams, which workflow code writes with `ctx.appendWorkflowStream`. Sends no request. */
+  workflowStream(name: string): WorkflowStreamHandle {
+    return new WorkflowStreamHandle(this, name);
+  }
+
+  /** Lists the output streams of the run. Without a run ID in the handle, those of the current run. */
+  async workflowStreams(signal?: AbortSignal): Promise<WorkflowStreamDescription[]> {
+    return await listStreams(this.client, this.workflowId, this.runId ?? (await this.describe(signal)).runId, signal);
   }
 
   /**
@@ -1060,6 +1065,49 @@ export class WorkflowHandle<Result = unknown> {
       await wait(interval, options.signal);
     }
     return runId;
+  }
+
+  /**
+   * How one run ended: null while it's open, else the run it continued as,
+   * and the error `result()` throws for a run that didn't complete.
+   *
+   * @internal
+   */
+  async runEnd(runId: string, options: ResultOptions, patience: Patience): Promise<{ next: string | null; error: Error | null } | null> {
+    const answer = await patience.ask(() => this.#read('describe workflow', `/workflows/${segment(this.workflowId)}/runs/${segment(runId)}`, options.signal));
+    const description = describeAnswer(answer);
+    if (!description.isTerminal) {
+      return null;
+    }
+    if (description.status !== 'completed') {
+      return { next: null, error: this.#closedError(description, answer) };
+    }
+    let next: string | null = null;
+    while (description.closedReason === 'continued' && options.followContinueAsNew !== false && next === null) {
+      next = await this.#runAfter(description.runNumber ?? 0, options, patience);
+      if (next === null) {
+        await wait(500, options.signal);
+      }
+    }
+    return { next, error: null };
+  }
+
+  /** The first run after run `number`: the one it continued as, not the current one, which may be many runs on. */
+  async #runAfter(number: number, options: ResultOptions, patience: Patience): Promise<string | null> {
+    let found: { number: number; runId: string | null } | null = null;
+    // Newest first, because a reader is seldom many runs behind.
+    for (let token: string | null = ''; token !== null && found?.number !== number + 1; ) {
+      const path = `/workflows/${segment(this.workflowId)}/runs?order=desc&page_size=100${token === '' ? '' : `&next_page_token=${encodeURIComponent(token)}`}`;
+      const page: Record<string, unknown> = await patience.ask(() => this.#read('list workflow runs', path, options.signal));
+      const later = (Array.isArray(page['runs']) ? (page['runs'] as Record<string, unknown>[]) : []).filter((run) => Number(run['run_number']) > number);
+      for (const run of later) {
+        if (found === null || Number(run['run_number']) < found.number) {
+          found = { number: Number(run['run_number']), runId: text(run['run_id']) };
+        }
+      }
+      token = later.length === 0 ? null : text(page['next_page_token']);
+    }
+    return found?.runId ?? null;
   }
 
   /** The error for a run that closed other than completed: failed, timed out, cancelled or terminated. */
@@ -1194,7 +1242,10 @@ export class WorkflowHandle<Result = unknown> {
   /**
    * Sends an update and waits for its outcome. The handler's result is
    * returned; a failed handler or a rejected update throws
-   * `WorkflowUpdateFailedError`.
+   * `WorkflowUpdateFailedError`. Once the Server has accepted the update, the
+   * wait goes on while the Server is away, for up to 5 minutes. A request that
+   * gets no answer before that ends with its error: send it again with the
+   * same `requestId`, and it counts once.
    *
    * Sending an update again under the same `requestId` returns the first
    * outcome:
@@ -1219,6 +1270,7 @@ export class WorkflowHandle<Result = unknown> {
       throw this.#updateError(error);
     }
     const updateId = text(answer['update_id']);
+    const patience = new Patience(this.client.logger, this.workflowId, false, (ms) => wait(ms, options.signal));
     for (;;) {
       const outcome = await this.#updateOutcome(answer);
       if (outcome.done) {
@@ -1227,21 +1279,22 @@ export class WorkflowHandle<Result = unknown> {
       if (updateId === null) {
         throw new WorkflowUpdateFailedError(this.workflowId, null, 'the Server accepted the update without an update id', null);
       }
-      answer = await this.#readUpdate(updateId, options.signal);
+      answer = await this.#readUpdate(updateId, options.signal, patience);
     }
   }
 
   /** Reads an update's outcome, waiting on the Server for up to UPDATE_WAIT_SECONDS. */
-  async #readUpdate(updateId: string, signal: AbortSignal | undefined): Promise<Record<string, unknown>> {
-    const read: { plane: 'control'; query: Record<string, string | number>; signal?: AbortSignal } = {
+  async #readUpdate(updateId: string, signal: AbortSignal | undefined, patience: Patience): Promise<Record<string, unknown>> {
+    const read: { plane: 'control'; query: Record<string, string | number>; timeoutMs: number; signal?: AbortSignal } = {
       plane: 'control',
+      timeoutMs: RESULT_READ_TIMEOUT_MS + UPDATE_WAIT_SECONDS * 1_000,
       query: { wait_for: 'completed', wait_timeout_seconds: UPDATE_WAIT_SECONDS },
     };
     if (signal !== undefined) {
       read.signal = signal;
     }
     try {
-      return await this.client.transport.request('read workflow update', `/workflows/${segment(this.workflowId)}/updates/${segment(updateId)}`, read);
+      return await patience.ask(() => this.client.transport.request<Record<string, unknown>>('read workflow update', `/workflows/${segment(this.workflowId)}/updates/${segment(updateId)}`, read));
     } catch (error) {
       throw this.#updateError(error);
     }
@@ -1250,7 +1303,7 @@ export class WorkflowHandle<Result = unknown> {
   /** A refusal that reports a failed or rejected update as `WorkflowUpdateFailedError`; any other error as is. */
   #updateError(error: unknown): unknown {
     if (error instanceof ServerError && error.body !== null && (error.body['update_status'] === 'rejected' || error.body['update_status'] === 'failed')) {
-      return this.#updateFailure(error.body);
+      return this.#updateFailure(error.body, error);
     }
     return error;
   }
@@ -1266,10 +1319,10 @@ export class WorkflowHandle<Result = unknown> {
     return { done: false };
   }
 
-  #updateFailure(answer: Record<string, unknown>): WorkflowUpdateFailedError {
+  #updateFailure(answer: Record<string, unknown>, cause?: ServerError): WorkflowUpdateFailedError {
     const reason = text(answer['rejection_reason']) ?? text(answer['reason']);
     const message = text(answer['failure_message']) ?? text(answer['message']) ?? reason ?? 'the update failed';
-    return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason);
+    return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason, { runId: text(answer['run_id']) ?? this.runId, cause });
   }
 
   /** Cancels the run. Native closes it as cancelled and cancels its open activities and timers. */
@@ -1295,9 +1348,14 @@ export class WorkflowHandle<Result = unknown> {
       body['cleanup_timeout_seconds'] = options.cleanupTimeoutSeconds;
     }
     const answer = await this.#request('request workflow cancellation', this.#path('/request-cancellation'), body);
-    const request = answer['cancellation_request'];
-    const requestId = request !== null && typeof request === 'object' ? text((request as Record<string, unknown>)['request_id']) : null;
-    return { requestId, duplicate: answer['duplicate'] === true };
+    const recorded = answer['cancellation_request'];
+    const request = recorded !== null && typeof recorded === 'object' ? (recorded as Record<string, unknown>) : {};
+    return {
+      requestId: text(request['request_id']),
+      duplicate: answer['duplicate'] === true,
+      requestedAt: text(request['requested_at']),
+      cleanupDeadlineAt: text(request['cleanup_deadline_at']),
+    };
   }
 
   /** Terminates the run immediately. */

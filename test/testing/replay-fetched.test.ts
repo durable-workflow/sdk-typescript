@@ -12,6 +12,7 @@ const recorded = () => JSON.parse(readFileSync(new URL('./fixtures/fetched-run.j
 const charge = defineActivity<[id: string, cents: number], { id: string; cents: number }>('orders.charge');
 const approve = defineSignal<[string]>('orders.approve');
 const body = (pause: number) => async (ctx: WorkflowContext, id: string, cents: number) => {
+  ctx.now(); // needs the start time
   const { id: receipt, cents: paid } = await ctx.activity(charge, id, cents);
   await ctx.sleep(pause);
   const [who] = await ctx.waitForSignal(approve);
@@ -48,13 +49,13 @@ describe('replay() of a run fetched from a Server', () => {
     const started = history.find((event) => event.event_type === 'WorkflowStarted') as HistoryEvent;
     delete started.payload['command'];
     await assert.rejects(replay(fulfil, history), /doesn't record the run's input/);
-    assert.equal((await replay(fulfil, history, { input: ['o1', 1999] })).outcome, 'completed');
+    assert.equal((await replay(fulfil, history, { input: ['o1', 1999], startedAt: '2026-12-22T22:52:31Z' })).outcome, 'completed');
     await assert.rejects(replay(fulfil, { ...exported, history_complete: false, workflow: { details_state: 'pruned' } }), /already deleted the details/);
   });
 
   test('takes the export of a run that is still open', async () => {
     const { export: exported } = recorded();
-    assert.equal((await replay(fulfil, { ...exported, history_complete: false, workflow: { details_state: 'retained' } })).outcome, 'completed');
+    assert.equal((await replay(fulfil, { ...exported, history_complete: false, workflow: { ...(exported.workflow as object), details_state: 'retained' } })).outcome, 'completed');
   });
 
   test('asks for an input that is stored outside the export', async () => {

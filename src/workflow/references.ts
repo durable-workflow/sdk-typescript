@@ -385,6 +385,59 @@ export function defineActivity<Args extends readonly unknown[] = readonly unknow
     : Object.freeze({ kind: 'activity', name: checked, options: checkActivityOptions(options) });
 }
 
+/** The arguments of a call, in its options. */
+export interface ArgsOption<Args extends readonly unknown[]> {
+  /** The callee's arguments. */
+  args: Args;
+}
+
+/** Asks for `args` in a call's options when the callee takes arguments that can't be left out. */
+export type RequiredArgs<Args extends readonly unknown[]> = [] extends Args ? unknown : ArgsOption<Args>;
+
+/** A call's options: they can be left out when the callee needs no arguments. */
+export type CallOptions<Options, Args extends readonly unknown[]> = [] extends Args ? [options?: Options & Partial<ArgsOption<Args>>] : [options: Options & ArgsOption<Args>];
+
+/** A service operation that a namespace publishes, from {@link defineServiceOperation}. */
+export interface ServiceOperationReference<Args extends readonly unknown[] = readonly unknown[], Result = unknown> {
+  /** Always `service-operation`. */
+  readonly kind: 'service-operation';
+  /** The endpoint's name in the catalog. */
+  readonly endpoint: string;
+  /** The service's name. */
+  readonly service: string;
+  /** The operation's name. */
+  readonly operation: string;
+  /** The namespace that publishes the operation, when the reference names it. */
+  readonly namespace?: string;
+  /** Carries the argument types for type checking only; never set at runtime. */
+  readonly [argsType]?: Args;
+  /** Carries the result type for type checking only; never set at runtime. */
+  readonly [resultType]?: Result;
+}
+
+/**
+ * An operation in a namespace's service catalog, called from workflow code
+ * with `ctx.serviceOperation(reference, { args })`. A call can name another
+ * `namespace` than the one given here.
+ */
+export function defineServiceOperation<Args extends readonly unknown[] = readonly unknown[], Result = unknown>(
+  endpoint: string,
+  service: string,
+  operation: string,
+  options: {
+    /** The namespace that publishes the operation. Default: the calling workflow's own. */
+    namespace?: string;
+  } = {},
+): ServiceOperationReference<Args, Result> {
+  return Object.freeze({
+    ...(options.namespace === undefined ? {} : { namespace: wireName('namespace', options.namespace) }),
+    kind: 'service-operation',
+    endpoint: wireName('service endpoint', endpoint),
+    service: wireName('service', service),
+    operation: wireName('service operation', operation),
+  });
+}
+
 /** The same activity with `options` merged over the reference's own. */
 export function withActivityOptions<Args extends readonly unknown[], Result>(
   reference: ActivityReference<Args, Result>,

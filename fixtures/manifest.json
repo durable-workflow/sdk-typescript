@@ -2,6 +2,13 @@
   "schema": "durable-workflow.sdk-typescript-fixtures/v1",
   "fixtures": [
     {
+      "path": "fixtures/argument-comparison/cases-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "d784cb95c983ed44a75e4f2b3c3381256f5eb875",
+      "source": "conformance/argument-comparison/cases-v1.json",
+      "sha256": "7bde7e9292acc5cf0823a1ed2c44a65d9d5ab1462884f85957e1465dabe6862c"
+    },
+    {
       "path": "fixtures/async-ordering/scenarios-v1.json",
       "repository": "durable-workflow/.github",
       "commit": "45353044a36ac2be276bfc89ce1d663b42d9bdc5",
@@ -84,6 +91,55 @@
       "commit": "923b937e4c3ad714eef9a8906da84db810cd9456",
       "source": "testdata/replay-regressions/duplicate-start-refusals.json",
       "sha256": "7707b19550ccb2b5db946ce32febdc0586938320b8b2f76d981d8e963e44d3e1"
+    },
+    {
+      "path": "fixtures/failures/activity-failure-causes-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "538d6f9aac2e0ee2276a49d09d2bb43e2c4513c8",
+      "source": "conformance/failures/activity-failure-causes-v1.json",
+      "sha256": "9a4202f9c2f56f1295ecabf701fda20e9aede938b200810745fc4f237e1fe278"
+    },
+    {
+      "path": "fixtures/replay-clock/vectors-condition-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "538d6f9aac2e0ee2276a49d09d2bb43e2c4513c8",
+      "source": "conformance/replay-clock/vectors-condition-v1.json",
+      "sha256": "e07969ac3eeee252ee42872ed6104dc8b0bbcb08b5fe07998a2e99d5b4922b6f"
+    },
+    {
+      "path": "fixtures/replay-clock/vectors-grouped-child-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "538d6f9aac2e0ee2276a49d09d2bb43e2c4513c8",
+      "source": "conformance/replay-clock/vectors-grouped-child-v1.json",
+      "sha256": "8d407ce54304fbb74840c8a5d1c0cfefdb0b4246d75af3153786186c6c073edb"
+    },
+    {
+      "path": "fixtures/replay-clock/vectors-mixed-group-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "538d6f9aac2e0ee2276a49d09d2bb43e2c4513c8",
+      "source": "conformance/replay-clock/vectors-mixed-group-v1.json",
+      "sha256": "7045cba2af97f0781c62198c558c03493de90300094ac03ac1706fd7b65b6fb4"
+    },
+    {
+      "path": "fixtures/replay-clock/vectors-selection-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "538d6f9aac2e0ee2276a49d09d2bb43e2c4513c8",
+      "source": "conformance/replay-clock/vectors-selection-v1.json",
+      "sha256": "4685adcd158ec78952086c6bd321d729a0fa396f153322b7cd209c522ea6ec57"
+    },
+    {
+      "path": "fixtures/replay-clock/vectors-signal-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "538d6f9aac2e0ee2276a49d09d2bb43e2c4513c8",
+      "source": "conformance/replay-clock/vectors-signal-v1.json",
+      "sha256": "7700e9ab53551fda7bba3890fc7fb534944537b0b26f683b5112e16f344b66dd"
+    },
+    {
+      "path": "fixtures/replay-clock/vectors-v1.json",
+      "repository": "durable-workflow/.github",
+      "commit": "538d6f9aac2e0ee2276a49d09d2bb43e2c4513c8",
+      "source": "conformance/replay-clock/vectors-v1.json",
+      "sha256": "2eedd5b6454bd6b1f91ad35367b57ab6a4148ba4c93cafc171d50acd005e3eb1"
     }
   ]
 }

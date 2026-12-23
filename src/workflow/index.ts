@@ -37,6 +37,8 @@ export {
   replay,
   type ScheduleOrigin,
   ScopeContext,
+  type ServiceCall,
+  type ServiceOperationOptions,
   SelectionHandle,
   type SelectionResult,
   type SearchAttributeType,
@@ -60,6 +62,7 @@ export {
   type Refusal,
   type RefusalKind,
   SagaCompensationFailed,
+  ServiceOperationFailure,
   UnsupportedWorkflowPatchError,
   WorkflowShapeError,
 } from './errors.ts';
@@ -95,6 +98,7 @@ export {
   DEFAULT_WORKER_SESSION_TTL_SECONDS,
   defineActivity,
   defineQuery,
+  defineServiceOperation,
   defineSignal,
   defineUpdate,
   defineWorkflow,
@@ -102,6 +106,7 @@ export {
   MAX_WORKER_SESSION_LEASE_SECONDS,
   MAX_WORKER_SESSION_TTL_SECONDS,
   type QueryReference,
+  type ServiceOperationReference,
   type SignalReference,
   type UpdateReference,
   type WorkflowDefinition,
@@ -110,6 +115,11 @@ export {
   type WorkflowMessages,
   type WorkerSessionOptions,
   withActivityOptions,
+  type CallOptions,
+  type ArgsOption,
+  type RequiredArgs,
 } from './references.ts';
 export { RunCache } from './cache.ts';
 export type { StagedPatchState, WorkflowTaskTurn, WorkflowTurns } from './turns.ts';
+export type { WorkflowStreamAppendOptions, WorkflowStreamCloseOptions, WorkflowStreamItemInput } from '../streams.ts';
+export { type ActivityFailureCause, ApplicationFailure, type ApplicationFailureOptions, FailureCause } from '../failure.ts';

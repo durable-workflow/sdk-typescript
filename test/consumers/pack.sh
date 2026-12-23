@@ -16,8 +16,8 @@ echo "packed $tarball:"
 tar -tzf "$here/.pack/durable-workflow-sdk.tgz" | sort > "$here/.pack/contents.txt"
 cat "$here/.pack/contents.txt"
 # Only the build, its sources (for the declaration maps), the manifest, the
-# README and the license.
-unexpected=$(grep -Ev '^package/(dist/.+\.(js|d\.ts|d\.ts\.map)|src/.+\.ts|package\.json|README\.md|LICENSE)$' "$here/.pack/contents.txt" || true)
+# README, the changelog and the license.
+unexpected=$(grep -Ev '^package/(dist/.+\.(js|d\.ts|d\.ts\.map)|src/.+\.ts|package\.json|README\.md|CHANGELOG\.md|LICENSE)$' "$here/.pack/contents.txt" || true)
 if [ -n "$unexpected" ]; then
   echo "unexpected files in the tarball:" >&2
   echo "$unexpected" >&2

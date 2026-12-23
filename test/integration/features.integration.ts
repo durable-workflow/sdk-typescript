@@ -98,7 +98,7 @@ async function replayRecorded<Args extends readonly unknown[], Result>(
   events: readonly HistoryEvent[],
   input: unknown[],
 ): Promise<string> {
-  const result = await replay(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, events, { input, decodePayload: (payload) => fromEnvelope(payload) });
+  const result = await replay(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, events, { input });
   assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
   assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
   assert.deepEqual(result.steps, [], 'replaying the recorded history sends nothing new');

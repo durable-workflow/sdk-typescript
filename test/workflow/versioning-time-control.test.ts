@@ -86,7 +86,8 @@ describe('scheduleOrigin', () => {
     const result = await replay(read as Definition, started({ schedule_id: 'nightly', occurrence_time: '2026-12-21T02:00:00+00:00', trigger_number: 3 }), options());
     assert.equal(result.outcome, 'completed');
     assert.deepEqual(commands(result), [{ type: 'complete_workflow', result: { scheduleId: 'nightly', occurrenceTime: '2026-12-21T02:00:00+00:00', triggerNumber: 3 } }]);
-    assert.ok(Object.isFrozen((result as { result: unknown }).result));
+    const frozen = defineWorkflow('test.origin-frozen', async (ctx) => Object.isFrozen(ctx.scheduleOrigin()));
+    assert.equal((await replay(frozen as Definition, started({ schedule_id: 'nightly' }), options()) as { result?: unknown }).result, true);
   });
 
   test('a manual trigger records no occurrence time', async () => {
@@ -168,12 +169,17 @@ describe('historyBudget', () => {
   });
 
   test('the reading is frozen and reads the figures in camel case', async () => {
-    const one = defineWorkflow('test.budget-one', async (ctx) => ctx.historyBudget());
+    let frozen = false;
+    const one = defineWorkflow('test.budget-one', async (ctx) => {
+      const read = await ctx.historyBudget();
+      frozen = Object.isFrozen(read) && Object.isFrozen(read.pressureDimensions);
+      return read;
+    });
     const calls = { value: 0 };
     const { results } = await drive(one as Definition, [], options({ routes: figures(calls) }));
     const budget = (results[0] as { result: HistoryBudget }).result;
     assert.deepEqual(budget, { eventCount: 2, sizeBytes: 512, fanOut: 0, continueAsNewRecommended: false, pressure: 'ok', pressureDimensions: [] });
-    assert.ok(Object.isFrozen(budget) && Object.isFrozen(budget.pressureDimensions));
+    assert.ok(frozen);
   });
 
   test('without figures the event count is the history received and the rest is null', async () => {
