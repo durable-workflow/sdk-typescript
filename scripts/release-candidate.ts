@@ -76,7 +76,7 @@ export function candidateEvidence(run: CandidateRun): Record<string, Buffer> {
     throw new Error('the tarball is not the candidate the decode-recovery check installed');
   }
   const sourceCommit = String(identity['source_revision']);
-  const sourceTree = execFileSync('git', ['-C', run.root, 'rev-parse', '--verify', '--end-of-options', `${sourceCommit}^{tree}`], {
+  const sourceTree = execFileSync('git', ['-C', run.root, 'rev-parse', '--verify', '--end-of-options', `${sourceCommit}^{tree}`], { // NOSONAR: PATH is the maintainer's or the runner's own
     encoding: 'utf8',
   }).trim();
   const retained = record(comparison['retained_predecessor_set'], 'the comparison\'s retained predecessor set');
