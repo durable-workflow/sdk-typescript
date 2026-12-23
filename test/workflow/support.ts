@@ -149,12 +149,25 @@ export class History {
   }
 
   #openCondition(): number | undefined {
-    for (const [sequence, condition] of this.#conditions) {
-      if (condition.open) {
-        return sequence;
+    return [...this.#conditions].filter(([, condition]) => condition.open).at(-1)?.[0];
+  }
+
+  /** With each signal it applies, Native closes the latest open condition wait, and the others of its `ctx.all()`. */
+  #closeLatestCondition(extra: Record<string, unknown>): void {
+    const open = [...this.#conditions].filter(([, condition]) => condition.open).map(([sequence]) => sequence);
+    const latest = Math.max(...open);
+    const group = this.#allGroup(latest);
+    for (const sequence of open) {
+      if (sequence === latest || (group !== undefined && this.#allGroup(sequence) === group)) {
+        this.#closeCondition(sequence, extra);
       }
     }
-    return undefined;
+  }
+
+  /** The outermost `ctx.all()` around a condition wait that is in no race. */
+  #allGroup(sequence: number): unknown {
+    const path = (this.#commands.get(sequence)?.['parallel_group_path'] ?? []) as Record<string, unknown>[];
+    return path.some((group) => 'selection_member_key' in group) ? undefined : path[0]?.['parallel_group_id'];
   }
 
   #closeCondition(sequence: number, extra: Record<string, unknown>): void {
@@ -227,11 +240,7 @@ export class History {
     if (received.name === MESSAGE_STREAM_SIGNAL) {
       // Native records no SignalApplied for its reserved signal: the
       // conditions it satisfies name it.
-      for (const [sequence, condition] of this.#conditions) {
-        if (condition.open) {
-          this.#closeCondition(sequence, { workflow_signal_id: signalId, signal_name: MESSAGE_STREAM_SIGNAL });
-        }
-      }
+      this.#closeLatestCondition({ workflow_signal_id: signalId, signal_name: MESSAGE_STREAM_SIGNAL });
       return;
     }
     let bound: number | undefined;
@@ -258,12 +267,7 @@ export class History {
         this.resolve(bound);
       }
     }
-    // Native satisfies every open condition wait on each signal it applies.
-    for (const [sequence, condition] of this.#conditions) {
-      if (condition.open) {
-        this.#closeCondition(sequence, { workflow_signal_id: signalId });
-      }
-    }
+    this.#closeLatestCondition({ workflow_signal_id: signalId });
   }
 
   /** A timed signal wait's timeout fires first. */
@@ -458,6 +462,12 @@ export class History {
         }
         case 'open_condition_wait': {
           const waitId = `condition-${String(sequence)}`;
+          for (const [open, condition] of this.#conditions) {
+            if (condition.open && this.#commands.get(open)?.['condition_wait_occurrence_id'] === command['condition_wait_occurrence_id']) {
+              // Native ignores the command and records nothing.
+              throw new Error(`the condition ${String(command['condition_key'])} is still open at sequence ${open}`);
+            }
+          }
           const timeout = command['timeout_seconds'];
           this.#conditions.set(sequence as number, { waitId, timed: timeout !== undefined, open: true });
           this.#commands.set(sequence as number, command);
