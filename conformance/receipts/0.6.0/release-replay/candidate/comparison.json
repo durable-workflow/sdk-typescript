@@ -1,0 +1,158 @@
+{
+  "schema": "durable-workflow.typescript-release-comparison.v1",
+  "candidate": {
+    "registry": null,
+    "package": "@durable-workflow/sdk",
+    "version": "0.6.0",
+    "artifact_sha256": "a926648ad288b43a84c13b3f0ee0fd5b48f466be1cd00cd7d4beaae0e0028099",
+    "source_revision": "af4ae6bee32348090b7d31a77659924dc8a6954b"
+  },
+  "predecessor": {
+    "registry": "npm",
+    "package": "@durable-workflow/sdk",
+    "version": "0.5.8",
+    "artifact_sha256": "2b291640a9ff68aba9299d5e0fce32cac553134b0381709e3a20635b0cd06271",
+    "source_revision": "9035a5aa60350adf71756c0a02e818b47f0fa594"
+  },
+  "retained_predecessor_set": {
+    "path": "sets/typescript/durable-workflow-sdk/0.5.8/sqlite",
+    "manifest_sha256": "33f3e34c311474d9d04f273531fc8ebe092f1ff427181228b50e6aa9a9535446"
+  },
+  "offline": {
+    "candidate_replays_retained": {
+      "cases": [
+        "single-activity",
+        "signal-wait",
+        "condition-timeout",
+        "update-wait",
+        "version-marker",
+        "saga-compensation"
+      ],
+      "reorder_after_restart": {
+        "type": "workflow_history_shape_mismatch",
+        "history_sequence": 6,
+        "recorded": "schedule_activity",
+        "replayed": "start_timer"
+      }
+    },
+    "predecessor_replays_candidate": {
+      "cases": [
+        "single-activity",
+        "signal-wait",
+        "condition-timeout",
+        "update-wait",
+        "version-marker",
+        "saga-compensation"
+      ],
+      "reorder_after_restart": {
+        "type": "workflow_history_shape_mismatch",
+        "history_sequence": 6,
+        "recorded": "schedule_activity",
+        "replayed": "start_timer"
+      }
+    }
+  },
+  "live": {
+    "upgrade": {
+      "writer": "0.5.8",
+      "reader": "0.6.0",
+      "cases": {
+        "single-activity": {
+          "checkpoint_history_sequence": 5,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "signal-wait": {
+          "checkpoint_history_sequence": 3,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "condition-timeout": {
+          "checkpoint_history_sequence": 3,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "update-wait": {
+          "checkpoint_history_sequence": 4,
+          "decisions_from_checkpoint": 2,
+          "terminal": "completed"
+        },
+        "version-marker": {
+          "checkpoint_history_sequence": 3,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "saga-compensation": {
+          "checkpoint_history_sequence": 5,
+          "decisions_from_checkpoint": 2,
+          "terminal": "completed"
+        }
+      },
+      "reorder_after_restart": {
+        "live": {
+          "type": "workflow_history_shape_mismatch",
+          "history_sequence": 6,
+          "recorded": "schedule_activity",
+          "replayed": "start_timer"
+        },
+        "offline": {
+          "type": "workflow_history_shape_mismatch",
+          "history_sequence": 6,
+          "recorded": "schedule_activity",
+          "replayed": "start_timer"
+        }
+      }
+    },
+    "rollback": {
+      "writer": "0.6.0",
+      "reader": "0.5.8",
+      "cases": {
+        "single-activity": {
+          "checkpoint_history_sequence": 5,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "signal-wait": {
+          "checkpoint_history_sequence": 3,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "condition-timeout": {
+          "checkpoint_history_sequence": 3,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "update-wait": {
+          "checkpoint_history_sequence": 4,
+          "decisions_from_checkpoint": 2,
+          "terminal": "completed"
+        },
+        "version-marker": {
+          "checkpoint_history_sequence": 3,
+          "decisions_from_checkpoint": 1,
+          "terminal": "completed"
+        },
+        "saga-compensation": {
+          "checkpoint_history_sequence": 5,
+          "decisions_from_checkpoint": 2,
+          "terminal": "completed"
+        }
+      },
+      "reorder_after_restart": {
+        "live": {
+          "type": "workflow_history_shape_mismatch",
+          "history_sequence": 6,
+          "recorded": "schedule_activity",
+          "replayed": "start_timer"
+        },
+        "offline": {
+          "type": "workflow_history_shape_mismatch",
+          "history_sequence": 6,
+          "recorded": "schedule_activity",
+          "replayed": "start_timer"
+        }
+      }
+    }
+  },
+  "result": "pass"
+}
