@@ -17,16 +17,21 @@ const MISSING = Symbol('nothing');
 export interface ArgumentDifference {
   /** The place, such as `[0].order.items[1].price`. */
   readonly path: string;
+  /** The value in history. */
   readonly recorded: unknown;
+  /** The value that the code gives the step now. */
   readonly current: unknown;
 }
 
 /** A step whose arguments differ from the recorded ones. */
 export interface ChangedArguments {
+  /** The kind of step; `signal` is a signal to another workflow. */
   readonly kind: 'activity' | 'local activity' | 'signal';
   /** The activity type or the signal name. */
   readonly name: string;
+  /** The step's position in the workflow. */
   readonly sequence: number;
+  /** Every place that differs. */
   readonly differences: readonly ArgumentDifference[];
 }
 
