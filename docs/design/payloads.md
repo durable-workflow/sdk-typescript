@@ -142,11 +142,9 @@ per namespace.
 | --- | --- |
 | Client | the `input` of `start`, signals, queries and updates; `input` and `signal_input` of `signalWithStart` |
 | Worker, activity tasks | the activity `result` |
-| Worker, workflow tasks | `complete_workflow.result`; on Native 3.58.0 and later also `complete_update.result`, `record_side_effect.result` and the `arguments` of `schedule_activity`, `start_child_workflow` and `continue_as_new` |
+| Worker, workflow tasks | `complete_workflow.result`, `complete_update.result`, `record_side_effect.result` and the `arguments` of `schedule_activity`, `start_child_workflow` and `continue_as_new` |
 
-Native stores those command payloads by reference only from 3.58.0
-(server#1805), so on an older Server, by its reported `version`, they stay
-inline, as Go keeps them. Commands sent through a cancellation-scope
+Commands sent through a cancellation-scope
 checkpoint follow the same rules as a completion.
 
 An upload is `POST /api/external-payloads/v1` with the blob's base64 text as
@@ -232,19 +230,14 @@ The `avroJson: true` option of the client and the worker (on
 ### Discovery
 
 The transport reads `GET /api/cluster/info` before the first request it
-could convert and again after a minute. A route converts only when:
-
-- the Server is newer than Native 3.56.0, which stored Avro JSON maps in
-  UTF-8 key order rather than in the order sent, so a map could replay in
-  another order than workflow code first saw;
-- its ingress member under the top-level `capabilities` is exactly
-  `{"supported": true, "version": 1}`.
+could convert and again after a minute. A route converts only when its
+ingress member under the top-level `capabilities` is exactly
+`{"supported": true, "version": 1}`.
 
 A worker with workflows also lists `avro_json_workflow_task_responses_v2` at
 registration when `worker_protocol.server_capabilities` advertises it
 exactly as `{"supported": true, "version": 2}` (the descriptor that
-promises maps in stored order). A Server with only the version 1 descriptor
-gets binary workflow-task responses.
+promises maps in stored order).
 
 ### What converts
 

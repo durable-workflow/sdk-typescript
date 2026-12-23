@@ -686,8 +686,7 @@ export class Client {
   /**
    * Starts the workflow, or reuses its open run, and admits one signal on
    * that run in one transaction, so the signal cannot be lost to a run that
-   * closes between a start and a signal. Needs the Server's
-   * `signal_with_start` capability.
+   * closes between a start and a signal.
    */
   async signalWithStart<Args extends readonly unknown[], Result, SignalArgs extends readonly unknown[]>(
     workflow: WorkflowDefinition<Args, Result> | string,

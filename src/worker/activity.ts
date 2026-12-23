@@ -102,7 +102,7 @@ export class ActivityHeartbeatCheckpoint {
 
   /**
    * The heartbeat's `details`, as the Server recorded them: a fresh copy on
-   * every call. Native 3.71.0 records a flat object of string, number,
+   * every call. The Server records a flat object of string, number,
    * boolean and null values, with keys of 1 to 64 characters from
    * `A-Z a-z 0-9 _ . : -` that are not integers, and strings cut to 191
    * characters; it drops other entries, so the checkpoint holds only what
@@ -192,10 +192,7 @@ export interface ActivityContext {
   /**
    * The last heartbeat with details that an earlier attempt of this activity
    * recorded, so a retry can resume from it, or `null` on a first attempt
-   * and on a retry whose earlier attempts recorded no details. The worker
-   * declares `activity_heartbeat_resume` when the Server advertises it
-   * (Native 3.71.0 and later), and the Server then carries the checkpoint in
-   * the claim of every retry. Throws {@link ActivityHeartbeatResumeUnavailable}
+   * and on a retry whose earlier attempts recorded no details. Throws {@link ActivityHeartbeatResumeUnavailable}
    * when the claim carries no checkpoint information, which is always the
    * case for a local activity, as in the Go and Rust SDKs.
    *
