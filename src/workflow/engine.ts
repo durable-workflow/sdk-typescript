@@ -30,12 +30,13 @@ import {
 } from '../streams.ts';
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
+import { promiseHints } from '../codec/hints.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, consumed, DurablePromise, inspect, listen, settle, watch } from './durable-promise.ts';
+import { abandon, consumed, DurablePromise, inspect, listen, misuse, onText, settle, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   CancelledError,
@@ -274,7 +275,7 @@ interface OpState {
   reopen: boolean;
   /** A member that lost its race and that workflow code awaited afterwards: another operation has its promise now. */
   replaced: boolean;
-  /** Holds the stack of a new step's call, to name its line. */
+  /** Holds the stack of the call, to name its line. */
   readonly call: { stack?: string } | null;
 }
 
@@ -1519,7 +1520,7 @@ class RunCore {
   readonly #appliedAhead = new Set<number>();
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
-  #localPromises = new WeakSet<DurablePromise<unknown>>();
+  #localPromises = new Map<DurablePromise<unknown>, { readonly label: string; readonly call: { stack?: string } | null }>();
   /** Signals sent to other workflows, by sequence, until their recorded outcome settles them. */
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
@@ -2442,9 +2443,10 @@ class RunCore {
       condition: null,
       reopen: false,
       replaced: false,
-      call: (kind === 'activity' || kind === 'timer') && this.#nextRecord() === undefined ? callSite(kind) : null,
+      call: kind === 'activity' || kind === 'timer' ? callSite(kind) : null,
     };
     this.#opsByPromise.set(promise, op);
+    this.#refuseAsValue(promise, label, op.call);
     scope.ops.add(op);
     if (member !== null) {
       if (member.member.op !== null) {
@@ -3555,7 +3557,9 @@ class RunCore {
       throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot be sent: ${checked.refusal}`, 'local_activities'));
     }
     const promise = this.#track(new DurablePromise<unknown>());
-    this.#localPromises.add(promise);
+    const call = callSite('localActivity');
+    this.#localPromises.set(promise, { label, call });
+    this.#refuseAsValue(promise, label, call);
     if (this.#delivered(scope)) {
       this.#countNotStarted(scope);
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
@@ -4833,6 +4837,7 @@ class RunCore {
       );
       return;
     }
+    this.#refuseForgotten();
     const sequence = this.#allocate();
     this.#push(
       { kind: 'command', sequence, command },
@@ -4847,36 +4852,81 @@ class RunCore {
     );
   }
 
+  /** A step's promise that is sent as a value, or made into text, stands for a result that was never awaited. */
+  #refuseAsValue(promise: DurablePromise<unknown>, label: string, call: { stack?: string } | null): void {
+    const say = (): string => `the workflow used ${label} as a value without awaiting it${calledAt(call)}. Add the missing \`await\``;
+    promiseHints.set(promise, say);
+    onText(promise, () => {
+      if (this.#nextRecord() === undefined && !consumed(promise)) {
+        this.#refuse(new WorkflowShapeError('step_never_awaited', say()));
+      }
+    });
+  }
+
   /**
-   * Refuses to complete a workflow that never awaited an activity or a timer
-   * it started in this task: the Server would cancel it before it began, and
-   * the run would look like a success. A run that ended this way still replays.
-   * A step it never awaited in an earlier task may have run, so the log says
-   * what was lost with it: its failure, or the step itself if it is still open.
+   * Refuses to complete a workflow, or to continue it as new, when that would
+   * hide a missing `await` on an activity or a timer: the step was called in
+   * this task, so the Server would cancel it before it began, or it failed and
+   * nobody saw that. A run that ended this way still replays.
+   *
+   * A step from an earlier task that is still open only gets a line in the
+   * log. It did run, and whether it ends before the workflow is a matter of
+   * timing.
    */
   #refuseForgotten(): void {
-    if (this.#nextRecord() !== undefined) {
+    if (this.#nextRecord() !== undefined || this.#runRequest !== null) {
       return;
     }
-    const fresh = new Set(this.#outbox.filter(({ activation }) => activation === this.#activation).map(({ sequence }) => sequence));
-    for (const [sequence, op] of this.#ops) {
-      if ((op.kind !== 'activity' && op.kind !== 'timer') || op.cancelRequested || awaited(op)) {
-        continue;
-      }
-      if (!fresh.has(sequence)) {
-        const { settled, fulfilled, value } = inspect(op.promise);
-        if (!fulfilled) {
-          this.log('warn', `the workflow completed without awaiting ${op.label}, which ${settled ? `had failed: ${errorMessage(value)}` : 'was still open and is cancelled'}`, { sequence });
-        }
-        continue;
-      }
-      const line = callLine(op.call);
+    const refuse = (label: string, call: { stack?: string } | null, lost: string): never => {
       throw this.#poison(
         new WorkflowShapeError(
           'step_never_awaited',
-          `the workflow returned without awaiting ${op.label}, so it would never run${line === null ? '' : `. It was called ${line}`}. Add the missing \`await\``,
+          `the workflow ended without awaiting ${label}, ${lost}${calledAt(call)}. Add the missing \`await\`, or call .ignore() on the step if you left it out on purpose`,
         ),
       );
+    };
+    for (const [promise, { label, call }] of this.#localPromises) {
+      const { settled, fulfilled, value } = inspect(promise);
+      if (settled && !fulfilled && !consumed(promise) && !misuse(promise).ignored) {
+        refuse(label, call, `which failed: ${errorMessage(value)}`);
+      }
+    }
+    const fresh = new Set(this.#outbox.filter(({ activation }) => activation === this.#activation).map(({ sequence }) => sequence));
+    for (const [sequence, op] of this.#ops) {
+      if (!forgotten(op)) {
+        continue;
+      }
+      if (fresh.has(sequence)) {
+        refuse(op.label, op.call, 'so it would never run');
+      }
+      const { settled, fulfilled, value } = inspect(op.promise);
+      if (settled && !fulfilled) {
+        refuse(op.label, op.call, `which failed: ${errorMessage(value)}`);
+      } else if (!settled) {
+        this.log('warn', `the workflow ended without awaiting ${op.label}, which was still open and is cancelled`, { sequence });
+      }
+    }
+  }
+
+  /**
+   * Refuses a `TypeError` that comes from a missing `await`: workflow code
+   * read a property of a step's promise that only the result has, and never
+   * awaited it. Any other error is the workflow's own result.
+   */
+  #refuseMisread(error: unknown): void {
+    if (!(error instanceof TypeError) || this.#nextRecord() !== undefined || this.#runRequest !== null) {
+      return;
+    }
+    for (const op of this.#ops.values()) {
+      const { read } = misuse(op.promise);
+      if (read !== null && forgotten(op)) {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'step_never_awaited',
+            `the workflow read "${read}" from ${op.label} without awaiting it${calledAt(op.call)}, and then failed: ${errorMessage(error)}. Add the missing \`await\``,
+          ),
+        );
+      }
     }
   }
 
@@ -4899,6 +4949,7 @@ class RunCore {
 
   /** Fails the workflow with the error its code threw. */
   #commitFail(error: unknown): void {
+    this.#refuseMisread(error);
     this.#push(
       { kind: 'command', sequence: null, command: failWorkflowCommand(error, error !== null && error === this.#timeoutInterruption) },
       null,
@@ -6888,25 +6939,36 @@ function activityCall(
   return run.createOp(scope, member, 'activity', { activity_type: name, arguments: snapshot([...args]), ...activityOptionFields(reference.options) }, `activity ${name}`);
 }
 
-/** Whether workflow code awaited the step, or the call that groups it. */
-function awaited(op: OpState): boolean {
-  return op.combinator === null ? consumed(op.promise) : op.combinator.nested || consumed(op.combinator.handle);
+/** Whether workflow code never awaited an activity or a timer, nor the call that groups it, and neither cancelled it nor left it out on purpose. */
+function forgotten(op: OpState): boolean {
+  if ((op.kind !== 'activity' && op.kind !== 'timer') || op.cancelRequested || op.replaced || misuse(op.promise).ignored) {
+    return false;
+  }
+  for (let scope: ScopeState | null = op.scope; scope !== null; scope = scope.parent) {
+    if (scope.requested) {
+      return false;
+    }
+  }
+  return op.combinator === null ? !consumed(op.promise) : !op.combinator.nested && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
 }
 
 /** Remembers where workflow code called a step. The stack is only formatted when it is read. */
-function callSite(kind: 'activity' | 'timer'): { stack?: string } | null {
-  const holder: { stack?: string } = {};
+function callSite(method: 'activity' | 'timer' | 'localActivity'): { stack?: string } | null {
   if (typeof Error.captureStackTrace !== 'function') {
     return null;
   }
-  Error.captureStackTrace(holder, kind === 'activity' ? WorkflowContext.prototype.activity : WorkflowContext.prototype.sleep);
+  const holder: { stack?: string } = {};
+  const limit = Error.stackTraceLimit;
+  Reflect.set(Error, 'stackTraceLimit', 1);
+  Error.captureStackTrace(holder, WorkflowContext.prototype[method === 'timer' ? 'sleep' : method]);
+  Reflect.set(Error, 'stackTraceLimit', limit);
   return holder;
 }
 
-/** The first line of a remembered call: `at …/order.ts:12:9`. */
-function callLine(call: { stack?: string } | null): string | null {
+/** Where a step was called, for a message: ` (called at …/order.ts:12:9)`. */
+function calledAt(call: { stack?: string } | null): string {
   const line = call?.stack?.split('\n').find((each) => /^\s*at /.test(each));
-  return line === undefined ? null : line.trim();
+  return line === undefined ? '' : ` (called ${line.trim()})`;
 }
 
 function timerCall(

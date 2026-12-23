@@ -28,6 +28,8 @@ let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
 let watchInternal: (promise: DurablePromise<unknown>, onObserved: (() => void) | null) => void;
 let abandonInternal: (promise: DurablePromise<unknown>) => void;
+let misuseInternal: (promise: DurablePromise<unknown>) => { ignored: boolean; read: string | null };
+let onTextInternal: (promise: DurablePromise<unknown>, refuse: () => void) => void;
 
 /**
  * The thenable a workflow awaits for a durable operation: an activity, a
@@ -42,10 +44,33 @@ export class DurablePromise<T> implements PromiseLike<T> {
   #listeners: Listener[] | null = [];
   #consumed = false;
   #onObserved: (() => void) | null = null;
+  #ignored = false;
+  #read: string | null = null;
+  #onText: (() => void) | null = null;
 
   /** Always `DurablePromise`. */
   get [Symbol.toStringTag](): string {
     return 'DurablePromise';
+  }
+
+  /** Text made from a promise, as in `Hello ${name}`, is a missing `await`: the run refuses it. */
+  [Symbol.toPrimitive](): string {
+    this.#onText?.();
+    return '[object DurablePromise]';
+  }
+
+  /**
+   * Says that the workflow leaves out the `await` on purpose, so the worker
+   * doesn't report the step as forgotten. The step isn't cancelled, and its
+   * failure is ignored. If the workflow ends first, the step is cancelled, or
+   * never starts.
+   *
+   * ```ts
+   * ctx.activity(warmUpCache, order).ignore();
+   * ```
+   */
+  ignore(): void {
+    this.#ignored = true;
   }
 
   then<R1 = T, R2 = never>(
@@ -123,6 +148,22 @@ export class DurablePromise<T> implements PromiseLike<T> {
       promise.#reactions = null;
       promise.#listeners = null;
     };
+    misuseInternal = (promise) => ({ ignored: promise.#ignored, read: promise.#read });
+    onTextInternal = (promise, refuse) => {
+      promise.#onText = refuse;
+    };
+    // Reads of a property that the promise doesn't have end up here, such as
+    // `receipt.items` without the `await`.
+    const missing = new Proxy(Object.create(Object.prototype) as object, {
+      get(target, key, receiver: unknown) {
+        const known = typeof key === 'symbol' ? key !== Symbol.iterator && key !== Symbol.asyncIterator : key in target || key === 'toJSON';
+        if (!known && typeof receiver === 'object' && receiver !== null && #read in receiver) {
+          (receiver as DurablePromise<unknown>).#read ??= String(key);
+        }
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    Object.setPrototypeOf(DurablePromise.prototype, missing);
   }
 }
 
@@ -143,6 +184,16 @@ export function listen(promise: DurablePromise<unknown>, listener: Listener): vo
 /** Whether workflow code has called `then` on the promise. */
 export function consumed(promise: DurablePromise<unknown>): boolean {
   return consumedInternal(promise);
+}
+
+/** Whether workflow code said that it doesn't await the promise, and the first property it read that a promise doesn't have. */
+export function misuse(promise: DurablePromise<unknown>): { ignored: boolean; read: string | null } {
+  return misuseInternal(promise);
+}
+
+/** Calls `refuse` when workflow code makes text from the promise. */
+export function onText(promise: DurablePromise<unknown>, refuse: () => void): void {
+  onTextInternal(promise, refuse);
 }
 
 /** Calls `onObserved` whenever workflow code or a combinator starts to observe the promise; null stops that. */

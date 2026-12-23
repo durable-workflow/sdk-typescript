@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
+import { inspect } from 'node:util';
 
-import { type HistoryEvent, replay } from '../../src/testing/index.ts';
-import { defineActivity, defineWorkflow } from '../../src/workflow/index.ts';
+import { type HistoryEvent, replay, WorkflowTestEnvironment } from '../../src/testing/index.ts';
+import { ApplicationFailure, defineActivity, defineWorkflow, type WorkflowContext } from '../../src/index.ts';
 import type { WorkflowLogSink } from '../../src/workflow/engine.ts';
 import { drive, options } from './support.ts';
 
@@ -25,15 +26,15 @@ describe('a step without await', () => {
       const end = results.at(-1);
       const refused = end?.outcome === 'refused' ? end.refusal : undefined;
       assert.equal(refused?.kind, 'step_never_awaited');
-      assert.match(String(refused?.message), /without awaiting activity step.*forgotten-await\.test\.ts:16:7/);
+      assert.match(String(refused?.message), /without awaiting activity step.*forgotten-await\.test\.ts:17:7/);
       assert.deepEqual(results.at(-1)?.steps, []);
     });
 
-    test(`before others, it logs once what was lost (${mode})`, async () => {
+    test(`before others, an open step gets one line in the log (${mode})`, async () => {
       const lines: string[] = [];
       const logger: WorkflowLogSink = { warn: (message) => lines.push(message) };
       const early = defineWorkflow('early', async (ctx) => {
-        ctx.activity(step, 'fails');
+        ctx.activity(step, 'fails').ignore();
         ctx.activity(step, 'completes');
         ctx.sleep(3);
         await ctx.activity(step, 'b');
@@ -42,11 +43,72 @@ describe('a step without await', () => {
       const { results } = await drive(early, [(history) => history.fail(1, 'broken').complete(2, 'A').complete(4, 'B')], options({ logger }), mode);
       assert.equal(results.at(-1)?.outcome, 'completed');
       assert.deepEqual(lines, [
-        'the workflow completed without awaiting activity step, which had failed: broken',
-        'the workflow completed without awaiting a 3-second timer, which was still open and is cancelled',
+        'the workflow ended without awaiting a 3-second timer, which was still open and is cancelled',
       ]);
     });
   }
+
+  // What each workflow ends with in the test environment, where `bad` fails.
+  const good = defineActivity<[unknown?], { items: string[] }>('good');
+  const bad = defineActivity('bad', { retryPolicy: { maxAttempts: 1 } });
+  type Shape = [name: string, run: (ctx: WorkflowContext) => Promise<unknown>, outcome: RegExp | string];
+  const forgotten: Shape[] = [
+    ['that failed before the end', async (ctx) => { ctx.activity(bad); await ctx.sleep(1); return 'x'; }, /ended without awaiting activity bad, which failed: declined \(called at .*forgotten-await\.test\.ts:\d+:\d+\)/],
+    ['that is a failed local activity', async (ctx) => { ctx.localActivity(bad); return 'x'; }, /without awaiting local activity bad, which failed: declined \(called at /],
+    ['before continue-as-new', async (ctx) => { ctx.activity(good); return ctx.continueAsNew([]); }, /without awaiting activity good, so it would never run \(called at /],
+    ['inside a scope', async (ctx) => { await ctx.cancellationScope(async (scope) => { scope.activity(good); }); return 'x'; }, /without awaiting activity good, so it would never run/],
+    ['made into text', async (ctx) => { const name = ctx.activity(good); await ctx.activity(good, `Hello ${name}`); return 'x'; }, /used activity good as a value without awaiting it \(called at .*Add the missing `await`$/],
+    ['given to another step', async (ctx) => { const first = ctx.activity(good); await ctx.activity(good, { first }); return 'x'; }, /\[0\]\.first: the workflow used activity good as a value without awaiting it \(called at /],
+    ['given as the result', async (ctx) => { const first = ctx.activity(good); await ctx.activity(good); return { first }; }, /\.first: the workflow used activity good as a value without awaiting it \(called at /],
+    ['whose result is read', async (ctx) => (ctx.activity(good) as unknown as { items: string[] }).items.length, /read "items" from activity good without awaiting it \(called at .*, and then failed: Cannot read properties of undefined \(reading 'length'\)/],
+    ['whose result is destructured', async (ctx) => { const { items } = ctx.activity(good) as unknown as { items: string[] }; await ctx.sleep(1); return [...items]; }, /read "items" from activity good without awaiting it/],
+    ['that is iterated', async (ctx) => [...(ctx.activity(good) as unknown as string[])], /read "Symbol\(Symbol\.iterator\)" from activity good/],
+  ];
+  const correct: Shape[] = [
+    ['another step fails first', async (ctx) => { const first = ctx.activity(good); await ctx.activity(bad); return await first; }, /^WorkflowFailedError: .*declined/],
+    ['its own check fails first', async (ctx) => { const first = ctx.activity(good); if (first !== null) throw new ApplicationFailure('no such order'); return await first; }, /^WorkflowFailedError: .*no such order/],
+    ['its own TypeError comes first', async (ctx) => { const first = ctx.activity(good); (null as unknown as string[]).push('x'); return await first; }, /^WorkflowFailedError: .*null/],
+    ['another failure is caught', async (ctx) => { const first = ctx.activity(good); try { await ctx.activity(bad); } catch { return 'partial'; } return await first; }, 'partial'],
+    ['a race has a loser', async (ctx) => (await ctx.race({ done: ctx.activity(good), late: ctx.sleep(60) })).key, 'done'],
+    ['its scope is cancelled', async (ctx) => { await ctx.cancellationScope(async (scope) => { scope.activity(good); scope.cancel(); }); return 'x'; }, 'x'],
+    ['a step is left out on purpose', async (ctx) => { ctx.activity(good).ignore(); return 'x'; }, 'x'],
+    ['the failure of an earlier step is ignored', async (ctx) => { ctx.activity(bad).ignore(); await ctx.sleep(1); return 'x'; }, 'x'],
+    ['a group is left out on purpose', async (ctx) => { ctx.all([ctx.activity(good), ctx.activity(bad)]).ignore(); return 'x'; }, 'x'],
+  ];
+  for (const [title, shapes] of [['is an error', forgotten], ["isn't reported when", correct]] as const) {
+    describe(title, () => {
+      for (const [name, run, outcome] of shapes) {
+        test(name, async () => {
+          const env = new WorkflowTestEnvironment()
+            .mockActivity(good, () => ({ items: ['a'] }))
+            .mockActivity(bad, () => { throw new Error('declined'); });
+          const handle = await env.start(defineWorkflow('shape', run)).catch((error: unknown) => ({ result: () => Promise.reject(error as Error) }));
+          if (typeof outcome === 'string') {
+            assert.equal(await handle.result(), outcome);
+          } else {
+            await assert.rejects(handle.result(), (error: unknown) => {
+              assert.match(String(error), outcome);
+              return true;
+            });
+          }
+        });
+      }
+    });
+  }
+
+  test("a step's promise is an ordinary object otherwise", async () => {
+    const env = new WorkflowTestEnvironment().mockActivity(good, () => ({ items: [] }));
+    const handle = await env.start(defineWorkflow('object', async (ctx) => {
+      const first = ctx.activity(good);
+      assert.ok(first instanceof Object);
+      assert.equal(JSON.stringify(first), '{}');
+      assert.match(inspect(first), /^DurablePromise/);
+      assert.equal('items' in first, false);
+      await first;
+      return `${first}`;
+    }));
+    assert.equal(await handle.result(), '[object DurablePromise]');
+  });
 
   test('runs that SDK 0.5.8 completed still replay', async () => {
     const recorded = JSON.parse(readFileSync(new URL('fixtures/forgotten-await/sdk-0.5.8.json', import.meta.url), 'utf8')) as Record<string, HistoryEvent[]>;

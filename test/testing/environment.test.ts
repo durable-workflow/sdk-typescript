@@ -391,7 +391,7 @@ describe('mistakes show up in the test', () => {
     ] as Array<[string, (ctx: WorkflowContext) => unknown, string]>) {
       test(`${what} is an error that names the line`, async () => {
         await assert.rejects(greets(run), (error: Error) => {
-          assert.match(error.message, new RegExp(`^the workflow returned without awaiting ${label}, so it would never run\\. It was called at .*environment\\.test\\.ts:\\d+:\\d+\\)?\\. Add the missing`));
+          assert.match(error.message, new RegExp(`^the workflow ended without awaiting ${label}, so it would never run \\(called at .*environment\\.test\\.ts:\\d+:\\d+\\)+\\. Add the missing`));
           return true;
         });
       });

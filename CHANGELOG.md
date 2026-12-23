@@ -4,11 +4,21 @@
 
 - **A forgotten `await` no longer looks like a success.** A workflow that returned right
   after `ctx.activity(…)` without `await` completed, and the activity never ran. The
-  workflow task now fails and names the call and its line. Once the code is corrected, the
-  run goes on. The same holds for `ctx.sleep()`, and for a group of them. A step that was
-  forgotten before others does run. If it failed, or is still open when the workflow
-  completes, the worker logs a warning
-  ([#187](https://github.com/durable-workflow/sdk-typescript/issues/187)).
+  workflow task now fails and names the call and its line, and the run goes on once the
+  code is corrected. This applies to activities, local activities, `ctx.sleep()` and
+  groups of them, when
+  - the workflow returns or continues as new before the step could start,
+  - the step failed, and the workflow completed without noticing, or
+  - the promise was used in place of the result, as in `Hello ${name}`, as an argument, or
+    in an expression that then threw a `TypeError`.
+
+  An error that the workflow throws itself still fails the run, whatever wasn't awaited
+  yet. A step that is still running when the workflow completes only gets a warning in the
+  log ([#187](https://github.com/durable-workflow/sdk-typescript/issues/187)).
+- **`.ignore()` for a step without `await` on purpose.** `ctx.activity(warmUp).ignore()`
+  says that the workflow doesn't need the outcome, not even a failure. **Before you
+  upgrade,** add it to such calls: a run whose ignored step failed used to complete, and
+  now it stays open until the code is changed.
 - **A wrong token is named.** If the first program stopped its worker because
   `client.start()` had failed, `worker.run()` ended with `register worker: aborted`, and
   that hid the real error. A worker that is stopped while it registers now ends without an

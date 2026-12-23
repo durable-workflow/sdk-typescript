@@ -239,6 +239,19 @@ record event past the refused point, the result is reported as
 `nondeterminism` instead, so a code change that introduces a refused shape
 also shows up as a replay failure.
 
+`step_never_awaited` covers activities, local activities, timers and groups of
+them. It is raised when the workflow returns or continues as new while a step
+that it called in the same task was never awaited, or while the failure of any
+step was never awaited, and when a step's promise is used in place of its
+result: in text, as an argument or result, or in an expression that throws a
+`TypeError`. The promise notes a read of a property that it doesn't have, which
+is how the last case is told apart from the workflow's own errors. A workflow
+that throws anything else fails as usual. A step that is still open when the
+workflow ends is only logged, because whether it ends in time is a matter of
+timing. `ignore()` leaves out the `await` on purpose. Losers of a selection,
+steps in a scope whose cancellation was requested, and runs whose cancellation
+was requested are exempt.
+
 ## Durable promises and rejections
 
 `DurablePromise` is a custom thenable, not a native `Promise`. Its settlement
