@@ -84,8 +84,9 @@
   This affects every release up to 0.5.7. It also happened with two open conditions, and
   when the workflow ended with a condition still open. Such a run doesn't go on by itself
   after the upgrade: send it any signal that the workflow declares, or run
-  `dw workflow:repair` until it goes on. If one condition was open while another one lost
-  a race, the run may stay stuck: terminate it and start it again.
+  `dw workflow:repair <workflow-id>` until it goes on, about three times. If one condition
+  was open while another one lost a race, the run may stay stuck: terminate it and start
+  the workflow again.
 
 ## 0.5.7 - 2026-12-23
 
