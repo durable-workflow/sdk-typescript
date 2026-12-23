@@ -11,15 +11,16 @@ case for case: the same workflow, activity, signal and update names, inputs
 and results, each on its own `qualification-typescript-replay-<case>` queue.
 
 Run it with Bash, Docker, curl, Node.js 22.18 or later and Python 3.10 or
-later, from a checkout that has both releases' `vVERSION` tags. Use a new
-output directory:
+later, from a checkout that has both releases' `vVERSION` tags. OUTPUT is a
+new directory, and VERSION and PREDECESSOR are npm releases, such as 0.6.2
+and 0.6.1:
 
 ```sh
-bash scripts/conformance/release_replay/run.sh ./replay-0.6.2 0.6.2 0.6.1
+bash scripts/conformance/release_replay/run.sh OUTPUT VERSION PREDECESSOR
 ```
 
 The third argument is the predecessor, the closest lower release with a
-retained set. Leave it out only for the first set of a chain, as 0.1.1 was.
+retained set. Leave it out only for the first set of a chain.
 `run.sh` installs each release with `install.sh npm:VERSION` into its own
 copy of the driver, so one process imports exactly one release. It then
 records the release's set. For each family:
@@ -69,7 +70,7 @@ from durable-workflow/.github at `corpus_revision`, the commit pinned in
 the tarball SHA-256 the registry serves, the `vVERSION` tag commit and the
 same Native image, and every export and the control match the manifest's
 digests. Move `corpus_revision` to the commit that retained the predecessor's
-set before each release. It now names the commit that retained 0.6.1. Then, on the same Native image:
+set before each release. Then, on the same Native image:
 
 - **offline**: the release replays the predecessor's six retained exports to
   their results with no new commands, and reports the retained control's
@@ -93,7 +94,7 @@ predecessor in the set.
 
 ```sh
 test/consumers/pack.sh
-bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.6.2 0.6.2 0.6.1
+bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz OUTPUT VERSION PREDECESSOR
 ```
 
 `--candidate` runs the same release comparison on a tarball packed from this
@@ -116,60 +117,9 @@ runs this on `main` and turns a passing run into the candidate receipt that
 
 ## Receipts
 
-[`conformance/receipts/0.1.1/release-replay`](../../../conformance/receipts/0.1.1/release-replay)
-holds the 0.1.1 run's install identity, set manifest and both reorder
-reports. 0.1.1 is the first set, so its predecessor is null.
-[`conformance/receipts/0.1.2/release-replay`](../../../conformance/receipts/0.1.2/release-replay)
-holds the same for 0.1.2, with predecessor 0.1.1, plus the predecessor's
-identity and `comparison.json`, the release comparison report: all six
-families and the control agree offline and live in both directions.
-[`conformance/receipts/0.2.0/release-replay`](../../../conformance/receipts/0.2.0/release-replay)
-holds the same for 0.2.0, with predecessor 0.1.2, and its `candidate/`
-directory holds the receipt the release candidate run produced before the
-tag.
-[`conformance/receipts/0.2.1/release-replay`](../../../conformance/receipts/0.2.1/release-replay)
-holds the same for 0.2.1, with predecessor 0.2.0.
-[`conformance/receipts/0.3.0/release-replay`](../../../conformance/receipts/0.3.0/release-replay)
-holds the same for 0.3.0, with predecessor 0.2.1.
-[`conformance/receipts/0.4.0/release-replay`](../../../conformance/receipts/0.4.0/release-replay)
-holds the same for 0.4.0, with predecessor 0.3.0.
-[`conformance/receipts/0.4.1/release-replay`](../../../conformance/receipts/0.4.1/release-replay)
-holds the same for 0.4.1, with predecessor 0.4.0.
-[`conformance/receipts/0.4.2/release-replay`](../../../conformance/receipts/0.4.2/release-replay)
-holds the same for 0.4.2, with predecessor 0.4.1.
-[`conformance/receipts/0.4.3/release-replay`](../../../conformance/receipts/0.4.3/release-replay)
-holds the same for 0.4.3, with predecessor 0.4.2.
-[`conformance/receipts/0.4.4/release-replay`](../../../conformance/receipts/0.4.4/release-replay)
-holds the same for 0.4.4, with predecessor 0.4.3.
-[`conformance/receipts/0.4.5/release-replay`](../../../conformance/receipts/0.4.5/release-replay)
-holds the same for 0.4.5, with predecessor 0.4.4.
-[`conformance/receipts/0.4.6/release-replay`](../../../conformance/receipts/0.4.6/release-replay)
-holds the same for 0.4.6, with predecessor 0.4.5.
-[`conformance/receipts/0.4.7/release-replay`](../../../conformance/receipts/0.4.7/release-replay)
-holds the same for 0.4.7, with predecessor 0.4.6.
-[`conformance/receipts/0.4.8/release-replay`](../../../conformance/receipts/0.4.8/release-replay)
-holds the same for 0.4.8, with predecessor 0.4.7.
-[`conformance/receipts/0.4.9/release-replay`](../../../conformance/receipts/0.4.9/release-replay)
-holds the same for 0.4.9, with predecessor 0.4.8.
-[`conformance/receipts/0.5.0/release-replay`](../../../conformance/receipts/0.5.0/release-replay)
-holds the same for 0.5.0, with predecessor 0.4.9.
-[`conformance/receipts/0.5.1/release-replay`](../../../conformance/receipts/0.5.1/release-replay)
-holds the same for 0.5.1, with predecessor 0.5.0.
-[`conformance/receipts/0.5.2/release-replay`](../../../conformance/receipts/0.5.2/release-replay)
-holds the same for 0.5.2, with predecessor 0.5.1.
-[`conformance/receipts/0.5.3/release-replay`](../../../conformance/receipts/0.5.3/release-replay)
-holds the same for 0.5.3, with predecessor 0.5.2.
-[`conformance/receipts/0.5.4/release-replay`](../../../conformance/receipts/0.5.4/release-replay)
-holds the same for 0.5.4, with predecessor 0.5.3.
-[`conformance/receipts/0.5.5/release-replay`](../../../conformance/receipts/0.5.5/release-replay)
-holds the same for 0.5.5, with predecessor 0.5.4.
-[`conformance/receipts/0.5.6/release-replay`](../../../conformance/receipts/0.5.6/release-replay)
-holds the same for 0.5.6, with predecessor 0.5.5.
-[`conformance/receipts/0.5.7/release-replay`](../../../conformance/receipts/0.5.7/release-replay)
-holds the same for 0.5.7, with predecessor 0.5.6.
-[`conformance/receipts/0.5.8/release-replay`](../../../conformance/receipts/0.5.8/release-replay)
-holds the same for 0.5.8, with predecessor 0.5.7.
-[`conformance/receipts/0.6.0/release-replay`](../../../conformance/receipts/0.6.0/release-replay)
-holds the same for 0.6.0, with predecessor 0.5.8.
-[`conformance/receipts/0.6.1/release-replay`](../../../conformance/receipts/0.6.1/release-replay)
-holds the same for 0.6.1, with predecessor 0.6.0.
+`conformance/receipts/<version>/release-replay` holds the newest release's
+install identity, its predecessor's identity, the set manifest, both reorder
+reports and `comparison.json`, the release comparison report. Its `candidate/`
+directory holds the receipt that the release candidate run produced before the
+tag. The receipts of a new release take the place of its predecessor's, which
+stay in the history of this repository.

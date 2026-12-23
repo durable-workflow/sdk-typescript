@@ -7,7 +7,7 @@
 #   bash scripts/conformance/release_replay/run.sh --candidate TARBALL OUTPUT VERSION PREDECESSOR
 #
 # OUTPUT must not exist. VERSION and PREDECESSOR are npm releases, such as
-# 0.1.2 and 0.1.1; this checkout must have their vVERSION tags. Native runs
+# 0.6.2 and 0.6.1; this checkout must have their vVERSION tags. Native runs
 # on SQLite as the current user on a loopback port, and is stopped and
 # restarted on the same database so every reader is a new process after the
 # writer stopped. The script writes OUTPUT/set, the set for
@@ -33,31 +33,8 @@ umask 077
 native_version=3.68.0
 image_index=sha256:84c170553e02c9764db8ae5016eeaf98141aea6f1ce5ad3d148e2dd6638532b6
 image=ghcr.io/durable-workflow/server@$image_index
-# The durable-workflow/.github commit that holds the predecessor's retained set:
-# the TypeScript 0.1.1, 0.1.2, 0.2.0, 0.2.1, 0.3.0, 0.4.0, 0.4.1, 0.4.2, 0.4.3, 0.4.4, 0.4.5, 0.4.6, 0.4.7, 0.4.8, 0.4.9, 0.5.0, 0.5.1, 0.5.2, 0.5.3, 0.5.4, 0.5.5, 0.5.6, 0.5.7, 0.5.8, 0.6.0 and 0.6.1 sets. 0.1.2 was
-# compared at f6dd1b1, which holds 0.1.1, 0.2.0 at 89f99c3, which holds 0.1.2,
-# 0.2.1 at c278b60, which holds 0.2.0, 0.3.0 at 8665dac, which holds 0.2.1,
-# 0.4.0 at b6ed023, which holds 0.3.0, 0.4.1 at 9d4b2ec, which holds 0.4.0,
-# 0.4.2 at 1a75075, which holds 0.4.1,
-# 0.4.3 at e361cf6, which holds 0.4.2,
-# 0.4.4 at 5d5765b, which holds 0.4.3,
-# 0.4.5 at 2b14c87, which holds 0.4.4,
-# 0.4.6 at 16e08c2, which holds 0.4.5,
-# 0.4.7 at 2c76d2d, which holds 0.4.6,
-# 0.4.8 at 1088825, which holds 0.4.7,
-# 0.4.9 at 48855a6, which holds 0.4.8,
-# 0.5.0 at af0f523, which holds 0.4.9,
-# 0.5.1 at 6f8f818, which holds 0.5.0,
-# 0.5.2 at dcbf36e, which holds 0.5.1,
-# 0.5.3 at 16cb8df, which holds 0.5.2,
-# 0.5.4 at 4599404, which holds 0.5.3,
-# 0.5.5 at dfcc753, which holds 0.5.4,
-# 0.5.6 at 115ed0e, which holds 0.5.5,
-# 0.5.7 at 1e97dca, which holds 0.5.6,
-# 0.5.8 at 9af6c4f, which holds 0.5.7,
-# 0.6.0 at 1aa1ce5, which holds 0.5.8,
-# and 0.6.1 at 669d85e, which holds 0.6.0.
-corpus_revision=eb08148224f3961728fbdf1bdad05c924f077ac3
+# The durable-workflow/.github commit that holds the predecessor's retained set.
+corpus_revision=a81d90fedb436a4fef7c159b346dc05c011d458e
 corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revision/conformance/cross-release-replay"
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results
