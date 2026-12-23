@@ -576,9 +576,14 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
           await eventually(async () => ((await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000);
           const events = (await handle.history()) as unknown as HistoryEvent[];
           const delivered = events.find((event) => event.event_type === 'CooperativeCancellationDelivered');
-          const at = (first ? 1 : 2) + (kind.startsWith('side effect') ? 1 : 0);
-          assert.equal(delivered?.payload['sequence'], at, name);
           const cleanups = events.filter((event) => event.event_type === 'ActivityCompleted');
+          if (first) {
+            // No worker had the run, so there is nothing to clean up: the Server closes it at once.
+            assert.deepEqual([delivered, cleanups], [undefined, []], name);
+            return;
+          }
+          const at = kind.startsWith('side effect') ? 3 : 2;
+          assert.equal(delivered?.payload['sequence'], at, name);
           assert.deepEqual(cleanups.map((event) => event.payload['sequence']), [at + 1, at + 2], name);
           await replayRecorded(cancelledAhead as never, events, [kind, first]);
         }),
