@@ -28,6 +28,17 @@ export type BigIntPayloadValue =
  * value at run time, because payloads come from workflow code; this type
  * documents the accepted shapes. A top-level `undefined` also encodes as
  * `null`.
+ *
+ * | Value | Encodes as |
+ * | --- | --- |
+ * | a safe integer, or a `bigint` of 64 bits | long |
+ * | another finite number, or {@link avroDouble} | double |
+ * | `Uint8Array` | bytes |
+ * | `null`, a boolean, a string, an array, a plain object | the same |
+ *
+ * A `Date` or another class instance, a function, a symbol, `undefined` inside a
+ * value, a cycle, a sparse array, `NaN` and an infinity are refused with a
+ * {@link CodecError}. Send a date as an ISO 8601 string.
  */
 export type EncodableValue =
   | null

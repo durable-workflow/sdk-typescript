@@ -365,6 +365,15 @@ export function frozenRetryPolicy(retry: NonNullable<ActivityOptions['retryPolic
 /**
  * An activity type, called from workflow code with `ctx.activity(reference, ...args)`.
  * `options` apply to every call; `withActivityOptions` derives a reference with others.
+ *
+ * Without a retry policy an activity gets one attempt.
+ *
+ * ```ts
+ * const charge = defineActivity<[orderId: string, amount: number], string>('orders.charge', {
+ *   startToCloseTimeout: 30,
+ *   retryPolicy: { maxAttempts: 5, backoffSeconds: [1, 5, 30], nonRetryableErrorTypes: ['CardDeclined'] },
+ * });
+ * ```
  */
 export function defineActivity<Args extends readonly unknown[] = readonly unknown[], Result = unknown>(
   name: string,
@@ -469,6 +478,27 @@ export function defineUpdate<Args extends readonly unknown[] = readonly unknown[
  * A workflow type. The first argument is its wire name, never taken from
  * `run`. `options` declares the signals, queries and updates it accepts,
  * and its revision.
+ *
+ * A wire name has 1 to 255 characters, without control characters or spaces
+ * around it.
+ *
+ * ```ts
+ * const fulfil = defineWorkflow('orders.fulfil', async (ctx, orderId: string, amount: number) => {
+ *   const receipt = await ctx.activity(charge, orderId, amount);
+ *   await ctx.sleep(5);
+ *   return { orderId, receipt };
+ * });
+ * ```
+ *
+ * The worker runs the function again from the start and gives it the recorded
+ * results, so it must do the same each time:
+ *
+ * - Call other systems from activities.
+ * - Wait with `ctx.sleep()` and `ctx.condition()`, not with `setTimeout`.
+ * - Take random numbers and IDs from `ctx.sideEffect()`.
+ * - Wait for several durable calls with `ctx.all()` or `ctx.race()`. The worker
+ *   refuses `Promise.all()` and `Promise.race()` of them
+ *   (`ungrouped_concurrent_await`), because their order would depend on timing.
  */
 export function defineWorkflow<Args extends readonly unknown[], Result>(
   name: string,

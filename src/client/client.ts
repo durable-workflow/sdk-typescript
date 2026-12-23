@@ -628,7 +628,15 @@ function namespacePath(name: string): string {
   return `/${segment(wireName('namespace', name))}`;
 }
 
-/** A client for one Server and namespace. */
+/**
+ * A client for one Server and namespace.
+ *
+ * ```ts
+ * const client = new Client({ endpoint: 'http://localhost:8080', token: process.env.DW_OPERATOR_TOKEN });
+ * const handle = await client.start(fulfil, { workflowId: 'order-42', taskQueue: 'orders', args: ['order-42', 1999] });
+ * console.log(await handle.result());
+ * ```
+ */
 export class Client {
   /** The HTTP transport every request goes through. */
   readonly transport: HttpTransport;
@@ -658,7 +666,11 @@ export class Client {
     return this.#payloads.resolve(value);
   }
 
-  /** Starts a workflow and returns a handle bound to the new (or reused) run. */
+  /**
+   * Starts a workflow and returns a handle bound to the new (or reused) run.
+   *
+   * Pass a wire name instead of a definition for a workflow in another language.
+   */
   async start<Args extends readonly unknown[], Result>(
     workflow: WorkflowDefinition<Args, Result> | string,
     options: StartWorkflowOptions<Args>,
@@ -763,6 +775,10 @@ export class Client {
    * malformed query with a `ServerError` (status 422); an answer whose
    * entries, count or token do not hold together is a `ServerError` with
    * reason `invalid_workflow_list`.
+   *
+   * ```ts
+   * const page = await client.listWorkflows({ query: 'WorkflowType = "orders.fulfil" AND OrderStage = "packed"' });
+   * ```
    */
   async listWorkflows(options: WorkflowListOptions = {}): Promise<WorkflowPage> {
     const query = workflowListQuery(options);
@@ -833,6 +849,10 @@ export class Client {
    * in lower case. A name in use is a `ServerError` (409,
    * `namespace_already_exists`). Creating, changing and deleting a namespace
    * need an administrator's credential.
+   *
+   * ```ts
+   * await client.createNamespace('orders-prod', { retentionDays: 14, maxWorkflowRunTimeoutSeconds: 86_400 });
+   * ```
    */
   async createNamespace(name: string, options: CreateNamespaceOptions = {}): Promise<NamespaceDescription> {
     return namespaceDescription('create namespace', await this.#namespaces('create namespace', 'POST', '', options, createNamespaceBody(name, options)));
@@ -1149,7 +1169,12 @@ export class WorkflowHandle<Result = unknown> {
     });
   }
 
-  /** Runs a query on a worker and returns its decoded result. */
+  /**
+   * Runs a query on a worker and returns its decoded result.
+   *
+   * Without a handler for it, the query fails with a
+   * {@link WorkflowQueryFailedError} whose reason is `rejected_unknown_query`.
+   */
   async query<Args extends readonly unknown[], R>(query: Name<QueryReference<Args, R>>, ...args: Args): Promise<R> {
     const name = nameOf('query', query);
     const body: Record<string, unknown> = { input: encodeArguments(args) };
@@ -1170,6 +1195,13 @@ export class WorkflowHandle<Result = unknown> {
    * Sends an update and waits for its outcome. The handler's result is
    * returned; a failed handler or a rejected update throws
    * `WorkflowUpdateFailedError`.
+   *
+   * Sending an update again under the same `requestId` returns the first
+   * outcome:
+   *
+   * ```ts
+   * const items = await handle.update(addItem, ['sku-1', 2], { requestId: 'add-sku-1' });
+   * ```
    */
   async update<Args extends readonly unknown[], R>(
     update: Name<UpdateReference<Args, R>>,
