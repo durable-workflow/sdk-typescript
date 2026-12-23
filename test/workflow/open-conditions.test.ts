@@ -288,6 +288,13 @@ describe('a race with a limited condition, after a signal that leaves it false',
       run.dispose();
       await replayable(definition, before.history.events);
     });
+
+    test(`the first signal after the original end ends such a run (${mode})`, async () => {
+      const definition = approval(9);
+      const { results, history } = await drive(definition, [(server) => server.advance(6).signal('go'), (server) => server.advance(7).signal('go')], older, mode);
+      assert.deepEqual(outcome(results.at(-1)), ['approved', false]);
+      await replayable(definition, history.events);
+    });
   }
 
   test('a limited condition in ctx.all() keeps its end too', async () => {
