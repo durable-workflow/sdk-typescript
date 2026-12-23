@@ -1,0 +1,81 @@
+{
+  "case": "activity_result_unsafe_long",
+  "boundary": "activity_result",
+  "status": "pass",
+  "notes": [
+    "An additional codec-level case at the activity_result boundary with the long_max payload."
+  ],
+  "binding": {
+    "incompatible": "worker longs: 'number'",
+    "compatible": "worker longs: 'bigint'"
+  },
+  "payload": {
+    "golden_case": "long_max",
+    "blob": "wwHioz3/VYAiNwT+//////////8B"
+  },
+  "workflow_id": "general-ts040-dr-activity-result-unsafe-long-39a28db2",
+  "run_id": "01MAGA2B9823JZ23K8E81ESSJ0",
+  "fault_event": "ActivityCompleted",
+  "fault_sequence": 5,
+  "codec_error": {
+    "expected": "unsafe_integer",
+    "fixture": null
+  },
+  "faults": [
+    {
+      "task_id": "01MAGA2BBH26EFTKHNCX27RFSS",
+      "polled": {
+        "lease_owner": "general-ts040-dr-activity-result-unsafe-long-39a28db2-incompatible-28a8f9e5",
+        "workflow_task_attempt": 1
+      },
+      "lease_owner": "general-ts040-dr-activity-result-unsafe-long-39a28db2-incompatible-28a8f9e5",
+      "workflow_task_attempt": 1,
+      "status": 200,
+      "type": "PayloadDecodeFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 5,
+      "message": "workflow history payload could not be decoded: unsafe_integer in ActivityCompleted at history sequence 5",
+      "codec_error": "unsafe_integer",
+      "at_ms": 123,
+      "consecutive_fault_count": 1,
+      "available_at": "2026-12-23T02:00:48.235000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    },
+    {
+      "task_id": "01MAGA2BBYQSE5V7KNQ41BV88Y",
+      "polled": {
+        "lease_owner": "general-ts040-dr-activity-result-unsafe-long-39a28db2-incompatible-28a8f9e5",
+        "workflow_task_attempt": 2
+      },
+      "lease_owner": "general-ts040-dr-activity-result-unsafe-long-39a28db2-incompatible-28a8f9e5",
+      "workflow_task_attempt": 2,
+      "status": 200,
+      "type": "PayloadDecodeFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 5,
+      "message": "workflow history payload could not be decoded: unsafe_integer in ActivityCompleted at history sequence 5",
+      "codec_error": "unsafe_integer",
+      "at_ms": 1253,
+      "consecutive_fault_count": 2,
+      "available_at": "2026-12-23T02:00:50.364000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    }
+  ],
+  "second_attempt_delay_ms": 1115,
+  "prefix_preserved": true,
+  "final_status": "completed",
+  "settled_work": {
+    "activity_executions": 1,
+    "activity_scheduled_events": 1,
+    "activity_completed_events": 1
+  },
+  "expected_settled_work": {
+    "activity_executions": 1,
+    "activity_scheduled_events": 1,
+    "activity_completed_events": 1
+  },
+  "result_matches": true,
+  "offline_replay": "pass"
+}
