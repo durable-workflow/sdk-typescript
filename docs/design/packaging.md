@@ -292,10 +292,11 @@ receipts under `conformance/receipts/<version>/release-replay/` and move
 `corpus_revision` to the commit that retained it, as the
 [release comparison](../../scripts/conformance/release_replay/README.md)
 describes. The receipts of the decode-recovery and worker-lifecycle checks of
-the npm tarball go next to them. `scripts/receipts.ts` says which cases each
-receipt must have, and the unit tests fail while the receipt of an earlier
-release is missing or incomplete. So the next release can't be prepared before
-the last one has its receipts.
+the npm tarball go next to them, and the previous release's receipts are
+removed. `scripts/receipts.ts` says which cases each receipt must have. The
+unit tests fail while the last release's receipts are incomplete or an older
+release still has some, so the next release can't be prepared before the last
+one has its receipts.
 
 On every change, the CI `Publish dry run` job packs the package with an
 unpublishable prerelease version (npm refuses a dry run over the published

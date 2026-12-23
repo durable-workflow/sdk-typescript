@@ -42,38 +42,12 @@ integrity:
 ```sh
 DW_ENDPOINT=http://127.0.0.1:8080 DW_AUTH_TOKEN="$TOKEN" \
   bash scripts/conformance/worker_lifecycle/run-lifecycle.sh \
-  typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" npm:0.6.1
+  typescript-worker-lifecycle.json "$CORPUS_CHECKOUT" npm:VERSION
 ```
 
-[`conformance/receipts/0.6.1/worker-lifecycle.json`](../../../conformance/receipts/0.6.1/worker-lifecycle.json)
-is that receipt for 0.6.1 on Native 3.68.0, from the
-[Worker lifecycle run](https://github.com/durable-workflow/sdk-typescript/actions/runs/51290948590)
-dispatched with release 0.6.1: all seven cells pass. The earlier receipts are
-[`conformance/receipts/0.6.0/worker-lifecycle.json`](../../../conformance/receipts/0.6.0/worker-lifecycle.json),
-[`conformance/receipts/0.5.8/worker-lifecycle.json`](../../../conformance/receipts/0.5.8/worker-lifecycle.json),
-[`conformance/receipts/0.5.7/worker-lifecycle.json`](../../../conformance/receipts/0.5.7/worker-lifecycle.json),
-[`conformance/receipts/0.5.6/worker-lifecycle.json`](../../../conformance/receipts/0.5.6/worker-lifecycle.json),
-[`conformance/receipts/0.5.5/worker-lifecycle.json`](../../../conformance/receipts/0.5.5/worker-lifecycle.json),
-[`conformance/receipts/0.5.4/worker-lifecycle.json`](../../../conformance/receipts/0.5.4/worker-lifecycle.json),
-[`conformance/receipts/0.5.3/worker-lifecycle.json`](../../../conformance/receipts/0.5.3/worker-lifecycle.json),
-[`conformance/receipts/0.5.2/worker-lifecycle.json`](../../../conformance/receipts/0.5.2/worker-lifecycle.json),
-[`conformance/receipts/0.5.1/worker-lifecycle.json`](../../../conformance/receipts/0.5.1/worker-lifecycle.json),
-[`conformance/receipts/0.5.0/worker-lifecycle.json`](../../../conformance/receipts/0.5.0/worker-lifecycle.json),
-[`conformance/receipts/0.4.9/worker-lifecycle.json`](../../../conformance/receipts/0.4.9/worker-lifecycle.json),
-[`conformance/receipts/0.4.8/worker-lifecycle.json`](../../../conformance/receipts/0.4.8/worker-lifecycle.json),
-[`conformance/receipts/0.4.7/worker-lifecycle.json`](../../../conformance/receipts/0.4.7/worker-lifecycle.json),
-[`conformance/receipts/0.4.6/worker-lifecycle.json`](../../../conformance/receipts/0.4.6/worker-lifecycle.json),
-[`conformance/receipts/0.4.5/worker-lifecycle.json`](../../../conformance/receipts/0.4.5/worker-lifecycle.json),
-[`conformance/receipts/0.4.4/worker-lifecycle.json`](../../../conformance/receipts/0.4.4/worker-lifecycle.json),
-[`conformance/receipts/0.4.3/worker-lifecycle.json`](../../../conformance/receipts/0.4.3/worker-lifecycle.json),
-[`conformance/receipts/0.4.2/worker-lifecycle.json`](../../../conformance/receipts/0.4.2/worker-lifecycle.json),
-[`conformance/receipts/0.4.1/worker-lifecycle.json`](../../../conformance/receipts/0.4.1/worker-lifecycle.json),
-[`conformance/receipts/0.4.0/worker-lifecycle.json`](../../../conformance/receipts/0.4.0/worker-lifecycle.json),
-[`conformance/receipts/0.3.0/worker-lifecycle.json`](../../../conformance/receipts/0.3.0/worker-lifecycle.json),
-[`conformance/receipts/0.2.1/worker-lifecycle.json`](../../../conformance/receipts/0.2.1/worker-lifecycle.json),
-[`conformance/receipts/0.2.0/worker-lifecycle.json`](../../../conformance/receipts/0.2.0/worker-lifecycle.json),
-[`conformance/receipts/0.1.2/worker-lifecycle.json`](../../../conformance/receipts/0.1.2/worker-lifecycle.json)
-and [`conformance/receipts/0.1.1/worker-lifecycle.json`](../../../conformance/receipts/0.1.1/worker-lifecycle.json).
+`conformance/receipts/<version>/worker-lifecycle.json` is the newest release's
+receipt, from the `Worker lifecycle` workflow dispatched with that release. All
+seven cells have to pass.
 
 `DW_AUTH_TOKEN_FILE` may name a private token file instead of
 `DW_AUTH_TOKEN`. The script installs the tarball, runs `negotiation` and

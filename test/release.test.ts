@@ -301,12 +301,12 @@ test('a check that did not run every case approves nothing', () => {
   assert.equal(evidenceRefusal({ root: made.root, tagRef: 'v1.2.3', tarball: made.tarball }), 'payload decode recovery: external_payload did not run');
 });
 
-test('every earlier release has complete receipts', () => {
+test('the last release has complete receipts, and no older one has any', () => {
   const current = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: string }).version;
-  const problems = receiptVersions(root)
-    // The receipts of this version come after it is published. 0.1.1 had no predecessor to compare with.
-    .filter((version) => version !== current && version !== '0.1.1')
-    .flatMap((version) => releaseReceiptProblems(join(root, 'conformance', 'receipts', version), version).map((problem) => `${version}: ${problem}`));
+  // The receipts of this version come after it is published.
+  const earlier = receiptVersions(root).filter((version) => version !== current);
+  assert.ok(earlier.length <= 1, `receipts of ${earlier.join(', ')}`);
+  const problems = earlier.flatMap((version) => releaseReceiptProblems(join(root, 'conformance', 'receipts', version), version).map((problem) => `${version}: ${problem}`));
   assert.deepEqual(problems, []);
 });
 
