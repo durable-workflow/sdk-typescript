@@ -26,7 +26,7 @@ function passOn(history: History, parent: string): void {
 
 async function replays(definition: ReturnType<typeof define>, history: History): Promise<void> {
   for (let length = 1; length <= history.events.length; length++) {
-    if (history.events[length]?.event_type === 'ScopeCancellationRequested') {
+    if (['ScopeCancellationRequested', 'ConditionWaitSatisfied'].includes(String(history.events[length]?.event_type))) {
       continue; // recorded together with the event before it
     }
     const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
@@ -77,6 +77,29 @@ describe('A scope opened right after scope.cancel()', () => {
       assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['cancelled', 'cleaned']);
       await replays(definition, history);
     });
+    test(`a condition that is already true ends in that scope, and the next step is cancelled, ${mode}`, async () => {
+      const definition = define(async (ctx) => {
+        let at = 'condition';
+        const inside = async (scope: ScopeContext): Promise<string> => {
+          await scope.condition('true', () => true);
+          at = 'activity';
+          return await scope.activity(work, 'never');
+        };
+        const outer = async (scope: ScopeContext): Promise<string> => {
+          scope.cancel('stop');
+          return await scope.cancellationScope(inside);
+        };
+        return await ctx.cancellationScope(outer).catch((error: unknown) => `${at} ${isCancelled(error)}`);
+      });
+      const { results, history } = await drive(definition, [(h) => passOn(h, String(h.events.find(({ event_type }) => event_type === 'CancellationScopeOpened')?.payload['scope_id']))], undefined, mode);
+      const checkpoint = results[1]?.steps.find((step) => step.kind === 'route' && step.route === 'cancellation-scopes/checkpoint');
+      assert.deepEqual(checkpoint !== undefined && 'commands' in checkpoint ? checkpoint.commands.map(({ command }) => command.type) : null, ['open_condition_wait', 'resolve_condition_wait']);
+      assert.equal(sent(results[1]).includes('schedule_activity'), false);
+      const last = results.at(-1);
+      assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(last), 'activity cancelled');
+      await replays(definition, history);
+    });
+
   }
 
   test('changes nothing for a scope that was opened before scope.cancel()', async () => {

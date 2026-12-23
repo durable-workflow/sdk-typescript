@@ -6366,7 +6366,7 @@ class RunCore {
         return 'none';
       }
       if (waiting.before > 0) {
-        return scope.taskUsed && this.#runRequest === null ? this.#deliverAfterCheckpoint(scope, waiting) : this.#holdFrom(waiting.at);
+        return this.#deliverAfter(scope, waiting);
       }
       return this.#deliverScope(scope, waiting.boundary, null, true);
     }
@@ -6394,15 +6394,29 @@ class RunCore {
    * task sends that by itself, and the next one delivers the cancellation in
    * place of the step that the workflow waits on now.
    */
-  #deliverAfterCondition(): 'none' {
+  #deliverAfterCondition(): 'none' | Promise<Delivery> {
+    const passes = ({ boundary, at }: UnsentBoundary): boolean => at < 0 || boundary.op?.condition?.done === true;
+    for (const scope of this.#scopes) {
+      const waiting = this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
+      if (waiting !== null && !passes(waiting)) {
+        return this.#deliverAfter(scope, waiting);
+      }
+    }
     const waiting = this.#runCancellationWaits() ? this.#runBoundary() : null;
-    return waiting === null || waiting.at < 0 || waiting.boundary.op?.condition?.done === true ? 'none' : this.#holdFrom(waiting.at);
+    return waiting === null || passes(waiting) ? 'none' : this.#holdFrom(waiting.at);
+  }
+
+  /** Sends the steps before the scope's wait first. The next task delivers, or this one if Native won't offer another. */
+  #deliverAfter(scope: ScopeState, waiting: UnsentBoundary): 'none' | Promise<Delivery> {
+    return scope.taskUsed && this.#runRequest === null ? this.#deliverAfterCheckpoint(scope, waiting) : this.#holdFrom(waiting.at);
   }
 
   /** Sends the steps before the wait by themselves and delivers in this task, because Native won't offer another one. */
   async #deliverAfterCheckpoint(scope: ScopeState, { boundary, at }: UnsentBoundary): Promise<Delivery> {
     const before = this.#outbox.slice(0, at);
-    const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
+    // The checkpoint of a task that ended a condition may open the wait that it ended.
+    const allowed = this.#resolvesCondition() ? 'open_condition_wait' : null;
+    const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && entry.step.command.type !== allowed && NOT_CHECKPOINTABLE.has(entry.step.command.type));
     if (closer !== undefined) {
       const { type } = (closer.step as Extract<Step, { kind: 'command' }>).command;
       throw this.#poison(
