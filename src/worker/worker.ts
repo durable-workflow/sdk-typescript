@@ -1042,16 +1042,20 @@ function describeReason(reason: unknown): string {
   }
 }
 
-const SDK_FILES = new URL('..', import.meta.url).href;
-
 /** An error's stack without the calls inside this SDK and Node.js, which say nothing about the author's code. */
 function ownStack(stack: unknown): unknown {
   if (typeof stack !== 'string') {
     return stack;
   }
+  let sdk: string;
+  try {
+    sdk = new URL('..', import.meta.url).href;
+  } catch {
+    return stack; // a CommonJS bundle has no import.meta.url
+  }
   const lines = stack.split('\n');
   const isCall = (line: string): boolean => /^\s+at /.test(line);
-  const own = lines.filter((line) => !isCall(line) || !(line.includes(SDK_FILES) || line.includes('(node:') || line.includes('at node:') || line.includes('async node:') || /\((?:<anonymous>|native)\)$/.test(line)));
+  const own = lines.filter((line) => !isCall(line) || !(line.includes(sdk) || line.includes('(node:') || line.includes('at node:') || line.includes('async node:') || /\((?:<anonymous>|native)\)$/.test(line)));
   // Without a line of its own, as in a bundle, the whole stack is worth more.
   return own.some(isCall) ? own.join('\n') : stack;
 }

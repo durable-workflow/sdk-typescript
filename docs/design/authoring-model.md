@@ -248,9 +248,11 @@ inside a text, and when reading a property that only the result has ends in a
 cases are told apart from the workflow's own errors. Text in a log is allowed.
 A workflow that throws anything else fails as usual.
 
-A step that started and that nobody awaited is only logged, if it failed or is
-still open when the workflow ends: whether that happens in time is a matter of
-timing. `ignore()` leaves out the `await` on purpose. Losers of a selection,
+A step that nobody awaited is only logged when it started, unless it completed:
+whether it ends before the workflow does is a matter of timing. It is also only
+logged when the workflow got past another `await` after the call, such as a
+local activity or a signal that was already there: that outcome may have
+decided that the step isn't needed. `ignore()` leaves out the `await` on purpose. Losers of a selection,
 steps in a scope whose cancellation was requested, and runs whose cancellation
 was requested are exempt.
 

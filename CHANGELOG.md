@@ -11,8 +11,9 @@
   promise itself as an argument, or `receipt.items.length`, which throws a `TypeError`.
 
   An error that the workflow throws itself still fails the run, whatever wasn't awaited
-  yet. If a step did start and nobody awaited it, the run completes as before, and the log
-  has a warning when the step had failed or was still open
+  yet. The run also completes as before if a step did start, or if the workflow awaited
+  something else after the call and then didn't need the step. The log has a warning then,
+  unless the step had completed
   ([#187](https://github.com/durable-workflow/sdk-typescript/issues/187)).
 - **`.ignore()` for a step without `await` on purpose.** `ctx.activity(warmUp).ignore()`
   says that the workflow doesn't need the outcome, and the log has no warning.

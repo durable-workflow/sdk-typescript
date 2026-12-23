@@ -16,6 +16,34 @@ type Reaction = {
   reject: (reason: unknown) => void;
 };
 
+/** A place in the code, as a stack that is only formatted when it is read. */
+export type CallSite = { stack?: unknown } | null;
+
+/** A read of a property that a promise doesn't have. */
+export interface MisRead {
+  readonly property: string;
+  readonly call: CallSite;
+}
+
+/** Remembers the line that called `callee`. */
+export function callSite(callee: (...args: never[]) => unknown): CallSite {
+  if (typeof Error.captureStackTrace !== 'function') {
+    return null;
+  }
+  const holder: { stack?: unknown } = {};
+  const limit = Error.stackTraceLimit;
+  Reflect.set(Error, 'stackTraceLimit', 1);
+  Error.captureStackTrace(holder, callee);
+  Reflect.set(Error, 'stackTraceLimit', limit);
+  return holder;
+}
+
+/** The innermost line of a stack: `at charge (file:///…/order.ts:12:9)`. */
+export function lineOf(call: CallSite): string | null {
+  const stack = call?.stack; // not a string if the application formats stacks itself
+  return typeof stack === 'string' ? (stack.split('\n').find((each) => /^\s*at /.test(each))?.trim() ?? null) : null;
+}
+
 type Listener = (fulfilled: boolean, value: unknown) => void;
 
 const PENDING = 0;
@@ -28,7 +56,10 @@ let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
 let watchInternal: (promise: DurablePromise<unknown>, onObserved: (() => void) | null) => void;
 let abandonInternal: (promise: DurablePromise<unknown>) => void;
-let misuseInternal: (promise: DurablePromise<unknown>) => { ignored: boolean; read: string | null };
+let orderInternal: (promise: DurablePromise<unknown>) => { made: number; passed: number };
+/** Counts promises made and awaits passed, to tell which came first. */
+let clock = 0;
+let misuseInternal: (promise: DurablePromise<unknown>) => { ignored: boolean; reads: readonly MisRead[] };
 let onTextInternal: (promise: DurablePromise<unknown>, listener: () => void) => void;
 
 /**
@@ -44,8 +75,10 @@ export class DurablePromise<T> implements PromiseLike<T> {
   #listeners: Listener[] | null = [];
   #consumed = false;
   #onObserved: (() => void) | null = null;
+  readonly #made = ++clock;
+  #passed = 0;
   #ignored = false;
-  #read: string | null = null;
+  #reads: MisRead[] = [];
   #onText: (() => void) | null = null;
 
   /** Always `DurablePromise`. */
@@ -78,6 +111,9 @@ export class DurablePromise<T> implements PromiseLike<T> {
     onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
   ): Promise<R1 | R2> {
     this.#consumed = true;
+    if (this.#state !== PENDING) {
+      this.#passed = ++clock;
+    }
     this.#onObserved?.();
     const inner = new Promise<T>((resolve, reject) => {
       if (this.#state === FULFILLED) {
@@ -108,6 +144,9 @@ export class DurablePromise<T> implements PromiseLike<T> {
     }
     this.#state = fulfilled ? FULFILLED : REJECTED;
     this.#value = value;
+    if (this.#consumed) {
+      this.#passed = ++clock;
+    }
     const reactions = this.#reactions;
     const listeners = this.#listeners ?? [];
     this.#reactions = [];
@@ -148,19 +187,21 @@ export class DurablePromise<T> implements PromiseLike<T> {
       promise.#reactions = null;
       promise.#listeners = null;
     };
-    misuseInternal = (promise) => ({ ignored: promise.#ignored, read: promise.#read });
+    orderInternal = (promise) => ({ made: promise.#made, passed: promise.#passed });
+    misuseInternal = (promise) => ({ ignored: promise.#ignored, reads: promise.#reads });
     onTextInternal = (promise, listener) => {
       promise.#onText = listener;
     };
     // Reads of a property that the promise doesn't have end up here, such as
     // `receipt.items` without the `await`.
     const missing = new Proxy(Object.create(Object.prototype) as object, {
-      get(target, key, receiver: unknown) {
+      get: function noteRead(target, key, receiver: unknown): unknown {
         const known = typeof key === 'symbol' ? key !== Symbol.iterator && key !== Symbol.asyncIterator : key in target || key === 'toJSON';
-        if (!known && typeof receiver === 'object' && receiver !== null && #read in receiver) {
-          (receiver as DurablePromise<unknown>).#read ??= String(key);
+        if (!known && typeof receiver === 'object' && receiver !== null && #reads in receiver) {
+          const promise = receiver as DurablePromise<unknown>;
+          promise.#reads = [...promise.#reads.slice(-7), { property: String(key), call: callSite(noteRead) }];
         }
-        return Reflect.get(target, key, receiver) as unknown;
+        return Reflect.get(target, key, receiver);
       },
     });
     Object.setPrototypeOf(DurablePromise.prototype, missing);
@@ -186,8 +227,13 @@ export function consumed(promise: DurablePromise<unknown>): boolean {
   return consumedInternal(promise);
 }
 
-/** Whether workflow code said that it doesn't await the promise, and the first property it read that a promise doesn't have. */
-export function misuse(promise: DurablePromise<unknown>): { ignored: boolean; read: string | null } {
+/** Whether workflow code got the outcome of `promise` after it made `earlier`. */
+export function passedSince(promise: DurablePromise<unknown>, earlier: DurablePromise<unknown>): boolean {
+  return orderInternal(promise).passed > orderInternal(earlier).made;
+}
+
+/** Whether workflow code said that it doesn't await the promise, and the last reads of properties that a promise doesn't have. */
+export function misuse(promise: DurablePromise<unknown>): { ignored: boolean; reads: readonly MisRead[] } {
   return misuseInternal(promise);
 }
 
