@@ -17,7 +17,11 @@ export interface PayloadEnvelope {
   blob: string;
 }
 
-/** How `LongValue`s decode: `number` (refusing unsafe integers) or `bigint`. */
+/**
+ * How `LongValue`s decode: `number` (refusing unsafe integers) or `bigint`.
+ *
+ * With `number`, an integer beyond ±(2^53−1) is refused with `unsafe_integer`.
+ */
 export type LongDecoding = 'number' | 'bigint';
 
 /** Options for decoding envelopes. */
