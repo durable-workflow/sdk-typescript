@@ -138,7 +138,7 @@ export interface EvidenceInput {
 }
 
 function git(root: string, args: readonly string[]): string {
-  return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); // NOSONAR: PATH is the maintainer's or the runner's own
 }
 
 function gitSucceeds(root: string, args: readonly string[]): boolean {

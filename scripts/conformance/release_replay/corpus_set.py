@@ -254,6 +254,7 @@ def release_key(version):
 # ------------------------------------------------------------ release comparison
 
 def set_path(version):
+    version = ".".join(str(part) for part in release_key(version))
     return f"sets/typescript/{PACKAGE_KEY}/{version}/{BACKEND}"
 
 

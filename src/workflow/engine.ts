@@ -7687,6 +7687,28 @@ export class WorkflowContext {
    * await first.cancelLosers();
    * return first.key;
    * ```
+   *
+   * An approval that ends a race has to be a signal. If an update makes the
+   * condition in a race, a group or a cancellation scope true, the workflow
+   * waits on ([server#2153](https://github.com/durable-workflow/server/issues/2153)).
+   *
+   * A cancellation request doesn't reach a workflow that waits for a condition
+   * or a child workflow in `race`, `any` or `all`
+   * ([server#2049](https://github.com/durable-workflow/server/issues/2049)).
+   * For a race with a condition, put a scope around the race and the cleanup
+   * in a shield:
+   *
+   * ```ts
+   * try {
+   *   await ctx.cancellationScope((scope) =>
+   *     scope.race({ approved: scope.condition('approved', () => approved), tooLate: scope.sleep(172_800) }));
+   * } catch (error) {
+   *   if (error instanceof CancelledError) {
+   *     await ctx.cancellationShield(() => ctx.activity(releaseOrder, orderId));
+   *   }
+   *   throw error;
+   * }
+   * ```
    */
   race<const M extends SelectionMembers>(members: M): SelectionHandle<SelectionValue<M>> {
     const run = core(this);
@@ -7703,7 +7725,8 @@ export class WorkflowContext {
    * The same selection, resolving with the first member to succeed. Native
    * has no first-success selection, so when the recorded winner failed this
    * awaits the remaining member. If both fail it rejects with an
-   * AggregateError in member order.
+   * AggregateError in member order. What {@link WorkflowContext.race} says
+   * about updates and cancellation applies here too.
    */
   any<const M extends SelectionMembers>(members: M): SelectionHandle<SelectionValue<M>> {
     const run = core(this);
