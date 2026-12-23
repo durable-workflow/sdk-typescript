@@ -46,6 +46,21 @@ test('the history that all SDKs share: other options for every step', async () =
   assert.equal(ended.outcome === 'completed' ? ended.result : JSON.stringify(ended), 'done');
 });
 
+test('a child whose recorded policy request_cancel is gone goes on with request_cancellation', async () => {
+  const shared = readFileSync(new URL('./fixtures/upgrade/changed-options.json', import.meta.url), 'utf8').replaceAll('"parent_close_policy": "terminate"', '"parent_close_policy": "request_cancel"');
+  assert.match(shared, /"request_cancel"/);
+  const history = (JSON.parse(shared) as { history_events: Array<HistoryEvent & { type: string }> }).history_events.map((event) => ({ ...event, event_type: event.type }));
+  const definition = defineWorkflow('shared.changed-options', async (ctx) => {
+    await ctx.activity(defineActivity<[{ n: number }], string>('shared.changed-options-activity'), { n: 1 });
+    await ctx.child('shared.changed-options-child', { args: [{ n: 2 }], parentClosePolicy: 'request_cancellation' });
+    await ctx.sleep(3600);
+    await ctx.cancellationScope((scope) => scope.sleep(3600));
+    return 'done';
+  });
+  const ended = await replay(definition, history, { decodePayload });
+  assert.equal(ended.outcome === 'completed' ? ended.result : JSON.stringify(ended), 'done');
+});
+
 describe('a step that is in history', () => {
   /** Records `before`'s first task, and replays it with `after`. */
   const replayed = async (before: Body, after: Body) => {
