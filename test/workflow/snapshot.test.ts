@@ -3,11 +3,9 @@
 // recorded with the change, and get it again on every cold replay.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { avroDouble, defineActivity, defineSignal, defineWorkflow, encodeValue, fromEnvelope, type HistoryEvent, replay, type ReplayOptions, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { avroDouble, defineActivity, defineSignal, defineWorkflow, encodeValue, type HistoryEvent, replay, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
 import { EVERY_CAPABILITY } from '../../src/workflow/engine.ts';
 import { snapshot } from '../../src/workflow/snapshot.ts';
 import { options } from './support.ts';
@@ -77,69 +75,27 @@ test('a workflow that changes its input and what it receives leaves the history 
   }
 });
 
-describe('runs of 0.5.8, whose history holds the values as they were at the end of the task', () => {
-  const old = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'changed-values', 'sdk-0.5.8.json'), 'utf8')) as Record<'argument' | 'sideEffect', HistoryEvent[]>;
-  const work = defineActivity<[{ v: number }], number>('u.act');
-  const other = defineActivity('u.other');
-  const run = async (body: (ctx: WorkflowContext) => Promise<unknown>, history: HistoryEvent[], extra: ReplayOptions = {}): Promise<unknown> => {
-    const result = await replay(defineWorkflow('u', body), history, extra);
-    return result.outcome === 'nondeterminism' ? result.nondeterminism.message : result.outcome;
+test('a result that the workflow still changes in its last task replays as it was recorded', async () => {
+  const body = async (ctx: WorkflowContext): Promise<unknown> => {
+    const state = { done: 0, closed: false };
+    const job = ctx.activity(defineActivity<[{ v: number }], number>('u.act'), { v: 1 });
+    void job.then(async () => {
+      for (let turn = 0; turn < 4; turn++) {
+        await null;
+      }
+      state.closed = true;
+    });
+    state.done = await job;
+    return state;
   };
-
-  const argument = async (ctx: WorkflowContext): Promise<void> => {
-    const value = { v: 1 };
-    const started = ctx.activity(work, value);
-    value.v = 2;
-    await started;
-    await ctx.sleep(6);
-  };
-  const count = async (ctx: WorkflowContext, change: boolean): Promise<void> => {
-    const state = await ctx.sideEffect(() => ({ n: 1 }));
-    if (change) {
-      state.n++;
-    }
-    await (state.n === 2 ? ctx.activity(work, { v: 7 }) : ctx.activity(other));
-    await ctx.sleep(6);
-  };
-
-  test('a changed argument is reported by replay() and accepted by name', async () => {
-    assert.match(String(await run(argument, old.argument)), /differ from the recorded ones/);
-    assert.equal(await run(argument, old.argument, { acceptChangedArguments: ['u.act'] }), 'open');
-  });
-
-  test('a worker goes on with a changed argument unless it is told to block', async () => {
-    const replayed = new WorkflowRun(defineWorkflow('u', argument), options({ capabilities: EVERY_CAPABILITY, decodePayload: (payload) => fromEnvelope(payload) }));
-    const { outcome } = await replayed.activate(old.argument);
-    replayed.dispose();
-    assert.equal(outcome, 'open');
-  });
-
-  test('a result that the workflow still changes in its last task replays as it was recorded', async () => {
-    const body = async (ctx: WorkflowContext): Promise<unknown> => {
-      const state = { done: 0, closed: false };
-      const job = ctx.activity(work, { v: 1 });
-      void job.then(async () => {
-        for (let turn = 0; turn < 4; turn++) {
-          await null;
-        }
-        state.closed = true;
-      });
-      state.done = await job;
-      return state;
-    };
-    const events = [
-      { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
-      { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'u.act', activity_execution_id: 'a' } },
-      { sequence: 3, event_type: 'ActivityCompleted', payload: { sequence: 1, activity_execution_id: 'a', result: 7 } },
-      { sequence: 4, event_type: 'WorkflowCompleted', payload: { output: { done: 7, closed: true } } },
-    ] as unknown as HistoryEvent[];
-    assert.equal(await run(body, events), 'completed');
-  });
-
-  test('a changed side effect gets the change twice, and ctx.patched() keeps it out of the old run', async () => {
-    assert.match(String(await run((ctx) => count(ctx, true), old.sideEffect)), /scheduled activity u\.other, where history records activity u\.act/);
-    assert.equal(await run(async (ctx) => count(ctx, await ctx.patched('count-once')), old.sideEffect), 'open');
-  });
+  const events = [
+    { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+    { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'u.act', activity_execution_id: 'a' } },
+    { sequence: 3, event_type: 'ActivityCompleted', payload: { sequence: 1, activity_execution_id: 'a', result: 7 } },
+    { sequence: 4, event_type: 'WorkflowCompleted', payload: { output: { done: 7, closed: true } } },
+  ] as unknown as HistoryEvent[];
+  const result = await replay(defineWorkflow('u', body), events);
+  assert.equal(result.outcome, 'completed', JSON.stringify(result));
 });
 
 describe('snapshot()', () => {

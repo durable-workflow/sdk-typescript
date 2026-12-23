@@ -4,26 +4,10 @@
 // cancellation is delivered at the members that were sent.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import {
-  type ActivationResult,
-  CancelledError,
-  defineActivity,
-  defineSignal,
-  defineWorkflow,
-  fromEnvelope,
-  type HistoryEvent,
-  replay,
-  type ScopeContext,
-  type WorkflowContext,
-  type WorkflowDefinition,
-} from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type ScopeContext, type WorkflowContext, type WorkflowDefinition } from '../../src/index.ts';
 import { capabilities } from '../corpus/harness.ts';
-import { cancelledScopes } from './fixtures/cancelled-scopes/workflows.ts';
-import { heldGroups, stop as recordedStop } from './fixtures/held-groups/workflows.ts';
 import { drive, type History } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -263,42 +247,3 @@ interface Recorded {
   expect: 'same' | 'blocked';
   history: HistoryEvent[];
 }
-
-describe('runs recorded by SDK 0.4.2 on Server 3.73.0', () => {
-  const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'held-groups', 'sdk-0.4.2.json'), 'utf8')) as Recorded[];
-  assert.equal(recordedStop.name, 'held.go');
-  for (const run of recorded) {
-    test(`${run.workflow_type}: ${run.note}`, async () => {
-      const definition = heldGroups.get(run.workflow_type);
-      assert.ok(definition !== undefined);
-      const replayed = await replay(definition, run.history, { capabilities: capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
-      assert.equal(replayed.outcome, run.expect === 'blocked' ? 'nondeterminism' : 'open', JSON.stringify(replayed));
-      assert.deepEqual(replayed.steps, []);
-    });
-  }
-});
-
-describe('runs recorded by SDK 0.4.3 that call into a cancelled scope', () => {
-  const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'cancelled-scopes', 'sdk-0.4.3.json'), 'utf8')) as Array<{
-    workflow_type: string;
-    /** `blocked`: 0.4.3 could not go on after the cancellation. */
-    outcome: 'completed' | 'blocked';
-    result: unknown;
-    history: HistoryEvent[];
-  }>;
-  for (const run of recorded) {
-    test(`${run.workflow_type}: ${run.outcome === 'completed' ? 'completes with the same result and nothing new' : 'goes on from where it was blocked'}`, async () => {
-      const definition = cancelledScopes.get(run.workflow_type);
-      assert.ok(definition !== undefined);
-      const replayed = await replay(definition, run.history);
-      if (run.outcome === 'completed') {
-        assert.equal(replayed.outcome === 'completed' ? 'completed' : JSON.stringify(replayed), 'completed');
-        assert.deepEqual(replayed.steps, []);
-        assert.deepEqual(replayed.outcome === 'completed' ? replayed.result : null, run.result);
-      } else {
-        assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
-        assert.deepEqual(replayed.steps.map((entry) => (entry.kind === 'command' ? entry.command.type : entry.kind)), ['schedule_activity']);
-      }
-    });
-  }
-});

@@ -233,8 +233,6 @@ interface ScopeState {
   readonly root: boolean;
   readonly parent: ScopeState | null;
   shieldParent: boolean;
-  /** Whether `shieldParent` comes from a cancellation shield around the call, not from its options. */
-  shieldedByBody: boolean;
   /** Its place in the order in which this run opened scopes and began shields. */
   openedAt: number;
   /** Whether the request for its cancellation is among the steps so far. `cancel()` sets `requested` before the steps called earlier are sent. */
@@ -2930,7 +2928,6 @@ class RunCore {
     // whose parent is inside the same shield is still cancelled with its parent.
     const shielded = [...this.#shields].some((shield) => shield > parent.openedAt);
     const scope = this.#newScope(parent, options.shieldParent === true || shielded);
-    scope.shieldedByBody = options.shieldParent !== true && shielded;
     scope.handle = handle as DurablePromise<unknown>;
     this.#slots.push({ type: 'scope', scope });
     const context = new ScopeContext(this, scope);
@@ -2956,7 +2953,6 @@ class RunCore {
       root: parent === null,
       parent,
       shieldParent,
-      shieldedByBody: false,
       openedAt: ++this.#opened,
       requestSent: false,
       taskUsed: false,
@@ -3357,8 +3353,8 @@ class RunCore {
       return;
     }
     // A false wake: the same logical wait opens again, at the next sequence
-    // or where history records it.
-    condition.current = condition.reopened ?? (this.#completion === null ? this.#reopen(condition, timeout) : this.#reopenAfterEnd(condition, timeout));
+    // or where history records it. After the workflow's end it stays closed.
+    condition.current = condition.reopened ?? (this.#completion === null ? this.#reopen(condition, timeout) : null);
     condition.reopened = null;
   }
 
@@ -3399,23 +3395,6 @@ class RunCore {
     };
     condition.scope.ops.add(op);
     this.#commitOp(op, this.#allocate());
-    return op;
-  }
-
-  /**
-   * The workflow has ended, so the condition doesn't open again. The Server
-   * holds the end back while signals wait to be applied. SDK 0.5.7 and earlier
-   * opened the condition again then, and replay follows what they recorded.
-   */
-  #reopenAfterEnd(condition: ConditionState, timeout: number | null): OpState | null {
-    const last = this.#outbox.at(-1);
-    const end = last !== undefined && last.sequence === null && last.auto !== true ? this.#outbox.pop() : undefined;
-    const recorded = this.#nextRecord();
-    const again = recorded?.event_type === 'ConditionWaitOpened' && recorded.payload['condition_wait_occurrence_id'] === condition.fields['condition_wait_occurrence_id'];
-    const op = again ? this.#reopen(condition, timeout) : null;
-    if (end !== undefined) {
-      this.#outbox.push(end);
-    }
     return op;
   }
 
@@ -3988,13 +3967,10 @@ class RunCore {
   }
 
   /**
-   * SDK 0.5.6 and earlier opened a wait although the workflow already had the
-   * signal, and the run then waited forever. History tells: the wait `op` is
-   * recorded and still open, and a signal of its name is in the buffer. Such
-   * a run goes on once a task finds it, which gives the wait the signal and
-   * records that, so that a replay does it at the same place. The same happens
-   * to a signal that arrives while the task that opens a wait or a race runs,
-   * if the Server gives it to an earlier wait that lost its race.
+   * A signal that arrives while the task that opens a wait or a race runs can
+   * go to an earlier wait that lost its race. The new wait is then open, and
+   * its signal is in the buffer. The next task gives the wait the signal and
+   * records that, so that a replay does it at the same place.
    */
   #releaseStuckWait(): boolean {
     if (this.#routes === undefined || this.#turns?.readOnly === true || this.#completion !== null || this.#closed) {
@@ -4746,7 +4722,7 @@ class RunCore {
     this.#slots = [];
     for (const [index, slot] of slots.entries()) {
       this.#reopenAsRecorded();
-      if (slot.type === 'op' && slot.op.kind === 'signal' && !this.#opensAsRecorded() && this.#takeSignalAhead(slot.op)) {
+      if (slot.type === 'op' && slot.op.kind === 'signal' && this.#takeSignalAhead(slot.op)) {
         this.#decidedAhead = true;
         continue;
       }
@@ -5577,16 +5553,10 @@ class RunCore {
   }
 
   /**
-   * Whether history records that the next wait was sent, as SDK 0.5.6 and
-   * earlier did although its signal was there. It then goes on as recorded.
-   * {@link #separate} keeps a later wait from looking like it.
+   * Records an empty side effect if the last wait or race was decided without
+   * a record, and nothing was recorded since. It stays in the format because
+   * history can't tell it from a side effect of the workflow's own.
    */
-  #opensAsRecorded(): boolean {
-    const recorded = this.#nextRecord();
-    return recorded?.event_type === 'SignalWaitOpened' && raceOpenedBy(recorded) === null;
-  }
-
-  /** Records an empty side effect if the last wait or race was decided without a record, and nothing was recorded since. */
   #separate(): void {
     if (this.#decidedAhead) {
       const sequence = this.#allocate();
@@ -5600,7 +5570,7 @@ class RunCore {
    * Takes back a race that was committed and not sent, because a signal that
    * is applied after the outcome that led to the race already decides it. A
    * race that is already decided starts nothing. Returns false for a race
-   * that history records as sent.
+   * that was sent.
    */
   #withdrawRace(race: CombinatorState, decided = true): boolean {
     const { base, span, before } = race;
@@ -5609,9 +5579,6 @@ class RunCore {
     }
     const sent = this.#outbox.slice(-span);
     if (sent.length !== span || sent.some((entry, index) => entry.sequence !== base + index || entry.activation !== this.#activation)) {
-      return false;
-    }
-    if (this.#history.slice(this.#cursor).some((event) => this.#isRecord(event) && raceOpenedBy(event) === race.id)) {
       return false;
     }
     this.#outbox.splice(-span);
@@ -5689,9 +5656,7 @@ class RunCore {
   /** Workflow code awaits a member that lost its race and never started, or a wait that lost: it starts now, as a call of its own. */
   #startLoser(op: OpState): void {
     watch(op.promise, null);
-    const next = this.#nextRecord()?.payload;
-    if (inspect(op.promise).settled || this.halted || (op.seq !== null && next?.['operation_sequence'] === op.seq)) {
-      // SDK 0.5.6 and earlier waited for a wait that lost, and the run's cancellation was delivered there.
+    if (inspect(op.promise).settled || this.halted) {
       return;
     }
     op.replaced = true;
@@ -5848,10 +5813,6 @@ class RunCore {
     const recorded = this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence);
     if (recorded !== undefined) {
       scope.id = String(recorded.payload['scope_id']);
-      if (scope.shieldedByBody) {
-        // 0.5.0 and earlier opened a scope inside a shield like any other.
-        scope.shieldParent = recorded.payload['shield_parent'] === true;
-      }
     } else {
       const routes = this.#routes;
       if (routes === undefined) {
@@ -6111,11 +6072,8 @@ class RunCore {
    * sequence wins if a side-effect `.then` adds another.
    *
    * A condition wait that opened again is awaited at its latest opening.
-   * `recorded` is the sequence of a delivery in history, which may name an
-   * earlier opening: SDK 0.4.3 and earlier always chose the first one, and
-   * Native accepted it if the wait closed after the request.
    */
-  #boundary(scope: ScopeState, descend: boolean, recorded: unknown = null): Boundary | null {
+  #boundary(scope: ScopeState, descend: boolean): Boundary | null {
     let best: Boundary | null = null;
     let order = Number.POSITIVE_INFINITY;
     const consider = (at: number, boundary: Boundary): void => {
@@ -6127,7 +6085,7 @@ class RunCore {
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
         const closed = op.condition !== null && op.condition.current !== op;
-        const boundary = closed && op.seq !== recorded ? null : opBoundary(op);
+        const boundary = closed ? null : opBoundary(op);
         if (boundary !== null) {
           consider(op.seq as number, boundary);
         }
@@ -6243,8 +6201,8 @@ class RunCore {
   }
 
   /** Where the run's cancellation interrupts the workflow. */
-  #runBoundary(recorded: unknown = null): UnsentBoundary | null {
-    return this.#unsentBoundary(this.#boundary(this.rootScope, false, recorded));
+  #runBoundary(): UnsentBoundary | null {
+    return this.#unsentBoundary(this.#boundary(this.rootScope, false));
   }
 
   /**
@@ -6424,7 +6382,7 @@ class RunCore {
     if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#outbox.length > 0 || !isOutsideOutcome(event)) {
       return null;
     }
-    const boundary = this.#heldRunBoundary(this.#cursor + 1) ?? this.#overtakenRunBoundary();
+    const boundary = this.#heldRunBoundary() ?? this.#overtakenRunBoundary();
     return boundary !== null && this.#ends(boundary, event) ? this.#deliverRun(boundary, null) : null;
   }
 
@@ -6439,8 +6397,7 @@ class RunCore {
    * outcome, and its next step sees the cancellation.
    *
    * The same goes for a step that started after a scope had seen its
-   * cancellation: that is a cleanup, in a shield or started by SDK 0.4.4 or
-   * earlier, and what it achieved counts.
+   * cancellation: that is a cleanup in a shield, and what it achieved counts.
    */
   #overtakenRunBoundary(): Boundary | null {
     if (!this.#runCancellationWaits() || this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later))) {
@@ -6464,21 +6421,11 @@ class RunCore {
    * child with the policy `wait_cancellation_completed` has stopped. Native
    * asked it to stop because the workflow was waiting there, so the workflow
    * sees the cancellation at that wait, not the outcome that follows.
-   *
-   * `from` is the index of the first event to look at for a later step. SDK
-   * 0.4.8 and earlier went on with the outcome, and a run that did keeps that
-   * order: its history records a later step, or the delivery elsewhere.
    */
-  #heldRunBoundary(from: number): Boundary | null {
+  #heldRunBoundary(): Boundary | null {
     const boundary = this.#runCancellationWaits() ? this.#boundary(this.rootScope, false) : null;
-    if (boundary === null || !boundaryOps(boundary).some((op) => op.fields['cancellation_policy'] === 'wait_cancellation_completed' && this.#askedToStop(op))) {
-      return null;
-    }
-    const later = this.#history.slice(from).find((event) => this.#isRecord(event));
-    if (later === undefined) {
-      return boundary;
-    }
-    return later.event_type === 'CooperativeCancellationDelivered' && this.#boundaryMatches(later.payload, boundary, boundary.sequence ?? (later.payload['sequence'] as number)) ? boundary : null;
+    const held = boundary !== null && boundaryOps(boundary).some((op) => op.fields['cancellation_policy'] === 'wait_cancellation_completed' && this.#askedToStop(op));
+    return held ? boundary : null;
   }
 
   /** Whether history records that the run's cancellation asked the activity or child to stop. */
@@ -6493,7 +6440,7 @@ class RunCore {
 
   /** Whether `event`, just taken from history, fences the wait at which Native holds the run's delivery. */
   #fencedByHeldDelivery(event: HistoryEvent): boolean {
-    const held = event.payload['cancellation_scope'] === undefined ? this.#heldRunBoundary(this.#cursor) : null;
+    const held = event.payload['cancellation_scope'] === undefined ? this.#heldRunBoundary() : null;
     return held !== null && boundaryOps(held).some((op) => op.seq === event.payload['sequence']);
   }
 
@@ -6502,10 +6449,10 @@ class RunCore {
     const { payload } = delivery;
     let boundary: Boundary | null = null;
     if (delivery.event_type === 'CooperativeCancellationDelivered') {
-      boundary = this.#runCancellationWaits() ? this.#boundary(this.rootScope, false, payload['sequence']) : null;
+      boundary = this.#runCancellationWaits() ? this.#boundary(this.rootScope, false) : null;
     } else {
       const scope = this.#scopes.find((candidate) => candidate.id === payload['scope_id']);
-      boundary = scope !== undefined && this.#scopePending(scope) ? this.#boundary(scope, true, payload['sequence']) : null;
+      boundary = scope !== undefined && this.#scopePending(scope) ? this.#boundary(scope, true) : null;
     }
     return boundary !== null && this.#boundaryMatches(payload, boundary, boundary.sequence ?? (payload['sequence'] as number)) ? boundary : null;
   }
@@ -6558,7 +6505,7 @@ class RunCore {
   /** Replays a recorded scope delivery, which must find the scope's pending cancellation waiting. */
   #deliverRecordedScope(event: HistoryEvent): 'none' | Promise<Delivery> {
     const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
-    const boundary = scope === undefined ? null : this.#boundary(scope, true, event.payload['sequence']);
+    const boundary = scope === undefined ? null : this.#boundary(scope, true);
     if (scope === undefined || boundary === null || !this.#scopePending(scope)) {
       this.#nondeterministic(
         `history delivers the cancellation of scope ${String(event.payload['scope_id'])} at sequence ${String(event.payload['sequence'])}, where this workflow has no pending cancellation waiting there`,
@@ -6573,13 +6520,13 @@ class RunCore {
   /** Replays a scope delivery that took the place of the step the scope waits on. */
   #deliverRecordedUnsent(event: HistoryEvent): 'none' | Promise<Delivery> {
     const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
-    const waiting = scope !== undefined && this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true, event.payload['sequence'])) : null;
+    const waiting = scope !== undefined && this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
     return scope === undefined || waiting === null || waiting.at < 0 || waiting.before > 0 ? 'none' : this.#deliverScope(scope, waiting.boundary, event, true);
   }
 
   /** Replays a recorded run delivery, which must find the run's pending cancellation waiting. */
   #deliverRecordedRun(event: HistoryEvent): 'none' | Promise<Delivery> {
-    const at = this.#runCancellationWaits() ? this.#runBoundary(event.payload['sequence']) : null;
+    const at = this.#runCancellationWaits() ? this.#runBoundary() : null;
     if (at === null || at.before > 0) {
       this.#nondeterministic(
         `history delivers the run's cancellation at sequence ${String(event.payload['sequence'])}, where this workflow has no pending run cancellation waiting there`,

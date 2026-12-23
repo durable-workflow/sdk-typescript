@@ -1,25 +1,12 @@
 // A condition that stays open next to other steps while signals arrive
 // (sdk-typescript#175). With each signal the Server closes only the latest
 // open condition wait, and it holds the workflow's end back while signals wait
-// to be applied. The recorded histories are runs that SDK 0.5.7 left stuck.
+// to be applied.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import {
-  type ActivationResult,
-  defineActivity,
-  defineSignal,
-  defineUpdate,
-  defineWorkflow,
-  fromEnvelope,
-  type HistoryEvent,
-  type WorkflowContext,
-  type WorkflowDefinition,
-  WorkflowRun,
-} from '../../src/index.ts';
+import { type ActivationResult, defineActivity, defineSignal, defineUpdate, defineWorkflow, type HistoryEvent, type WorkflowContext, type WorkflowDefinition, WorkflowRun } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
@@ -182,36 +169,6 @@ describe('a condition that is open when the workflow ends', () => {
       run.dispose();
     }
   });
-});
-
-describe('runs that SDK 0.5.7 left stuck', () => {
-  const steps = async (ctx: WorkflowContext, count: number) => {
-    for (let i = 0; i < count; i++) {
-      await ctx.activity(note, 5);
-    }
-  };
-  const workflows: Record<string, Definition> = {
-    two: counting(async (ctx, n) => {
-      const many = ctx.condition('many', () => n() >= 20);
-      const some = ctx.condition('some', () => n() >= 10);
-      await steps(ctx, 12);
-      await some;
-      await many;
-      return true;
-    }, 'c.two'),
-    ends: counting(async (ctx, n) => {
-      void ctx.condition('never', () => n() >= 999);
-      await steps(ctx, 8);
-      return true;
-    }, 'c.ends'),
-  };
-  const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'open-conditions', 'sdk-0.5.7.json'), 'utf8')) as { name: string; history: HistoryEvent[] }[];
-  for (const { name, history } of recorded) {
-    test(`${name} replays from every event to its end`, async () => {
-      const result = await replayable(workflows[name] as Definition, history, { decodePayload: (payload) => fromEnvelope(payload) });
-      assert.equal(result.outcome === 'completed' ? result.result : null, true);
-    });
-  }
 });
 
 test('an update does not close a condition', async () => {

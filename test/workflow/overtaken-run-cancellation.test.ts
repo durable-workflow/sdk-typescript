@@ -83,34 +83,6 @@ describe('Work that ends after the run was cancelled', () => {
     assert.deepEqual(steps(await replay(body, history.events)), ['deliver-cancellation 3', 'schedule_activity 4']);
   });
 
-  test('a cleanup that SDK 0.4.4 started after a cancelled scope keeps its outcome', async () => {
-    const body: Body = async (ctx) => {
-      try {
-        return await ctx.cancellationScope((scope) => scope.activity(work, 'in the scope'));
-      } catch {
-        return [await ctx.activity(work, '1'), await ctx.activity(work, '2')];
-      }
-    };
-    const { history } = await drive(definition(body), [
-      (h) => {
-        h.requestRunCancellation('stop');
-        h.propagateScopeRequest(String(h.events.find(({ event_type }) => event_type === 'CancellationScopeOpened')?.payload['scope_id']), 'root');
-      },
-    ]);
-    const scopeSaw = history.events.findIndex(({ event_type }) => event_type === 'CancellationScopeDelivered');
-    history.events.splice(scopeSaw + 1);
-    history.add('ActivityScheduled', { sequence: 3, activity_type: 'test.work' }).add('ActivityCompleted', { sequence: 3, activity_type: 'test.work', result: 'one' });
-    assert.deepEqual(steps(await replay(body, history.events)), ['deliver-cancellation 4', 'schedule_activity 5']);
-  });
-
-  test('a run that went on from the outcome keeps that order', async () => {
-    const body: Body = async (ctx) => [await ctx.activity(work, '1'), await ctx.activity(work, '2')];
-    const history = await until(body, (h) => h.requestRunCancellation('stop').complete(1, 'one'));
-    // As SDK 0.4.9 did: the delivery takes the place of the second activity.
-    history.add('CooperativeCancellationDelivered', { ...(history.events.find(({ event_type }) => event_type === 'CooperativeCancellationRequested') as HistoryEvent).payload, sequence: 2, call_kind: 'activity', sequence_span: 1 });
-    assert.deepEqual(steps(await replay(body, history.events)), ['schedule_activity 3']);
-  });
-
   test('a query of a run that closed with the outcome still sees it', async () => {
     const history = await until(activity, (h) => h.requestRunCancellation('stop').complete(1, 'one'));
     const result = await replay(activity, history.events, false);

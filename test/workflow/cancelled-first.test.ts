@@ -4,13 +4,10 @@
 // the step's place.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type WorkflowContext } from '../../src/index.ts';
 import { capabilities, stubRoutes } from '../corpus/harness.ts';
-import { cancelledFirst } from './fixtures/cancelled-first/workflows.ts';
 import { drive, options } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -161,36 +158,5 @@ test('a read-only replay leaves a pending cancellation undelivered', async () =>
     const pending = [...events, { sequence: events.length + 1, id: 'request', event_type: 'CooperativeCancellationRequested', payload: { workflow_command_id: 'request-1', reason: null } }];
     const result = await replay(workflow((ctx) => ctx.sleep(600)), pending as HistoryEvent[], { capabilities: capabilities() });
     assert.equal(result.outcome, 'open', JSON.stringify(result));
-  }
-});
-
-describe('runs that Server 3.73.0 recorded', () => {
-  for (const version of ['0.4.3', '0.4.5']) {
-    const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'cancelled-first', `sdk-${version}.json`), 'utf8')) as Array<{
-      workflow_type: string;
-      status: string;
-      history: HistoryEvent[];
-    }>;
-    for (const run of recorded) {
-      const stuck = run.status !== 'cancelled';
-      test(`SDK ${version}, ${run.workflow_type}: ${stuck ? 'the next task delivers the cancellation' : 'replays with nothing new'}`, async () => {
-        const definition = cancelledFirst.get(run.workflow_type);
-        assert.ok(definition !== undefined);
-        const activation = new WorkflowRun(definition, { ...options({ routes: stubRoutes() }), decodePayload: (payload) => fromEnvelope(payload) });
-        try {
-          const result = await activation.activate(run.history);
-          if (stuck) {
-            assert.equal(names(result.steps)[0], run.workflow_type.endsWith('.side-effect') ? 'record_side_effect' : 'deliver-cancellation', JSON.stringify(result));
-          } else {
-            assert.deepEqual(result.steps, []);
-            // 0.4.3 ran an activity to its end, and Native then closed the run without a delivery.
-            const undelivered = version === '0.4.3' && run.workflow_type.endsWith('.activity');
-            assert.equal(result.outcome === 'failed' ? result.failure.type : result.outcome, undelivered ? 'completed' : 'CancelledError');
-          }
-        } finally {
-          activation.dispose();
-        }
-      });
-    }
   }
 });

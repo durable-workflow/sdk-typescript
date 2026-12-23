@@ -225,6 +225,9 @@ describe('a signal applied after the activity that leads to the wait', () => {
     });
   });
 
+  /** Recorded between a wait or race that was already decided and the next one. */
+  const separator: Row = ['SideEffectRecorded', { sequence: 2, result: toEnvelope(null) }];
+
   test('each wait of a loop takes one signal, in order', async () => {
     const loop = async (ctx: WorkflowContext): Promise<unknown> => {
       await ctx.activity(charge);
@@ -236,52 +239,8 @@ describe('a signal applied after the activity that leads to the wait', () => {
     };
     const two: Row[] = [...charged, received('go', 's2', 'bob'), applied('go', 's1', 'ada'), applied('go', 's2', 'bob')];
     assert.deepEqual((await play(loop, two)).sent, ['record_side_effect 2', 'open_signal_wait 3']);
-    const third: Row[] = [['SideEffectRecorded', { sequence: 2, result: toEnvelope(null) }], opened(3), received('go', 's3', 'eve'), ['SignalApplied', { signal_id: 's3', signal_name: 'go', signal_wait_id: 'wait-3', sequence: 3, value: toEnvelope('eve') }]];
+    const third: Row[] = [separator, opened(3), received('go', 's3', 'eve'), ['SignalApplied', { signal_id: 's3', signal_name: 'go', signal_wait_id: 'wait-3', sequence: 3, value: toEnvelope('eve') }]];
     assert.deepEqual((await play(loop, [...two, ...third])).result, ['ada', 'bob', 'eve']);
-  });
-
-  describe('of a run in which 0.5.6 opened the wait all the same', () => {
-    const twice = async (ctx: WorkflowContext): Promise<unknown> => {
-      const names = [await ctx.activity(charge), ...(await ctx.waitForSignal(go)), await ctx.activity(ship)];
-      return [...names, ...(await ctx.waitForSignal(go))];
-    };
-    const stuck: Row[] = [...late, opened(2)];
-    const bound = (id: string, value: string, sequence: number): Row => ['SignalApplied', { signal_id: id, signal_name: 'go', signal_wait_id: `wait-${sequence}`, sequence, value: toEnvelope(value) }];
-    const forWait = (id: string, value: string, sequence: number): Row => ['SignalReceived', { ...received('go', id, value)[1], signal_wait_id: `wait-${sequence}` }];
-    const second: Row[] = [forWait('s2', 'bob', 2), bound('s2', 'bob', 2)];
-    const other: Row[] = [received('stop', 's2', 'x'), applied('stop', 's2', 'x')];
-    const marker: Row = ['VersionMarkerRecorded', { sequence: 3, change_id: 'durable-workflow:signal-wait:2', version: 1, min_supported: 1, max_supported: 1 }];
-
-    test('a second signal that closed the wait stays the first that the workflow gets', async () => {
-      const shipped: Row[] = [...stuck, ...second, scheduled(3, 'ship'), completed(3, 'ship')];
-      assert.deepEqual(await play(twice, shipped), { outcome: 'completed', result: ['charge', 'bob', 'ship', 'ada'], sent: ['complete_workflow null'] });
-      // The task that applies it gives the same as the replay later.
-      assert.deepEqual((await play(wait, [...stuck, forWait('s2', 'bob', 2)], 's2')).sent, ['schedule_activity 3']);
-      assert.deepEqual((await play(wait, shipped)).result, ['bob', 'ship']);
-    });
-
-    test('a timeout that closed the wait stays, and the next wait gets the signal', async () => {
-      const timer = { sequence: 2, timer_id: 't', timer_kind: 'signal_timeout' };
-      const again = async (ctx: WorkflowContext): Promise<unknown> => {
-        await ctx.activity(charge);
-        return [await ctx.waitForSignal(go, { timeout: 60 }), await ctx.waitForSignal(go, { timeout: 60 })];
-      };
-      assert.deepEqual((await play(again, [...late, opened(2, { timeout_seconds: 60 }), ['TimerScheduled', timer], ['TimerFired', timer]])).result, [null, ['ada']]);
-    });
-
-    test('any other task of the run ends the wait, and records that', async () => {
-      const rows: Row[] = [...stuck, ...other];
-      assert.deepEqual((await play(wait, rows.slice(0, -1), 's2', true)).sent, ['record_version_marker 3', 'schedule_activity 4']);
-      const released: Row[] = [...rows, marker, scheduled(4, 'ship'), completed(4, 'ship')];
-      assert.deepEqual((await play(wait, released)).result, ['ada', 'ship']);
-      // The Server still has the wait open and gives it the next signal.
-      assert.deepEqual((await play(twice, [...released, forWait('s3', 'eve', 2), bound('s3', 'eve', 2)])).result, ['charge', 'ada', 'ship', 'eve']);
-      assert.deepEqual((await play(twice, [...released, forWait('s3', 'eve', 2)], 's3')).result, ['charge', 'ada', 'ship', 'eve']);
-    });
-
-    test('a replay outside a task shows the run as it is', async () => {
-      assert.deepEqual(await play(wait, [...stuck, ...other]), { outcome: 'open', result: undefined, sent: [] });
-    });
   });
 
   test('a second wait of the same name records that the first took its signal', async () => {
@@ -453,18 +412,6 @@ describe('a signal applied after the activity that leads to the wait', () => {
       opened(base + 1, frame(base, 1, 'go', 'signal')),
     ];
 
-    test('a race that 0.5.6 sent replays as it was recorded', async () => {
-      const recorded: Row[] = [...late, ...openRace(2)];
-      assert.deepEqual(await play(race, recorded), { outcome: 'open', result: undefined, sent: [] });
-      const ended: Row[] = [
-        ['ChildRunCompleted', { sequence: 2, output: toEnvelope('ok') }],
-        ['SelectionResolved', { selection_group_id: 'select-calls:2:2', member_key: 'work', member_index: 0, outcome: 'completed' }],
-        scheduled(4, 'ship'),
-        completed(4, 'ship'),
-      ];
-      assert.deepEqual((await play(race, [...recorded, ...ended])).result, ['work', 'ship']);
-    });
-
     test('the race after a decided one is not taken for it', async () => {
       const loop = async (ctx: WorkflowContext): Promise<unknown> => {
         await ctx.activity(charge);
@@ -477,7 +424,7 @@ describe('a signal applied after the activity that leads to the wait', () => {
       };
       assert.deepEqual((await play(loop, late)).sent, ['record_side_effect 2', 'start_child_workflow 3', 'open_signal_wait 4']);
       const second: Row[] = [
-        ['SideEffectRecorded', { sequence: 2, result: toEnvelope(null) }],
+        separator,
         ...openRace(3),
         received('go', 's2', 'bob'),
         ['SignalApplied', { signal_id: 's2', signal_name: 'go', signal_wait_id: 'wait-4', sequence: 4, value: toEnvelope('bob') }],
@@ -544,17 +491,5 @@ describe('a signal applied after the activity that leads to the wait', () => {
       assert.deepEqual((await play(again, [...rows, applied, marker, scheduled(6, 'ship'), completed(6, 'ship')])).result, ['work', 'go', 'ship']);
     });
 
-    test('a condition race that 0.5.6 sent stays won when its timer fires', async () => {
-      const recorded: Row[] = [
-        ...late,
-        ['TimerScheduled', { sequence: 2, timer_id: 't1', delay_seconds: 60, ...frame(2, 0, 'late', 'timer') }],
-        ['ConditionWaitOpened', { sequence: 3, condition_wait_id: 'w3', condition_key: 'known', condition_definition_fingerprint: 'revision:v1:1', condition_wait_occurrence_id: 'ts:condition:v1:1', ...frame(2, 1, 'known', 'condition') }],
-        scheduled(4, 'ship'),
-        ['TimerFired', { sequence: 2, timer_id: 't1' }],
-        ['SelectionResolved', { selection_group_id: 'select-calls:2:2', member_key: 'late', member_index: 0, outcome: 'completed' }],
-        completed(4, 'ship'),
-      ];
-      assert.deepEqual((await play(conditionRace, recorded)).result, ['known', 'ship']);
-    });
   });
 });
