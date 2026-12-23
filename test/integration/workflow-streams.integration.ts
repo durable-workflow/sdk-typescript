@@ -82,10 +82,9 @@ describe('workflow streams', { skip }, () => {
     const taskQueue = unique('streams');
     await withWorker({ taskQueue, workflows: [busy] }, async () => {
       const handle = await client().start(busy, { workflowId: taskQueue, taskQueue });
-      for await (const item of handle.workflowStream('progress').items()) {
-        assert.equal(item.payload, 'halfway');
-        break;
-      }
+      const items = handle.workflowStream('progress').items()[Symbol.asyncIterator]();
+      assert.equal((await items.next()).value?.payload, 'halfway');
+      await items.return?.();
       assert.equal((await handle.describe()).status, 'waiting');
       await handle.terminate('seen');
     });
@@ -107,7 +106,7 @@ describe('workflow streams', { skip }, () => {
         ]);
         assert.equal(new Set(items.map((item) => item.idempotencyKey)).size, 4);
         const streams = await handle.workflowStreams();
-        assert.deepEqual(streams.map((each) => [each.name, each.status, each.lastOffset, each.errorReason, each.retentionSeconds]).sort(), [
+        assert.deepEqual(streams.map((each) => [each.name, each.status, each.lastOffset, each.errorReason, each.retentionSeconds]).sort(([left], [right]) => String(left).localeCompare(String(right))), [
           ['log', 'errored', -1, 'disk full', 3600],
           ['progress', 'closed', 3, null, 600],
         ]);

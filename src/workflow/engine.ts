@@ -4540,7 +4540,7 @@ class RunCore {
   #settledAt(combinator: CombinatorState): number | null {
     const memberAt = (member: MemberState | undefined): number | null => (member?.group ? this.#settledAt(member.group) : (member?.op?.at ?? null));
     if (combinator.type === 'group') {
-      return combinator.members.map(memberAt).reduce(later, null);
+      return combinator.members.map(memberAt).reduce((latest, at) => later(latest, at), null);
     }
     const winner = combinator.members[combinator.winner as number];
     const decided = combinator.decidedAt ?? memberAt(winner);

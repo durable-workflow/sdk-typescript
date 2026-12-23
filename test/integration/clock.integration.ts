@@ -13,6 +13,9 @@ const readings = defineQuery<[], string[]>('readings');
 
 const longest = (replays: string[][]): string[] => replays.reduce((found, seen) => (seen.length > found.length ? seen : found), []);
 
+/** The later of two ISO 8601 times. */
+const latest = (left: string, right: string): string => (left > right ? left : right);
+
 describe('ctx.now() against a real Native Server', { skip }, () => {
   for (const stickyCacheSize of [0, 100]) {
     test(`tasks, queries and a redrive read the recorded times (sticky cache ${stickyCacheSize})`, async () => {
@@ -66,7 +69,7 @@ describe('ctx.now() against a real Native Server', { skip }, () => {
           new Date(String(startedAt)).toISOString(),
           at('ActivityCompleted', 0),
           at('TimerFired', 0),
-          [at('ActivityCompleted', 1), at('TimerFired', 1)].sort().at(-1),
+          latest(at('ActivityCompleted', 1), at('TimerFired', 1)),
           at('SelectionResolved', 0),
           at('TimerFired', 2),
         ]);
@@ -155,7 +158,7 @@ describe('ctx.now() against a real Native Server', { skip }, () => {
         assert.deepEqual(reads.map((entry) => entry.split(' ').at(-1)), [
           results[0],
           signals[0],
-          [signals[1], results[1]].sort().at(-1),
+          latest(String(signals[1]), String(results[1])),
           signals[2],
           results[2],
           results[2],
