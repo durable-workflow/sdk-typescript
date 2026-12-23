@@ -439,6 +439,21 @@ describe('a signal applied after the activity that leads to the wait', () => {
       assert.deepEqual((await play(conditionRace, [...late, scheduled(2, 'ship'), completed(2, 'ship')])).result, ['known', 'ship']);
     });
 
+    test('on Server 3.76.0 it ended before the steps that other branches record', async () => {
+      const branches = async (ctx: WorkflowContext): Promise<unknown> => {
+        await ctx.activity(charge);
+        const notes = async (): Promise<unknown> => [await ctx.sideEffect(() => 'first'), await ctx.activity(ship)];
+        const wait = async (): Promise<unknown> => {
+          await ctx.condition('known', () => true);
+          return await ctx.sideEffect(() => 'second');
+        };
+        return await Promise.all([notes(), wait()]);
+      };
+      const noted = (sequence: number, value: string): Row => ['SideEffectRecorded', { sequence, result: toEnvelope(value) }];
+      const rows: Row[] = [...charged, noted(2, 'first'), noted(3, 'second'), scheduled(4, 'ship'), completed(4, 'ship')];
+      assert.deepEqual((await play(branches, rows)).result, [['first', 'ship'], 'second']);
+    });
+
     test('cancelLosers() has nothing to do for a member that never started', async () => {
       const cancelling = async (ctx: WorkflowContext): Promise<unknown> => {
         let known = false;

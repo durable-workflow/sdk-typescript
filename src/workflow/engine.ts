@@ -3900,6 +3900,37 @@ class RunCore {
     return type === 'selection' ? members.some(({ op }) => passes(op)) : members.every(({ op }) => passes(op));
   }
 
+  /**
+   * Until 3.78.0: a condition that was true at once let the workflow go on
+   * before any other new step was recorded. So such conditions pass first, and
+   * the other slots keep their order. One that history can't have yet, behind
+   * more new steps than it records, doesn't. False when none passes first.
+   */
+  #passBeforeOthers(): boolean {
+    if (this.#slots.length < 2 || DELIVERY_EVENTS.has(this.#nextRecord()?.event_type ?? '')) {
+      return false;
+    }
+    let records = this.#history.slice(this.#cursor).filter((event) => this.#isRecord(event)).length - this.#outbox.filter(({ auto }) => auto !== true).length;
+    const first: Array<Extract<Slot, { type: 'op' | 'combinator' }>> = [];
+    const rest: Slot[] = [];
+    for (const slot of this.#slots) {
+      const promise = slot.type === 'op' ? slot.op.promise : slot.type === 'combinator' ? slot.combinator.handle : null;
+      if (records > 0 && promise !== null && this.#passesUnrecorded(promise)) {
+        first.push(slot as Extract<Slot, { type: 'op' | 'combinator' }>);
+      } else {
+        rest.push(slot);
+        records -= slot.type === 'combinator' ? slot.combinator.members.length : 1;
+      }
+    }
+    if (first.length === 0 || rest.length === 0) {
+      return false;
+    }
+    this.#slots = rest;
+    this.#resettle = true;
+    first.every((slot) => this.#commitSlot(slot));
+    return true;
+  }
+
   /** The workflow goes on from a condition that was true at once and left nothing in history. */
   #passUnrecorded(op: OpState): void {
     op.scope.ops.delete(op);
@@ -4889,6 +4920,9 @@ class RunCore {
       return;
     }
     if (!this.#checkSlots()) {
+      return;
+    }
+    if (this.#passBeforeOthers()) {
       return;
     }
     const slots = this.#slots;
