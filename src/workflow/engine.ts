@@ -3743,7 +3743,7 @@ class RunCore {
     if (typeof at === 'number') {
       sequence = at;
     } else {
-      this.#live = (this.#live ?? this.#authored) + 1;
+      this.#live = Math.max(this.#live ?? this.#authored, this.#reopenedThrough()) + 1;
       sequence = this.#live;
     }
     this.#authored = Math.max(this.#authored, sequence);
@@ -3838,6 +3838,17 @@ class RunCore {
     }
   }
 
+  /** The highest sequence at which a wait opens again in the rest of history, or 0: a task of SDK 0.6.2 follows then. */
+  #reopenedThrough(): number {
+    let last = 0;
+    for (const at of this.#reopenings) {
+      if (at > this.#cursor) {
+        last = Math.max(last, (this.#history[at - 1] as HistoryEvent).payload['sequence'] as number);
+      }
+    }
+    return last;
+  }
+
   /** Whether the wait that `event` closes opens again. */
   #opensAgain(op: OpState, event: HistoryEvent): boolean {
     const { occurrence } = op.condition as ConditionState;
@@ -3851,7 +3862,7 @@ class RunCore {
   #opensHeld(op: OpState, offset: number): boolean {
     const recorded = this.#nextRecord();
     if (recorded === undefined) {
-      return true;
+      return this.#reopenedThrough() === 0;
     }
     const { sequence, call_kind: awaited } = recorded.payload;
     if (DELIVERY_EVENTS.has(recorded.event_type)) {
@@ -3871,7 +3882,7 @@ class RunCore {
 
   /** Whether `promise` waits for conditions that were true at once and left nothing in history. */
   #passesUnrecorded(promise: DurablePromise<unknown>): boolean {
-    if (this.#nextRecord() === undefined) {
+    if (this.#nextRecord() === undefined && this.#reopenedThrough() === 0) {
       return false;
     }
     const passes = (op: OpState | null | undefined): boolean =>
@@ -4170,7 +4181,8 @@ class RunCore {
       return false;
     }
     const sent = this.#outbox.slice(-span);
-    if (sent.length !== span || sent.some((entry, index) => entry.sequence !== base + index || entry.activation !== this.#activation)) {
+    const leaves = race.members.flatMap(({ op, group }) => (group === null ? [op] : group.members.map((leaf) => leaf.op)));
+    if (sent.length !== span || sent.some((entry, index) => entry.sequence !== leaves[index]?.seq || entry.activation !== this.#activation)) {
       return false;
     }
     this.#outbox.splice(-span);
@@ -4179,17 +4191,17 @@ class RunCore {
     this.#selections.delete(race.id as string);
     race.base = null;
     race.id = null;
-    for (const { op, group } of race.members) {
+    for (const { group } of race.members) {
       if (group !== null) {
         group.base = null;
         group.id = null;
       }
-      for (const each of group === null ? [op] : group.members.map((leaf) => leaf.op)) {
-        if (each !== null) {
-          this.#ops.delete(each.seq as number);
-          each.seq = null;
-          each.frame = null;
-        }
+    }
+    for (const op of leaves) {
+      if (op !== null) {
+        this.#ops.delete(op.seq as number);
+        op.seq = null;
+        op.frame = null;
       }
     }
     this.#decidedAhead = true;
@@ -4787,7 +4799,7 @@ class RunCore {
     const waits = this.#resolvesCondition() || this.#foundTrueAt === this.#cursor;
     for (const entry of this.#outbox) {
       const type = entry.activation === this.#activation && entry.checkpointed !== true && entry.step.kind === 'command' ? entry.step.command.type : null;
-      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type) && !(waits && type === 'open_condition_wait') && !this.#recordedAhead(entry)) {
+      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type) && !(type === 'open_condition_wait' && (waits || this.#opensNamed(entry))) && !this.#recordedAhead(entry)) {
         closer = type;
       }
     }
@@ -4796,12 +4808,25 @@ class RunCore {
         this.#checkScopeAfter(closer);
         continue;
       }
-      const wait = slot.type === 'op' ? slot.op.promise : slot.type === 'combinator' ? slot.combinator.handle : null;
-      const type = wait !== null && this.#passesUnrecorded(wait) ? null : slotCommandType(slot);
+      const type = this.#endsAtOnce(slot) ? null : slotCommandType(slot);
       if (type !== null && type !== 'request_scope_cancellation' && (NOT_CHECKPOINTABLE.has(type) || type === 'a signal or condition wait')) {
         closer = type;
       }
     }
+  }
+
+  /** Whether history has the condition that `entry` opens as named by the task that opened it. */
+  #opensNamed({ sequence }: OutboxEntry): boolean {
+    const opening = this.#lookahead('ConditionWaitOpened', (payload) => payload['sequence'] === sequence);
+    return opening !== undefined && this.#openedAndNamed(opening);
+  }
+
+  /** Whether `slot` is a condition, or a race with one, that is true at once: its end stands right behind its opening. */
+  #endsAtOnce(slot: Slot): boolean {
+    if (slot.type === 'op') {
+      return slot.op.condition?.held === true;
+    }
+    return slot.type === 'combinator' && (slot.combinator.type === 'selection' ? slot.combinator.members.some(({ op }) => op?.condition?.held === true) : this.#passesUnrecorded(slot.combinator.handle));
   }
 
   /** Whether history has the receipt of a cancelled loser, which stands behind the loser's own outcome. */
@@ -5769,9 +5794,9 @@ class RunCore {
     const conditions = race.members.flatMap(({ op }) => (op?.condition ? [op] : []));
     const recorded = this.#nextRecord();
     let op: OpState | undefined;
-    if (recorded === undefined || DELIVERY_EVENTS.has(recorded.event_type)) {
+    if (recorded === undefined ? this.#reopenedThrough() === 0 : DELIVERY_EVENTS.has(recorded.event_type)) {
       op = conditions.find((candidate) => (candidate.condition as ConditionState).held || predicateHolds(candidate.condition as ConditionState));
-    } else if (recorded.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && this.#openedAndNamed(recorded)) {
+    } else if (recorded?.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && this.#openedAndNamed(recorded)) {
       op = conditions.find((candidate) => conditionWaitMismatch(candidate, recorded.payload) === null);
     }
     if (op === undefined) {
@@ -5887,7 +5912,7 @@ class RunCore {
         entry.activation === this.#activation &&
         entry.checkpointed !== true &&
         entry.step.kind === 'command' &&
-        (entry.sequence === null || entry.sequence > recorded),
+        (entry.sequence === null ? !this.#recordedAhead(entry) : entry.sequence > recorded),
     );
   }
 
