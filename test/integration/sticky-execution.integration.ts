@@ -248,7 +248,7 @@ describe('sticky execution against a real Native Server', { skip }, () => {
       const result = await handle.result({ signal: AbortSignal.timeout(30_000) });
       const events = (await handle.history()) as unknown as HistoryEvent[];
       const types = events.map((event) => event.event_type);
-      assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('SignalApplied'), types.join(' '));
+      assert.ok(types.indexOf('SignalApplied') < types.indexOf('ActivityCompleted'), types.join(' '));
       // A run whose turns Native tracks replays with the turns of its export.
       const tracked = stagedPatches && (await enrollsTurns());
       const path = `/workflows/${segment(handle.workflowId)}/runs/${segment(handle.runId as string)}/history/export`;
@@ -261,7 +261,7 @@ describe('sticky execution against a real Native Server', { skip }, () => {
       });
       assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
       assert.deepEqual(replayed.outcome === 'completed' && replayed.result, result);
-      assert.deepEqual(result, { branch: tracked ? 'set' : 'unset', done: `done:${result.branch}` });
+      assert.deepEqual(result, { branch: 'set', done: `done:${result.branch}` });
     });
   });
 });

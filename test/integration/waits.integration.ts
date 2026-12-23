@@ -403,14 +403,15 @@ async function opened(handle: Handle, type: string, atLeast: number): Promise<vo
 
 describe('signal and condition waits against a real Native Server', { skip }, () => {
   test('two signal waits and a condition open at once', async () => {
-    const { result } = await run(several as never, async (handle) => {
+    const { result, events } = await run(several as never, async (handle) => {
       await opened(handle, 'ConditionWaitOpened', 1);
       await handle.signal(second, 'B');
-      await opened(handle, 'ConditionWaitOpened', 2);
+      await opened(handle, 'SignalApplied', 1);
       await handle.signal(first, 'A');
-      await opened(handle, 'ConditionWaitOpened', 3);
+      await opened(handle, 'SignalApplied', 2);
       await handle.signal(poke);
     });
+    assert.equal(events.filter((event) => event.event_type === 'ConditionWaitOpened').length, 1);
     assert.deepEqual(result, { x: 'A', b: 'B', held: true, pokes: 1 });
   });
 
@@ -455,11 +456,11 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     assert.equal(resolved?.payload['member_size'], 2);
   });
 
-  test('a condition reopened after a false wake wins a race against a timer', async () => {
+  test('a condition that a signal left false wins a race against a timer', async () => {
     const { result } = await run(timerOrCondition as never, async (handle) => {
       await opened(handle, 'ConditionWaitOpened', 1);
       await handle.signal(poke);
-      await opened(handle, 'ConditionWaitOpened', 2);
+      await opened(handle, 'SignalApplied', 1);
       await handle.signal(poke);
     });
     assert.deepEqual(result, { winner: 'ok', pokes: 2 });
@@ -504,7 +505,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     });
     assert.deepEqual(result, { inScope: 'CancelledError', after: 'echo:after' });
     const delivered = events.find((event) => event.event_type === 'CancellationScopeDelivered');
-    assert.equal(delivered?.payload['sequence_span'], 2);
+    assert.equal(delivered?.payload['sequence_span'], 3);
   });
 
   test('groups and selections in a scope that was already cancelled settle with the cancellation', async () => {

@@ -138,6 +138,12 @@ export class TurnCursor {
     this.#enter(this.#turns.findIndex((turn) => turn.history_start_sequence >= sequence));
   }
 
+  /** Whether the turn that code runs in had ended when the event at `sequence` was recorded. */
+  endedBefore(sequence: number): boolean {
+    const end = this.current?.history_end_sequence ?? null;
+    return end !== null && end < sequence;
+  }
+
   /**
    * The last history sequence of the turn that held its lease when the event
    * at `sequence` was recorded (infinity while it is open), or null when the

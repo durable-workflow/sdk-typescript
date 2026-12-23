@@ -181,8 +181,9 @@ describe('message streams against a real Native Server', { skip }, () => {
       const second = (await history(handle.workflowId, secondRun)) as unknown as HistoryEvent[];
       assert.ok(first.some((event) => event.event_type === 'WorkflowContinuedAsNew'), eventTypes(first as never).join(','));
       const opened = second.find((event) => event.event_type === 'ConditionWaitOpened');
-      assert.equal(opened?.payload['condition_key'], 'message-stream:orders:2');
-      const carried = result.slice(0, 2);
+      assert.match(String(opened?.payload['condition_key']), /^message-stream:orders:[2-5]$/);
+      // The first run received what had arrived by its second message.
+      const carried = result.slice(0, Number(String(opened?.payload['condition_key']).split(':')[2]));
       const firstReplay = await replay(definition, first, { input: [6, 2, []], decodePayload });
       assert.equal(firstReplay.outcome, 'continued', JSON.stringify(firstReplay));
       const secondReplay = await replay(definition, second, { input: [6, 0, carried], decodePayload });

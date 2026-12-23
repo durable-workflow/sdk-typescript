@@ -506,7 +506,9 @@ export class ServerHistory {
           if (this.#whole) {
             this.#fence({ sequence: loser, call_kind: 'parallel', sequence_span: Number(command['member_size'] ?? 1) }, null);
           }
-          this.add('SelectionOperationCancelled', { ...command });
+          // A loser that the same completion started has no ID in the command.
+          const started = this.events.find(({ event_type: type, payload }) => (type === 'TimerScheduled' || type === 'ActivityScheduled') && payload['sequence'] === loser)?.payload;
+          this.add('SelectionOperationCancelled', { ...command, operation_identity: started?.[command['operation_kind'] === 'timer' ? 'timer_id' : 'activity_execution_id'] });
           break;
         }
         case 'open_signal_wait': {
@@ -834,6 +836,11 @@ export class ServerHistory {
     const path = command['parallel_group_path'];
     const selection = command['parallel_group_mode'] === 'select' || !Array.isArray(path) ? command : (path[0] as Record<string, unknown>);
     this.#resolved.add(String(selection['parallel_group_id']));
+    for (const [open, condition] of this.#conditions) {
+      if (open !== sequence && condition.open && this.#commands.get(open)?.['parallel_group_id'] === selection['parallel_group_id']) {
+        condition.open = false; // its race is lost
+      }
+    }
     return this.add('SelectionResolved', {
       selection_group_id: selection['parallel_group_id'],
       member_key: selection['selection_member_key'],
