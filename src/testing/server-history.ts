@@ -212,7 +212,7 @@ export class ServerHistory {
   }
 
   /** Closes the run with its own end, or as cancelled once its cancellation was requested. */
-  #end(type: 'WorkflowCompleted' | 'WorkflowFailed', payload: Record<string, unknown>): void {
+  #end(type: 'WorkflowCompleted' | 'WorkflowFailed' | 'WorkflowContinuedAsNew', payload: Record<string, unknown>): void {
     if (this.#whole && this.runCancellation !== null) {
       this.close('WorkflowCancelled', 'Cooperative cancellation completed.');
       return;
@@ -662,8 +662,7 @@ export class ServerHistory {
           });
           break;
         case 'continue_as_new':
-          this.#closeOpen();
-          this.add('WorkflowContinuedAsNew', {
+          this.#end('WorkflowContinuedAsNew', {
             sequence,
             continued_to_run_id: this.nextRunId,
             closed_reason: 'continued',

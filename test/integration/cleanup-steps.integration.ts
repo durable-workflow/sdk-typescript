@@ -254,6 +254,48 @@ describe('a cleanup that is still going on', { skip }, () => {
     });
   }
 
+  const first: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
+    'a scope after a small step': async (ctx) => {
+      await ctx.sideEffect(() => 1);
+      return ctx.cancellationScope((scope) => scope.activity(quick, 'cleanup'));
+    },
+    'a local activity': (ctx) => ctx.localActivity(quick, 'cleanup'),
+    'a local activity after a small step': async (ctx) => {
+      await ctx.sideEffect(() => 1);
+      return ctx.localActivity(quick, 'cleanup');
+    },
+  };
+  for (const [kind, cleanUp] of Object.entries(first)) {
+    test(`${kind}, when the cancellation came before a group had started`, { timeout: 60_000 }, async () => {
+      const taskQueue = unique('cleanup-unsent');
+      const ran: string[] = [];
+      const definition = defineWorkflow('it.cleanup.unsent', async (ctx) => {
+        await ctx.cancellationShield(() => ctx.sleep(3));
+        try {
+          await ctx.all([ctx.activity(quick, 'a'), ctx.activity(quick, 'b'), ctx.activity(quick, 'c')]);
+        } catch (error) {
+          await cleanUp(ctx);
+          throw error;
+        }
+      });
+      const activities = [
+        implementActivity(quick, async (_ctx, label) => {
+          ran.push(label);
+          return label;
+        }),
+      ];
+      await withWorker({ taskQueue, workflows: [definition], activities }, async () => {
+        const handle = await client().start(definition, { workflowId: taskQueue, taskQueue });
+        await eventually(async () => (opened(await history(taskQueue, String(handle.runId)), 'TimerScheduled') ? true : undefined));
+        await handle.cancel('stop', { cleanupTimeoutSeconds: 20 });
+        await assert.rejects(handle.result());
+        assert.deepEqual(ran, ['cleanup']);
+        assert.notEqual((await handle.describe()).raw['closed_reason'], 'cleanup_timed_out');
+        await replays(definition as unknown as typeof flow, handle, 'failed');
+      });
+    });
+  }
+
   test('continueAsNew() ends the run as cancelled and starts no other', { timeout: 60_000 }, async () => {
     const taskQueue = unique('cleanup-continue');
     const again = defineWorkflow('it.cleanup.again', async (ctx, round: number) => {
@@ -273,6 +315,7 @@ describe('a cleanup that is still going on', { skip }, () => {
         return now.isTerminal ? now : undefined;
       });
       assert.deepEqual([description.status, description.runId], ['cancelled', handle.runId]);
+      await replays(again as unknown as typeof flow, handle, 'continued');
     });
   });
 });

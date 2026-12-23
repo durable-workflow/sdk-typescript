@@ -487,6 +487,28 @@
    "WorkflowCancelled"
   ]
  },
+ "a cancelled run ends when its cleanup continues as new": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "TimerScheduled",
+   "CooperativeCancellationRequested",
+   "TimerCancelled",
+   "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
  "a saga undoes its steps when the run is cancelled": {
   "end": {
    "error": {

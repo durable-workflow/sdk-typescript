@@ -274,6 +274,22 @@ export const cases: Case[] = [
     },
   },
   {
+    name: 'a cancelled run ends when its cleanup continues as new',
+    workflow: defineWorkflow('env.cancelled-again', async (ctx) => {
+      try {
+        await ctx.sleep(600);
+      } catch {
+        await ctx.activity(greet, 'undone');
+        return ctx.continueAsNew([]);
+      }
+      return 'finished';
+    }),
+    act: async (handle, reached) => {
+      await reached('TimerScheduled');
+      await handle.cancel('changed my mind');
+    },
+  },
+  {
     name: 'a saga undoes its steps when the run is cancelled',
     workflow: defineWorkflow('env.saga', async (ctx) => {
       const saga = ctx.saga();

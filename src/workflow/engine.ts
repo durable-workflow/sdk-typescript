@@ -5101,7 +5101,7 @@ class RunCore {
       { kind: 'command', sequence, command },
       sequence,
       (event) =>
-        event.event_type === 'WorkflowContinuedAsNew' && (event.payload['sequence'] === undefined || event.payload['sequence'] === sequence)
+        (event.event_type === 'WorkflowContinuedAsNew' && (event.payload['sequence'] === undefined || event.payload['sequence'] === sequence)) || this.#cancelledClose(event)
           ? null
           : `the workflow continued as new at sequence ${sequence}, where history records ${event.event_type}`,
       () => {
