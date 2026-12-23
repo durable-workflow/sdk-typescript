@@ -22,7 +22,8 @@
   ([#55](https://github.com/durable-workflow/sdk-typescript/issues/55)).
 - **The time in workflow code.** `ctx.now()` returns a `Date` that is the same on every
   replay, so code can compare it with a deadline. It is when the run started, and then
-  when the latest result was recorded that the workflow received.
+  when the latest result was recorded that the workflow received, or the signal arrived
+  that it waited for.
   `handle.describe()` returns `startedAt`, which `replay()` takes for `ctx.now()`
   ([#34](https://github.com/durable-workflow/sdk-typescript/issues/34)).
 - **Why an activity failed.** Give an `ApplicationFailure` a `FailureCause` as its

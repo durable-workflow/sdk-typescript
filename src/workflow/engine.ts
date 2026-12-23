@@ -1475,6 +1475,8 @@ class RunCore {
   #appliedSignals = new Set<string>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
+  /** When each signal arrived, by its arguments. */
+  readonly #signalTimes = new WeakMap<unknown[], number>();
   /** Signals a wait took ahead of their application, by signal id, and whether the run has reached that application. */
   #takenAhead = new Map<string, 'taken' | 'applied'>();
   /** A wait or a race was decided ahead and recorded nothing, and no step was sent since. */
@@ -2964,7 +2966,9 @@ class RunCore {
     if (buffered !== undefined && buffered.length > 0) {
       // Native already applied this signal while no wait could take it.
       const promise = existing ?? this.#track(new DurablePromise<unknown>());
-      settle(promise, true, buffered.shift());
+      const args = buffered.shift() as unknown[];
+      this.#advance(this.#signalTimes.get(args) ?? null);
+      settle(promise, true, args);
       this.#heldWaits.set(promise, { kind: 'signal', name, label: `the wait for signal ${name}`, timed: timeout !== null });
       return promise;
     }
@@ -3027,11 +3031,12 @@ class RunCore {
       this.#wakeConditions(at, event);
       return;
     }
+    this.#noteArrival(args, event);
     const handler = this.#signalHandlers.get(name);
     const taker = waitId === null ? undefined : this.#waitWithIdentity(waitId, name);
     if (taker !== undefined) {
       // A wait whose opening took this signal's identity receives it.
-      settle(taker.promise, true, args);
+      this.#receive(taker, args);
     } else if (handler !== undefined) {
       this.#invokeSignalHandler(handler, args);
     } else if (!this.#decideRace(name, args)) {
@@ -3045,6 +3050,22 @@ class RunCore {
     this.#wakeConditions(at, event);
   }
 
+  #noteArrival(args: unknown[], event: HistoryEvent | undefined): void {
+    const at = event?.event_type === 'SignalReceived' ? recordedTime(event) : null;
+    if (at !== null) {
+      this.#signalTimes.set(args, at);
+    }
+  }
+
+  /** Settles a signal wait with a signal's arguments. The clock moves on to when the signal arrived. */
+  #receive(op: OpState, args: unknown[]): void {
+    op.at = this.#signalTimes.get(args) ?? null;
+    if (op.role === 'standalone') {
+      this.#advance(op.at);
+    }
+    settle(op.promise, true, args);
+  }
+
   /** Gives the signal to a member of the race that this task was about to send, and takes the race back. */
   #decideRace(name: string, args: unknown[]): boolean {
     const race = [...this.#selections.values()].at(-1);
@@ -3052,7 +3073,7 @@ class RunCore {
     if (race === undefined || op === undefined || op === null || !this.#withdrawRace(race)) {
       return false;
     }
-    settle(op.promise, true, args);
+    this.#receive(op, args);
     this.#resettle = true;
     return true;
   }
@@ -3095,7 +3116,7 @@ class RunCore {
     if (buffered.length === 0) {
       this.#signalBuffer.delete(entry.name);
     }
-    settle(op.promise, true, entry.args);
+    this.#receive(op, entry.args);
     this.#resettle = true;
   }
 
@@ -3153,7 +3174,8 @@ class RunCore {
       this.#deliverSignal(name, args, at, null, received);
       return;
     }
-    settle(op.promise, true, args);
+    this.#noteArrival(args, received);
+    this.#receive(op, args);
     this.#wakeConditions(at, received);
   }
 
@@ -3945,7 +3967,7 @@ class RunCore {
     if (op.combinator !== null) {
       op.combinator.decidedUnsent = true;
     }
-    settle(op.promise, true, buffered.shift());
+    this.#receive(op, buffered.shift() as unknown[]);
     return true;
   }
 
@@ -7931,11 +7953,12 @@ export class WorkflowContext {
    *
    * It is when the run started, and then when the latest result was recorded
    * that the workflow received: an activity's, a timer's, a child workflow's,
-   * a service operation's or a timeout's. After a group it is the latest
-   * member's time, and after a race the time it was decided. It doesn't move
-   * while the code runs. A signal or a condition that became true, a side
-   * effect, a local activity and a cancellation leave it unchanged. To record
-   * the time after one of those, use `ctx.sideEffect(() => Date.now())`.
+   * a service operation's or a timeout's. `ctx.waitForSignal()` moves it to
+   * when the signal arrived, unless that was earlier. After a group it is the
+   * latest member's time, and after a race the time it was decided. It doesn't
+   * move while the code runs. A condition that became true, a signal's handler,
+   * a side effect, a local activity and a cancellation leave it unchanged. To
+   * record the time after one of those, use `ctx.sideEffect(() => Date.now())`.
    */
   now(): Date {
     return core(this).now();

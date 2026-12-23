@@ -3,8 +3,9 @@
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
-import { ApplicationFailure, defineActivity, defineQuery, defineWorkflow, fromEnvelope, implementActivity, replay, WorkflowFailedError } from '../../src/index.ts';
+import { ApplicationFailure, defineActivity, defineQuery, defineSignal, defineWorkflow, fromEnvelope, implementActivity, replay, WorkflowFailedError } from '../../src/index.ts';
 import { client, registered, skip, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[string], string>('clock.work', { startToCloseTimeout: 10 });
@@ -91,6 +92,81 @@ describe('ctx.now() against a real Native Server', { skip }, () => {
         const after = (await handle.result({ signal: AbortSignal.timeout(60_000) })) as string[];
         assert.deepEqual(after.slice(0, 3), before);
         assert.ok(String(after[3]) > String(before[2]));
+      });
+    });
+  }
+
+  for (const stickyCacheSize of [0, 100]) {
+    test(`a signal moves the time to when it arrived (sticky cache ${stickyCacheSize})`, async () => {
+      const taskQueue = unique('ts-it-clock-signal');
+      const replays: string[][] = [];
+      const seen = (): string[] => longest(replays);
+      const approved = defineSignal<[string]>('clock.approved');
+      const refused = defineSignal<[string]>('clock.refused');
+      const flow = defineWorkflow(
+        'clock.signals',
+        async (ctx) => {
+          const reads: string[] = [];
+          replays.push(reads);
+          const read = (what: string): void => void reads.push(`${what} ${ctx.now().toISOString()}`);
+          await ctx.activity(work, 'first');
+          read('activity');
+          await ctx.waitForSignal(approved);
+          read('wait');
+          const second = ctx.activity(work, 'second');
+          await ctx.waitForSignal(approved);
+          await second;
+          read('both');
+          await ctx.race({ approved: ctx.waitForSignal(approved), refused: ctx.waitForSignal(refused) });
+          read('race');
+          await ctx.activity(work, 'slow');
+          read('activity');
+          await ctx.waitForSignal(approved);
+          read('early');
+          await ctx.race({ approved: ctx.waitForSignal(approved), refused: ctx.waitForSignal(refused) });
+          read('early race');
+          await ctx.sleep(1);
+          read('timer');
+          return reads;
+        },
+        { signals: [approved, refused] },
+      );
+      const activities = [implementActivity(work, async (_ctx, name) => (await sleep(name === 'slow' ? 1500 : 0), name))];
+      await withWorker({ taskQueue, workflows: [flow], activities, stickyCacheSize }, async () => {
+        const handle = await client().start(flow, { workflowId: unique('clock'), taskQueue });
+        const until = async (done: () => boolean | Promise<boolean>): Promise<void> => {
+          while (!(await done())) {
+            await sleep(50);
+          }
+        };
+        for (const count of [1, 2, 3]) {
+          await until(() => seen().length >= count);
+          await sleep(300);
+          await handle.signal(approved, `${count}`);
+        }
+        // Two signals arrive while the slow activity runs.
+        await until(async () => (await handle.history()).filter((event) => event.event_type === 'ActivityStarted').length === 3);
+        await handle.signal(approved, '4');
+        await handle.signal(approved, '5');
+        const reads = (await handle.result({ timeoutMs: 40_000 })) as string[];
+        const events = await handle.history();
+        const at = (type: string): string[] => events.filter((event) => event.event_type === type).map((event) => new Date(String(event.recorded_at)).toISOString());
+        const [signals, results] = [at('SignalReceived'), at('ActivityCompleted')];
+        assert.deepEqual(reads.map((entry) => entry.split(' ').at(-1)), [
+          results[0],
+          signals[0],
+          [signals[1], results[1]].sort().at(-1),
+          signals[2],
+          results[2],
+          results[2],
+          results[2],
+          at('TimerFired').at(-1),
+        ]);
+        for (const replayed of replays) {
+          assert.deepEqual(replayed, reads.slice(0, replayed.length));
+        }
+        await replay(flow, events);
+        assert.deepEqual(replays.at(-1), reads);
       });
     });
   }
