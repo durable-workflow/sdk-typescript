@@ -1,13 +1,27 @@
 import { defineActivity, defineWorkflow } from '@durable-workflow/sdk/workflow';
 
-// Wire names are explicit strings, shared with workers in any language.
-export const charge = defineActivity<[orderId: string, amount: number], string>('orders.charge', {
+// Names and options of the activities, which worker.ts implements.
+const options = {
   startToCloseTimeout: 30, // seconds one attempt may take
-  retryPolicy: { maxAttempts: 5, backoffSeconds: [1, 5, 30] }, // without it, there is one attempt
-});
+  retryPolicy: { maxAttempts: 5, backoffSeconds: [1, 5, 30] },
+};
+export const charge = defineActivity<[id: string]>('charge', options);
+export const ship = defineActivity<[id: string], string>('ship', options);
 
-export const fulfil = defineWorkflow('orders.fulfil', async (ctx, orderId: string, amount: number) => {
-  const receipt = await ctx.activity(charge, orderId, amount);
-  await ctx.sleep(5); // a durable timer, in whole seconds
-  return { orderId, receipt };
-});
+// homepage:start
+export const order = defineWorkflow(
+  'order',
+  async (ctx, id: string) => {
+    // The Server records each finished step.
+    // After a crash, the workflow goes on
+    // from there.
+    await ctx.activity(charge, id);
+
+    // 30 seconds or three days:
+    // no process has to stay up.
+    await ctx.sleep(30);
+
+    return ctx.activity(ship, id);
+  },
+);
+// homepage:end

@@ -23,6 +23,7 @@ import {
   type WorkflowRunOptions,
   type WorkflowTaskRoutes,
   withActivityOptions,
+  toEnvelope,
 } from '../../src/index.ts';
 import { capabilities, stubRoutes } from '../corpus/harness.ts';
 import { drive, type History } from './support.ts';
@@ -176,7 +177,7 @@ for (const mode of ['warm', 'cold'] as const) {
               message: ' declined\n',
               exception_type: 'CardDeclined',
               non_retryable: true,
-              failure_details: { codec: 'avro', blob: 'AA==' },
+              failure_details: toEnvelope(null),
             }
           : {
               outcome: 'timed_out',
@@ -195,7 +196,7 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.deepEqual(observed[0], expected);
       const [failed, timedOut] = commands(results[0]);
       assert.equal(failed?.['message'], 'declined', 'the message is trimmed as Native records it');
-      assert.deepEqual(failed?.['failure_details'], { codec: 'avro', blob: 'AA==' });
+      assert.deepEqual(failed?.['failure_details'], toEnvelope(null));
       assert.equal(timedOut?.['timeout_kind'], 'start_to_close');
       assert.equal(timedOut?.['failure_details'], undefined);
       assert.deepEqual(results[1]?.outcome === 'completed' ? results[1].result : null, expected);

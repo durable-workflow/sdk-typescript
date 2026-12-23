@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.6 - 2026-12-22
+
+- **`replay()` no longer reports unchanged code as nondeterministic.** That happened with a
+  history from a Server unless you gave `decodePayload`, because the workflow got the
+  recorded results undecoded. `replay(workflow, await handle.history())` now decodes them
+  and takes the input from the history, and `replay()` also takes the file that
+  `dw workflow:history-export` writes. Give `decodePayload` only for encrypted payloads. A
+  payload that can't be decoded is an error that says so.
+- **`replay()` takes the history of every race.** Without the Server's capabilities as an
+  option, it reported a race as nondeterministic, unless it was between an activity and
+  a timer.
+- **A fetched history has its times.** The events of `handle.history()` came without
+  `recorded_at`, so `replay()` measured the rest of a condition's timeout wrongly.
+- **A stopping worker no longer hides that a finished activity's result was lost.** When
+  the Server doesn't answer until the shutdown time is over, the worker names the
+  activity, its workflow and the attempt, and says what follows. `worker.run()` then
+  rejects with an `ActivityOutcomesLostError`, so the process ends with an error. Until
+  now it ended with exit code 0.
+- **A stopping worker keeps to its shutdown time.** An activity that finished late got the
+  whole time again for its report, which could outlast the platform's limit. The report
+  now ends with the shutdown time, but is tried for 5 seconds at least, and a request
+  without an answer is sent again after 10 seconds. The worker also names an activity that
+  still runs when the time is over.
+- **A short README.** It is a quickstart with links; everything else is in the
+  [TypeScript guide](https://durable-workflow.com/docs/polyglot/typescript/).
+
 ## 0.5.5 - 2026-12-22
 
 - **The first example survives a worker that dies.** Its activity had no

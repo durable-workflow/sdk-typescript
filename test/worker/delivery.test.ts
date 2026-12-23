@@ -7,6 +7,7 @@ import { describe, test } from 'node:test';
 
 import {
   type ActivityImplementation,
+  ActivityOutcomesLostError,
   ActivityStopped,
   defineActivity,
   defineUpdate,
@@ -256,7 +257,7 @@ describe('An activity outcome', () => {
       await server.until('/at-x/complete');
       const stoppedAt = performance.now();
       controller.abort();
-      await done;
+      await assert.rejects(done, ActivityOutcomesLostError);
       const took = performance.now() - stoppedAt;
       assert.ok(took > 4_000 && took < 7_000, `it stopped after ${Math.round(took)} ms`);
       assert.match(lines.at(-1)?.message ?? '', /could not be delivered/);
@@ -700,4 +701,110 @@ describe('An activity while the Server gives no answer', () => {
       assert.equal(lines.some((line) => line.message === 'could not acknowledge the activity stop'), left < 0);
     });
   }
+});
+
+describe('a worker that stops while an activity runs', () => {
+  /** Stops the worker during the activity, which then finishes, and answers its reports with `answer`. */
+  async function stopped(answer: () => Answer, finish = async (): Promise<void> => undefined, attempts = 1) {
+    const server = new FakeServer();
+    server.handlers.set('/complete', answer);
+    server.activityTasks.push({ ...activityTask({ id: 'a', type: charge.name, arguments: encodeArguments([]) }), workflow_id: 'order-1', retry_policy: { max_attempts: attempts, backoff_seconds: [1] } });
+    const controller = new AbortController();
+    const { subject, lines } = worker(server, {
+      activityShutdownGraceMs: 200,
+      activities: [
+        implementActivity(charge, async () => {
+          controller.abort();
+          await finish();
+          return 'charged';
+        }),
+      ],
+    });
+    const began = performance.now();
+    const error: unknown = await subject.run({ signal: controller.signal }).then(() => null, (reason: unknown) => reason);
+    return { server, lines, error, seconds: (performance.now() - began) / 1000 };
+  }
+
+  test('delivers the result when the Server is back within 5 seconds, although the shutdown time is over', async () => {
+    const back = performance.now() + 1_500;
+    const { server, error, lines } = await stopped(() => (performance.now() < back ? outage() : undefined));
+    assert.equal(error, null);
+    assert.ok(server.calls('/complete').length > 1);
+    assert.deepEqual(lines.filter((line) => line.level === 'error'), []);
+    assert.equal(lines.some((line) => /still runs/.test(line.message)), false, 'the activity had finished');
+  });
+
+  for (const [attempts, next] of [[1, /^the activity fails: this was its last attempt of 1$/], [3, /^the Server runs the activity again, as attempt 2 of 3$/]] as const) {
+    test(`ends with an error that names the activity when the Server stays away, with ${attempts} attempts`, async () => {
+      const { error, lines, seconds, server } = await stopped(lost, undefined, attempts);
+      assert.ok(error instanceof ActivityOutcomesLostError);
+      assert.deepEqual(error.activities, [{ activityType: charge.name, workflowId: 'order-1', runId: error.activities[0]?.runId, attempt: 1 }]);
+      assert.match(error.message, /test\.charge \(attempt 1, workflow order-1\)/);
+      const [line] = lines.filter((each) => each.level === 'error');
+      assert.equal(line?.fields['workflowId'], 'order-1');
+      assert.match(String(line?.fields['next']), next);
+      assert.match(String(line?.fields['error']), /fetch failed/);
+      assert.ok(seconds >= 4.9 && seconds < 7, `ended after ${seconds} s`);
+      assert.equal(server.calls('/deregister').length, 1);
+    });
+  }
+
+  test('ends soon after a loss when the Server takes requests and never answers', { timeout: 20_000 }, async () => {
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: 'a', type: charge.name, arguments: encodeArguments([]) }));
+    const controller = new AbortController();
+    const { subject } = worker(server, {
+      activityShutdownGraceMs: 200,
+      fetch: (url, init) => {
+        if (!/\/(complete|deregister)$/.test(url)) {
+          return server.fetch(url, init);
+        }
+        controller.abort();
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        });
+      },
+      activities: [implementActivity(charge, () => 'charged')],
+    });
+    const began = performance.now();
+    await assert.rejects(subject.run({ signal: controller.signal }), ActivityOutcomesLostError);
+    const seconds = (performance.now() - began) / 1000;
+    assert.ok(seconds >= 6.9 && seconds < 9, `ended after ${seconds} s`);
+  });
+
+  test('gives up a request without an answer after 10 seconds, and sends the report again', { timeout: 20_000 }, async () => {
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: 'a', type: charge.name, arguments: encodeArguments([]) }));
+    const controller = new AbortController();
+    let silent = 1;
+    const { subject } = worker(server, {
+      activityShutdownGraceMs: 15_000,
+      fetch: (url, init) => {
+        if (!url.endsWith('/complete') || silent-- <= 0) {
+          return server.fetch(url, init);
+        }
+        controller.abort();
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        });
+      },
+    });
+    const began = performance.now();
+    await subject.run({ signal: controller.signal });
+    const seconds = (performance.now() - began) / 1000;
+    assert.equal(server.calls('/complete').length, 1);
+    assert.ok(seconds >= 9.9 && seconds < 13, `delivered after ${seconds} s`);
+  });
+
+  test('has an answer when the Server says that the attempt is closed', async () => {
+    const { error } = await stopped(() => outage(409, { reason: 'stale_attempt', recorded: false }));
+    assert.equal(error, null);
+  });
+
+  test('names an activity that still runs at the end of the shutdown time', async () => {
+    const { error, lines } = await stopped(() => undefined, () => new Promise((resolve) => setTimeout(resolve, 600)));
+    assert.equal(error, null);
+    const [line] = lines.filter((each) => /still runs at the end of the shutdown time/.test(each.message));
+    assert.deepEqual([line?.fields['activityType'], line?.fields['workflowId'], line?.fields['attempt']], [charge.name, 'order-1', 1]);
+  });
 });

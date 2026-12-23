@@ -1,8 +1,16 @@
 {
   "name": "@durable-workflow/sdk",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "private": false,
   "description": "TypeScript client and worker SDK for Durable Workflow",
+  "keywords": [
+    "workflow",
+    "durable-execution",
+    "workflow-engine",
+    "saga",
+    "orchestration",
+    "background-jobs"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",

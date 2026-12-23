@@ -273,7 +273,7 @@ describe('Client', () => {
       'POST /workflows/w/terminate': () => ({ body: { outcome: 'terminated' } }),
       'GET /workflows/w': () => ({ body: { workflow_id: 'w', run_id: 'r', workflow_type: 't', status: 'waiting', is_terminal: false, run_number: 1 } }),
       'GET /workflows/w/runs/r/history': [
-        () => ({ body: { events: [{ sequence: 1, event_type: 'StartAccepted', payload: {} }], next_page_token: 'p2' } }),
+        () => ({ body: { events: [{ sequence: 1, event_type: 'StartAccepted', payload: {}, timestamp: '2026-12-22T00:00:00.000001Z' }], next_page_token: 'p2' } }),
         () => ({ body: { events: [{ sequence: 2, event_type: 'WorkflowStarted', payload: {} }], next_page_token: null } }),
       ],
     });
@@ -285,6 +285,7 @@ describe('Client', () => {
     assert.equal(description.runNumber, 1);
     const events = await handle.history();
     assert.deepEqual(events.map((event) => event.event_type), ['StartAccepted', 'WorkflowStarted']);
+    assert.deepEqual(events.map((event) => event.recorded_at), ['2026-12-22T00:00:00.000001Z', null]);
     assert.deepEqual(calls[0]?.body, { reason: 'user asked' });
     assert.equal(calls.at(-1)?.url.searchParams.get('page_token'), 'p2');
   });
