@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.7 - 2026-12-23
+
+- **A workflow could wait forever for a signal that had already arrived.** This affects
+  every release up to 0.5.6. It happened when the signal arrived shortly before an
+  activity or another step ended, and the workflow then called `ctx.waitForSignal()`. The
+  wait now gets that signal. A run that already waits is not freed by the upgrade alone:
+  send it a signal. With one of another name, the wait gets the signal it missed. With one
+  of the same name, the wait gets the new signal, and the next wait gets the missed one.
+- **`ctx.race()` sees what has already happened.** A race with a signal that had arrived
+  was refused or missed the signal, and one with a condition that such a signal makes true
+  could miss it too. Now the member that is already decided wins at once and the race
+  starts nothing, so a payment that races with a cancellation doesn't start if the
+  cancellation is there. If both are decided, the first one wins. Awaiting the other
+  member rejects with an error that says it was not started. A race that an earlier
+  release started goes on as recorded.
+- **A stopping worker also reports results it could not store.** With `externalPayloads`, a
+  worker that couldn't reach the Server to store a result lost it without an error, or
+  waited longer than its shutdown time. It now rejects with an
+  `ActivityOutcomesLostError` as for other results. An activity that the shutdown itself
+  interrupted has no result, so it is only a warning.
+- **`replay()` takes the export of a run that is still open**, and says what it lacks: it
+  asks for `input` if the function has a parameter with a default value or a rest
+  parameter, or if the input is stored outside the history. With `longs: 'bigint'`, pass
+  `decodePayload: (payload) => fromEnvelope(payload, { longs: 'bigint' })`.
+
 ## 0.5.6 - 2026-12-22
 
 - **`replay()` no longer reports unchanged code as nondeterministic.** That happened with a

@@ -807,4 +807,56 @@ describe('a worker that stops while an activity runs', () => {
     const [line] = lines.filter((each) => /still runs at the end of the shutdown time/.test(each.message));
     assert.deepEqual([line?.fields['activityType'], line?.fields['workflowId'], line?.fields['attempt']], [charge.name, 'order-1', 1]);
   });
+
+  test('ends as usual when it interrupted the activity, which so has no result to lose', async () => {
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: 'a', type: charge.name, arguments: encodeArguments([]) }));
+    server.handlers.set('/fail', () => outage());
+    const controller = new AbortController();
+    const { subject, lines } = worker(server, {
+      activityShutdownGraceMs: 200,
+      activities: [
+        implementActivity(charge, (ctx) => {
+          controller.abort();
+          return new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason as Error));
+          });
+        }),
+      ],
+    });
+    await subject.run({ signal: controller.signal });
+    assert.ok(server.calls('/fail').length > 1);
+    assert.ok(lines.some((line) => line.level === 'warn' && /could not be told before the worker stopped that the activity was interrupted/.test(line.message)));
+    assert.deepEqual(lines.filter((line) => /outcome is lost/.test(line.message)), []);
+  });
+
+  for (const [name, answer] of [
+    ['refuses connections', () => Promise.reject(new TypeError('fetch failed'))],
+    [
+      'never answers',
+      (signal: AbortSignal | null | undefined) =>
+        new Promise<never>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        }),
+    ],
+  ] as const) {
+    test(`says that a result is lost that it could not store, when the Server ${name}`, { timeout: 20_000 }, async () => {
+      const server = new FakeServer();
+      server.activityTasks.push({ ...activityTask({ id: 'a', type: charge.name, arguments: encodeArguments([]) }), workflow_id: 'order-1' });
+      const controller = new AbortController();
+      const { subject, lines } = worker(server, {
+        activityShutdownGraceMs: 200,
+        externalPayloads: { offload: true },
+        fetch: (url, init) => (controller.signal.aborted ? answer(init.signal) : server.fetch(url, init)),
+        activities: [
+          implementActivity(charge, () => {
+            controller.abort();
+            return 'charged';
+          }),
+        ],
+      });
+      await assert.rejects(subject.run({ signal: controller.signal }), (error: unknown) => error instanceof ActivityOutcomesLostError && /test\.charge \(attempt 1, workflow order-1\)/.test(error.message));
+      assert.ok(lines.some((line) => line.level === 'error' && /its outcome is lost/.test(line.message)));
+    });
+  }
 });

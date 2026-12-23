@@ -593,10 +593,12 @@ recorded shapes:
   When the predicate holds, or the timeout fires, Native records
   `SelectionResolved` (`operation_kind: condition`). A losing condition is
   not evaluated again.
-- **Already-true condition.** A condition whose predicate holds when the race
-  is made wins at once, and nothing for that race is sent; the other member
-  never starts. In an all-group it is a member that has already settled, and
-  only the other members are sent.
+- **Already decided member.** A signal that has arrived, or a condition whose
+  predicate holds, wins at once when the race is made, and nothing for that
+  race is sent; the other member never starts, and awaiting it rejects. If
+  both are decided, the first in the list wins, and the signal of the other
+  goes to the next wait. In an all-group such a condition is a member that has
+  already settled, and only the other members are sent.
 - **Child group member.** `ctx.race({ kids: ctx.all([...children]), ... })`
   sends the children as the member's leaves: each carries the selection
   frame (`selection_member_kind: group`, `selection_member_size` = the child
@@ -613,6 +615,54 @@ The winner of a race between waits is the member that settles first in the
 task that receives the signal or wakes the condition; replay checks it
 against the recorded `SelectionResolved` and reports nondeterminism if they
 differ.
+
+## A signal that is applied after the outcome
+
+Native records `SignalApplied` when the signal's own workflow task ends. An
+activity that ends while that task runs is recorded before it:
+
+```
+SignalReceived       go
+ActivityScheduled    1
+ActivityCompleted    1    <- the workflow goes on here, to waitForSignal(go)
+SignalApplied        go   <- no sequence: no wait was open
+```
+
+If the signal's task is leased after the outcome, `SignalApplied` isn't there
+yet and the task's claim names the signal. Native never hands an applied
+signal to a wait that opens later, so a wait that is sent in either case
+stays open for good. That happened up to SDK 0.5.6.
+
+Before the engine sends a wait, it therefore looks for the first unbound
+`SignalApplied` of that name before the next recorded step, and then at the
+claim. It takes that signal and sends nothing. A race is decided the same way,
+also by a condition that such a signal makes true: then the engine takes the
+race back before it is sent.
+
+Nothing records that a wait took a signal ahead, so two rules keep it apart
+from a wait that was sent:
+
+- **A recorded opening counts.** If the next recorded step is a
+  `SignalWaitOpened`, an earlier release sent this wait. It goes on as
+  recorded: a second signal or a timeout that closed it stays its outcome, and
+  the first signal goes to the next wait of that name. A race that was sent
+  begins with a step whose group ID names its own sequence
+  (`select-calls:<sequence>:<size>`) and goes on as recorded too.
+- **A later wait doesn't look like it.** If the workflow comes to another wait
+  or race and nothing was recorded since, the engine records an empty side
+  effect first.
+
+A recorded wait that is still open although the buffer holds a signal of its
+name is one that an earlier release left stuck. The next workflow task of that
+run gives it the signal and records the version marker
+`durable-workflow:signal-wait:<sequence>`, so a replay does it at the same
+place. Queries and offline replays don't: they show the run as it is. The
+Server still has that wait open and binds the next signal of the name to it,
+which goes on like one that no wait took. The same holds for the wait that
+lost a race.
+
+A run with staged workflow patches applies each signal in the turn that
+applied it, which its history records.
 
 ## Local activities
 

@@ -47,8 +47,38 @@ describe('replay() of a run fetched from a Server', () => {
     const { history, export: exported } = recorded();
     const started = history.find((event) => event.event_type === 'WorkflowStarted') as HistoryEvent;
     delete started.payload['command'];
-    await assert.rejects(replay(fulfil, history), /don't record the run's input/);
+    await assert.rejects(replay(fulfil, history), /doesn't record the run's input/);
     assert.equal((await replay(fulfil, history, { input: ['o1', 1999] })).outcome, 'completed');
-    await assert.rejects(replay(fulfil, { ...exported, history_complete: false }), /not complete/);
+    await assert.rejects(replay(fulfil, { ...exported, history_complete: false, workflow: { details_state: 'pruned' } }), /already deleted the details/);
+  });
+
+  test('takes the export of a run that is still open', async () => {
+    const { export: exported } = recorded();
+    assert.equal((await replay(fulfil, { ...exported, history_complete: false, workflow: { details_state: 'retained' } })).outcome, 'completed');
+  });
+
+  test('asks for an input that is stored outside the export', async () => {
+    const { export: exported } = recorded();
+    const outside = { ...exported, payloads: { arguments: { data: { codec: 'avro', external_payload: { reference_id: 'x' } } } } } as unknown as HistoryExport;
+    await assert.rejects(replay(fulfil, outside), /cannot read the input that the history records/);
+  });
+
+  describe('of a child, whose events lack the input', () => {
+    const events = [{ sequence: 1, event_type: 'WorkflowStarted', payload: { workflow_type: 'kid' } }] as unknown as HistoryEvent[];
+    for (const [parameter, run] of [
+      ['with a default value', async (_ctx: WorkflowContext, days = 0) => days],
+      ['that takes the rest', async (_ctx: WorkflowContext, ...days: number[]) => days.length],
+    ] as const) {
+      test(`asks for the input of a function that has a parameter ${parameter}`, async () => {
+        const kid = defineWorkflow('kid', run as (ctx: WorkflowContext, ...input: number[]) => Promise<number>);
+        await assert.rejects(replay(kid, events), /doesn't record the run's input/);
+        assert.equal((await replay(kid, events, { input: [5] })).outcome, 'completed');
+      });
+    }
+
+    test('needs nothing for a function that takes no input', async () => {
+      assert.equal((await replay(defineWorkflow('kid', async (_ctx: WorkflowContext) => 1), events)).outcome, 'completed');
+      assert.equal((await replay(defineWorkflow('kid', async () => 1), events)).outcome, 'completed');
+    });
   });
 });
