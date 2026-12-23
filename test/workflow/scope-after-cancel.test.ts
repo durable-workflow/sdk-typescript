@@ -24,6 +24,16 @@ function passOn(history: History, parent: string): void {
   }
 }
 
+/** Completes the activities that are open. */
+function finishOpen(history: History): void {
+  const ended = history.events.filter(({ event_type }) => /^Activity(Completed|Cancelled)$/.test(event_type)).map(({ payload }) => payload['sequence']);
+  for (const { event_type, payload } of [...history.events]) {
+    if (event_type === 'ActivityScheduled' && !ended.includes(payload['sequence'])) {
+      history.complete(payload['sequence'] as number, 'done');
+    }
+  }
+}
+
 async function replays(definition: ReturnType<typeof define>, history: History): Promise<void> {
   for (let length = 1; length <= history.events.length; length++) {
     if (['ScopeCancellationRequested', 'ConditionWaitSatisfied'].includes(String(history.events[length]?.event_type))) {
@@ -233,4 +243,27 @@ describe('A replay without routes that reaches a scope', () => {
       run.dispose();
     }
   });
+});
+
+test('a scope that Native cancelled as it opened keeps the request that the workflow sent for it', async () => {
+  const definition = define(async (ctx) => {
+    const caught = await ctx
+      .cancellationScope(async (scope) => {
+        await scope.condition('true', () => true);
+        scope.cancel('not needed');
+        await scope.activity(work, 'never');
+      })
+      .catch(isCancelled);
+    return [caught, await ctx.cancellationShield(() => ctx.activity(work, 'cleanup'))];
+  });
+  const { results, history } = await drive(definition, [() => undefined, (h) => finishOpen(h)], undefined, 'warm');
+  assert.deepEqual(sent(results[0]).slice(0, 4), ['cancellation-scopes/open', 'open_condition_wait', 'resolve_condition_wait', 'request_scope_cancellation']);
+  // The worker sent its request before it could see that the run's cancellation had reached the scope.
+  const opened = history.events.findIndex(({ event_type }) => event_type === 'CancellationScopeOpened');
+  history.propagateScopeRequest(String(history.events[opened]?.payload['scope_id']), 'root');
+  history.events.splice(opened + 1, 0, ...history.events.splice(-1));
+  const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
+  const replayed = await run.activate(history.events.map((event, index) => ({ ...event, sequence: index + 1 })));
+  run.dispose();
+  assert.deepEqual(replayed.outcome === 'completed' ? replayed.result : replayed, ['cancelled', 'done']);
 });

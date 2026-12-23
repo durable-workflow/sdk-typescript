@@ -218,6 +218,42 @@ describe('a cleanup that is still going on', { skip }, () => {
     });
   }
 
+  for (const cache of [true, false]) {
+    test(`a scope that opens before the run's own cancellation is delivered can be cancelled${cache ? '' : ', replayed in every task'}`, { timeout: 60_000 }, async () => {
+      const taskQueue = unique('cleanup-inherits');
+      const ran: string[] = [];
+      const definition = defineWorkflow('it.cleanup.inherits', async (ctx) => {
+        const givenUp = (error: unknown): void => assert.ok(error instanceof CancelledError);
+        await ctx.cancellationScope((scope) => scope.sleep(600)).catch(givenUp);
+        // The Server cancels this scope with the run as soon as it opens.
+        await ctx
+          .cancellationScope(async (scope) => {
+            await scope.condition('true', () => true);
+            scope.cancel('not needed');
+            await scope.sleep(600);
+          })
+          .catch(givenUp);
+        await ctx.cancellationShield(() => ctx.activity(quick, 'cleanup'));
+        await ctx.sleep(600);
+      });
+      const activities = [
+        implementActivity(quick, async (_ctx, label) => {
+          ran.push(label);
+          return label;
+        }),
+      ];
+      await withWorker({ taskQueue, workflows: [definition], activities, ...(cache ? {} : { stickyCacheSize: 0 }) }, async () => {
+        const handle = await client().start(definition, { workflowId: taskQueue, taskQueue });
+        await eventually(async () => (opened(await history(taskQueue, String(handle.runId)), 'TimerScheduled') ? true : undefined));
+        await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
+        await assert.rejects(handle.result());
+        assert.deepEqual(ran, ['cleanup']);
+        assert.equal((await history(taskQueue, String(handle.runId))).at(-1)?.event_type, 'WorkflowCancelled');
+        await replays(definition as unknown as typeof flow, handle, 'failed');
+      });
+    });
+  }
+
   test('continueAsNew() ends the run as cancelled and starts no other', { timeout: 60_000 }, async () => {
     const taskQueue = unique('cleanup-continue');
     const again = defineWorkflow('it.cleanup.again', async (ctx, round: number) => {

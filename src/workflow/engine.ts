@@ -224,6 +224,8 @@ interface ScopeState {
   /** Its place in the order in which this run opened scopes and began shields. */
   openedAt: number;
   /** Whether the request for its cancellation is among the steps so far. `cancel()` sets `requested` before the steps called earlier are sent. */
+  /** Whether workflow code has called `cancel()` on it. */
+  cancelCalled: boolean;
   requestSent: boolean;
   /** Whether the task that Native offered for delivering its cancellation went to opening another scope. */
   taskUsed: boolean;
@@ -358,7 +360,7 @@ type Slot =
   | { type: 'op'; op: OpState }
   | { type: 'combinator'; combinator: CombinatorState }
   | { type: 'scope'; scope: ScopeState }
-  | { type: 'request-cancel'; scope: ScopeState }
+  | { type: 'request-cancel'; scope: ScopeState; alreadyRequested: boolean }
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
   /** Until 3.78.0. */
   | { type: 'condition-check'; op: OpState; ended: boolean; firedAt: number | null }
@@ -3150,6 +3152,7 @@ class RunCore {
       id: null,
       seq: null,
       requested: false,
+      cancelCalled: false,
       reason: null,
       requestId: null,
       accepted: false,
@@ -3170,12 +3173,16 @@ class RunCore {
     if (reason !== undefined && (typeof reason !== 'string' || reason.length > MAX_SCOPE_REASON_LENGTH)) {
       throw new TypeError(`a scope cancellation reason is a string of at most ${MAX_SCOPE_REASON_LENGTH} characters`);
     }
-    if (scope.requested) {
+    if (scope.cancelCalled) {
       return;
     }
-    scope.requested = true;
-    scope.reason = reason ?? null;
-    this.#slots.push({ type: 'request-cancel', scope });
+    scope.cancelCalled = true;
+    const alreadyRequested = scope.requested;
+    if (!alreadyRequested) {
+      scope.requested = true;
+      scope.reason = reason ?? null;
+    }
+    this.#slots.push({ type: 'request-cancel', scope, alreadyRequested });
   }
 
   refuseOperation(message: string): never {
@@ -5042,7 +5049,9 @@ class RunCore {
         this.#commitCombinator(slot.combinator);
         return true;
       case 'request-cancel':
-        this.#commitRequest(slot.scope);
+        if (!slot.alreadyRequested || this.#requestRecorded(slot.scope)) {
+          this.#commitRequest(slot.scope);
+        }
         return true;
       case 'cancel-selection':
         this.#commitCancelSelection(slot.combinator, slot.member);
@@ -6099,6 +6108,17 @@ class RunCore {
       }
     }
     return last;
+  }
+
+  /**
+   * Whether history records workflow code's own request for a scope that was
+   * already being cancelled. A worker sends one if it can't know that yet:
+   * Native cancels a scope that opens in a run with a pending cancellation at
+   * once, and the worker sees that with its next task.
+   */
+  #requestRecorded(scope: ScopeState): boolean {
+    const sequence = this.#peekSequence();
+    return this.#lookahead('ScopeCancellationRequested', (payload) => payload['sequence'] === sequence && payload['scope_id'] === scope.id) !== undefined;
   }
 
   #commitRequest(scope: ScopeState): void {
