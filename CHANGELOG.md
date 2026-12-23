@@ -45,8 +45,9 @@
   activity, local activity or signal to another workflow other arguments, `replay()`
   reports a nondeterminism that shows both values. A renamed input field that old runs
   don't have is the usual cause. Name a step in `acceptChangedArguments` when you changed
-  its arguments on purpose. Workers compare nothing unless you set `changedArguments` to
-  `'warn'` or `'block'`
+  its arguments on purpose. The result has a new field, `notCompared`, with the steps whose
+  arguments it couldn't compare. A test that compares the whole result has to expect it.
+  Workers compare nothing unless you set `changedArguments` to `'warn'` or `'block'`
   ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
 - **`replay()` needs no `capabilities`.** Without them it called a workflow with a
   cancellation scope nondeterministic. It now assumes a Server that has every feature.

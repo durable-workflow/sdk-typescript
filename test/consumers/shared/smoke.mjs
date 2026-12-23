@@ -168,7 +168,7 @@ export async function runSmoke(sdk, { log = () => {} } = {}) {
 
   // Offline replay through /testing.
   const replayed = await testing.replay(greeter, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], { input: ['ada'] });
-  same(replayed, { outcome: 'open', steps: [{ kind: 'command', sequence: 1, command: { type: 'schedule_activity', activity_type: 'smoke.greet', arguments: ['ada'] } }] }, 'offline replay');
+  same(replayed, { outcome: 'open', steps: [{ kind: 'command', sequence: 1, command: { type: 'schedule_activity', activity_type: 'smoke.greet', arguments: ['ada'] } }], notCompared: [] }, 'offline replay');
   log('offline replay ok');
 
   const standIn = await startStandIn(sdk);
