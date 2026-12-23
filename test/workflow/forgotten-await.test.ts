@@ -30,21 +30,22 @@ describe('a step without await', () => {
       assert.deepEqual(results.at(-1)?.steps, []);
     });
 
-    test(`before others, an open step gets one line in the log (${mode})`, async () => {
+    test(`before others, a step that failed or is still open gets one line in the log (${mode})`, async () => {
       const lines: string[] = [];
       const logger: WorkflowLogSink = { warn: (message) => lines.push(message) };
       const early = defineWorkflow('early', async (ctx) => {
+        ctx.activity(step, 'fails');
         ctx.activity(step, 'fails').ignore();
         ctx.activity(step, 'completes');
         ctx.sleep(3);
         await ctx.activity(step, 'b');
         return 'done';
       }) as Definition;
-      const { results } = await drive(early, [(history) => history.fail(1, 'broken').complete(2, 'A').complete(4, 'B')], options({ logger }), mode);
+      const { results } = await drive(early, [(history) => history.fail(1, 'broken').fail(2, 'broken').complete(3, 'A').complete(5, 'B')], options({ logger }), mode);
       assert.equal(results.at(-1)?.outcome, 'completed');
-      assert.deepEqual(lines, [
-        'the workflow ended without awaiting a 3-second timer, which was still open and is cancelled',
-      ]);
+      assert.equal(lines.length, 2, lines.join('\n'));
+      assert.match(String(lines[0]), /^the workflow ended without awaiting activity step \(called at .*forgotten-await\.test\.ts:\d+:\d+\)+, which had failed: broken\. Add the missing `await`, or call \.ignore\(\)/);
+      assert.match(String(lines[1]), /^the workflow ended without awaiting a 3-second timer \(called at .*, which was still open and is cancelled\./);
     });
   }
 
@@ -53,11 +54,11 @@ describe('a step without await', () => {
   const bad = defineActivity('bad', { retryPolicy: { maxAttempts: 1 } });
   type Shape = [name: string, run: (ctx: WorkflowContext) => Promise<unknown>, outcome: RegExp | string];
   const forgotten: Shape[] = [
-    ['that failed before the end', async (ctx) => { ctx.activity(bad); await ctx.sleep(1); return 'x'; }, /ended without awaiting activity bad, which failed: declined \(called at .*forgotten-await\.test\.ts:\d+:\d+\)/],
-    ['that is a failed local activity', async (ctx) => { ctx.localActivity(bad); return 'x'; }, /without awaiting local activity bad, which failed: declined \(called at /],
     ['before continue-as-new', async (ctx) => { ctx.activity(good); return ctx.continueAsNew([]); }, /without awaiting activity good, so it would never run \(called at /],
     ['inside a scope', async (ctx) => { await ctx.cancellationScope(async (scope) => { scope.activity(good); }); return 'x'; }, /without awaiting activity good, so it would never run/],
     ['made into text', async (ctx) => { const name = ctx.activity(good); await ctx.activity(good, `Hello ${name}`); return 'x'; }, /used activity good as a value without awaiting it \(called at .*Add the missing `await`$/],
+    ['made into text for a local activity', async (ctx) => { const name = ctx.activity(good); return ctx.localActivity(good, { to: [`${name}`] }); }, /used activity good as a value without awaiting it/],
+    ['made into text for the result', async (ctx) => { const name = ctx.activity(good); await ctx.activity(good); return new Map([['to', `Hello ${name}`]]); }, /used activity good as a value without awaiting it/],
     ['given to another step', async (ctx) => { const first = ctx.activity(good); await ctx.activity(good, { first }); return 'x'; }, /\[0\]\.first: the workflow used activity good as a value without awaiting it \(called at /],
     ['given as the result', async (ctx) => { const first = ctx.activity(good); await ctx.activity(good); return { first }; }, /\.first: the workflow used activity good as a value without awaiting it \(called at /],
     ['whose result is read', async (ctx) => (ctx.activity(good) as unknown as { items: string[] }).items.length, /read "items" from activity good without awaiting it \(called at .*, and then failed: Cannot read properties of undefined \(reading 'length'\)/],
@@ -73,6 +74,9 @@ describe('a step without await', () => {
     ['its scope is cancelled', async (ctx) => { await ctx.cancellationScope(async (scope) => { scope.activity(good); scope.cancel(); }); return 'x'; }, 'x'],
     ['a step is left out on purpose', async (ctx) => { ctx.activity(good).ignore(); return 'x'; }, 'x'],
     ['the failure of an earlier step is ignored', async (ctx) => { ctx.activity(bad).ignore(); await ctx.sleep(1); return 'x'; }, 'x'],
+    ['an earlier step failed', async (ctx) => { ctx.activity(bad); await ctx.sleep(1); return 'x'; }, 'x'],
+    ['a local activity failed', async (ctx) => { ctx.localActivity(bad); return 'x'; }, 'x'],
+    ['the log names a step', async (ctx) => { const first = ctx.activity(good); ctx.logger.info(`started ${first}`); await ctx.sleep(1); return (await first).items[0]; }, 'a'],
     ['a group is left out on purpose', async (ctx) => { ctx.all([ctx.activity(good), ctx.activity(bad)]).ignore(); return 'x'; }, 'x'],
   ];
   for (const [title, shapes] of [['is an error', forgotten], ["isn't reported when", correct]] as const) {

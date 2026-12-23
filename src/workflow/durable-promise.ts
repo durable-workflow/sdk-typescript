@@ -29,7 +29,7 @@ let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; ful
 let watchInternal: (promise: DurablePromise<unknown>, onObserved: (() => void) | null) => void;
 let abandonInternal: (promise: DurablePromise<unknown>) => void;
 let misuseInternal: (promise: DurablePromise<unknown>) => { ignored: boolean; read: string | null };
-let onTextInternal: (promise: DurablePromise<unknown>, refuse: () => void) => void;
+let onTextInternal: (promise: DurablePromise<unknown>, listener: () => void) => void;
 
 /**
  * The thenable a workflow awaits for a durable operation: an activity, a
@@ -53,7 +53,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
     return 'DurablePromise';
   }
 
-  /** Text made from a promise, as in `Hello ${name}`, is a missing `await`: the run refuses it. */
+  /** Text made from a promise, as in `Hello ${name}`, is a missing `await`: the run refuses to send it. */
   [Symbol.toPrimitive](): string {
     this.#onText?.();
     return '[object DurablePromise]';
@@ -61,9 +61,9 @@ export class DurablePromise<T> implements PromiseLike<T> {
 
   /**
    * Says that the workflow leaves out the `await` on purpose, so the worker
-   * doesn't report the step as forgotten. The step isn't cancelled, and its
-   * failure is ignored. If the workflow ends first, the step is cancelled, or
-   * never starts.
+   * doesn't report the step as forgotten. The step runs like any other, and
+   * its failure is ignored. If the workflow ends first, the step is cancelled,
+   * or never starts.
    *
    * ```ts
    * ctx.activity(warmUpCache, order).ignore();
@@ -149,8 +149,8 @@ export class DurablePromise<T> implements PromiseLike<T> {
       promise.#listeners = null;
     };
     misuseInternal = (promise) => ({ ignored: promise.#ignored, read: promise.#read });
-    onTextInternal = (promise, refuse) => {
-      promise.#onText = refuse;
+    onTextInternal = (promise, listener) => {
+      promise.#onText = listener;
     };
     // Reads of a property that the promise doesn't have end up here, such as
     // `receipt.items` without the `await`.
@@ -191,9 +191,9 @@ export function misuse(promise: DurablePromise<unknown>): { ignored: boolean; re
   return misuseInternal(promise);
 }
 
-/** Calls `refuse` when workflow code makes text from the promise. */
-export function onText(promise: DurablePromise<unknown>, refuse: () => void): void {
-  onTextInternal(promise, refuse);
+/** Calls `listener` when workflow code makes text from the promise. */
+export function onText(promise: DurablePromise<unknown>, listener: () => void): void {
+  onTextInternal(promise, listener);
 }
 
 /** Calls `onObserved` whenever workflow code or a combinator starts to observe the promise; null stops that. */

@@ -37,7 +37,7 @@ const targeted: Array<[string, () => Promise<void>]> = [
     'an activity nobody awaits fails',
     async () => {
       const definition = workflow('rejection.unawaited', async (ctx) => {
-        ctx.activity(a).ignore();
+        ctx.activity(a);
         await ctx.sleep(1);
         return 'done';
       });
@@ -49,7 +49,7 @@ const targeted: Array<[string, () => Promise<void>]> = [
     'a race handle nobody awaits rejects',
     async () => {
       const definition = workflow('rejection.unawaited-race', async (ctx) => {
-        ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) }).ignore();
+        ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) });
         return ctx.activity(next);
       });
       const { results } = await drive(definition, [

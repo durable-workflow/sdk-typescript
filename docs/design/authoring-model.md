@@ -239,15 +239,17 @@ record event past the refused point, the result is reported as
 `nondeterminism` instead, so a code change that introduces a refused shape
 also shows up as a replay failure.
 
-`step_never_awaited` covers activities, local activities, timers and groups of
-them. It is raised when the workflow returns or continues as new while a step
-that it called in the same task was never awaited, or while the failure of any
-step was never awaited, and when a step's promise is used in place of its
-result: in text, as an argument or result, or in an expression that throws a
-`TypeError`. The promise notes a read of a property that it doesn't have, which
-is how the last case is told apart from the workflow's own errors. A workflow
-that throws anything else fails as usual. A step that is still open when the
-workflow ends is only logged, because whether it ends in time is a matter of
+`step_never_awaited` covers activities, timers and groups of them. It is raised
+when the workflow returns or continues as new while a step that it called in
+the same task was never awaited, so the step would never start. It is also
+raised when a step's promise is sent in place of its result, by itself or
+inside a text, and when reading a property that only the result has ends in a
+`TypeError`. The promise notes such reads and conversions, which is how these
+cases are told apart from the workflow's own errors. Text in a log is allowed.
+A workflow that throws anything else fails as usual.
+
+A step that started and that nobody awaited is only logged, if it failed or is
+still open when the workflow ends: whether that happens in time is a matter of
 timing. `ignore()` leaves out the `await` on purpose. Losers of a selection,
 steps in a scope whose cancellation was requested, and runs whose cancellation
 was requested are exempt.

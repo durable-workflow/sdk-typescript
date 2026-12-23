@@ -36,32 +36,26 @@ describe('a step without await', { skip }, () => {
     assert.ok((await handle.history()).some((event) => event.event_type === 'ActivityCompleted'));
   });
 
-  test('a failure that nobody awaited holds the run until .ignore() says it was on purpose', { timeout: 90_000 }, async () => {
+  test('a failure that nobody awaited gets a line in the log, and the workflow completes', { timeout: 60_000 }, async () => {
     const taskQueue = unique('ts-it-forgotten');
     const bad = defineActivity<[], string>('forgotten.bad', { startToCloseTimeout: 30, retryPolicy: { maxAttempts: 1 } });
-    const activities = [implementActivity(charge, async (_ctx, order) => `charged ${order}`), implementActivity(bad, async () => Promise.reject(new Error('declined')))];
     const messages: string[] = [];
-    const logger = { warn: (message: string, fields?: unknown) => messages.push(`${message} ${JSON.stringify(fields)}`) };
-    const wrong = defineWorkflow('forgotten.failure', async (ctx) => {
+    const forgets = defineWorkflow('forgotten.failure', async (ctx) => {
       ctx.activity(bad);
-      await ctx.sleep(2);
-      return await ctx.activity(charge, '8');
+      const quiet = ctx.activity(bad);
+      quiet.ignore();
+      ctx.logger.info(`started ${quiet}`);
+      await ctx.sleep(3);
+      return 'done';
     });
-    const handle = await client().start(wrong, { workflowId: unique('forgotten'), taskQueue });
-    await withWorker({ taskQueue, workflows: [wrong], activities, logger }, async () => {
-      while (!messages.some((message) => message.includes('step_never_awaited'))) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
+    const activities = [implementActivity(bad, async () => Promise.reject(new Error('declined')))];
+    await withWorker({ taskQueue, workflows: [forgets], activities, logger: { warn: (message: string) => messages.push(message) } }, async () => {
+      const handle = await client().start(forgets, { workflowId: unique('forgotten'), taskQueue });
+      assert.equal(await handle.result({ timeoutMs: 30_000 }), 'done');
     });
-    assert.match(messages.join('\n'), /without awaiting activity forgotten\.bad, which failed: declined \(called at .*forgotten-await\.integration\.ts:\d+/);
-    const right = defineWorkflow('forgotten.failure', async (ctx) => {
-      ctx.activity(bad).ignore();
-      await ctx.sleep(2);
-      return await ctx.activity(charge, '8');
-    });
-    await withWorker({ taskQueue, workflows: [right], activities }, async () => {
-      assert.equal(await handle.result({ timeoutMs: 60_000 }), 'charged 8');
-    });
+    const lines = messages.filter((message) => message.includes('without awaiting'));
+    assert.equal(lines.length, 1);
+    assert.match(String(lines[0]), /activity forgotten\.bad \(called at .*forgotten-await\.integration\.ts:\d+:\d+\)*, which had failed: declined/);
   });
 
   test('a step that never started does not hide why the workflow failed', { timeout: 60_000 }, async () => {
