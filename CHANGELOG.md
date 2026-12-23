@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+This version needs Durable Workflow Server 3.77.0 or later. **Update the Server first, then
+the workers.** A worker checks the Server's version once when it starts and stops with a
+sentence that names both versions if the Server is older.
+
+- **Activities are retried by default.** An activity without a `retryPolicy` is now tried
+  until it succeeds. The waits are 1, 2, 4 seconds and so on, up to 100. So a run no longer
+  fails for good because a worker was restarted or a service was down for a minute.
+  - An activity that must not run twice needs `retryPolicy: { maxAttempts: 1 }`.
+  - `ApplicationFailure.nonRetryable()`, `nonRetryableErrorTypes` and
+    `scheduleToCloseTimeout` still end the retries.
+  - A `retryPolicy` without `maxAttempts` has no limit either. It meant one attempt before.
+  - Local activities and child workflows still have one attempt unless the policy names
+    more.
+  - The worker's log names the attempt and says when the next one follows.
+  - `WorkflowTestEnvironment` retries in the same way. If an activity without a limit has
+    failed 100 times in a row and the run waits for nothing else, the test fails and shows
+    the activity's last error.
+- **A run that no longer matches its code goes on by itself** once you deploy the right
+  code. The Server tries it again, so `dw workflow:repair` is no longer needed.
+- **A cancellation scope can open right after a local activity.** The workflow task was
+  refused before.
+- **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
+  0.6.2 go on.
+- **Removed:** the option `capabilities` of `replay()` and `WorkflowRun`, the types
+  `ServerCapabilities`, `CancellationScopeCapability` and `LocalActivitiesCapability`, and
+  `Registration.serverCapabilities`. The version check takes their place.
 - **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
   Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.
 
