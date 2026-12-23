@@ -91,37 +91,28 @@ describe('staged patch negotiation', () => {
     });
   });
 
-  for (const [name, server, options] of [
-    ['the worker declares no list', () => serving(), { supportedPatchIds: undefined }],
-    ['the Server serves neither', () => serving({}, {}, {}), {}],
-    ['the Server serves only turns', () => serving({ workflow_task_turns: TURNS }, {}, {}), {}],
-    ['the Server serves another protocol version', () => serving({ workflow_task_turns: TURNS, staged_workflow_patches: { ...TURNS, minimum_protocol_version: '1.25' } }, {}, {}), {}],
-  ] as const) {
-    test(`offers nothing when ${name}`, async () => {
-      const fake = server();
-      const { supportedPatchIds, ...rest } = { supportedPatchIds: ['v2'], ...options } as { supportedPatchIds: string[] | undefined };
-      const controller = new AbortController();
-      const worker = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch: fake.fetch, workflows: [checkout], ...(supportedPatchIds === undefined ? {} : { supportedPatchIds }), ...rest });
-      const done = worker.run({ signal: controller.signal });
-      const [registration] = await fake.until('/worker/register');
-      const [poll] = await fake.until('/workflow-tasks/poll');
-      controller.abort();
-      await done;
-      const manifest = registration?.body['capability_manifest'] as Record<string, unknown>;
-      assert.ok(!('workflow_task_turns' in manifest) && !('staged_workflow_patches' in manifest) && !('supported_patch_ids' in (registration?.body ?? {})));
-      assert.equal(poll?.protocol, '1.20');
-    });
-  }
+  test('a worker that declares no list offers nothing', async () => {
+    const server = serving();
+    const controller = new AbortController();
+    const worker = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch: server.fetch, workflows: [checkout] });
+    const done = worker.run({ signal: controller.signal });
+    const [registration] = await server.until('/worker/register');
+    const [poll] = await server.until('/workflow-tasks/poll');
+    controller.abort();
+    await done;
+    const manifest = registration?.body['capability_manifest'] as Record<string, unknown>;
+    assert.ok(!('workflow_task_turns' in manifest) && !('staged_workflow_patches' in manifest) && !('supported_patch_ids' in (registration?.body ?? {})));
+    assert.equal(poll?.protocol, '1.20');
+  });
 
-  test('an answer without 1.24 or without a capability keeps the base protocol, and the patch stays off', async () => {
-    for (const server of [serving(BOTH, { protocol_version: '1.20' }), serving(BOTH, { protocol_version: '1.24' }, { workflow_task_turns: TURNS })]) {
-      server.workflowTasks.push(task());
-      await running(server, {}, async () => {
-        const [completion] = await server.until('/wt-1/complete');
-        assert.equal(completion?.protocol, '1.20');
-        assert.deepEqual(commandTypes(completion?.body), ['schedule_activity']);
-      });
-    }
+  test('an answer without 1.24 keeps the base protocol, and the patch stays off', async () => {
+    const server = serving(BOTH, { protocol_version: '1.20' });
+    server.workflowTasks.push(task());
+    await running(server, {}, async () => {
+      const [completion] = await server.until('/wt-1/complete');
+      assert.equal(completion?.protocol, '1.20');
+      assert.deepEqual(commandTypes(completion?.body), ['schedule_activity']);
+    });
   });
 
   test('supportedPatchIds must be distinct change ids', () => {

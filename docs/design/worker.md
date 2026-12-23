@@ -129,8 +129,7 @@ Server …" otherwise, also when the answer names no version. A Server built
 from source calls itself 0.0.0 and passes. A Server that can't be reached, or
 that answers with a retryable failure, is retried like the registration
 itself. Nothing else in the SDK asks what the Server can do, except for what
-an operator can switch off: workflow turns, failure causes, external payloads
-and Avro JSON. Later registrations read the cluster info again for the turns.
+an operator can switch off: failure causes, external payloads and Avro JSON.
 
 `Worker.run({ signal })` registers with:
 
@@ -446,10 +445,8 @@ workflow code runs. When `stickyCacheSize` is `0` or the worker runs only activi
 
 With `supportedPatchIds` set, a worker that runs workflows offers the
 manifest entries `workflow_task_turns` and `staged_workflow_patches`
-(`minimum_protocol_version: 1.24`) and the top-level `supported_patch_ids`,
-when the cluster info advertises both entries at 1.24 (a Server can be set to
-keep no turns). Native confirms with
-`protocol_version: 1.24` and both capabilities. From then on workflow-task
+(`minimum_protocol_version: 1.24`) and the top-level `supported_patch_ids`.
+Native confirms with `protocol_version: 1.24`. From then on workflow-task
 polls, history pages, scope-prefix checkpoints, completions and failures are
 sent at 1.24, also when a completion carries a target build. Native accepts
 1.24 on no other workflow-task route, so heartbeats, cancellation deliveries

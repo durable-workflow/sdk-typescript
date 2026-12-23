@@ -1078,12 +1078,6 @@ function unsupportedPatch(error: UnsupportedWorkflowPatchError): Record<string, 
   return { reason: UNSUPPORTED_PATCH, message: UNSUPPORTED_PATCH_MESSAGE, change_id: error.changeId, recorded_version: error.recordedVersion };
 }
 
-/** Whether a `workflow_task_turns` or `staged_workflow_patches` entry offers protocol 1.24. */
-function servesTurns(entry: unknown): boolean {
-  const block = objectBlock(entry);
-  return block?.['supported'] === true && block['minimum_protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
-}
-
 /**
  * Stale answers in a row, each after a heartbeat the Server accepted, that
  * make the worker register again after all, so it cannot stay without work.
@@ -1446,11 +1440,11 @@ export class Worker {
 
   /** One registration request; throws what the request throws. */
   async #registerOnce(signal: AbortSignal): Promise<Registration> {
-    const info = await this.#clusterInfo(signal);
-    const serverCaps = objectBlock(objectBlock(info['worker_protocol'])?.['server_capabilities']);
+    if (this.#registration === null) {
+      await this.#checkServer(signal);
+    }
     const body = this.#registrationBody();
-    // The Server can be set to keep no workflow task turns.
-    const offerPatches = this.#workflows.size > 0 && this.#supportedPatches !== null && servesTurns(serverCaps?.[WORKFLOW_TURNS]) && servesTurns(serverCaps?.[STAGED_PATCHES]);
+    const offerPatches = this.#workflows.size > 0 && this.#supportedPatches !== null;
     if (offerPatches) {
       const manifest = body['capability_manifest'] as Record<string, unknown>;
       manifest[WORKFLOW_TURNS] = { supported: true, minimum_protocol_version: WORKFLOW_TURNS_PROTOCOL_VERSION };
@@ -1472,25 +1466,22 @@ export class Worker {
       throw new TransportError('register worker', 'invalid_response', 'registration returned no registration_token');
     }
     const interval = answer['heartbeat_interval_seconds'];
-    const capabilities = answer['server_capabilities'];
-    const turnsAcknowledged = offerPatches && answer['protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
-    this.#stagedPatches = turnsAcknowledged && servesTurns(objectBlock(capabilities)?.[WORKFLOW_TURNS]) && servesTurns(objectBlock(capabilities)?.[STAGED_PATCHES]);
+    this.#stagedPatches = offerPatches && answer['protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
     this.#registration = Object.freeze({
       workerId: this.workerId,
       registrationToken: token,
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
     });
-    this.#causeLimits = causeLimits(objectBlock(capabilities)?.['activity_failure_cause_chain']);
+    this.#causeLimits = causeLimits(objectBlock(answer['server_capabilities'])?.['activity_failure_cause_chain']);
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
   }
 
   /**
-   * `GET /api/cluster/info`, read before each registration for the settings of
-   * the Server that change how the worker registers. The first registration
-   * also checks the Server's version, once for the whole worker.
+   * Checks the version that `GET /api/cluster/info` names, once for the whole
+   * worker, before its first registration.
    */
-  async #clusterInfo(signal: AbortSignal): Promise<Record<string, unknown>> {
+  async #checkServer(signal: AbortSignal): Promise<void> {
     let info: Record<string, unknown> = {};
     let refusal: unknown;
     try {
@@ -1501,10 +1492,7 @@ export class Worker {
       }
       refusal = error;
     }
-    if (this.#registration === null) {
-      checkServerVersion(info['version'], this.#transport.endpoint, refusal);
-    }
-    return info;
+    checkServerVersion(info['version'], this.#transport.endpoint, refusal);
   }
 
   /** What workflow code can't use on this worker. */
