@@ -121,7 +121,7 @@ describe('A step that finishes between the request and the delivery of its scope
       },
     ]);
     const started = results.at(-1)?.steps.map((entry) => (entry.kind === 'command' ? entry.command.type : entry.route));
-    assert.deepEqual(started, ['schedule_activity', 'request_scope_cancellation'], JSON.stringify(results.at(-1)));
+    assert.deepEqual(started, ['request_scope_cancellation', 'schedule_activity'], JSON.stringify(results.at(-1)));
   });
 });
 

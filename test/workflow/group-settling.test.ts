@@ -1,7 +1,7 @@
-// Members that settle while their group is being built: a condition that
-// already holds settles at once and sends nothing. A group waits for the rest
-// of its members wherever that condition stands, live and on replay, and a
-// cancellation is delivered at the members that were sent.
+// A condition that already holds as a member: a group waits for the rest of
+// its members wherever that condition stands, live and on replay, a race is
+// won by it before another member starts, and in a cancelled scope it settles
+// at once and sends nothing.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -31,22 +31,26 @@ function workflow(run: (ctx: WorkflowContext, pokes: () => number) => Promise<un
 
 const holds = (ctx: WorkflowContext, key = 'held') => ctx.condition(key, () => true);
 
-/** Two members of each kind, the script that settles them one at a time, and their values. */
-const kinds: Record<string, { members: Members; script: Parameters<typeof drive>[1]; values: unknown[] }> = {
+/** Two members of each kind, the script that settles them one at a time, given their sequences, and their values. */
+const kinds: Record<string, { members: Members; script: ReadonlyArray<(history: History, first: number, second: number) => unknown>; values: unknown[] }> = {
   condition: {
     members: (ctx, pokes) => [ctx.condition('one', () => pokes() >= 1), ctx.condition('two', () => pokes() >= 2)],
     script: [(h) => h.signal('test.poke'), (h) => h.signal('test.poke')],
     values: [true, true],
   },
-  timer: { members: (ctx) => [ctx.sleep(5), ctx.sleep(9)], script: [(h) => h.fire(1), (h) => h.fire(2)], values: [undefined, undefined] },
-  activity: { members: (ctx) => [ctx.activity(step), ctx.activity(step)], script: [(h) => h.complete(1, 'A'), (h) => h.complete(2, 'B')], values: ['A', 'B'] },
-  child: { members: (ctx) => [ctx.child(child), ctx.child(child)], script: [(h) => h.childCompleted(1, 'A'), (h) => h.childCompleted(2, 'B')], values: ['A', 'B'] },
+  timer: { members: (ctx) => [ctx.sleep(5), ctx.sleep(9)], script: [(h, first) => h.fire(first), (h, _, second) => h.fire(second)], values: [undefined, undefined] },
+  activity: { members: (ctx) => [ctx.activity(step), ctx.activity(step)], script: [(h, first) => h.complete(first, 'A'), (h, _, second) => h.complete(second, 'B')], values: ['A', 'B'] },
+  child: { members: (ctx) => [ctx.child(child), ctx.child(child)], script: [(h, first) => h.childCompleted(first, 'A'), (h, _, second) => h.childCompleted(second, 'B')], values: ['A', 'B'] },
   branch: {
     members: () => [(m: { activity(a: typeof step): unknown }) => m.activity(step), (m: { sleep(s: number): unknown }) => m.sleep(5)],
-    script: [(h) => h.complete(1, 'A'), (h) => h.fire(2)],
+    script: [(h, first) => h.complete(first, 'A'), (h, _, second) => h.fire(second)],
     values: ['A', undefined],
   },
 };
+
+function sent(result: ActivationResult): unknown[] {
+  return result.steps.map((step) => (step.kind === 'command' ? step.command.type : step.route));
+}
 
 function outcome(result: ActivationResult | undefined): string {
   return result?.outcome ?? 'none';
@@ -79,7 +83,8 @@ for (const combinator of ['all', 'allSettled'] as const) {
           const expected = [...values];
           expected.splice(position, 0, true);
           for (const mode of ['warm', 'cold'] as const) {
-            const { results, history } = await drive(definition, script, undefined, mode);
+            const [first, second] = [position === 0 ? 2 : 1, position === 2 ? 2 : 3];
+            const { results, history } = await drive(definition, script.map((entry) => (h: History) => entry(h, first, second)), undefined, mode);
             assert.deepEqual(results.map(outcome), ['open', 'open', 'completed'], mode);
             const last = results[2] as ActivationResult;
             assert.deepEqual(last.outcome === 'completed' ? last.result : null, report(expected));
@@ -89,13 +94,13 @@ for (const combinator of ['all', 'allSettled'] as const) {
       }
     }
 
-    test('returns one value per member when every member already holds, and sends nothing', async () => {
+    test('returns one value per member when every member already holds, in one task', async () => {
       for (const keys of [['same', 'same', 'same'], ['a', 'b', 'c']]) {
         const definition = workflow(async (ctx) => ((await ctx[combinator](keys.map((key) => holds(ctx, key)))) as unknown[]).length);
         const { results, history } = await drive(definition, []);
         const last = results[0] as ActivationResult;
         assert.equal(last.outcome === 'completed' ? last.result : last.outcome, 3);
-        assert.equal(last.steps.length, 1);
+        assert.deepEqual(sent(last), ['open_condition_wait', 'open_condition_wait', 'open_condition_wait', 'resolve_condition_wait', 'resolve_condition_wait', 'resolve_condition_wait', 'complete_workflow']);
         await replaysTheSame(definition, history);
       }
     });
@@ -115,7 +120,7 @@ for (const combinator of ['all', 'allSettled'] as const) {
         }
         return lengths;
       });
-      const { results, history } = await drive(definition, [(h) => h.fire(1), (h) => h.fire(2), (h) => h.fire(3)]);
+      const { results, history } = await drive(definition, [(h) => h.fire(2), (h) => h.fire(4), (h) => h.fire(6)]);
       assert.deepEqual(results.map(outcome), ['open', 'open', 'open', 'completed']);
       const last = results[3] as ActivationResult;
       assert.deepEqual(last.outcome === 'completed' ? last.result : null, [2, 2, 2]);
@@ -127,7 +132,7 @@ for (const combinator of ['all', 'allSettled'] as const) {
 describe('failures beside a condition that already holds', () => {
   test('ctx.all() rejects at the first failure', async () => {
     const definition = workflow(async (ctx) => ctx.all([holds(ctx), ctx.activity(step), ctx.sleep(60)]).then(() => 'finished', (error: unknown) => (error as Error).message));
-    const { results } = await drive(definition, [(h) => h.fail(1, 'broke')]);
+    const { results } = await drive(definition, [(h) => h.fail(2, 'broke')]);
     assert.deepEqual(results.map(outcome), ['open', 'completed']);
     const last = results[1] as ActivationResult;
     assert.match(String(last.outcome === 'completed' ? last.result : ''), /broke/);
@@ -135,7 +140,7 @@ describe('failures beside a condition that already holds', () => {
 
   test('ctx.allSettled() reports it and waits for the rest', async () => {
     const definition = workflow(async (ctx) => (await ctx.allSettled([holds(ctx), ctx.activity(step), ctx.sleep(60)])).map((entry) => entry.status));
-    const { results } = await drive(definition, [(h) => h.fail(1, 'broke'), (h) => h.fire(2)]);
+    const { results } = await drive(definition, [(h) => h.fail(2, 'broke'), (h) => h.fire(3)]);
     assert.deepEqual(results.map(outcome), ['open', 'open', 'completed']);
     const last = results[2] as ActivationResult;
     assert.deepEqual(last.outcome === 'completed' ? last.result : null, ['fulfilled', 'rejected', 'fulfilled']);
@@ -145,7 +150,7 @@ describe('failures beside a condition that already holds', () => {
 describe('selections with a condition that already holds', () => {
   for (const combinator of ['race', 'any'] as const) {
     for (const first of [true, false]) {
-      test(`ctx.${combinator}() is won by it as the ${first ? 'first' : 'second'} member, and nothing is sent`, async () => {
+      test(`ctx.${combinator}() is won by it as the ${first ? 'first' : 'second'} member, and nothing else starts`, async () => {
         const definition = workflow(async (ctx) => {
           const held = holds(ctx);
           const timer = ctx.sleep(60);
@@ -156,7 +161,7 @@ describe('selections with a condition that already holds', () => {
         const { results, history } = await drive(definition, []);
         const last = results[0] as ActivationResult;
         assert.deepEqual(last.outcome === 'completed' ? last.result : last.outcome, { key: 'held', value: true });
-        assert.equal(last.steps.length, 1);
+        assert.deepEqual(sent(last), ['open_condition_wait', 'resolve_condition_wait', 'complete_workflow']);
         await replaysTheSame(definition, history);
       });
     }
@@ -171,14 +176,14 @@ describe('selections with a condition that already holds', () => {
       const { results } = await drive(definition, []);
       const last = results[0] as ActivationResult;
       assert.equal(last.outcome === 'refused' ? last.refusal.kind : last.outcome, 'unsupported_group_member');
-      assert.match(last.outcome === 'refused' ? last.refusal.message : '', /is a group of a condition/);
+      assert.match(last.outcome === 'refused' ? last.refusal.message : '', /is a group of condition held/);
     }
   });
 });
 
 describe('cancelling a group with a condition that already holds', () => {
   for (const position of [0, 1, 2]) {
-    test(`at ${position}, a scope's cancellation covers only the members that were sent`, async () => {
+    test(`at ${position}, a scope's cancellation covers the whole group`, async () => {
       const definition = workflow(async (ctx) => {
         const inScope = await ctx.cancellationScope(async (scope) => {
           ctx.setSignalHandler(poke, () => scope.cancel('stop'));
@@ -188,8 +193,8 @@ describe('cancelling a group with a condition that already holds', () => {
         });
         return { inScope, cleanup: await ctx.activity(step) };
       });
-      const { results, history } = await drive(definition, [(h) => h.signal('test.poke'), () => undefined, (h) => h.complete(5, 'cleaned')]);
-      assert.deepEqual(results[2]?.steps[0], { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: 'scope-1', sequence: 2, call_kind: 'parallel', sequence_span: 2 });
+      const { results, history } = await drive(definition, [(h) => h.signal('test.poke'), () => undefined, (h) => h.complete(6, 'cleaned')]);
+      assert.deepEqual(results[2]?.steps[0], { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: 'scope-1', sequence: 2, call_kind: 'parallel', sequence_span: 3 });
       const last = results[3] as ActivationResult;
       assert.deepEqual(last.outcome === 'completed' ? last.result : null, { inScope: 'cancelled', cleanup: 'cleaned' });
       await replaysTheSame(definition, history);

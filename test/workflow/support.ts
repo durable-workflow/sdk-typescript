@@ -2,7 +2,8 @@
 // the history event Native writes for it, so a test can drive a workflow
 // through several tasks without hand-writing frames.
 
-import { type ActivationResult, type Step, type TaskClaim, type WorkflowDefinition, WorkflowRun, type WorkflowRunOptions } from '../../src/index.ts';
+import { type ActivationResult, type Step, type WorkflowDefinition, WorkflowRun, type WorkflowRunOptions } from '../../src/index.ts';
+import { OutdatedRunError } from '../../src/workflow/engine.ts';
 import { ServerHistory } from '../../src/testing/server-history.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 
@@ -24,24 +25,9 @@ export function options(extra: WorkflowRunOptions = {}): WorkflowRunOptions {
 }
 
 /**
- * Drives a workflow through tasks. Each script entry appends the events the
- * Server writes before the next task; the steps of the previous task are
- * recorded first. Returns every task's result.
- */
-function asClaim(value: unknown): TaskClaim | undefined {
-  if (value !== null && typeof value === 'object' && 'kind' in value) {
-    const kind = (value as { kind: unknown }).kind;
-    if (kind === 'signal' || kind === 'update' || kind === 'condition_input') {
-      return value as TaskClaim;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Drives a workflow through tasks. A script entry may return the claim of the
- * next task (`history.signal(...)`, `history.update(...)`). `prepare` runs
- * before the first task.
+ * Drives a workflow through tasks. Each script entry appends what happens
+ * before the next task; the steps of the previous task are recorded first.
+ * `prepare` runs before the first task. Returns every task's result.
  */
 export async function drive(
   definition: WorkflowDefinition<readonly unknown[], unknown>,
@@ -55,17 +41,27 @@ export async function drive(
   const results: ActivationResult[] = [];
   let run = new WorkflowRun(definition, runOptions);
   try {
-    let result = await run.activate(history.events);
+    let result = await run.activate(history.events, history.handOut());
     results.push(result);
     for (const entry of script) {
       history.record(result.steps);
-      const claim = asClaim(entry(history, result));
+      entry(history, result);
       if (mode === 'cold') {
         run.dispose();
         run = new WorkflowRun(definition, runOptions);
       }
-      result = await run.activate(history.events, claim);
-      history.claimed(claim);
+      const start = history.handOut();
+      try {
+        result = await run.activate(history.events, start);
+      } catch (error) {
+        if (!(error instanceof OutdatedRunError)) {
+          throw error;
+        }
+        // As a worker does: the run went on without a record, and replays its history.
+        run.dispose();
+        run = new WorkflowRun(definition, runOptions);
+        result = await run.activate(history.events, start);
+      }
       results.push(result);
     }
     history.record(result.steps);

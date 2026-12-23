@@ -37,11 +37,6 @@ export interface WorkflowTurns {
   turns: readonly WorkflowTaskTurn[];
   /** The open turn's frozen patch states by change id. A missing id is `unready`. */
   patchStates?: Readonly<Record<string, StagedPatchState>>;
-  /**
-   * Set for a query or an update validation: replay stops at the outcomes the
-   * committed turns applied, and decides nothing new.
-   */
-  readOnly?: boolean;
 }
 
 /** The checked staged patch ids of a worker or a replay. */

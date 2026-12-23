@@ -85,7 +85,7 @@ export type {
   LocalActivityRetryPolicy,
   OpenScopeStep,
   Step,
-  TaskClaim,
+  TaskStart,
   WorkflowTaskRoutes,
 } from './protocol.ts';
 export {

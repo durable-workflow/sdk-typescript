@@ -12,37 +12,24 @@ export interface HistoryEvent {
   event_type: string;
   /** The event's fields. */
   payload: Record<string, unknown>;
-  /** When Native recorded the event (ISO 8601). Condition reopen timeouts are measured with it. */
+  /** When Native recorded the event (ISO 8601). */
   recorded_at?: string | null;
 }
 
-/**
- * Why the Server leased this workflow task, from the poll response's resume
- * fields. A signal or update is applied at the end of the task's history, as
- * Native records its application when the task completes.
- */
-export type TaskClaim =
-  | {
-      /** A signal is to be applied. */
-      kind: 'signal';
-      /** The signal's id (`workflow_signal_id`). */
-      signalId: string;
-    }
-  | {
-      /** An update is to be applied. */
-      kind: 'update';
-      /** The update's id (`workflow_update_id`). */
-      updateId: string;
-    }
-  /** An update was applied while a condition wait was open; the wait may now be resolved. */
-  | {
-      /** An input arrived for an open condition wait. */
-      kind: 'condition_input';
-      /** The open condition wait's id (`condition_wait_id`). */
-      conditionWaitId: string;
-      /** The id of the history event that brought the input (`resume_source_id`). */
-      resumeSourceId: string;
-    };
+/** What a workflow task says besides its history. */
+export interface TaskStart {
+  /**
+   * When the Server handed out the task (`started_at`). `ctx.now()` is this
+   * time after a condition that the task finds true. Without it, the time of
+   * the last event.
+   */
+  startedAt?: string | null;
+  /**
+   * Set for a query or an update validation. The replay stops where the last
+   * workflow task stopped: it evaluates no condition and decides nothing new.
+   */
+  readOnly?: boolean;
+}
 
 /** A workflow-task completion command, exactly as the worker protocol defines it. */
 export interface Command {
@@ -109,12 +96,12 @@ export interface CheckpointStep {
   route: 'cancellation-scopes/checkpoint';
   /** The checkpoint's idempotency id. */
   checkpoint_id: string;
-  /** The sequence of the first command the checkpoint carries. */
+  /** The sequence of the first step the checkpoint carries, or of the next one. */
   start_sequence: number;
-  /** The commands the checkpoint carried, in sequence order. */
+  /** The commands the checkpoint carried, in order. */
   commands: Array<{
-    /** The command's authored sequence. */
-    sequence: number;
+    /** The command's authored sequence, or null for one that takes none. */
+    sequence: number | null;
     /** The command. */
     command: Command;
   }>;

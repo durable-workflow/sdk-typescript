@@ -9,7 +9,7 @@ import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
 import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
 import { NondeterminismError, ServiceOperationFailure, WorkflowShapeError } from '../workflow/errors.ts';
-import type { Command, DeliveryAnswer, HistoryEvent, HostFeature, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
+import type { Command, DeliveryAnswer, HistoryEvent, HostFeature, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, Step, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import type { ActivityReference, CallOptions, QueryReference, ServiceOperationReference, SignalReference, UpdateReference, WorkflowDefinition } from '../workflow/references.ts';
 import { ServerHistory } from './server-history.ts';
 
@@ -59,6 +59,9 @@ const ATTEMPTS_IN_HISTORY = 10;
 
 /** After how many failures in a row an activity without a limit counts as one that never succeeds, if the run waits for nothing else. */
 const HOPELESS_ATTEMPTS = 100;
+
+/** The commands that end a run without a failure. */
+const ENDS: ReadonlySet<string> = new Set(['complete_workflow', 'continue_as_new']);
 
 /** The longest delay `setTimeout` takes, in ms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -116,12 +119,8 @@ class TestRun {
   readonly timers = new Map<string, Alarm>();
   /** The service calls that run, by sequence. */
   readonly services = new Set<number>();
-  /** Signals and updates whose workflow task hasn't run yet. */
-  readonly claims: Array<{ claim: TaskClaim; signal?: { name: string; args: unknown[] } }> = [];
   /** Whether the run needs a workflow task. */
   ready = true;
-  /** The workflow can't take its next message before something it waits for ends. */
-  held = false;
   /** The number of events the environment has acted on. */
   seen = 1;
   outcome: Outcome | null = null;
@@ -385,7 +384,8 @@ export class WorkflowTestEnvironment {
   }
 
   #deliverSignal(run: TestRun, name: string, args: unknown[]): void {
-    run.claims.push({ claim: this.#at(run).signal(name, args), signal: { name, args } });
+    this.#at(run).signal(name, args);
+    run.ready = true;
   }
 
   async #query(run: TestRun, name: string, args: readonly unknown[]): Promise<unknown> {
@@ -419,13 +419,13 @@ export class WorkflowTestEnvironment {
         throw new WorkflowUpdateFailedError(open.workflowId, null, refusal, 'update_validator_rejected');
       }
     }
-    const claim = this.#at(open).update(name, values) as Extract<TaskClaim, { kind: 'update' }>;
-    open.claims.push({ claim });
-    const completed = (): HistoryEvent | undefined => open.history.events.find((event) => event.event_type === 'UpdateCompleted' && event.payload['update_id'] === claim.updateId);
+    const updateId = this.#at(open).update(name, values);
+    open.ready = true;
+    const completed = (): HistoryEvent | undefined => open.history.events.find((event) => event.event_type === 'UpdateCompleted' && event.payload['update_id'] === updateId);
     await this.#reach({
       done: () => {
         if (completed() === undefined && open.closed) {
-          throw new WorkflowUpdateFailedError(open.workflowId, claim.updateId, `the workflow closed before it handled update ${name}`, 'run_closed');
+          throw new WorkflowUpdateFailedError(open.workflowId, updateId, `the workflow closed before it handled update ${name}`, 'run_closed');
         }
         return completed() !== undefined;
       },
@@ -435,7 +435,7 @@ export class WorkflowTestEnvironment {
     await this.#settle();
     const payload = (completed() as HistoryEvent).payload;
     if (payload['failure_id'] !== undefined) {
-      throw new WorkflowUpdateFailedError(open.workflowId, claim.updateId, String(payload['message']), null);
+      throw new WorkflowUpdateFailedError(open.workflowId, updateId, String(payload['message']), null);
     }
     return fromEnvelope(payload['result'] ?? null);
   }
@@ -445,7 +445,7 @@ export class WorkflowTestEnvironment {
     const replayed = this.#newRun(run);
     this.#questions++;
     try {
-      accept(await replayed.activate([...run.history.events]));
+      accept(await replayed.activate([...run.history.events], { readOnly: true }));
       return ask(replayed);
     } finally {
       this.#questions--;
@@ -647,38 +647,26 @@ export class WorkflowTestEnvironment {
 
   /** Runs one workflow task: replays the run from its history and records what it does. */
   async #task(run: TestRun): Promise<void> {
-    const entry = run.claims.shift();
     run.ready = false;
-    run.held = false;
+    const history = this.#at(run);
+    const start = history.handOut();
     const engine = this.#newRun(run);
     let result: ActivationResult;
     try {
-      result = await engine.activate([...run.history.events], entry?.claim, this.#routes(run));
+      result = await engine.activate([...history.events], start, this.#routes(run));
     } finally {
       engine.dispose();
     }
     accept(result);
     if (result.outcome === 'released') {
-      if (entry !== undefined) {
-        run.claims.unshift(entry);
-        run.held = true;
-      }
       return;
     }
-    const history = this.#at(run);
+    this.#at(run);
     history.nextRunId = `run-${this.#ids + 1}`;
-    history.claimed(entry?.claim);
-    // The Server applies the signals that wait before it lets a workflow end.
-    const goesOn = run.claims.some(({ claim }) => claim.kind === 'signal');
-    history.record(result.steps.filter((step) => !(goesOn && step.kind === 'command' && step.command.type === 'complete_workflow')).map((step) => this.#wire(run, step)));
+    // A signal that arrived meanwhile gets a task before the workflow ends.
+    const goesOn = history.signalWaits;
+    history.record(result.steps.filter((step) => !(goesOn && step.kind === 'command' && ENDS.has(step.command.type))).map((step) => this.#wire(run, step)));
     this.#react(run);
-    if (entry?.claim.kind === 'update' && !run.closed) {
-      const { updateId } = entry.claim;
-      const applied = run.history.events.some((event) => event.event_type === 'UpdateApplied' && event.payload['update_id'] === updateId);
-      if (applied && openConditions(run.history.events).length > 0) {
-        run.claims.unshift({ claim: run.history.conditionInput(updateId) });
-      }
-    }
   }
 
   /** A step as the Server records it: values encoded, and a child workflow with its id. */
@@ -1310,10 +1298,8 @@ export class WorkflowTestEnvironment {
     }
     const next = this.#open(run.workflowId, definition, decodeArguments(command['arguments']), run.parent);
     run.next = next;
-    for (const { signal } of run.claims.splice(0)) {
-      if (signal !== undefined) {
-        this.#deliverSignal(next, signal.name, signal.args);
-      }
+    for (const { name, args } of run.history.takeSignals()) {
+      this.#deliverSignal(next, name, args);
     }
     const call = run.parent?.run.children.get(run.parent.sequence);
     if (run.parent !== null && call !== undefined) {
@@ -1327,7 +1313,6 @@ export class WorkflowTestEnvironment {
 
   #close(run: TestRun, outcome: Outcome): void {
     run.outcome = outcome;
-    run.claims.length = 0;
     this.#release(run);
     for (const child of run.children.values()) {
       const policy = child.command['parent_close_policy'];
@@ -1447,7 +1432,7 @@ export class WorkflowTestHandle<Result = unknown> {
 
 /** Whether a run has a workflow task to run. */
 function hasWork(run: TestRun): boolean {
-  return !run.closed && (run.ready || (run.claims.length > 0 && !run.held));
+  return !run.closed && run.ready;
 }
 
 /** Throws when a replay ended in an error of the workflow's code that a Server would keep retrying or hold for repair. */

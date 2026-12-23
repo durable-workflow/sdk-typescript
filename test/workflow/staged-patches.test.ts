@@ -13,13 +13,13 @@ import {
   type HistoryEvent,
   replay,
   type StagedPatchState,
-  type TaskClaim,
   UnsupportedWorkflowPatchError,
   type WorkflowDefinition,
   WorkflowRun,
   type WorkflowRunOptions,
   type WorkflowTaskTurn,
 } from '../../src/index.ts';
+import { OutdatedRunError } from '../../src/workflow/engine.ts';
 import { prng } from '../corpus/harness.ts';
 import { History, options } from './support.ts';
 
@@ -61,14 +61,22 @@ class Turns {
   }
 
   /** Runs one task. `during` adds events that arrive while the task is leased. */
-  async task(states: States, { claim, cold = false, during }: { claim?: TaskClaim | undefined; cold?: boolean; during?: () => void } = {}): Promise<ActivationResult> {
+  async task(states: States, { cold = false, during }: { cold?: boolean; during?: () => void } = {}): Promise<ActivationResult> {
     if (cold) {
       this.#run.dispose();
       this.#run = new WorkflowRun(this.#definition, this.#options);
     }
+    const start = this.history.handOut();
     const open: WorkflowTaskTurn = { turn_sequence: this.turns.length + 1, history_start_sequence: this.history.events.length, history_end_sequence: null };
-    const result = await this.#run.activate(this.history.events, claim, undefined, { turns: [...this.turns, open], patchStates: states });
-    this.history.claimed(claim);
+    const turns = { turns: [...this.turns, open], patchStates: states };
+    const result = await this.#run.activate(this.history.events, start, undefined, turns).catch(async (error: unknown) => {
+      if (!(error instanceof OutdatedRunError)) {
+        throw error;
+      }
+      this.#run.dispose();
+      this.#run = new WorkflowRun(this.#definition, this.#options);
+      return await this.#run.activate(this.history.events, start, undefined, turns);
+    });
     during?.();
     if (result.outcome !== 'refused' && result.outcome !== 'nondeterminism' && result.outcome !== 'released') {
       this.history.record(result.steps);
@@ -81,7 +89,7 @@ class Turns {
   async read(): Promise<ActivationResult> {
     const run = new WorkflowRun(this.#definition, this.#options);
     try {
-      return await run.activate(this.history.events, undefined, undefined, { turns: this.turns, readOnly: true });
+      return await run.activate(this.history.events, { readOnly: true }, undefined, { turns: this.turns });
     } finally {
       run.dispose();
     }
@@ -164,8 +172,8 @@ describe('a declared staged patch', () => {
     for (const cold of [false, true]) {
       const run = new Turns(tail);
       await run.task({ change: 'unready' });
-      const claim = run.history.signal('test.poke');
-      assert.equal(marker(await run.task({ change: 'unready' }, { claim })), undefined);
+      run.history.signal('test.poke');
+      assert.equal(marker(await run.task({ change: 'unready' })), undefined);
       run.history.complete(1, 'done');
       const last = await run.task({ change: 'active' }, { cold });
       assert.deepEqual((last as { result?: unknown }).result, { decisions: [false], last: false }, `cold: ${cold}`);
@@ -187,8 +195,8 @@ describe('a declared staged patch', () => {
     }, { signals: [poke] });
     const run = new Turns(side);
     await run.task({ change: 'active' });
-    const claim = run.history.signal('test.poke');
-    assert.equal(marker(await run.task({ change: 'active' }, { claim })), 1);
+    run.history.signal('test.poke');
+    assert.equal(marker(await run.task({ change: 'active' })), 1);
     run.history.complete(1, 'done');
     const last = await run.task({ change: 'inactive' }, { cold: true });
     assert.equal((last as { result?: unknown }).result, true);
@@ -242,11 +250,11 @@ describe('a declared staged patch', () => {
     for (const cold of [false, true]) {
       const run = new Turns(both);
       await run.task({});
-      const claim = run.history.signal('test.poke');
+      run.history.signal('test.poke');
       // The activity completes while the signal's task is leased.
-      assert.equal(marker(await run.task({ change: 'active' }, { claim, during: () => run.history.complete(1, 'done') })), 1);
+      assert.equal(marker(await run.task({ change: 'active' }, { during: () => run.history.complete(1, 'done') })), 1);
       const types = run.history.events.map((event) => event.event_type);
-      assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('SignalApplied'));
+      assert.ok(types.indexOf('SignalApplied') < types.indexOf('ActivityCompleted'));
       await run.task({ change: 'inactive' }, { cold });
       run.history.complete(3, 'done');
       const last = await run.task({}, { cold });
@@ -301,7 +309,7 @@ describe('a recorded staged patch that is not declared', () => {
       return true;
     };
     const run = new WorkflowRun(spy as unknown as Definition, staged(['other']));
-    await assert.rejects(run.activate(events, undefined, undefined, { turns, readOnly: true }), unsupported);
+    await assert.rejects(run.activate(events, { readOnly: true }, undefined, { turns }), unsupported);
     run.dispose();
     await assert.rejects(replay(spy as unknown as Definition, events, staged(['other'])), unsupported);
     assert.equal(ran, false);
@@ -389,18 +397,16 @@ test('randomized rollouts: warm runs, cold replays and reads agree on every deci
     };
     let last: ActivationResult | undefined;
     for (let guard = 0; guard < 40 && last?.outcome !== 'completed'; guard++) {
-      let claim: TaskClaim | undefined;
       if (last !== undefined) {
         const next = pending();
         if (!signalled && (next.length === 0 || random() < 0.3)) {
           signalled = true;
-          claim = run.history.signal('test.poke');
+          run.history.signal('test.poke');
         } else if (next.length > 0) {
           pick(next)();
         }
       }
       last = await run.task(Object.fromEntries(ids.map((id) => [id, pick(states)])), {
-        claim,
         cold: random() < 0.5,
         // An outcome recorded while this task is leased belongs to a later turn.
         during: () => {

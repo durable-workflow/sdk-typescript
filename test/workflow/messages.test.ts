@@ -101,7 +101,7 @@ for (const mode of ['warm', 'cold'] as const) {
       await replayed(definition as Definition, history);
     });
 
-    test('a signal handler changes state; a false wake reopens the condition with the remaining timeout', async () => {
+    test('a signal handler changes state; a condition that is still false stays open', async () => {
       const definition = defineWorkflow(
         'test.condition',
         async (ctx) => {
@@ -125,20 +125,11 @@ for (const mode of ['warm', 'cold'] as const) {
           type: 'open_condition_wait',
           condition_key: 'total.reached',
           condition_definition_fingerprint: 'revision:v1:1',
-          condition_wait_occurrence_id: 'ts:condition:v1:1',
           timeout_seconds: 60,
         },
       ]);
-      assert.deepEqual(commands(results[1]), [
-        {
-          type: 'open_condition_wait',
-          condition_key: 'total.reached',
-          condition_definition_fingerprint: 'revision:v1:1',
-          condition_wait_occurrence_id: 'ts:condition:v1:1',
-          timeout_seconds: 50,
-        },
-      ]);
-      assert.deepEqual(sequencesOf(results[1]), [2]);
+      assert.deepEqual(commands(results[1]), []);
+      assert.deepEqual(commands(results[2])[0], { type: 'resolve_condition_wait', sequence: 1 });
       assert.deepEqual(results[2]?.outcome === 'completed' ? results[2].result : null, { reached: true, total: 5 });
       await replayed(definition as Definition, history);
     });
@@ -152,7 +143,7 @@ for (const mode of ['warm', 'cold'] as const) {
   });
 
   describe(`updates (${mode})`, () => {
-    test('a claimed update replies with its result or failure; replies alone do not move the next task\'s sequence', async () => {
+    test('a claimed update replies with its result or failure; a reply has no sequence', async () => {
       const definition = defineWorkflow(
         'test.updates',
         async (ctx) => {
@@ -176,18 +167,18 @@ for (const mode of ['warm', 'cold'] as const) {
         mode,
       );
       assert.deepEqual(commands(results[1]), [{ type: 'complete_update', update_id: 'update-1', result: 2 }]);
-      assert.deepEqual(sequencesOf(results[1]), [2]);
+      assert.deepEqual(sequencesOf(results[1]), [null]);
       assert.deepEqual(commands(results[2]), [
         { type: 'fail_update', update_id: 'update-2', message: 'a bump is positive', exception_type: 'BadBump', non_retryable: true },
       ]);
-      assert.deepEqual(sequencesOf(results[2]), [2]);
+      assert.deepEqual(sequencesOf(results[2]), [null]);
       assert.deepEqual(commands(results[3]), [{ type: 'complete_update', update_id: 'update-3', result: 5 }]);
-      assert.deepEqual(sequencesOf(results[3]), [2]);
+      assert.deepEqual(sequencesOf(results[3]), [null]);
       assert.equal(results[4]?.outcome === 'completed' ? results[4].result : null, 5);
       await replayed(definition as Definition, history);
     });
 
-    test('a step sent with an update reply takes the next sequence, and the next task counts on from it', async () => {
+    test('a step sent with an update reply takes the next sequence', async () => {
       const definition = defineWorkflow(
         'test.update-batch',
         async (ctx) => {
@@ -203,18 +194,18 @@ for (const mode of ['warm', 'cold'] as const) {
       );
       const { results, history } = await drive(
         definition as Definition,
-        [(h) => h.update('bump', [1]), (h) => h.signal('done'), (h) => h.fire(4)],
+        [(h) => h.update('bump', [1]), (h) => h.signal('done'), (h) => h.fire(3)],
         options(),
         mode,
       );
       assert.deepEqual(types(results[1]), ['complete_update', 'schedule_activity']);
-      assert.deepEqual(sequencesOf(results[1]), [2, 3]);
-      assert.deepEqual(sequencesOf(results[2]), [4]);
+      assert.deepEqual(sequencesOf(results[1]), [null, 2]);
+      assert.deepEqual(sequencesOf(results[2]), [3]);
       assert.equal(results[3]?.outcome, 'completed');
       await replayed(definition as Definition, history);
     });
 
-    test('an update that makes an open condition hold resolves it in the condition-input task', async () => {
+    test('an update that makes an open condition hold resolves it in the same task', async () => {
       const definition = defineWorkflow(
         'test.update-condition',
         async (ctx) => {
@@ -228,25 +219,18 @@ for (const mode of ['warm', 'cold'] as const) {
         },
         { updates: [ready] },
       );
-      let updateId = '';
       const { results, history } = await drive(
         definition as Definition,
         [
-          (h) => {
-            const claim = h.update('ready');
-            updateId = claim.kind === 'update' ? claim.updateId : '';
-            return claim;
-          },
-          (h) => h.conditionInput(updateId),
+          (h) => h.update('ready'),
         ],
         options(),
         mode,
       );
-      assert.deepEqual(types(results[1]), ['complete_update']);
-      assert.equal(results[1]?.outcome, 'open');
       const accepted = history.events.find((event) => event.event_type === 'UpdateAccepted') as HistoryEvent;
-      assert.deepEqual(commands(results[2]), [
-        { type: 'resolve_condition_wait', condition_wait_id: 'condition-1', satisfied: true, input_receipt_sequence: accepted.sequence },
+      assert.deepEqual(commands(results[1]), [
+        { type: 'complete_update', update_id: accepted.payload['update_id'], result: 'ok' },
+        { type: 'resolve_condition_wait', sequence: 1 },
         { type: 'complete_workflow', result: 'done' },
       ]);
       await replayed(definition as Definition, history);
@@ -444,9 +428,7 @@ describe('refusals', () => {
   });
 });
 
-describe('an outcome recorded while the task of a signal or an update is leased', () => {
-  // Native lists the outcome before the application the task's completion
-  // records, so replay applies it first, while the warm run saw it last.
+describe('an outcome recorded while the task of a signal or an update runs', () => {
   const flagged = defineWorkflow(
     'test.flagged',
     async (ctx) => {
@@ -465,26 +447,23 @@ describe('an outcome recorded while the task of a signal or an update is leased'
   );
 
   for (const kind of ['signal', 'update'] as const) {
-    test(`a warm run refuses the task after a ${kind}, and a cold replay follows history`, async () => {
-      const { run, history, claimed } = await leased(kind);
-      history.complete(1, 'ok');
-      history.record(claimed.steps);
-      await assert.rejects(run.activate(history.events), /history records ActivityCompleted before the (MessageCursorAdvanced|SignalApplied|UpdateApplied|UpdateCompleted) this run had already applied/);
-      run.dispose();
-      const cold = await replay(flagged as Definition, history.events, options());
-      assert.deepEqual(commands(cold).map((command) => command.arguments), [['unset']]);
-    });
-
-    test(`a warm run goes on when the outcome follows the ${kind}`, async () => {
-      const { run, history, claimed } = await leased(kind);
-      history.record(claimed.steps);
-      history.complete(1, 'ok');
-      const warm = await run.activate(history.events);
-      const cold = await replay(flagged as Definition, history.events, options());
-      assert.deepEqual(commands(warm).map((command) => command.arguments), [['7']]);
-      assert.deepEqual(warm.steps, cold.steps);
-      run.dispose();
-    });
+    for (const [when, order] of [['before', ['complete', 'record']], ['after', ['record', 'complete']]] as const) {
+      test(`the ${kind} counts first when the outcome comes ${when} the end of that task, warm and cold`, async () => {
+        const { run, history, claimed } = await leased(kind);
+        for (const next of order) {
+          if (next === 'complete') {
+            history.complete(1, 'ok');
+          } else {
+            history.record(claimed.steps);
+          }
+        }
+        const warm = await run.activate(history.events, history.handOut());
+        const cold = await replay(flagged as Definition, history.events, options());
+        assert.deepEqual(commands(warm).map((command) => command.arguments), [['7']]);
+        assert.deepEqual(warm.steps, cold.steps);
+        run.dispose();
+      });
+    }
   }
 
   /** A run whose task for the signal or update ran, and is not recorded yet. */
@@ -492,9 +471,12 @@ describe('an outcome recorded while the task of a signal or an update is leased'
     const history = new History();
     const run = new WorkflowRun(flagged as Definition, options());
     history.record((await run.activate(history.events)).steps);
-    const claim = kind === 'signal' ? history.signal('approve', ['7']) : history.update('bump', [7]);
-    const claimed = await run.activate(history.events, claim);
-    history.claimed(claim);
+    if (kind === 'signal') {
+      history.signal('approve', ['7']);
+    } else {
+      history.update('bump', [7]);
+    }
+    const claimed = await run.activate(history.events, history.handOut());
     return { run, history, claimed };
   }
 });

@@ -82,7 +82,7 @@ describe('explicit identities', () => {
     assert.throws(() => defineWorkflow('ok', undefined as never), /workflow function/);
   });
 
-  test('a condition wait needs an explicit key; one that already holds sends nothing', async () => {
+  test('a condition wait needs an explicit key; one that already holds ends at once', async () => {
     const result = await firstTask(async (ctx) => {
       const held = await ctx.condition('orders.ready', () => true);
       return held;
@@ -90,7 +90,7 @@ describe('explicit identities', () => {
     assert.equal(result.outcome, 'completed');
     assert.deepEqual(
       result.steps.map((step) => (step.kind === 'command' ? step.command.type : step.route)),
-      ['complete_workflow'],
+      ['open_condition_wait', 'resolve_condition_wait', 'complete_workflow'],
     );
     await assert.rejects(
       firstTask(async (ctx) => {

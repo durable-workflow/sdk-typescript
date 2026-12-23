@@ -64,11 +64,10 @@ describe('message streams', () => {
           type: 'open_condition_wait',
           condition_key: 'message-stream:orders:0',
           condition_definition_fingerprint: commands(results[0])[0]?.['condition_definition_fingerprint'],
-          condition_wait_occurrence_id: commands(results[0])[0]?.['condition_wait_occurrence_id'],
         },
       ]);
-      assert.equal(commands(results[1])[0]?.['condition_key'], 'message-stream:orders:1');
-      assert.equal(commands(results[2])[0]?.['condition_key'], 'message-stream:orders:2');
+      assert.equal(commands(results[1])[1]?.['condition_key'], 'message-stream:orders:1');
+      assert.equal(commands(results[2])[1]?.['condition_key'], 'message-stream:orders:2');
       const expected = [
         [1, 'a', ['first', 1]],
         [2, 'b', ['second']],
@@ -86,9 +85,8 @@ describe('message streams', () => {
       let result = await run.activate(history.events);
       assert.deepEqual(run.messageStreamProgress(), { cursors: [], waits: [{ stream_name: 'orders', after_position: 0 }] });
       history.record(result.steps);
-      const claim = history.message('orders', 'a', 1);
-      result = await run.activate(history.events, claim);
-      history.claimed(claim);
+      history.message('orders', 'a', 1);
+      result = await run.activate(history.events, history.handOut());
       assert.deepEqual(run.messageStreamProgress(), {
         cursors: [{ stream_name: 'orders', through_position: 1 }],
         waits: [{ stream_name: 'orders', after_position: 1 }],
@@ -157,7 +155,7 @@ describe('message streams', () => {
     history.streamCheckpoint('orders', 2);
     const run = new WorkflowRun(definition, runOptions());
     try {
-      const first = await run.activate(history.events);
+      const first = await run.activate(history.events, history.handOut());
       assert.equal(commands(first)[0]?.['condition_key'], 'message-stream:orders:2');
       assert.deepEqual(run.messageStreamProgress(), {
         cursors: [{ stream_name: 'orders', through_position: 2 }],
@@ -165,9 +163,8 @@ describe('message streams', () => {
       });
       history.record(first.steps);
       history.message('orders', 'old', 2);
-      const claim = history.message('orders', 'next', 3);
-      const second = await run.activate(history.events, claim);
-      history.claimed(claim);
+      history.message('orders', 'next', 3);
+      const second = await run.activate(history.events, history.handOut());
       history.record(second.steps);
       assert.deepEqual(outcome(second), [[3, 'next', []]]);
     } finally {
@@ -188,9 +185,8 @@ describe('message streams', () => {
     }) as unknown as Definition;
     for (const mode of ['warm', 'cold'] as const) {
       const { results, history } = await drive(definition, [(h) => h.message('right', 'r', 1), (h) => h.message('left', 'l', 1)], runOptions(), mode);
-      // Native satisfies the left wait on the right message too; the run
-      // holds that message and waits on the left stream again.
-      assert.equal(commands(results[1])[0]?.['condition_key'], 'message-stream:left:0');
+      // The run holds the right message while it waits on the left stream.
+      assert.deepEqual(commands(results[1]), []);
       assert.deepEqual(outcome(results[2]), ['l', 'r']);
       assert.deepEqual(await replaysClean(definition, history), ['l', 'r']);
     }

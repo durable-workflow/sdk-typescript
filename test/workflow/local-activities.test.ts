@@ -216,7 +216,7 @@ for (const mode of ['warm', 'cold'] as const) {
       await replayed(definition as Definition, history);
     });
 
-    test('a local activity runs before the update of its task is applied', async () => {
+    test('a local activity runs after the update of its task', async () => {
       const definition = defineWorkflow('test.local.update', async (ctx) => {
         const order: string[] = [];
         ctx.setUpdateHandler('note', (text: string) => {
@@ -236,7 +236,7 @@ for (const mode of ['warm', 'cold'] as const) {
         runOptions(routes),
         mode,
       );
-      const expected = ['charged', 'noted'];
+      const expected = ['noted', 'charged'];
       assert.deepEqual(results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: unknown }).result : null, expected);
       const replay = await replayed(definition as Definition, history);
       assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, expected);

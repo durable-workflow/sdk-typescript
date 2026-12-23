@@ -68,7 +68,6 @@ import type {
   LocalActivityReport,
   LocalActivityRequest,
   Step,
-  TaskClaim,
   WorkflowTaskRoutes,
 } from '../workflow/protocol.ts';
 import { definitionFingerprint, type WorkflowDefinition } from '../workflow/references.ts';
@@ -281,12 +280,8 @@ interface WorkflowTask {
   arguments?: unknown;
   history_events: HistoryEvent[];
   next_history_page_token?: string | null;
-  resume_source_kind?: string | null;
-  resume_source_id?: string | null;
-  workflow_signal_id?: string | null;
-  workflow_update_id?: string | null;
-  condition_wait_id?: string | null;
-  open_wait_id?: string | null;
+  /** When the Server handed out the task: the time after a condition that the task finds true. */
+  started_at?: string | null;
   lease_expires_at?: string | null;
   cancellation_request?: unknown;
   total_history_events?: unknown;
@@ -349,31 +344,6 @@ const VALIDATION_FENCED = new Set([
   'update_validation_lease_expired',
   'update_validator_worker_lost',
 ]);
-
-/** The signal, update or condition input a workflow task was leased for. */
-export function taskClaim(task: {
-  resume_source_kind?: string | null;
-  resume_source_id?: string | null;
-  workflow_signal_id?: string | null;
-  workflow_update_id?: string | null;
-  condition_wait_id?: string | null;
-  open_wait_id?: string | null;
-}): TaskClaim | undefined {
-  switch (task.resume_source_kind) {
-    case 'workflow_signal':
-      return typeof task.workflow_signal_id === 'string' ? { kind: 'signal', signalId: task.workflow_signal_id } : undefined;
-    case 'workflow_update':
-      return typeof task.workflow_update_id === 'string' ? { kind: 'update', updateId: task.workflow_update_id } : undefined;
-    case 'condition_input': {
-      const conditionWaitId = task.condition_wait_id ?? task.open_wait_id;
-      return typeof conditionWaitId === 'string' && typeof task.resume_source_id === 'string'
-        ? { kind: 'condition_input', conditionWaitId, resumeSourceId: task.resume_source_id }
-        : undefined;
-    }
-    default:
-      return undefined;
-  }
-}
 
 interface ActivityTask {
   task_id: string;
@@ -474,6 +444,8 @@ function heartbeatResume(task: ActivityTask, namespace: string, taskQueue: strin
   }
 }
 
+/** The commands that take no workflow sequence. */
+const REPLIES: ReadonlySet<string> = new Set(['complete_update', 'fail_update', 'resolve_condition_wait']);
 const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
 
 /** TypeScript handlers take any arguments: one variadic, optional parameter. */
@@ -767,7 +739,7 @@ async function validationOutcome(
   longs: LongDecoding,
   turns: WorkflowTurns | undefined,
 ): Promise<Record<string, unknown> | null> {
-  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], undefined, undefined, turns);
+  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }, undefined, turns);
   if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
     const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
     return validationWorkerFailure(`the run could not be replayed for the validator: ${message}`);
@@ -1539,7 +1511,6 @@ export class Worker {
         'parallel_group_policies',
         'query_tasks',
         'workflow_updates',
-        'condition_wait_update_settlement',
         'cooperative_cancellation',
         'activity_cancellation_acknowledgement',
         'memo_upserts',
@@ -2265,7 +2236,7 @@ export class Worker {
       const replaying = run;
       const workflow = { workflowType: task.workflow_type, ...replayIdentity(task) };
       const replayed = await this.#inRun(replaying, workflow, () =>
-        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], undefined, undefined, this.#readOnlyTurns(task)),
+        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }, undefined, this.#readOnlyTurns(task)),
       );
       if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
         const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
@@ -2438,7 +2409,7 @@ export class Worker {
   /** The run's turns for a query or an update validation, when the Server sent them. */
   #readOnlyTurns(task: QueryTask | UpdateValidationTask): WorkflowTurns | undefined {
     const turns = task.workflow_task_turns;
-    return this.#stagedPatches && Array.isArray(turns) && turns.length > 0 ? { turns: turns as WorkflowTaskTurn[], readOnly: true } : undefined;
+    return this.#stagedPatches && Array.isArray(turns) && turns.length > 0 ? { turns: turns as WorkflowTaskTurn[] } : undefined;
   }
 
   /**
@@ -2832,11 +2803,10 @@ export class Worker {
     turns: WorkflowTurns | undefined,
     warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
-    const claim = taskClaim(task);
     const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
     let run: WorkflowRun | undefined = warmRun;
     const workflow = { workflowType: task.workflow_type, workflowId: task.workflow_id, runId: task.run_id };
-    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, claim, routes, turns));
+    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, { startedAt: task.started_at ?? null }, routes, turns));
     try {
       if (run !== undefined) {
         try {
@@ -2992,13 +2962,13 @@ export class Worker {
         });
         return;
       }
-      if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
+      if (error instanceof ServerError && error.body?.['task_status'] === 'ready') {
+        // A cancellation overtook the task, or a condition's wait ended while
+        // the task ran. The Server recorded nothing and offers it again.
+        this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] ?? error.reason });
         return;
       }
-      if (error instanceof ServerError && error.reason === 'task_not_leased' && error.body?.['task_status'] === 'ready') {
-        // The Server takes a task back when a cancellation overtook it, and
-        // offers it again with the request.
-        this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] });
+      if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
         return;
       }
       throw error;
@@ -3037,7 +3007,8 @@ export class Worker {
         const body: Record<string, unknown> = { checkpoint_id: request.checkpoint_id, start_sequence: request.start_sequence, commands };
         await this.#offloadCommands(body, commands);
         const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
-        if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + request.commands.length) {
+        const steps = request.commands.filter(({ type }) => !REPLIES.has(type)).length;
+        if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + steps) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
         }
       },

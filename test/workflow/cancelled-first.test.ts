@@ -26,12 +26,12 @@ const waits: Record<string, [Wait, Boundary]> = {
   condition: [(ctx) => ctx.condition('open', () => false), { call_kind: 'condition' }],
   'timed condition': [(ctx) => ctx.condition('open', () => false, { timeout: 600 }), { call_kind: 'condition' }],
   'signal wait': [(ctx) => ctx.waitForSignal(never), { call_kind: 'signal' }],
-  'timer after a held condition': [
+  'timer after a condition that holds': [
     async (ctx) => {
       await ctx.condition('held', () => true);
       await ctx.sleep(600);
     },
-    { call_kind: 'timer' },
+    { call_kind: 'condition' },
   ],
   'group of three': [(ctx) => ctx.all([ctx.activity(step), ctx.sleep(600), ctx.sleep(700)]), { call_kind: 'parallel', sequence_span: 3 }],
   'group of children': [(ctx) => ctx.all([ctx.child(child), ctx.child(child)]), { call_kind: 'parallel', sequence_span: 2 }],

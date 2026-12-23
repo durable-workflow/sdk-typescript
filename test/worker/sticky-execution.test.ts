@@ -341,8 +341,8 @@ describe('Sticky execution claims, suffix merge and miss refetch', () => {
   });
 });
 
-describe('An outcome recorded while a signal task was leased', () => {
-  test('replays cold instead of continuing the warm run, which saw the signal first', async () => {
+describe('An outcome recorded after the task of a signal', () => {
+  test('goes on with the warm run', async () => {
     const flagged = defineWorkflow(
       'sticky.flagged',
       async (ctx) => {
@@ -370,20 +370,21 @@ describe('An outcome recorded while a signal task was leased', () => {
         ...fields,
       });
     const received: HistoryEvent = { sequence: 3, id: 'ev-3', event_type: 'SignalReceived', payload: { signal_id: 's-1', signal_name: 'sticky.ping', signal_wait_id: 'signal-command:s-1', arguments: encodeArguments(['set']) } };
-    const applied: HistoryEvent = { sequence: 5, id: 'ev-5', event_type: 'SignalApplied', payload: { signal_id: 's-1', signal_name: 'sticky.ping', signal_wait_id: 'signal-command:s-1', arguments: encodeArguments(['set']) } };
+    const applied: HistoryEvent = { sequence: 4, id: 'ev-4', event_type: 'SignalApplied', payload: { signal_id: 's-1', signal_name: 'sticky.ping' } };
+    const cursor: HistoryEvent = { sequence: 5, id: 'ev-5', event_type: 'MessageCursorAdvanced', payload: { stream_key: 'instance:wf-flagged', previous_position: 0, new_position: 1 } };
     server.workflowTasks.push(task('wt-1', 0, [started(1, [])]));
     await running(createWorker(server, { workflows: [flagged] }), async () => {
       await server.until('/wt-1/complete');
-      server.workflowTasks.push(task('wt-2', 1, [activityScheduled(2, 1, 'first'), received], { resume_source_kind: 'workflow_signal', workflow_signal_id: 's-1' }));
+      server.workflowTasks.push(task('wt-2', 1, [activityScheduled(2, 1, 'first'), received, applied, cursor]));
       server.wake();
       // The signal's task sends no command, so it waits for history.
       await server.until('/wt-2/fail');
-      server.workflowTasks.push(task('wt-3', 3, [activityCompleted(4, 1, 'ok:first'), applied]));
+      server.workflowTasks.push(task('wt-3', 5, [activityCompleted(6, 1, 'ok:first')]));
       server.wake();
       const [completion] = await server.until('/wt-3/complete');
       const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
       assert.equal(command?.['type'], 'schedule_activity');
-      assert.deepEqual(command?.['arguments'], encodeArguments(['unset']));
+      assert.deepEqual(command?.['arguments'], encodeArguments(['set']));
     });
   });
 });
@@ -564,10 +565,11 @@ describe('Late SignalReceived.payload.workflow_sequence rule (OpenAPI 107)', () 
       sequence: 4,
       id: 'ev-4',
       event_type: 'SignalApplied',
-      payload: { sequence: 1, signal_id: 'sig-1', signal_wait_id: 'sw-1', signal_name: 'sticky.ping', value: toEnvelope('go') },
+      payload: { sequence: 1, signal_id: 'sig-1', signal_wait_id: 'sw-1', signal_name: 'sticky.ping' },
     };
-    const actScheduled = activityScheduled(5, 2, 'go');
-    const actDone = activityCompleted(6, 2, 'ok:go');
+    const cursor: HistoryEvent = { sequence: 5, id: 'ev-5', event_type: 'MessageCursorAdvanced', payload: { stream_key: 'instance:wf-sig', previous_position: 0, new_position: 1 } };
+    const actScheduled = activityScheduled(6, 2, 'go');
+    const actDone = activityCompleted(7, 2, 'ok:go');
 
     server.workflowTasks.push(
       rawWorkflowTask({
@@ -577,9 +579,7 @@ describe('Late SignalReceived.payload.workflow_sequence rule (OpenAPI 107)', () 
         workflow_type: 'sticky.signal-tracked',
         lease_owner: 'worker-sticky-1',
         arguments: encodeArguments([]),
-        history_events: [e1, waitOpened, sigBefore],
-        resume_source_kind: 'workflow_signal',
-        workflow_signal_id: 'sig-1',
+        history_events: [e1, waitOpened, sigBefore, sigApplied, cursor],
       }),
     );
 
@@ -597,7 +597,7 @@ describe('Late SignalReceived.payload.workflow_sequence rule (OpenAPI 107)', () 
           lease_owner: 'worker-sticky-1',
           arguments: encodeArguments([]),
           sticky_replay_mode: 'sticky_hit_expected',
-          history_events: [e1, waitOpened, sigAfter, sigApplied, actScheduled],
+          history_events: [e1, waitOpened, sigAfter, sigApplied, cursor, actScheduled],
         }),
       );
       server.wake();
@@ -614,7 +614,7 @@ describe('Late SignalReceived.payload.workflow_sequence rule (OpenAPI 107)', () 
           lease_owner: 'worker-sticky-1',
           arguments: encodeArguments([]),
           sticky_replay_mode: 'sticky_hit_expected',
-          history_events: [e1, waitOpened, sigConflict, sigApplied, actScheduled, actDone],
+          history_events: [e1, waitOpened, sigConflict, sigApplied, cursor, actScheduled, actDone],
         }),
       );
       server.wake();

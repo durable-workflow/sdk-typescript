@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineQuery, defineSignal, defineUpdate, defineWorkflow, encodeArguments, type HistoryEvent, toEnvelope, WorkflowRun } from '../../src/index.ts';
+import { defineActivity, defineQuery, defineSignal, defineUpdate, defineWorkflow, encodeArguments, type HistoryEvent, toEnvelope, WorkflowRun, replay } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { provedStart } from '../../src/workflow/clock.ts';
 import type { WorkflowContext } from '../../src/workflow/index.ts';
@@ -304,42 +304,24 @@ test('a local activity leaves the clock, also for handlers while the run waits',
   assert.deepEqual(await handle.result(), [0, 0]);
 });
 
-for (const [name, wait] of [
-  ['a wait', (ctx: WorkflowContext) => ctx.waitForSignal(arrived)],
-  ['a race', (ctx: WorkflowContext) => ctx.race({ late: ctx.sleep(60), arrived: ctx.condition('arrived', () => true) })],
-] as const) {
-  test(`${name} that a signal decided before it began leaves the clock, live and on replay`, async () => {
-    const flow = defineWorkflow(
-      'test.clock.early',
-      async (ctx) => {
-        await ctx.activity(step);
-        await wait(ctx);
-        return ctx.now().toISOString();
-      },
-      { signals: [arrived] },
-    );
-    const event = (second: number, event_type: string, payload: Record<string, unknown>) => ({ sequence: second + 1, event_type, recorded_at: `2026-12-23T00:00:0${second}Z`, payload });
-    const signal = { signal_id: 's1', signal_name: 'test.clock.arrived', signal_wait_id: 'signal-command:s1' };
-    const events = [
-      event(0, 'WorkflowStarted', {}),
-      event(1, 'ActivityScheduled', { sequence: 1, activity_type: step.name }),
-      event(2, 'SignalReceived', { ...signal, arguments: encodeArguments([]) }),
-      event(3, 'ActivityCompleted', { sequence: 1, activity_type: step.name, result: toEnvelope('done') }),
-      event(4, 'SignalApplied', signal),
-    ] as unknown as HistoryEvent[];
-    const at = async (history: HistoryEvent[], signalId?: string): Promise<unknown> => {
-      const run = new WorkflowRun(flow, { startedAt: '2026-12-23T00:00:00Z' });
-      const activation = await run.activate(history, signalId === undefined ? undefined : { kind: 'signal', signalId }, {} as never);
-      return activation.steps.at(-1);
-    };
-    const live = await at(events.slice(0, 4), 's1');
-    assert.match(JSON.stringify(live), /00:00:03\.000Z/);
-    assert.deepEqual(await at(events), live);
-  });
-}
+test('a wait for a signal that has arrived leaves the clock', async () => {
+  const flow = defineWorkflow(
+    'test.clock.early',
+    async (ctx) => {
+      await ctx.activity(step);
+      await ctx.waitForSignal(arrived);
+      return ctx.now().toISOString().slice(17, 19);
+    },
+    { signals: [arrived] },
+  ) as Definition;
+  const { results, history } = await drive(flow, [(h) => { h.advance(1).signal('test.clock.arrived'); h.advance(2).complete(1, 'done').advance(1); }], options({ startedAt: '2026-01-01T00:00:00Z' }));
+  const end = results.at(-1);
+  assert.equal(end?.outcome === 'completed' ? end.result : end?.outcome, '03');
+  const again = await replay(flow, history.events, options({ startedAt: '2026-01-01T00:00:00Z' }));
+  assert.equal(again.outcome === 'completed' ? again.result : again.outcome, '03');
+});
 
 // The rule of https://github.com/durable-workflow/.github/issues/957 for conditions.
-// The wait's recorded ID says whether it follows it: `v2` does, `v1` keeps the time.
 describe('a condition that a signal or an update makes true', () => {
   const add = defineUpdate<[number], number>('test.clock.add');
   const counted = defineWorkflow(
@@ -363,42 +345,52 @@ describe('a condition that a signal or an update makes true', () => {
     { signals: [arrived], updates: [add] },
   ) as Definition;
   // The scripted Server's clock moves by a second for each event.
-  const drives = async (conditionsMoveClock: boolean, mode: 'warm' | 'cold') => {
-    const { results, history } = await drive(
-      counted,
-      [
-        (h) => h.complete(1, 'done'),
-        (h) => h.signal('test.clock.arrived'),
-        (h) => h.signal('test.clock.arrived'),
-        (h) => h.signal('test.clock.arrived'),
-        (h) => h.update('test.clock.add', [2]),
-        (h) => h.conditionInput(String(h.events.findLast((event) => event.event_type === 'UpdateApplied')?.payload['update_id'])),
-        (h) => h.complete(Math.max(...h.events.filter((event) => event.event_type === 'ActivityScheduled').map((event) => Number(event.payload['sequence']))), 'done'),
-      ],
-      options({ startedAt: '2026-01-01T00:00:00Z', conditionsMoveClock }),
-      mode,
-      (h) => { const add = h.add.bind(h); h.add = (type, payload) => { h.now += 1000; return add(type, payload); }; },
-    );
-    return { end: results.at(-1), history };
-  };
   for (const mode of ['warm', 'cold'] as const) {
-    for (const moves of [true, false]) {
-      test(`${moves ? 'moves the time to when that arrived' : 'keeps the time as before'} (${mode}), and any worker reads the same`, async () => {
-        const { end, history } = await drives(moves, mode);
-        assert.equal(end?.outcome, 'completed', JSON.stringify(end));
-        const times = (end as { result: string[] }).result;
-        const at = (type: string, nth: number): string => String(history.events.filter((event) => event.event_type === type).at(nth)?.recorded_at).slice(17, 19);
-        const first = at('ActivityCompleted', 0);
-        assert.deepEqual(times.slice(0, 3), moves ? [first, at('SignalReceived', 2), at('UpdateAccepted', 0)] : [first, first, first]);
-        assert.equal(times[3], at('ActivityCompleted', 1));
-        const opened = history.events.filter((event) => event.event_type === 'ConditionWaitOpened').map((event) => String(event.payload['condition_wait_occurrence_id']));
-        assert.ok(opened.length > 2 && opened.every((id) => id.startsWith(moves ? 'ts:condition:v2:' : 'ts:condition:v1:')), opened.join());
-        for (const conditionsMoveClock of [true, false]) {
-          const run = new WorkflowRun(counted, options({ startedAt: '2026-01-01T00:00:00Z', conditionsMoveClock }));
-          assert.deepEqual((await run.activate(history.events) as { result?: unknown }).result, times);
-          run.dispose();
-        }
-      });
-    }
+    test(`the time is when the task began that found it true (${mode}), and any worker reads the same`, async () => {
+      const { results, history } = await drive(
+        counted,
+        [
+          (h) => h.complete(1, 'done'),
+          (h) => h.signal('test.clock.arrived'),
+          (h) => h.signal('test.clock.arrived'),
+          (h) => h.signal('test.clock.arrived'),
+          (h) => h.update('test.clock.add', [2]),
+          (h) => h.complete(Math.max(...h.events.filter((event) => event.event_type === 'ActivityScheduled').map((event) => Number(event.payload['sequence']))), 'done'),
+        ],
+        options({ startedAt: '2026-01-01T00:00:00Z' }),
+        mode,
+        (h) => { const add = h.add.bind(h); h.add = (type, payload) => { h.now += 1000; return add(type, payload); }; },
+      );
+      const end = results.at(-1);
+      const times = end?.outcome === 'completed' ? (end.result as string[]) : [JSON.stringify(end)];
+      const ended = (nth: number): string => String(history.events.filter((event) => event.event_type === 'ActivityCompleted').at(nth)?.recorded_at).slice(17, 19);
+      const resolved = history.events.filter((event) => event.event_type === 'ConditionWaitSatisfied').map((event) => String(event.payload['resolved_at']).slice(17, 19));
+      assert.equal(resolved.length, 2);
+      assert.deepEqual(times, [ended(0), ...resolved, ended(1)]);
+      const again = await replay(counted, history.events, options({ startedAt: '2026-01-01T00:00:00Z' }));
+      assert.deepEqual(again.outcome === 'completed' ? again.result : again, times);
+    });
   }
+
+  test('a race that a condition decides at once has that time too, and one that another member wins has the time of its end', async () => {
+    const races = defineWorkflow('test.clock.races', async (ctx) => {
+      const times: string[] = [];
+      const read = (): void => void times.push(ctx.now().toISOString().slice(17, 19));
+      await ctx.activity(step);
+      await ctx.race({ late: ctx.sleep(60), held: ctx.condition('held', () => true) });
+      read();
+      await ctx.race({ late: ctx.sleep(5), never: ctx.condition('never', () => false) });
+      read();
+      return times;
+    }) as Definition;
+    const { results, history } = await drive(
+      races,
+      [(h) => { h.advance(3).complete(1, 'done').advance(4); }, (h) => { h.advance(5).fire(3).resolve(3).advance(6); }],
+      options({ startedAt: '2026-01-01T00:00:00Z' }),
+    );
+    const end = results.at(-1);
+    assert.deepEqual(end?.outcome === 'completed' ? end.result : end, ['07', '12']);
+    const again = await replay(races, history.events, options({ startedAt: '2026-01-01T00:00:00Z' }));
+    assert.deepEqual(again.outcome === 'completed' ? again.result : again, ['07', '12']);
+  });
 });
