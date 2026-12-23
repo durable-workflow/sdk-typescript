@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.1 - Unreleased
+## 0.6.1 - 2026-12-23
 
 - **A forgotten `await` no longer looks like a success.** A workflow that returned right
   after `ctx.activity(…)` without `await` completed, and the activity never ran. The
