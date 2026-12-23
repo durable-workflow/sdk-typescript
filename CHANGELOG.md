@@ -17,6 +17,11 @@
   ([#187](https://github.com/durable-workflow/sdk-typescript/issues/187)).
 - **`.ignore()` for a step without `await` on purpose.** `ctx.activity(warmUp).ignore()`
   says that the workflow doesn't need the outcome, and the log has no warning.
+- **A signal handler beside a local activity.** When a signal arrived during an activity
+  and the workflow then called a local activity, the handler ran after the local activity.
+  A replay ran it before, so a workflow that used what the handler had set could stop with
+  a nondeterminism error after a restart. A local activity now runs after the signal, as on
+  replay ([#189](https://github.com/durable-workflow/sdk-typescript/issues/189)).
 - **A wrong token is named.** If the first program stopped its worker because
   `client.start()` had failed, `worker.run()` ended with `register worker: aborted`, and
   that hid the real error. A worker that is stopped while it registers now ends without an

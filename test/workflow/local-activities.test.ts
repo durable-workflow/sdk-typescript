@@ -12,6 +12,7 @@ import {
   ActivityFailure,
   type CommandStep,
   defineActivity,
+  defineSignal,
   defineWorkflow,
   type HistoryEvent,
   type LocalActivityReport,
@@ -32,6 +33,7 @@ type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
 const charge = defineActivity<[number], number>('test.charge');
 const ship = defineActivity<[number], string>('test.ship');
+const note = defineSignal<[string]>('note');
 const flaky = defineActivity<[], string>('test.flaky', { retryPolicy: { maxAttempts: 3, backoffSeconds: [1, 2] }, startToCloseTimeout: 10 });
 
 function localCapabilities(): ServerCapabilities {
@@ -217,6 +219,34 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.deepEqual(sequencesOf(results[1]), [2, null]);
       assert.equal(results[1]?.outcome === 'completed' ? results[1].result : null, 10);
       await replayed(definition as Definition, history);
+    });
+
+    // The Server records what a task applies before the local activities the
+    // task ran, so workflow code has to see them in that order too.
+    test('a local activity runs after the signal of its task is applied', async () => {
+      const definition = defineWorkflow('test.local.order', async (ctx) => {
+        const order: string[] = [];
+        ctx.setSignalHandler(note, (text) => {
+          order.push(text);
+        });
+        await ctx.activity(ship, 1);
+        await ctx.localActivity(charge, 1);
+        order.push('charged');
+        await ctx.sleep(1);
+        return order;
+      });
+      const routes = localRoutes((request) => completed(request.arguments[0]));
+      const { results, history } = await drive(
+        definition as Definition,
+        [(h) => h.complete(1, 'one').signal('note', ['noted']), (h) => h.fire(3)],
+        runOptions(routes),
+        mode,
+      );
+      const expected = ['noted', 'charged'];
+      assert.equal(routes.requests.length, 1);
+      assert.deepEqual(results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: unknown }).result : null, expected);
+      const replay = await replayed(definition as Definition, history);
+      assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, expected);
     });
   });
 }

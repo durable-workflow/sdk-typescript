@@ -281,6 +281,13 @@ interface OpState {
   readonly call: CallSite;
 }
 
+interface DueLocal {
+  readonly slot: Extract<Slot, { type: 'local' }>;
+  readonly sequence: number;
+  readonly command: Command;
+  readonly run: NonNullable<WorkflowTaskRoutes['runLocalActivity']>;
+}
+
 interface ConditionState {
   readonly promise: DurablePromise<unknown>;
   readonly key: string;
@@ -1521,6 +1528,8 @@ class RunCore {
   /** The recorded applications applied before the history cursor reached them. */
   readonly #appliedAhead = new Set<number>();
   /** Local activities by sequence, until history's terminal event for them is applied. */
+  /** Local activities that this task called and hasn't run yet. */
+  #dueLocals: DueLocal[] = [];
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
   /** What to say if text that was made from a step's promise is sent. */
   #madeText: { readonly say: () => string; readonly activation: number } | null = null;
@@ -1673,6 +1682,7 @@ class RunCore {
     this.#activation++;
     this.#claim = claim ?? null;
     this.#claimApplied = false;
+    this.#dueLocals = [];
     this.#deliveryHeld = false;
     this.#atClaim = false;
     this.#routes = routes ?? this.#options.routes;
@@ -1719,6 +1729,14 @@ class RunCore {
       await this.#settleTurn();
     }
     for (;;) {
+      if (this.#dueLocals.length > 0 && !this.#poisoned() && (this.#heldSlots.length > 0 || !this.#aheadOfLocals())) {
+        this.#enterTurnOf(undefined);
+        if (!(await this.#runDueLocal())) {
+          break;
+        }
+        await this.#settleTurn();
+        continue;
+      }
       if (this.#heldSlots.length > 0) {
         break;
       }
@@ -1882,7 +1900,7 @@ class RunCore {
    */
   #historyStep(): 'stop' | 'settle' | 'apply' {
     if (this.#poisoned() || this.#cursor >= this.#history.length) {
-      return !this.#poisoned() && (this.#applyPendingClaim() || this.#releaseStuckWait()) ? 'settle' : 'stop';
+      return !this.#poisoned() && (this.#applyPendingClaim() || this.#dueLocals.length > 0 || this.#releaseStuckWait()) ? 'settle' : 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
     if (this.#isRecord(event)) {
@@ -5226,16 +5244,39 @@ class RunCore {
       return false;
     }
     const sequence = this.#allocate();
+    const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
+    this.#locals.set(sequence, local);
+    // The command gets its outcome when the activity has run, before the task ends.
+    this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), () => {
+      local.acknowledged = true;
+    });
+    this.#dueLocals.push({ slot, sequence, command: base, run });
+    return this.#dueLocals.length > 1 || this.#aheadOfLocals() || (await this.#runDueLocal());
+  }
+
+  /**
+   * Whether this task still has something to apply that history lists before
+   * the outcome of a local activity it runs: events that arrived with the
+   * task, and the signal or update it was leased for. A replay applies them
+   * first, so the activity waits for them too.
+   */
+  #aheadOfLocals(): boolean {
+    const rest = this.#history.slice(this.#cursor);
+    if (this.#runRequest !== null || rest.some((event) => event.event_type.includes('Cancel'))) {
+      return false; // a cancellation is delivered at the step that waits for it
+    }
+    return rest.length > 0 || this.#claim !== null;
+  }
+
+  /** Runs the local activity that was called first, and settles it; false when the run was disposed meanwhile. */
+  async #runDueLocal(): Promise<boolean> {
+    const { slot, sequence, command, run } = this.#dueLocals.shift() as DueLocal;
     const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields });
     if (this.#disposed) {
       return false;
     }
     const fields = localReportFields(report);
-    const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
-    this.#locals.set(sequence, local);
-    this.#push({ kind: 'command', sequence, command: { ...base, ...fields } }, sequence, match(sequence), () => {
-      local.acknowledged = true;
-    });
+    Object.assign(command, fields);
     if (fields['outcome'] === 'completed') {
       settle(slot.promise, true, this.#recordedValue(fields['result']));
     } else {
