@@ -811,7 +811,7 @@ function taskSettled(error: ServerError): boolean {
 
 /**
  * The workflow task's claim ended while a local activity ran: its lease could
- * not be renewed, the run's cancellation arrived, or the worker shut down.
+ * not be renewed, or the worker shut down.
  * Nothing is reported; the Server reclaims the task once its lease expires,
  * and the next task runs the local activity again.
  */
@@ -820,6 +820,28 @@ class LocalClaimLost extends Error {
     super(message);
     this.name = 'LocalClaimLost';
   }
+}
+
+/** The claim of the workflow task that runs a local activity. */
+interface LocalClaim {
+  /** Renews the lease, and notes when the run was cancelled. Throws when the claim is over. */
+  readonly renew: () => Promise<void>;
+  /** The run was cancelled after this task was handed out. */
+  cancelled: boolean;
+  /** Whether that stops the activity. In a shield it doesn't. */
+  readonly stops: () => boolean;
+}
+
+/** Whether a local activity failed because its signal told it to stop. Any other outcome counts, also after the signal. */
+function stoppedBySignal(error: unknown, signal: AbortSignal): boolean {
+  let cause = error;
+  for (let depth = 0; depth < 8 && cause instanceof Error; depth++) {
+    if (cause === signal.reason || cause.name === 'AbortError') {
+      return true;
+    }
+    cause = cause.cause;
+  }
+  return false;
 }
 
 /** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
@@ -2915,7 +2937,7 @@ export class Worker {
     if (streams.waits.length > 0) {
       completion['message_stream_waits'] = streams.waits;
     }
-    if (result.outcome === 'open') {
+    if (result.outcome === 'open' && !run.closed) {
       const stickyClaim = this.#stickyCompletionClaim(task, rawHistory);
       if (stickyClaim !== null) {
         completion['sticky_cache'] = stickyClaim;
@@ -3048,9 +3070,7 @@ export class Worker {
         return { delivered: answer['delivered'] === true };
       },
       runLocalActivity: async (request) => {
-        // Renews the claim's lease. A refusal, or a run cancellation the claim
-        // did not carry, ends the claim: the cancellation reaches the run
-        // through the next task, as in Go.
+        // A refused renewal ends the claim.
         const renew = async (): Promise<void> => {
           let answer: Record<string, unknown>;
           const sentAt = performance.now();
@@ -3070,10 +3090,12 @@ export class Worker {
           const requested = answer['cancellation_request'];
           const carried = task.cancellation_request;
           if (requested !== undefined && requested !== null && (carried === undefined || carried === null)) {
-            throw new LocalClaimLost("the run's cancellation was requested while a local activity ran");
+            claim.cancelled = true;
           }
         };
-        return this.#runLocalActivity(task, request, renew);
+        const claim: LocalClaim = { renew, cancelled: false, stops: () => claim.cancelled && request.shielded !== true };
+        const report = await this.#runLocalActivity(task, request, claim);
+        return report !== null && claim.cancelled ? { ...report, cancelled: true } : report;
       },
     };
   }
@@ -3122,8 +3144,9 @@ export class Worker {
    * Runs every attempt of one local activity in this process, renewing the
    * workflow task's lease, and reports how it ended. Retries wait out their
    * backoff here, within the schedule-to-close timeout, as Go and Rust do.
+   * Null when the run was cancelled before the activity had an outcome.
    */
-  async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, renew: () => Promise<void>): Promise<LocalActivityReport> {
+  async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
     const implementation = this.#activities.get(request.activity_type);
     if (implementation === undefined) {
       throw new Error(
@@ -3140,13 +3163,19 @@ export class Worker {
       if (this.#localStopping) {
         throw new LocalClaimLost('the worker is shutting down');
       }
-      await renew();
+      await claim.renew();
+      if (claim.stops()) {
+        return null;
+      }
       const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
       const startedAt = Date.now();
-      const attempt: LocalAttempt =
+      const attempt: LocalAttempt | null =
         total !== null && startedAt >= total
           ? { kind: 'timed_out', timeoutKind: 'schedule_to_close', heartbeats: [] }
-          : await this.#localAttempt(task, request, implementation, encoded, number, attemptId, total, budget, renew);
+          : await this.#localAttempt(task, request, implementation, encoded, number, attemptId, total, budget, claim);
+      if (attempt === null) {
+        return null;
+      }
       budget -= attempt.heartbeats.length;
       const report: LocalActivityAttemptReport = {
         attempt_id: attemptId,
@@ -3157,7 +3186,7 @@ export class Worker {
       };
       if (attempt.kind === 'completed') {
         attempts.push(report);
-        await renew();
+        await claim.renew();
         return { outcome: 'completed', attempts, result: attempt.result };
       }
       const failed = localFailure(attempt, policy);
@@ -3167,16 +3196,21 @@ export class Worker {
         report.retry_reason = failed.timeoutKind === null ? 'failure' : 'timeout';
         report.backoff_seconds = backoff;
         attempts.push(report);
-        await this.#localBackoffWait(backoff * 1000, total, renew);
+        await this.#localBackoffWait(backoff * 1000, total, claim);
         continue;
       }
       attempts.push(report);
-      await renew();
+      await claim.renew();
       return terminalLocalReport(report.outcome, attempts, failed);
     }
   }
 
-  /** Runs one attempt until it settles, a timeout passes, or the claim ends. A timed-out attempt's signal aborts and its outcome is discarded. */
+  /**
+   * Runs one attempt until it settles, a timeout passes, or the claim ends. A
+   * timed-out attempt's signal aborts and its outcome is discarded. If the run
+   * is cancelled, the signal aborts too, and the attempt goes on until it
+   * settles: null when it stopped for that reason, otherwise its outcome.
+   */
   async #localAttempt(
     task: WorkflowTask,
     request: LocalActivityRequest,
@@ -3186,10 +3220,12 @@ export class Worker {
     attemptId: string,
     total: number | null,
     budget: number,
-    renew: () => Promise<void>,
-  ): Promise<LocalAttempt> {
+    claim: LocalClaim,
+  ): Promise<LocalAttempt | null> {
     const controller = new AbortController();
-    this.#localControllers.add(controller);
+    const shutdown = new AbortController();
+    shutdown.signal.addEventListener('abort', () => controller.abort(shutdown.signal.reason), { once: true });
+    this.#localControllers.add(shutdown);
     const started = Date.now();
     const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], overflow: false };
     const info: ActivityInfo = Object.freeze({
@@ -3223,7 +3259,7 @@ export class Worker {
     });
     const close = (): LocalActivityHeartbeatReport[] => {
       beats.active = false;
-      this.#localControllers.delete(controller);
+      this.#localControllers.delete(shutdown);
       return beats.reports;
     };
     let args: unknown[];
@@ -3241,11 +3277,14 @@ export class Worker {
     try {
       for (;;) {
         const { next, kind, wait } = nearestLocalDeadline(request, total, attemptDeadline, beats.last);
-        const outcome = await within(settled, wait, controller.signal);
+        const outcome = await within(settled, wait, shutdown.signal);
         if (outcome !== null) {
+          if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
+            return null;
+          }
           return settledLocalAttempt(outcome.value, beats.overflow, close());
         }
-        if (controller.signal.aborted) {
+        if (shutdown.signal.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');
         }
         const deadline = localDeadlineState(request, next, kind, beats.last);
@@ -3256,25 +3295,28 @@ export class Worker {
           controller.abort(new ActivityStopped('timed_out', `the local activity exceeded its ${kind.replaceAll('_', '-')} timeout`));
           return { kind: 'timed_out', timeoutKind: kind, heartbeats: close() };
         }
-        await renewOrStop(renew, controller);
+        await renewOrStop(claim.renew, controller);
+        if (claim.stops() && !controller.signal.aborted) {
+          controller.abort(new ActivityStopped('cancelled', 'the run was cancelled'));
+        }
       }
     } finally {
       close();
     }
   }
 
-  /** Waits out a retry's backoff, renewing the lease, until the schedule-to-close deadline at the latest. */
-  async #localBackoffWait(ms: number, total: number | null, renew: () => Promise<void>): Promise<void> {
+  /** Waits out a retry's backoff, renewing the lease, until the schedule-to-close deadline or the run's cancellation at the latest. */
+  async #localBackoffWait(ms: number, total: number | null, claim: LocalClaim): Promise<void> {
     const wake = Math.min(Date.now() + ms, total ?? Number.POSITIVE_INFINITY);
     const controller = new AbortController();
     this.#localControllers.add(controller);
     try {
-      while (Date.now() < wake) {
+      while (Date.now() < wake && !claim.stops()) {
         await sleep(Math.min(wake - Date.now(), LOCAL_LEASE_RENEWAL_MS), controller.signal);
         if (controller.signal.aborted) {
           throw new LocalClaimLost('the worker shut down during a local activity retry backoff');
         }
-        await renew();
+        await claim.renew();
       }
     } finally {
       this.#localControllers.delete(controller);

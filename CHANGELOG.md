@@ -59,6 +59,15 @@ sentence that names both versions if the Server is older.
   `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
   cancellation. The Server closed the run at the deadline, without its cleanup. The
   workflow now gets the `CancelledError` there too.
+- **A local activity that ends after its run was cancelled keeps its outcome.** The worker
+  threw it away, and nothing in the history said that the activity had run. Now the
+  workflow gets the outcome, and the cancellation goes to its next call.
+  - The activity's `signal` still aborts, now with the reason `cancelled`. An activity that
+    throws `signal.reason` or an `AbortError` counts as stopped, and its own call gets the
+    `CancelledError`.
+  - A local activity that the workflow calls after the cancellation doesn't start. Until
+    now it ran. A cleanup that needs it calls it in `ctx.cancellationShield()`, or after the
+    `CancelledError`.
 - **An update can end a race.** If it made the condition in a race, a group or a
   cancellation scope true, the workflow waited on.
 - **Several races can start in one task,** without a step to wait for in between. The Server

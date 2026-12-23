@@ -805,10 +805,11 @@ through the prepared routes. History like that is refused with
   as it happens. A plain `record_local_activity` cannot join a scope, which
   the Server also states where it fences cancellation cleanup. This SDK does
   not use the prepared routes, so it refuses a scoped local activity, as Go
-  does without them. A scope or run cancellation is therefore never
-  delivered at a local activity: the call settles inside the task that runs
-  it, so it is never the await a delivery reaches. The run's cooperative
-  cancellation is delivered at the next await after it.
+  does without them. A scope's cancellation is therefore never delivered at a
+  local activity. The run's cancellation is, if it was requested before the
+  activity started: the delivery (`call_kind` `local_activity`) takes the
+  place of the step, and the activity does not run. [worker.md](worker.md)
+  has what happens when the request arrives while the activity runs.
 - **As a combinator member** (`unsupported_group_member`). A group or a
   selection needs leaves that Native admits together and settles later; a
   local activity settles inside the task that runs it. The Server's

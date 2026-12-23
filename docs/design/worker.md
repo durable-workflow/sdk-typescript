@@ -577,13 +577,28 @@ worker:
    result, or the terminal message, type, `non_retryable`, `timeout_kind`
    and, for a failure, `failure_details` of at most 64 KiB.
 
-**A lost claim.** A renewal that fails, is refused, does not answer
-`renewed: true`, or carries a `cancellation_request` the task's claim did not
-carry ends the claim, as in Go. The attempt's signal aborts with `lease_lost`
+**A lost claim.** A renewal that fails, is refused or does not answer
+`renewed: true` ends the claim. The attempt's signal aborts with `lease_lost`
 and the worker reports nothing for the task: no completion, no failure.
 Native's repair reclaims the task once its lease expires, and the next task
-runs the local activity again; a new run cancellation reaches the run
-through that task.
+runs the local activity again.
+
+**The run is cancelled meanwhile.** A renewal can carry a
+`cancellation_request` that the task's claim did not. The attempt's signal
+then aborts with `cancelled`, and the attempt goes on until it settles:
+
+- It ends by itself, with a result or with an error of its own: the outcome
+  is recorded. The task sends it with the steps before it and ends there.
+  The Server refuses a whole completion that also opens a wait, and the
+  outcome would be lost with it. The next task delivers the cancellation at
+  the next call.
+- It throws the signal's reason, an error with that reason as a `cause`, or
+  an `AbortError`: it stopped for the cancellation and has no outcome. The
+  same goes for an attempt that has yet to start. The task sends the steps
+  before the activity, and the next one delivers the cancellation at this
+  call.
+- In a shield, the signal does not abort, and further attempts run. The task
+  still ends behind the outcome.
 
 **Shutdown.** Running local attempts and backoffs get
 `activityShutdownGraceMs`. After that their signals abort with

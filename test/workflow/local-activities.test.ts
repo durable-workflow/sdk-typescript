@@ -18,6 +18,7 @@ import {
   type LocalActivityReport,
   type LocalActivityRequest,
   replay,
+  type WorkflowContext,
   type WorkflowDefinition,
   WorkflowRun,
   type WorkflowRunOptions,
@@ -40,7 +41,7 @@ interface LocalRoutes extends WorkflowTaskRoutes {
 }
 
 /** Routes whose local activity route answers with `answer`, after a macrotask, as a real worker would. */
-function localRoutes(answer: (request: LocalActivityRequest) => LocalActivityReport): LocalRoutes {
+function localRoutes(answer: (request: LocalActivityRequest) => LocalActivityReport | null): LocalRoutes {
   const routes: LocalRoutes = {
     ...stubRoutes(),
     requests: [],
@@ -443,5 +444,78 @@ describe('refused local activity shapes', () => {
     const run = new WorkflowRun(defineWorkflow('test.local.malformed', async (ctx) => ctx.localActivity(charge, 1)) as Definition, runOptions(routes));
     await assert.rejects(run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]), /without an outcome and its attempts/);
     assert.equal(run.disposed, true);
+  });
+});
+
+describe('the cancellation of a run at a local activity', () => {
+  /** What a task sends: the types of its steps, with the activity that a step names. */
+  const sent = (result: ActivationResult | undefined): string[] =>
+    (result?.steps ?? []).map((step) =>
+      step.kind === 'command' ? [step.sequence, step.command.type, step.command['activity_type']].filter(Boolean).join(' ') : 'call_kind' in step ? `${step.sequence} ${step.route} ${step.call_kind}` : step.route,
+    );
+  const cleansUp = (body: (ctx: WorkflowContext) => PromiseLike<unknown>) =>
+    defineWorkflow('test.local.cancelled', async (ctx) => {
+      try {
+        await body(ctx);
+      } catch (error) {
+        await ctx.activity(ship, 1);
+        throw error;
+      }
+    }) as Definition;
+  const never = (): never => {
+    throw new Error('the activity ran');
+  };
+
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`a cancellation that is already there is delivered at the call, and the activity does not run (${mode})`, async () => {
+      const definition = cleansUp((ctx) => ctx.localActivity(charge, 1));
+      const { results, history } = await drive(definition, [(h) => h.complete(2, 'shipped')], runOptions(localRoutes(never)), mode, (h) => h.requestRunCancellation());
+      assert.deepEqual(sent(results[0]), ['1 deliver-cancellation local_activity', '2 schedule_activity test.ship']);
+      assert.equal(results[1]?.outcome, 'failed');
+      assert.equal((await replay(definition, history.events)).outcome, 'failed');
+    });
+
+    test(`the steps before the call are sent first (${mode})`, async () => {
+      const definition = cleansUp(async (ctx) => {
+        await ctx.sideEffect(() => 1);
+        await ctx.localActivity(charge, 1);
+      });
+      const { results } = await drive(definition, [() => undefined], runOptions(localRoutes(never)), mode, (h) => h.requestRunCancellation());
+      assert.deepEqual(sent(results[0]), ['1 record_side_effect']);
+      assert.deepEqual(sent(results[1]), ['2 deliver-cancellation local_activity', '3 schedule_activity test.ship']);
+    });
+  }
+
+  const twice = cleansUp(async (ctx) => {
+    await ctx.localActivity(charge, 1);
+    await ctx.localActivity(charge, 2);
+  });
+
+  test('a cancellation that arrives while the activity runs ends the task behind the outcome, and is delivered at the next call', async () => {
+    const routes = localRoutes(() => ({ ...completed(5), cancelled: true }));
+    const { results } = await drive(twice, [(h) => h.requestRunCancellation()], runOptions(routes), 'cold');
+    assert.deepEqual(sent(results[0]), ['1 record_local_activity test.charge']);
+    assert.equal(commands(results[0])[0]?.['cancelled'], undefined);
+    assert.deepEqual(sent(results[1]), ['2 deliver-cancellation local_activity', '3 schedule_activity test.ship']);
+    assert.equal(routes.requests.length, 1);
+  });
+
+  test('an activity that stopped for it leaves the steps before it, and is not sent', async () => {
+    const routes = localRoutes((request) => (request.sequence === 1 ? completed(5) : null));
+    const { results } = await drive(twice, [(h) => h.requestRunCancellation()], runOptions(routes), 'cold');
+    assert.deepEqual(sent(results[0]), ['1 record_local_activity test.charge']);
+    assert.deepEqual(sent(results[1]), ['2 deliver-cancellation local_activity', '3 schedule_activity test.ship']);
+  });
+
+  test('an activity in a shield runs, also when the cancellation is already there', async () => {
+    const routes = localRoutes(() => completed(5));
+    const definition = cleansUp(async (ctx) => {
+      await ctx.cancellationShield(() => ctx.localActivity(charge, 1));
+      await ctx.sleep(1);
+    });
+    const { results } = await drive(definition, [() => undefined], runOptions(routes), 'warm', (h) => h.requestRunCancellation());
+    assert.equal(routes.requests[0]?.shielded, true);
+    assert.deepEqual(sent(results[0]), ['1 record_local_activity test.charge']);
+    assert.deepEqual(sent(results[1]), ['2 deliver-cancellation timer', '3 schedule_activity test.ship']);
   });
 });

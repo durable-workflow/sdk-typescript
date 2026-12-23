@@ -182,6 +182,8 @@ export interface LocalActivityRequest {
   heartbeat_timeout?: number;
   /** How failed attempts are retried; one attempt when omitted. */
   retry_policy?: LocalActivityRetryPolicy;
+  /** The call is in a shield: the run's cancellation doesn't stop the activity. */
+  shielded?: boolean;
 }
 
 /** One heartbeat a local attempt recorded. */
@@ -240,6 +242,8 @@ export interface LocalActivityReport {
   timeout_kind?: string;
   /** The encoded details of a failed local activity's `ApplicationFailure`. */
   failure_details?: unknown;
+  /** The run was cancelled while the activity ran. The task ends behind this outcome, and the next one delivers the cancellation. */
+  cancelled?: boolean;
 }
 
 /**
@@ -279,9 +283,10 @@ export interface WorkflowTaskRoutes {
    * it ended. The engine records the report as `record_local_activity` and
    * settles the call with it. Without this route (query tasks, update
    * validation, offline replay) a local activity at the frontier stays
-   * pending and nothing runs.
+   * pending and nothing runs. Null means that the run was cancelled before
+   * the activity had an outcome: the task then ends with the steps before it.
    */
-  runLocalActivity?(request: LocalActivityRequest): Promise<LocalActivityReport>;
+  runLocalActivity?(request: LocalActivityRequest): Promise<LocalActivityReport | null>;
   /**
    * The history budget figures of the task being processed, which
    * `ctx.historyBudget()` records. Without them (offline replay, a Server

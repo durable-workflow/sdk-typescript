@@ -136,7 +136,7 @@ const DEFAULT_LOCAL_START_TO_CLOSE_SECONDS = 3600;
 const MAX_LOCAL_ATTEMPTS = 100;
 const MAX_LOCAL_BACKOFF_SECONDS = 86_400;
 
-type OpKind = 'activity' | 'timer' | 'signal' | 'condition' | 'child' | 'service';
+type OpKind = 'activity' | 'timer' | 'signal' | 'condition' | 'child' | 'service' | 'local';
 
 /** The version `getVersion` returns for a change made before the marker existed. */
 export const DEFAULT_VERSION = -1;
@@ -148,6 +148,7 @@ const RECORDED_EVENT: Record<OpKind, string> = {
   condition: 'ConditionWaitOpened',
   child: 'ChildWorkflowScheduled',
   service: 'ServiceCallStarted',
+  local: 'ActivityScheduled',
 };
 
 const COMMAND_TYPE: Record<OpKind, string> = {
@@ -157,6 +158,7 @@ const COMMAND_TYPE: Record<OpKind, string> = {
   condition: 'open_condition_wait',
   child: 'start_child_workflow',
   service: 'start_service_operation',
+  local: 'record_local_activity',
 };
 
 const IDENTITY_FIELD: Record<OpKind, string> = {
@@ -166,6 +168,7 @@ const IDENTITY_FIELD: Record<OpKind, string> = {
   condition: 'condition_wait_id',
   child: 'child_workflow_instance_id',
   service: 'service_call_id',
+  local: 'activity_execution_id',
 };
 const CALL_KIND: Record<OpKind, string> = {
   activity: 'activity',
@@ -174,6 +177,7 @@ const CALL_KIND: Record<OpKind, string> = {
   condition: 'condition',
   child: 'child',
   service: 'service_operation',
+  local: 'local_activity',
 };
 
 /** The fences a run delivery records before `CooperativeCancellationDelivered`. */
@@ -1564,6 +1568,8 @@ class RunCore {
   #heldSlots: Slot[] = [];
   #opened = 0;
   #closed = false;
+  /** The run was cancelled while a local activity ran, so this task ends in front of it, or behind its outcome. The next one replays cold. */
+  #cut = false;
   #disposed = false;
   #refusal: WorkflowShapeError | null = null;
   #nondeterminism: NondeterminismError | null = null;
@@ -5387,6 +5393,10 @@ class RunCore {
       event.event_type === 'ActivityScheduled' && event.payload['sequence'] === sequence && isLocalRecord(event.payload) && event.payload['activity_type'] === slot.activityType
         ? null
         : `the workflow ran ${slot.label} at sequence ${sequence}, where history records ${recordedLabel(event)}`;
+    if (recorded?.event_type === 'CooperativeCancellationDelivered' && recorded.payload['call_kind'] === CALL_KIND.local) {
+      this.#commitReplaced(slot, base, match);
+      return true;
+    }
     if (recorded !== undefined) {
       if (recorded.event_type !== 'ActivityScheduled' || !isLocalRecord(recorded.payload) || recorded.payload['activity_type'] !== slot.activityType) {
         const at = recorded.payload['sequence'];
@@ -5403,6 +5413,10 @@ class RunCore {
       return true;
     }
     const run = this.#routes?.runLocalActivity;
+    if (run !== undefined && this.#cancelledBefore(slot.promise)) {
+      this.#commitReplaced(slot, base, match);
+      return true;
+    }
     if (run === undefined) {
       // A query or update validation replays without running anything; the
       // call stays pending at the frontier, as a side effect's would not.
@@ -5422,6 +5436,37 @@ class RunCore {
     return this.#dueLocals.length > 1 || this.#aheadOfLocals() || (await this.#runDueLocal());
   }
 
+  /** Whether the run's cancellation is to be delivered at a new local activity, which then doesn't run. */
+  #cancelledBefore(promise: DurablePromise<unknown>): boolean {
+    const requested = this.#runRequest === null && this.#shields.size === 0 && this.#history.slice(this.#cursor).some((event) => event.event_type === 'CooperativeCancellationRequested');
+    return (requested || this.#runCancellationWaits()) && consumed(promise);
+  }
+
+  /** Takes the place of a local activity that doesn't run, because the run's cancellation is delivered there. */
+  #commitReplaced(slot: Extract<Slot, { type: 'local' }>, command: Command, match: (sequence: number) => OutboxEntry['match']): void {
+    const sequence = this.#allocate();
+    const op: OpState = {
+      kind: 'local',
+      promise: slot.promise,
+      scope: this.rootScope,
+      fields: {},
+      label: slot.label,
+      seq: sequence,
+      frame: null,
+      role: 'standalone',
+      combinator: null,
+      identity: null,
+      cancelRequested: false,
+      at: null,
+      condition: null,
+      replaced: false,
+      call: null,
+    };
+    this.#ops.set(sequence, op);
+    this.rootScope.ops.add(op);
+    this.#push({ kind: 'command', sequence, command }, sequence, match(sequence));
+  }
+
   /**
    * Whether this task still has something to apply that history lists before
    * the outcome of a local activity it runs. A replay applies it first, so the
@@ -5435,15 +5480,22 @@ class RunCore {
     return rest.length > 0;
   }
 
-  /** Runs the local activity that was called first, and settles it; false when the run was disposed meanwhile. */
+  /** Runs the local activity that was called first, and settles it; false when the run was disposed or cancelled meanwhile. */
   async #runDueLocal(): Promise<boolean> {
     const { slot, sequence, command, run } = this.#dueLocals.shift() as DueLocal;
-    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields });
+    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) });
     if (this.#disposed) {
       return false;
     }
-    const fields = localReportFields(report);
+    const fields = report === null ? {} : localReportFields(report);
     Object.assign(command, fields);
+    if (report === null || report.cancelled === true) {
+      const last = report === null ? sequence - 1 : sequence;
+      this.#cut = true;
+      this.#closed = true;
+      this.#outbox = this.#outbox.filter((entry) => entry.sequence === null || entry.sequence <= last);
+      return false;
+    }
     if (fields['outcome'] === 'completed') {
       settle(slot.promise, true, this.#recordedValue(fields['result']));
     } else {
@@ -6879,7 +6931,7 @@ class RunCore {
   // ------------------------------------------------------------- outcome
 
   #poisoned(): boolean {
-    return this.#refusal !== null || this.#nondeterminism !== null;
+    return this.#refusal !== null || this.#nondeterminism !== null || this.#cut;
   }
 
   #poison(error: WorkflowShapeError): WorkflowShapeError {
@@ -6978,6 +7030,8 @@ class RunCore {
     const entries = answersFirst(this.#outbox).filter((entry) => entry.activation === this.#activation && entry.checkpointed !== true);
     if (
       this.#completion === null &&
+      // The Server has another task for a cancelled run.
+      !this.#cut &&
       entries.length > 0 &&
       // Native offers another task for a cancellation the run has yet to observe.
       !(this.#deliveryHeld && this.#cancellationAhead()) &&

@@ -17,6 +17,7 @@ import {
   toEnvelope,
   Worker,
   type WorkerOptions,
+  type WorkflowContext,
   withActivityOptions,
 } from '../../src/index.ts';
 import { FakeServer, workflowTask } from './fake-server.ts';
@@ -239,37 +240,95 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
-  test("a run cancellation that arrives during the attempt stops it and abandons the claim, as Go does", async () => {
-    const server = new FakeServer();
-    let renewals = 0;
-    let reason: unknown;
-    server.handlers.set('/heartbeat', (_body, path) => {
-      if (!path.startsWith('/worker/workflow-tasks/')) {
-        return undefined;
-      }
-      renewals++;
-      const body: Record<string, unknown> = { renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString() };
-      if (renewals > 1) {
-        body['cancellation_request'] = { request_id: 'cancel-1' };
-      }
-      return { status: 200, body };
+  describe('a run that is cancelled during the task', () => {
+    /** Runs the workflow's first task. The renewal after the first `calls` of the activity carries the cancellation. Returns what the worker sent. */
+    const cancelledAfter = async (name: string, calls: number, body: (ctx: WorkflowContext) => PromiseLike<unknown>, run: (signal: AbortSignal, name: string) => Promise<string>) => {
+      const server = new FakeServer();
+      let started = 0;
+      server.handlers.set('/heartbeat', (_body, path) =>
+        path.startsWith('/worker/workflow-tasks/')
+          ? {
+              status: 200,
+              body: { renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString(), ...(started >= calls ? { cancellation_request: { request_id: 'cancel-1' } } : {}) },
+            }
+          : undefined,
+      );
+      const implementation = implementActivity(charge, (ctx, value) => {
+        started++;
+        return run(ctx.signal, value);
+      });
+      const type = `test.local.cancelled.${name}`;
+      server.workflowTasks.push(startTask(name, type));
+      await running(worker(server, { workflows: [defineWorkflow(type, async (ctx) => body(ctx))], activities: [implementation] }), async () => {
+        while (server.calls('/complete').length + server.calls('/fail').length === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      });
+      const commands = server.calls('/complete').flatMap((call) => call.body['commands'] as Record<string, unknown>[]);
+      return { started, commands: commands.map((command) => [command['type'], command['outcome']].filter((part) => part !== undefined).join(' ')), failed: server.calls('/fail').length };
+    };
+    const stopped = (signal: AbortSignal, error: () => unknown): Promise<string> =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(error()));
+      });
+    const twice = async (ctx: WorkflowContext): Promise<unknown> => {
+      await ctx.localActivity(charge, 'a');
+      return ctx.localActivity(charge, 'b');
+    };
+
+    test('an activity that ends by itself keeps its outcome, and the task ends there', async () => {
+      const body = async (ctx: WorkflowContext): Promise<void> => {
+        await ctx.localActivity(charge, 'a');
+        await ctx.sleep(60);
+      };
+      const sent = await cancelledAfter('ends', 1, body, async (signal, value) => {
+        await new Promise((resolve) => signal.addEventListener('abort', resolve));
+        assert.ok(signal.reason instanceof ActivityStopped && signal.reason.reason === 'cancelled');
+        return value;
+      });
+      assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
     });
-    const definition = defineWorkflow('test.local.cancelled', async (ctx) => ctx.localActivity(charge, 'x'));
-    const implementation = implementActivity(charge, (ctx, _name) =>
-      new Promise<string>((_resolve, reject) => {
-        ctx.signal.addEventListener('abort', () => {
-          reason = ctx.signal.reason;
-          reject(new Error('stopped'));
-        });
-      }),
-    );
-    server.workflowTasks.push(startTask('r8', 'test.local.cancelled'));
-    await running(worker(server, { workflows: [definition], activities: [implementation] }), async () => {
-      await server.until('/worker/workflow-tasks/wt-r8-1/heartbeat', 2, 5000);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      assert.ok(reason instanceof ActivityStopped && reason.reason === 'lease_lost');
-      assert.equal(server.calls('/complete').length, 0);
-      assert.equal(server.calls('/fail').length, 0);
+
+    test('an activity that fails for another reason keeps its failure', async () => {
+      const sent = await cancelledAfter('fails', 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => new Error('card declined')));
+      assert.deepEqual(sent, { started: 1, commands: ['record_local_activity failed'], failed: 0 });
+    });
+
+    const reasons: Record<string, (signal: AbortSignal) => unknown> = {
+      'the reason of its signal': (signal) => signal.reason,
+      'an error that names it as its cause': (signal) => new Error('stopped', { cause: signal.reason }),
+      'an AbortError': () => new DOMException('stopped', 'AbortError'),
+    };
+    for (const [index, [name, reason]] of Object.entries(reasons).entries()) {
+      test(`an activity that stops with ${name} has no outcome, and the task is given back`, async () => {
+        const sent = await cancelledAfter(`stops-${index}`, 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => reason(signal)));
+        assert.deepEqual(sent, { started: 1, commands: [], failed: 1 });
+      });
+    }
+
+    test('the next activity does not start, and the task sends the outcomes it has', async () => {
+      const sent = await cancelledAfter('next', 1, twice, async (_signal, value) => value);
+      assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
+    });
+
+    test('an activity that stops leaves the outcomes before it', async () => {
+      const sent = await cancelledAfter('second', 2, twice, (signal, value) => (value === 'a' ? Promise.resolve(value) : stopped(signal, () => signal.reason)));
+      assert.deepEqual(sent, { started: 2, commands: ['record_local_activity completed'], failed: 0 });
+    });
+
+    test('side effects before the activity are sent too', async () => {
+      const body = async (ctx: WorkflowContext): Promise<unknown> => {
+        await ctx.sideEffect(() => 1);
+        return ctx.localActivity(charge, 'a');
+      };
+      const sent = await cancelledAfter('side-effect', 0, body, async (_signal, value) => value);
+      assert.deepEqual(sent, { started: 0, commands: ['record_side_effect'], failed: 0 });
+    });
+
+    test('there is no further attempt', async () => {
+      const body = (ctx: WorkflowContext) => ctx.localActivity(withActivityOptions(charge, { retryPolicy: { maxAttempts: 5, backoffSeconds: [60] } }), 'a');
+      const sent = await cancelledAfter('retry', 1, body, () => Promise.reject(new Error('busy')));
+      assert.deepEqual(sent, { started: 1, commands: [], failed: 1 });
     });
   });
 
