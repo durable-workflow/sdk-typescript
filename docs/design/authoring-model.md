@@ -83,7 +83,7 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | --- | --- |
 | `ctx.waitForSignal(ref, { timeout })` | `open_signal_wait` with `signal_name`, resolved by the `SignalApplied` that carries its sequence. Resolves with the signal's argument list. A signal Native applied earlier with no wait open and no handler set is taken without a command. With `timeout` (whole seconds) the command carries `timeout_seconds`; Native schedules a `signal_timeout` timer, and its `TimerFired` resolves the wait with `null`. Several signal and condition waits may be open at once; Native binds a signal to the newest open wait of its name. |
 | `ctx.setSignalHandler(ref, handler)` | No command. Runs for each signal Native applies outside a signal wait (`SignalApplied` without a sequence). Signals delivered before the handler was set are passed to it when it is set. A throwing handler fails the workflow. |
-| `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Re-checked when Native wakes it, which it does for every signal it applies, bound to a wait or not; a false wake reopens the same logical wait with the remaining timeout. Resolves `true`, or `false` on timeout. |
+| `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Checked again with every signal that Native applies, bound to a wait or not. Native then closes only the open condition wait with the highest sequence, also one that lost its race, and with it the other conditions of its `ctx.all()`. If one of these is still false, the same logical wait opens again with the remaining timeout; the others are still open. See [Conditions next to other steps](#conditions-next-to-other-steps). Resolves `true`, or `false` on timeout. |
 | `ctx.setUpdateHandler(ref, handler, { validator })` | `complete_update` with the handler's result, or `fail_update` with its failure. When an update makes an open condition's predicate hold, `resolve_condition_wait` in the condition-input task. A `validator` for an update listed in `defineWorkflow(..., { updateValidators })` runs in an update validation task before Native accepts the update; see [worker.md](worker.md#update-validation-tasks). |
 | `ctx.setQueryHandler(ref, handler)` | No command. A query task replays the history and calls the handler. |
 | `ctx.child(workflow, { args, workflowId, taskQueue, parentClosePolicy, ... })` | `start_child_workflow`. Settles on `ChildRunCompleted`, or rejects with a `ChildWorkflowFailure` on `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated`. A member context's `m.child()` makes a child an all-group member (`parallel_group_kind: child`). See [Child retries](#child-retries) for `retryPolicy`. |
@@ -574,6 +574,23 @@ workflow code observes any of that, so replay ends before it, and a query finds
 the workflow where it was. A child's `timeoutCleanupSeconds` is sent as
 `timeout_cleanup_seconds` and needs the Server's `timeout_cleanup`
 capability, version 1 (`unsupported_capability` otherwise).
+
+## Conditions next to other steps
+
+A workflow can leave a condition open and go on with other steps. Where such a
+condition opens again follows from history alone:
+
+- An activity can end while the task of a signal runs. History then has the end
+  before the signal, so replay reaches the workflow's next step first. If the
+  next record is a `ConditionWaitOpened` for a condition that is still open, the
+  condition takes that sequence before the step.
+- Native ignores an `open_condition_wait` for an occurrence that is still open
+  and gives it no sequence. The SDK sends none.
+- While signals wait to be applied, Native drops `complete_workflow` and applies
+  the signals first. The conditions don't open again after the workflow's end.
+  SDK 0.5.7 and earlier opened them, and replay follows such a record.
+- The task that evaluates conditions after an update names only the open wait
+  with the highest sequence, so an update can't settle another one.
 
 ## Waits as combinator members
 
