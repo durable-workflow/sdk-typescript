@@ -15,7 +15,7 @@ later, from a checkout that has both releases' `vVERSION` tags. Use a new
 output directory:
 
 ```sh
-bash scripts/conformance/release_replay/run.sh ./replay-0.5.6 0.5.6 0.5.5
+bash scripts/conformance/release_replay/run.sh ./replay-0.5.7 0.5.7 0.5.6
 ```
 
 The third argument is the predecessor, the closest lower release with a
@@ -69,7 +69,7 @@ from durable-workflow/.github at `corpus_revision`, the commit pinned in
 the tarball SHA-256 the registry serves, the `vVERSION` tag commit and the
 same Native image, and every export and the control match the manifest's
 digests. Move `corpus_revision` to the commit that retained the predecessor's
-set before each release. It now names the commit that retained 0.5.5. Then, on the same Native image:
+set before each release. It now names the commit that retained 0.5.6. Then, on the same Native image:
 
 - **offline**: the release replays the predecessor's six retained exports to
   their results with no new commands, and reports the retained control's
@@ -93,7 +93,7 @@ predecessor in the set.
 
 ```sh
 test/consumers/pack.sh
-bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.5.6 0.5.6 0.5.5
+bash scripts/conformance/release_replay/run.sh --candidate test/consumers/.pack/durable-workflow-sdk.tgz ./replay-0.5.7 0.5.7 0.5.6
 ```
 
 `--candidate` runs the same release comparison on a tarball packed from this
@@ -163,3 +163,5 @@ holds the same for 0.5.3, with predecessor 0.5.2.
 holds the same for 0.5.4, with predecessor 0.5.3.
 [`conformance/receipts/0.5.5/release-replay`](../../../conformance/receipts/0.5.5/release-replay)
 holds the same for 0.5.5, with predecessor 0.5.4.
+[`conformance/receipts/0.5.6/release-replay`](../../../conformance/receipts/0.5.6/release-replay)
+holds the same for 0.5.6, with predecessor 0.5.5.

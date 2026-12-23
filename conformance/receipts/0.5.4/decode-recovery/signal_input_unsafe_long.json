@@ -1,0 +1,78 @@
+{
+  "case": "signal_input_unsafe_long",
+  "boundary": "signal_input",
+  "status": "pass",
+  "notes": [
+    "An additional codec-level case at the signal_input boundary with the long_max payload."
+  ],
+  "binding": {
+    "incompatible": "worker longs: 'number'",
+    "compatible": "worker longs: 'bigint'"
+  },
+  "payload": {
+    "golden_case": "long_max",
+    "blob": "wwHioz3/VYAiNwT+//////////8B",
+    "value_pointer": "/arguments/0"
+  },
+  "workflow_id": "general-ts040-dr-signal-input-unsafe-long-773da7a5",
+  "run_id": "01MAGA2G67YFTGG40SBM31QFYP",
+  "fault_event": "SignalReceived",
+  "fault_sequence": 4,
+  "codec_error": {
+    "expected": "unsafe_integer",
+    "fixture": null
+  },
+  "faults": [
+    {
+      "task_id": "01MAGA2GDM5B77DY90WP3TSXQT",
+      "polled": {
+        "lease_owner": "general-ts040-dr-signal-input-unsafe-long-773da7a5-incompatible-a3b72f2a",
+        "workflow_task_attempt": 1
+      },
+      "lease_owner": "general-ts040-dr-signal-input-unsafe-long-773da7a5-incompatible-a3b72f2a",
+      "workflow_task_attempt": 1,
+      "status": 200,
+      "type": "PayloadDecodeFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 4,
+      "message": "workflow history payload could not be decoded: unsafe_integer in SignalReceived at history sequence 4",
+      "codec_error": "unsafe_integer",
+      "at_ms": 286,
+      "consecutive_fault_count": 1,
+      "available_at": "2026-12-23T02:00:53.522000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    },
+    {
+      "task_id": "01MAGA2GE247NCDCAE3ZVBAXEH",
+      "polled": {
+        "lease_owner": "general-ts040-dr-signal-input-unsafe-long-773da7a5-incompatible-a3b72f2a",
+        "workflow_task_attempt": 2
+      },
+      "lease_owner": "general-ts040-dr-signal-input-unsafe-long-773da7a5-incompatible-a3b72f2a",
+      "workflow_task_attempt": 2,
+      "status": 200,
+      "type": "PayloadDecodeFailure",
+      "reason": "payload_type_mismatch",
+      "sequence": 4,
+      "message": "workflow history payload could not be decoded: unsafe_integer in SignalReceived at history sequence 4",
+      "codec_error": "unsafe_integer",
+      "at_ms": 1409,
+      "consecutive_fault_count": 2,
+      "available_at": "2026-12-23T02:00:55.646000Z",
+      "run_status": "waiting",
+      "history_unchanged": true
+    }
+  ],
+  "second_attempt_delay_ms": 1113,
+  "prefix_preserved": true,
+  "final_status": "completed",
+  "settled_work": {
+    "signal_received_events": 1
+  },
+  "expected_settled_work": {
+    "signal_received_events": 1
+  },
+  "result_matches": true,
+  "offline_replay": "pass"
+}
