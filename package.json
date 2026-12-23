@@ -1,8 +1,8 @@
 {
   "name": "@durable-workflow/sdk",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": false,
-  "description": "TypeScript client and worker SDK for Durable Workflow",
+  "description": "Write long-running processes as ordinary TypeScript code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server.",
   "keywords": [
     "workflow",
     "durable-execution",
@@ -12,6 +12,7 @@
     "background-jobs"
   ],
   "license": "MIT",
+  "homepage": "https://typescript.durable-workflow.com/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/durable-workflow/sdk-typescript.git"

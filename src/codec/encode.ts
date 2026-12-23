@@ -9,6 +9,7 @@
 
 import { encodeBase64 } from './base64.ts';
 import { CodecError } from './errors.ts';
+import { promiseHints } from './hints.ts';
 import {
   BRANCH_ARRAY,
   BRANCH_BOOLEAN,
@@ -269,7 +270,7 @@ function inspect(object: object, isArray: boolean, stack: Container[]): Containe
   }
   throw new CodecError(
     'unsupported_value_type',
-    `${describe(prototype as object)} is not a payload value; convert it to a plain object, array or primitive first`,
+    promiseHints.get(object)?.() ?? `${describe(prototype as object)} is not a payload value; ${object instanceof Promise ? 'add the missing `await`' : 'convert it to a plain object, array or primitive first'}`,
     pathOf(stack),
   );
 }

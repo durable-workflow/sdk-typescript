@@ -48,8 +48,16 @@ test('a failed attempt says what follows', async () => {
     const fields = await failedAttempt(task, error);
     assert.equal(fields['next'], next);
     assert.equal(fields['attempt'], task['attempt_number']);
-    assert.equal(fields['stack'], error.stack);
+    const [first, ...calls] = String(fields['stack']).split('\n');
+    assert.equal(first, String(error.stack).split('\n')[0]);
+    assert.ok(calls.length > 0 && calls.every((line) => line.includes('messages.test.ts')), "only the author's own calls");
   }
+});
+
+test('an error whose stack names no call of the author keeps its stack', async () => {
+  const error = new Error('no');
+  error.stack = 'Error: no\n    at node:internal/process/task_queues:103:5';
+  assert.equal((await failedAttempt({ attempt_number: 1, retry_policy: policy(4) }, error))['stack'], error.stack);
 });
 
 test('a stopped worker says how many activities it waits for', async () => {
@@ -90,4 +98,19 @@ test('a worker stopped before the Server answered ends without an error', async 
   setTimeout(() => stop.abort(), 20);
   await done;
   assert.match(String(entries[0]?.fields['error']), /no answer from http:\/\/server:8080: fetch failed$/);
+});
+
+test('a worker stopped while it registers ends without an error', async () => {
+  const asked = Promise.withResolvers<void>();
+  const hang = (_url: unknown, init?: RequestInit): Promise<Response> =>
+    new Promise((_resolve, reject) => {
+      asked.resolve();
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+    });
+  const worker = new Worker({ endpoint: 'http://server', taskQueue: 'q', fetch: hang as typeof fetch, logger: recorder().logger, activities: [implementActivity(charge, () => 'ok')] });
+  const stop = new AbortController();
+  const done = worker.run({ signal: stop.signal });
+  await asked.promise;
+  stop.abort();
+  await done;
 });

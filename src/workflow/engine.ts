@@ -30,12 +30,13 @@ import {
 } from '../streams.ts';
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
+import { promiseHints } from '../codec/hints.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, consumed, DurablePromise, inspect, listen, settle, watch } from './durable-promise.ts';
+import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onText, passedSince, settle, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   CancelledError,
@@ -241,6 +242,8 @@ interface ScopeState {
   /** Whether the task that Native offered for delivering its cancellation went to opening another scope. */
   taskUsed: boolean;
   readonly controller: AbortController;
+  /** What `ctx.cancellationScope()` returned; null for the root scope. */
+  handle: DurablePromise<unknown> | null;
   readonly ops: Set<OpState>;
   readonly combinators: Set<CombinatorState>;
   readonly children: Set<ScopeState>;
@@ -274,6 +277,15 @@ interface OpState {
   reopen: boolean;
   /** A member that lost its race and that workflow code awaited afterwards: another operation has its promise now. */
   replaced: boolean;
+  /** Holds the stack of the call, to name its line. */
+  readonly call: CallSite;
+}
+
+interface DueLocal {
+  readonly slot: Extract<Slot, { type: 'local' }>;
+  readonly sequence: number;
+  readonly command: Command;
+  readonly run: NonNullable<WorkflowTaskRoutes['runLocalActivity']>;
 }
 
 interface ConditionState {
@@ -1134,6 +1146,9 @@ function isApplication(event: HistoryEvent): boolean {
 
 const DELIVERY_EVENTS: ReadonlySet<string> = new Set(['CancellationScopeDeliveryPrepared', 'CooperativeCancellationDelivered']);
 
+/** A scope's or the run's cancellation, from its request to its delivery. */
+const CANCELLATION_EVENTS: ReadonlySet<string> = new Set([...DELIVERY_EVENTS, 'CancellationScopeRequested', 'CancellationScopeDelivered', 'CooperativeCancellationRequested']);
+
 /** Outcomes that Native records by itself, also while a workflow task is leased. */
 const OUTSIDE_OUTCOMES: ReadonlySet<string> = new Set([
   'ActivityCompleted',
@@ -1516,8 +1531,12 @@ class RunCore {
   /** The recorded applications applied before the history cursor reached them. */
   readonly #appliedAhead = new Set<number>();
   /** Local activities by sequence, until history's terminal event for them is applied. */
+  /** Local activities that this task called and hasn't run yet. */
+  #dueLocals: DueLocal[] = [];
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
-  #localPromises = new WeakSet<DurablePromise<unknown>>();
+  /** What to say if text that was made from a step's promise is sent. */
+  #madeText: { readonly say: () => string; readonly activation: number } | null = null;
+  #localPromises = new Map<DurablePromise<unknown>, { readonly label: string; readonly call: CallSite }>();
   /** Signals sent to other workflows, by sequence, until their recorded outcome settles them. */
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
@@ -1666,6 +1685,7 @@ class RunCore {
     this.#activation++;
     this.#claim = claim ?? null;
     this.#claimApplied = false;
+    this.#dueLocals = [];
     this.#deliveryHeld = false;
     this.#atClaim = false;
     this.#routes = routes ?? this.#options.routes;
@@ -1712,6 +1732,14 @@ class RunCore {
       await this.#settleTurn();
     }
     for (;;) {
+      if (this.#dueLocals.length > 0 && !this.#poisoned() && (this.#heldSlots.length > 0 || !this.#aheadOfLocals())) {
+        this.#enterTurnOf(undefined);
+        if (!(await this.#runDueLocal())) {
+          break;
+        }
+        await this.#settleTurn();
+        continue;
+      }
       if (this.#heldSlots.length > 0) {
         break;
       }
@@ -1875,7 +1903,7 @@ class RunCore {
    */
   #historyStep(): 'stop' | 'settle' | 'apply' {
     if (this.#poisoned() || this.#cursor >= this.#history.length) {
-      return !this.#poisoned() && (this.#applyPendingClaim() || this.#releaseStuckWait()) ? 'settle' : 'stop';
+      return !this.#poisoned() && (this.#applyPendingClaim() || this.#dueLocals.length > 0 || this.#releaseStuckWait()) ? 'settle' : 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
     if (this.#isRecord(event)) {
@@ -2440,8 +2468,10 @@ class RunCore {
       condition: null,
       reopen: false,
       replaced: false,
+      call: kind === 'activity' ? callSite(WorkflowContext.prototype.activity) : kind === 'timer' ? callSite(WorkflowContext.prototype.sleep) : null,
     };
     this.#opsByPromise.set(promise, op);
+    this.#refuseAsValue(promise, label, op.call);
     scope.ops.add(op);
     if (member !== null) {
       if (member.member.op !== null) {
@@ -2890,6 +2920,7 @@ class RunCore {
     const shielded = [...this.#shields].some((shield) => shield > parent.openedAt);
     const scope = this.#newScope(parent, options.shieldParent === true || shielded);
     scope.shieldedByBody = options.shieldParent !== true && shielded;
+    scope.handle = handle as DurablePromise<unknown>;
     this.#slots.push({ type: 'scope', scope });
     const context = new ScopeContext(this, scope);
     let result: unknown;
@@ -2919,6 +2950,7 @@ class RunCore {
       requestSent: false,
       taskUsed: false,
       controller: new AbortController(),
+      handle: null,
       ops: new Set(),
       combinators: new Set(),
       children: new Set(),
@@ -3337,6 +3369,7 @@ class RunCore {
       condition,
       reopen: true,
       replaced: false,
+      call: null,
     };
     condition.scope.ops.add(op);
     this.#commitOp(op, this.#allocate());
@@ -3551,7 +3584,9 @@ class RunCore {
       throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot be sent: ${checked.refusal}`, 'local_activities'));
     }
     const promise = this.#track(new DurablePromise<unknown>());
-    this.#localPromises.add(promise);
+    const call = callSite(WorkflowContext.prototype.localActivity);
+    this.#localPromises.set(promise, { label, call });
+    this.#refuseAsValue(promise, label, call);
     if (this.#delivered(scope)) {
       this.#countNotStarted(scope);
       settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
@@ -4829,6 +4864,7 @@ class RunCore {
       );
       return;
     }
+    this.#refuseForgotten();
     const sequence = this.#allocate();
     this.#push(
       { kind: 'command', sequence, command },
@@ -4843,8 +4879,112 @@ class RunCore {
     );
   }
 
+  /** A step's promise that is sent as a value, also inside a text, stands for a result that was never awaited. */
+  #refuseAsValue(promise: DurablePromise<unknown>, label: string, call: CallSite): void {
+    const say = (): string => `the workflow used ${label} as a value without awaiting it${calledAt(call)}. Add the missing \`await\``;
+    promiseHints.set(promise, say);
+    onText(promise, () => {
+      if (!consumed(promise) && this.#cursor >= this.#history.length) {
+        this.#madeText = { say, activation: this.#activation };
+      }
+    });
+  }
+
+  /**
+   * Text made from a promise is harmless in a log or an error, but no step or
+   * result may carry it. Only text that this task made at the end of history
+   * counts: a worker that replays the run can't tell which task made the rest.
+   */
+  #refuseMadeText(sent: unknown): boolean {
+    if (this.#madeText?.activation !== this.#activation || this.#nextRecord() !== undefined || !holdsText(sent, PROMISE_TEXT, new Set())) {
+      return false;
+    }
+    this.#refuse(new WorkflowShapeError('step_never_awaited', this.#madeText.say()));
+    return true;
+  }
+
+  /**
+   * Refuses to complete a workflow, or to continue it as new, while an
+   * activity or a timer that it called in this task was never awaited: the
+   * Server would cancel the step before it began, and the run would look like
+   * a success. A run that ended this way still replays.
+   *
+   * It is only logged when the workflow got past another `await` after the
+   * call: that one may have decided that the step isn't needed, and whether it
+   * took a new task is a matter of timing. So is whether a step that did start
+   * ends, or fails, before the workflow does.
+   */
+  #refuseForgotten(): void {
+    if (this.#nextRecord() !== undefined || this.#runRequest !== null) {
+      return;
+    }
+    const warn = (label: string, call: CallSite, promise: DurablePromise<unknown>, sequence: number | null, never = false): void => {
+      const { settled, fulfilled, value } = inspect(promise);
+      if (!fulfilled) {
+        this.log('warn', `the workflow ended without awaiting ${label}${calledAt(call)}, which ${settled ? `had failed: ${errorMessage(value)}` : never ? 'never started' : 'was still open and is cancelled'}. Add the missing \`await\`, or call .ignore() on the step if you left it out on purpose`, { sequence });
+      }
+    };
+    for (const [promise, { label, call }] of this.#localPromises) {
+      if (!consumed(promise) && !misuse(promise).ignored) {
+        warn(label, call, promise, null);
+      }
+    }
+    const fresh = new Set(this.#unrecordedCommands().map(({ sequence }) => sequence));
+    for (const [sequence, op] of this.#ops) {
+      if (!forgotten(op)) {
+        continue;
+      }
+      if (!fresh.has(sequence) || this.#decidedSince(op)) {
+        warn(op.label, op.call, op.promise, sequence, fresh.has(sequence));
+        continue;
+      }
+      throw this.#poison(
+        new WorkflowShapeError(
+          'step_never_awaited',
+          `the workflow ended without awaiting ${op.label}, so it would never run${calledAt(op.call)}. Add the missing \`await\`, or call .ignore() on the step if you left it out on purpose`,
+        ),
+      );
+    }
+  }
+
+  /** Whether the workflow got past an `await` since it called the step. That the step's own scope returned is none. */
+  #decidedSince(op: OpState): boolean {
+    const around = new Set<DurablePromise<unknown>>();
+    for (let scope: ScopeState | null = op.scope; scope?.handle != null; scope = scope.parent) {
+      if (inspect(scope.handle).fulfilled) {
+        around.add(scope.handle);
+      }
+    }
+    return [...this.#promises].some((promise) => !around.has(promise) && passedSince(promise, op.promise));
+  }
+
+  /**
+   * Refuses a `TypeError` that comes from a missing `await`: workflow code
+   * read a property of a step's promise that only the result has, on the line
+   * that threw, and never awaited the step. Any other error is the workflow's
+   * own result.
+   */
+  #refuseMisread(error: unknown): void {
+    if (!(error instanceof TypeError) || this.#nextRecord() !== undefined || this.#runRequest !== null) {
+      return;
+    }
+    const place = placeOf(error);
+    for (const op of this.#ops.values()) {
+      const read = misuse(op.promise).reads.find(({ call }) => place !== null && placeOf(call) === place)?.property;
+      if (read !== undefined && forgotten(op)) {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'step_never_awaited',
+            `the workflow read "${read}" from ${op.label} without awaiting it${calledAt(op.call)}, and then failed: ${errorMessage(error)}. Add the missing \`await\``,
+          ),
+        );
+      }
+    }
+  }
+
   /** Completes the workflow with `result`. */
   #commitComplete(result: unknown): void {
+    this.#refuseForgotten();
     this.#push(
       { kind: 'command', sequence: null, command: { type: 'complete_workflow', result } },
       null,
@@ -4861,6 +5001,7 @@ class RunCore {
 
   /** Fails the workflow with the error its code threw. */
   #commitFail(error: unknown): void {
+    this.#refuseMisread(error);
     this.#push(
       { kind: 'command', sequence: null, command: failWorkflowCommand(error, error !== null && error === this.#timeoutInterruption) },
       null,
@@ -5102,17 +5243,44 @@ class RunCore {
       );
       return false;
     }
+    if (this.#refuseMadeText(slot.args)) {
+      return false;
+    }
     const sequence = this.#allocate();
+    const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
+    this.#locals.set(sequence, local);
+    // The command gets its outcome when the activity has run, before the task ends.
+    this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), () => {
+      local.acknowledged = true;
+    });
+    this.#dueLocals.push({ slot, sequence, command: base, run });
+    return this.#dueLocals.length > 1 || this.#aheadOfLocals() || (await this.#runDueLocal());
+  }
+
+  /**
+   * Whether this task still has something to apply that history lists before
+   * the outcome of a local activity it runs: events that arrived with the
+   * task, and the signal it was leased for. A replay applies them first, so the
+   * activity waits for them too. An update isn't among them: it's recorded with
+   * the task's commands, after the activity.
+   */
+  #aheadOfLocals(): boolean {
+    const rest = this.#history.slice(this.#cursor);
+    if (this.#runRequest !== null || this.#scopes.some((scope) => this.#scopePending(scope)) || rest.some((event) => CANCELLATION_EVENTS.has(event.event_type))) {
+      return false; // a cancellation is delivered at the step that waits for it
+    }
+    return rest.length > 0 || this.#claim?.kind === 'signal';
+  }
+
+  /** Runs the local activity that was called first, and settles it; false when the run was disposed meanwhile. */
+  async #runDueLocal(): Promise<boolean> {
+    const { slot, sequence, command, run } = this.#dueLocals.shift() as DueLocal;
     const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields });
     if (this.#disposed) {
       return false;
     }
     const fields = localReportFields(report);
-    const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
-    this.#locals.set(sequence, local);
-    this.#push({ kind: 'command', sequence, command: { ...base, ...fields } }, sequence, match(sequence), () => {
-      local.acknowledged = true;
-    });
+    Object.assign(command, fields);
     if (fields['outcome'] === 'completed') {
       settle(slot.promise, true, this.#recordedValue(fields['result']));
     } else {
@@ -5837,6 +6005,9 @@ class RunCore {
     onAck?: (event: HistoryEvent) => void,
     unrecorded?: () => boolean,
   ): void {
+    if (step.kind !== 'command' || step.command['type'] !== 'fail_workflow') {
+      this.#refuseMadeText(step);
+    }
     this.#outbox.push({
       step,
       sequence,
@@ -6848,6 +7019,44 @@ function activityCall(
   }
   const name = wireName('activity', reference.name);
   return run.createOp(scope, member, 'activity', { activity_type: name, arguments: snapshot([...args]), ...activityOptionFields(reference.options) }, `activity ${name}`);
+}
+
+const PROMISE_TEXT = '[object DurablePromise]';
+
+/** Whether a value of a step holds `text` in one of its strings. */
+function holdsText(value: unknown, text: string, seen: Set<object>): boolean {
+  if (typeof value === 'string') {
+    return value.includes(text);
+  }
+  if (typeof value !== 'object' || value === null || value instanceof Uint8Array || seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  return (value instanceof Map ? [...value] : Object.values(value)).some((item) => holdsText(item, text, seen));
+}
+
+/** Whether workflow code never awaited an activity or a timer, nor the call that groups it, and neither cancelled it nor left it out on purpose. */
+function forgotten(op: OpState): boolean {
+  if ((op.kind !== 'activity' && op.kind !== 'timer') || op.cancelRequested || op.replaced || misuse(op.promise).ignored) {
+    return false;
+  }
+  for (let scope: ScopeState | null = op.scope; scope !== null; scope = scope.parent) {
+    if (scope.requested) {
+      return false;
+    }
+  }
+  return op.combinator === null ? !consumed(op.promise) : !op.combinator.nested && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
+}
+
+/** Where a step was called, for a message: ` (called at …/order.ts:12:9)`. */
+function calledAt(call: CallSite): string {
+  const line = lineOf(call);
+  return line === null ? '' : ` (called ${line})`;
+}
+
+/** The file and line in a stack's innermost line, without the column. */
+function placeOf(call: CallSite): string | null {
+  return /(\S+?):\d+\)*$/.exec(lineOf(call) ?? '')?.[1]?.replace(/^\(/, '') ?? null;
 }
 
 function timerCall(

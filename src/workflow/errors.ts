@@ -41,6 +41,8 @@ export type RefusalKind =
   | 'unsupported_history_event'
   /** An update handler did not settle before the workflow went quiet, or awaited a durable call. */
   | 'update_handler_not_settled'
+  /** The workflow returned without ever awaiting a step it had just started. */
+  | 'step_never_awaited'
   /** A side effect function returned a promise; it must return its value synchronously. */
   | 'side_effect_not_synchronous'
   /** Workflow code used `getVersion` and a staged `patched` with one change id. */

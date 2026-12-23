@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.1 - 2026-12-23
+
+- **A forgotten `await` no longer looks like a success.** A workflow that returned right
+  after `ctx.activity(…)` without `await` completed, and the activity never ran. The
+  workflow task now fails and names the call and its line, and the run goes on once the
+  code is corrected. This applies to activities, `ctx.sleep()` and groups of them, when the
+  workflow returns or continues as new before the step could start. It also applies when a
+  step's promise is used in place of its result: `Hello ${name}` as an argument, the
+  promise itself as an argument, or `receipt.items.length`, which throws a `TypeError`.
+
+  An error that the workflow throws itself still fails the run, whatever wasn't awaited
+  yet. The run also completes as before if a step did start, or if the workflow awaited
+  something else after the call and then didn't need the step. The log has a warning then,
+  unless the step had completed
+  ([#187](https://github.com/durable-workflow/sdk-typescript/issues/187)).
+- **`.ignore()` for a step without `await` on purpose.** `ctx.activity(warmUp).ignore()`
+  says that the workflow doesn't need the outcome, and the log has no warning.
+- **A signal handler beside a local activity.** When a signal arrived during an activity
+  and the workflow then called a local activity, the handler ran after the local activity.
+  A replay ran it before, so a workflow that used what the handler had set could stop with
+  a nondeterminism error after a restart. A local activity now runs after the signal, as on
+  replay. So if the handler throws, the run fails, even if the workflow returns right after
+  the local activity ([#189](https://github.com/durable-workflow/sdk-typescript/issues/189)).
+- **A wrong token is named.** If the first program stopped its worker because
+  `client.start()` had failed, `worker.run()` ended with `register worker: aborted`, and
+  that hid the real error. A worker that is stopped while it registers now ends without an
+  error, and the 401 says to check the `token` option.
+- **Shorter log lines for failed activities.** The stack in the log shows only your own
+  code, without the calls inside this SDK and Node.js.
+
 ## 0.6.0 - 2026-12-23
 
 - **Workflow streams.** A workflow shows its progress or a model's tokens while it

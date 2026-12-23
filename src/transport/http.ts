@@ -568,6 +568,9 @@ function refusalMessage(status: number, reason: string, body: Record<string, unk
   if (status === 401 && withoutToken) {
     return `${message} The request had no token: set the \`token\` option.`.trim();
   }
+  if (status === 401) {
+    return `${message} The Server does not accept the token of this request: check the \`token\` option.`.trim();
+  }
   if (message === '' && reason === 'instance_already_started') {
     return `a workflow was already started with the ID ${String(body?.['workflow_id'])}; an ID can be used once, so choose another workflowId`;
   }
