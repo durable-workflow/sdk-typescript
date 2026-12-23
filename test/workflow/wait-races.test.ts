@@ -423,12 +423,29 @@ describe('a signal applied after the activity that leads to the wait', () => {
       const both = async (ctx: WorkflowContext): Promise<unknown> => {
         await ctx.activity(charge);
         const first = await ctx.race({ stop: ctx.waitForSignal(stop), go: ctx.waitForSignal(go) });
-        return [first.key, ...(await ctx.waitForSignal(go))];
+        return [first.key, ...(await ctx.waitForSignal(first.key === 'go' ? stop : go))];
       };
       const sent = [received('stop', 's2', 'now'), applied('go', 's1', 'ada'), applied('stop', 's2', 'now')];
-      for (const rows of [[...charged, ...sent], [...charged.slice(0, 3), ...sent, completed(1, 'charge')]]) {
-        assert.deepEqual((await play(both, rows)).result, ['stop', 'ada']);
-      }
+      assert.deepEqual((await play(both, [...charged.slice(0, 3), ...sent, completed(1, 'charge')])).result, ['stop', 'ada']);
+      // Signals that are applied after the race began decide it in their order: a task sees only its own.
+      assert.deepEqual((await play(both, [...charged, ...sent])).result, ['go', 'now']);
+    });
+
+    test('a handler of another signal runs before the signal that decides the race, as it did in its own task', async () => {
+      const order: string[] = [];
+      const handled = async (ctx: WorkflowContext): Promise<unknown> => {
+        order.length = 0;
+        ctx.setSignalHandler(stop, () => {
+          order.push('stop');
+        });
+        await ctx.race({ work: ctx.child('work'), go: ctx.waitForSignal(go) });
+        order.push('go');
+        return ctx.activity(ship);
+      };
+      const start: Row[] = [['WorkflowStarted', {}], received('stop', 's1', 'now'), received('go', 's2', 'ada')];
+      assert.deepEqual((await play(handled, start, 's1')).sent, []);
+      assert.deepEqual((await play(handled, [...start, applied('stop', 's1', 'now')], 's2')).sent, ['schedule_activity 1']);
+      assert.deepEqual(order, ['stop', 'go']);
     });
 
     const openRace = (base: number): Row[] => [

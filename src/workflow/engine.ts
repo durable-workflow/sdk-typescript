@@ -1081,11 +1081,6 @@ function raceOpenedBy(event: HistoryEvent): string | null {
 /** What the marker of a released wait begins with; its sequence follows. */
 const RELEASED_WAIT = 'durable-workflow:signal-wait:';
 
-/** The waits for a signal that `slot` would send. */
-function unsentSignalWaits(slot: Slot): OpState[] {
-  const ops = slot.type === 'op' ? [slot.op] : slot.type === 'combinator' ? slot.combinator.members.flatMap(({ op }) => op ?? []) : [];
-  return ops.filter((op) => op.kind === 'signal' && !inspect(op.promise).settled);
-}
 
 /** Whether a recorded `ActivityScheduled` is a local activity's. */
 function isLocalRecord(payload: Record<string, unknown>): boolean {
@@ -2846,7 +2841,7 @@ class RunCore {
       settle(taker.promise, true, args);
     } else if (handler !== undefined) {
       this.#invokeSignalHandler(handler, args);
-    } else {
+    } else if (!this.#decideRace(name, args)) {
       const buffered = this.#signalBuffer.get(name) ?? [];
       buffered.push(args);
       this.#signalBuffer.set(name, buffered);
@@ -2855,6 +2850,18 @@ class RunCore {
       }
     }
     this.#wakeConditions(at);
+  }
+
+  /** Gives the signal to a member of the race that this task was about to send, and takes the race back. */
+  #decideRace(name: string, args: unknown[]): boolean {
+    const race = [...this.#selections.values()].at(-1);
+    const op = race?.members.find((member) => member.op?.kind === 'signal' && member.op.fields['signal_name'] === name)?.op;
+    if (race === undefined || op === undefined || op === null || !this.#withdrawRace(race)) {
+      return false;
+    }
+    settle(op.promise, true, args);
+    this.#resettle = true;
+    return true;
   }
 
   /** An unsettled wait for `name` whose recorded opening took the identity `waitId`. */
@@ -3528,16 +3535,15 @@ class RunCore {
   }
 
   /**
-   * Gives one of the unsent waits `ops` a signal that is applied after the
-   * outcome that brought the workflow to the wait: history lists its
-   * application later, or this task was leased for it. A wait opened now would
-   * stay open, because Native never offers an applied signal again. Returns
-   * whether a wait took one; then nothing is sent for the wait.
+   * Gives the unsent wait `op` a signal that is applied after the outcome
+   * that brought the workflow to the wait: history lists its application
+   * later, or this task was leased for it. A wait opened now would stay open,
+   * because Native never offers an applied signal again. Returns whether the
+   * wait took one; then nothing is sent for it. A race isn't given a signal
+   * ahead of other applications: {@link #decideRace} takes it back when its
+   * signal is applied.
    */
-  #takeSignalAhead(ops: readonly OpState[]): boolean {
-    if (ops.length === 0) {
-      return false;
-    }
+  #takeSignalAhead(op: OpState): boolean {
     const ahead: HistoryEvent[] = [];
     let index = this.#cursor;
     for (; index < this.#history.length && !this.#isRecord(this.#history[index] as HistoryEvent); index++) {
@@ -3555,8 +3561,7 @@ class RunCore {
         ahead.push(claimed);
       }
     }
-    // The first member of a race wins if several are decided.
-    return ops.some((op) => ahead.some((event) => this.#takeSignal(op, event)));
+    return ahead.some((event) => this.#takeSignal(op, event));
   }
 
   /** Gives the wait `op` the signal of `event`, unless it's another one or something else takes it. */
@@ -4277,8 +4282,7 @@ class RunCore {
     const slots = this.#slots;
     this.#slots = [];
     for (const [index, slot] of slots.entries()) {
-      const waits = unsentSignalWaits(slot);
-      if (!this.#opensAsRecorded(slot) && this.#takeSignalAhead(waits)) {
+      if (slot.type === 'op' && slot.op.kind === 'signal' && !this.#opensAsRecorded() && this.#takeSignalAhead(slot.op)) {
         this.#decidedAhead = true;
         continue;
       }
@@ -4878,19 +4882,13 @@ class RunCore {
   }
 
   /**
-   * Whether history records that this wait or race was sent, as SDK 0.5.6 and
-   * earlier did although a signal had already decided it. It then goes on as
-   * recorded. {@link #separate} keeps a later wait or race from looking like it.
+   * Whether history records that the next wait was sent, as SDK 0.5.6 and
+   * earlier did although its signal was there. It then goes on as recorded.
+   * {@link #separate} keeps a later wait from looking like it.
    */
-  #opensAsRecorded(slot: Slot): boolean {
-    const recorded = slot.type === 'combinator' || slot.type === 'op' ? this.#nextRecord() : undefined;
-    if (recorded === undefined) {
-      return false;
-    }
-    if (slot.type === 'combinator') {
-      return raceOpenedBy(recorded) !== null;
-    }
-    return recorded.event_type === 'SignalWaitOpened' && raceOpenedBy(recorded) === null;
+  #opensAsRecorded(): boolean {
+    const recorded = this.#nextRecord();
+    return recorded?.event_type === 'SignalWaitOpened' && raceOpenedBy(recorded) === null;
   }
 
   /** Records an empty side effect if the last wait or race was decided without a record, and nothing was recorded since. */

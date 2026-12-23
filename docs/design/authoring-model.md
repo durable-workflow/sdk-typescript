@@ -644,9 +644,11 @@ stays open for good. That happened up to SDK 0.5.6.
 
 Before the engine sends a wait, it therefore looks for the first unbound
 `SignalApplied` of that name before the next recorded step, and then at the
-claim. It takes that signal and sends nothing. A race is decided the same way,
-also by a condition that such a signal makes true: then the engine takes the
-race back before it is sent.
+claim. It takes that signal and sends nothing. A race is taken back before it
+is sent, once a signal is applied that decides it: one that a member waits for,
+or one that makes a condition true. Signals that are applied after the race
+began decide it in the order in which they are applied, not in the order of the
+members, because each one's task saw only its own.
 
 Nothing records that a wait took a signal ahead, so two rules keep it apart
 from a wait that was sent:
