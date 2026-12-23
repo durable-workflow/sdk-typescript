@@ -1181,12 +1181,12 @@ function isOutsideOutcome(event: HistoryEvent): boolean {
 type Delivery = 'none' | 'delivered' | 'recorded' | 'waiting' | 'released';
 
 /**
- * The run lacks an outcome that history records before a cancellation the run
- * delivered, and its code looks at that outcome now. The task replays cold.
+ * History has an outcome before something that this run did without seeing the
+ * outcome. The task replays cold.
  */
 export class OutdatedRunError extends Error {
   constructor() {
-    super('an operation finished while its cancellation was delivered; the run has to replay it');
+    super('an operation finished while the last task ran; the run has to replay it');
     this.name = 'OutdatedRunError';
   }
 }
@@ -1241,13 +1241,6 @@ function reusedFrom(event: HistoryEvent): string | null {
 /** Whether a workflow task wrote the event: one of its steps, or an outcome its completion recorded. */
 function writtenByTask(event: HistoryEvent): boolean {
   return isRecordEvent(event) || TASK_OUTCOME_EVENTS.has(event.event_type) || isLocalRecord(event.payload ?? {});
-}
-
-/** The group ID of the race that `event` records the first step of, or null. */
-function raceOpenedBy(event: HistoryEvent): string | null {
-  const { sequence, parallel_group_path: path, parallel_group_id: own } = event.payload;
-  const id = Array.isArray(path) ? record(path[0])['parallel_group_id'] : own;
-  return typeof id === 'string' && id.startsWith(`select-calls:${String(sequence)}:`) ? id : null;
 }
 
 /** What the marker of a released wait begins with; its sequence follows. */

@@ -1,7 +1,7 @@
 // Runs workflows in this process, without a Server or a worker: the engine a
 // worker uses, a history recorded in memory, and a clock that skips waits.
 
-import { WorkflowClosedError, WorkflowContinuedAsNewError, WorkflowFailedError, WorkflowQueryFailedError, WorkflowUpdateFailedError } from '../client/client.ts';
+import { WorkflowClosedError, WorkflowFailedError, WorkflowQueryFailedError, WorkflowUpdateFailedError } from '../client/client.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
 import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, NoWorkerSessionError } from '../worker/activity.ts';
 import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';

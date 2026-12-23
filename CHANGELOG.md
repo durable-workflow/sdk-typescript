@@ -21,6 +21,20 @@ sentence that names both versions if the Server is older.
   - `WorkflowTestEnvironment` retries in the same way. If an activity without a limit has
     failed 100 times in a row and the run waits for nothing else, the test fails and shows
     the activity's last error.
+- **A condition opens once and waits until it's true.** Until now, each signal closed it, and
+  the SDK opened it again if it was still false. History has one `ConditionWaitOpened` now,
+  however many signals arrive, and a time limit keeps running.
+  - A condition that is already true when the workflow reaches it is recorded too. It takes a
+    step in history, where it left none before.
+  - After a condition, `ctx.now()` is the time at which it became true. It was the time of the
+    step before.
+  - A race that begins with a condition that is already true starts nothing else.
+- **A task handles every signal and update that has arrived.** Each one had a task of its own
+  before. Their handlers have all run before the workflow goes on.
+- **A run that waited for a signal or a condition and then opened a cancellation scope
+  survives a restart of its worker.** Server 3.76.0 recorded the scope before the signal, and
+  the new worker reported nondeterminism. Runs that stand still for that reason go on after
+  the upgrade.
 - **A run that no longer matches its code goes on by itself** once you deploy the right
   code. The Server tries it again, so `dw workflow:repair` is no longer needed.
 - **A cancellation scope can open right after a local activity.** The workflow task was

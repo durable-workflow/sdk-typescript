@@ -150,7 +150,7 @@ an operator can switch off: failure causes, external payloads and Avro JSON.
   `continue_as_new_target_build` (`minimum_protocol_version: 1.21`);
 - the flat capabilities `lease_registration_token`,
   `parallel_group_policies`, `query_tasks`, `workflow_updates`,
-  `condition_wait_update_settlement`, `cooperative_cancellation`,
+  `cooperative_cancellation`,
   `activity_cancellation_acknowledgement`, `memo_upserts` and
   `typed_search_attributes`, plus `update_validation_tasks`
   when a workflow type declares an update validator, `local_activities`,
@@ -347,11 +347,10 @@ durable-workflow/.github). Arguments that can't be read are not compared.
    an event without `workflow_sequence` matches the same `SignalReceived`
    with it (keeping the copy that carries `workflow_sequence`), while
    conflicting values or any other mismatch drop the warm run and replay
-   cold without failing the task. The warm run also refuses a task whose new
-   events list an outcome before the application of a claim it already
-   applied (see [Claims](#claims-signals-updates-and-condition-input)). A warm run that refuses the history (for
+   cold without failing the task. A warm run that refuses the history (for
    example after a task retry) is disposed and the task replays cold once.
-3. `run.activate(history, claim)`. The engine accepts Native's history as
+3. `run.activate(history, start)`, with the time at which the task was handed
+   out. The engine accepts Native's history as
    recorded: a leading `StartAccepted`, and the informational
    `ActivityStarted`, `ActivityHeartbeatRecorded`, `ActivityRetryScheduled`,
    `SignalReceived`, `UpdateAccepted` and `MessageCursorAdvanced` events.
@@ -371,35 +370,21 @@ durable-workflow/.github). Arguments that can't be read are not compared.
 | `refused` | `fail` with type `WorkflowRefusal:<kind>`; the Server retries the task with backoff, so a fixed deployment resumes the run |
 | `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native tries the task again from time to time, and soon after a new worker registers |
 
-### Claims: signals, updates and condition input
+### Signals and updates
 
-Native records a signal (`SignalReceived`) or an update (`UpdateAccepted`)
-when it arrives, and records its application (`SignalApplied`,
-`UpdateApplied`, `UpdateCompleted`) when the workflow task that handles it
-completes. The task's resume fields name what it was leased for, and the
-worker passes that to the engine as a `TaskClaim`:
+Native records a signal (`SignalReceived`) or an update (`UpdateAccepted`) when
+it arrives, and applies all that have arrived when it hands out a workflow task
+(`SignalApplied`, `UpdateApplied`). So the task's history already has them, and
+the worker passes nothing else to the engine. See
+[Messages and conditions of a task](authoring-model.md#messages-and-conditions-of-a-task).
 
-| `resume_source_kind` | Claim | The engine, after the rest of the history |
-| --- | --- | --- |
-| `workflow_signal` | `signal`, from `workflow_signal_id` | Resolves the open `waitForSignal` the receipt is bound to (its `signal_wait_id`). Otherwise the signal is delivered: the handler set with `setSignalHandler` runs, or the signal is kept for the next `waitForSignal`, which then sends nothing. A delivery also wakes an open condition wait, as Native closes it with `ConditionWaitSatisfied`. |
-| `workflow_update` | `update`, from `workflow_update_id` | Runs the update handler and sends `complete_update` or `fail_update`. |
-| `condition_input` | `condition_input`, from `condition_wait_id` and `resume_source_id` | Native leases this after an update is applied while a condition wait is open. If the predicate now holds, the engine sends `resolve_condition_wait` with `input_receipt_sequence` set to the update's `UpdateAccepted` event. |
+An activity, timer or child can finish while the task runs. History then has the
+outcome before the task's own steps, which the running code hasn't seen. A warm
+run in that position refuses its next task, and the worker replays cold.
 
-Replay follows the recorded applications instead: `SignalApplied` with a
-`sequence` resolves that signal wait, one without is a delivery,
-`UpdateApplied` (or `UpdateCompleted` with a `failure_id`) runs the update
-handler, and `ConditionWaitSatisfied` or the wait's `condition_timeout`
-`TimerFired` re-checks the predicate. A false wake reopens the same logical
-wait (same key, fingerprint and occurrence id) with the time left until the
-first opening's deadline, measured from the signal's `recorded_at`.
-
-An activity, timer or child can finish while a claim's task is leased.
-Native then records the outcome before the application that the task's
-completion records, so replay applies the outcome first, although the run
-that held the claim had not seen it. A warm run in that position refuses its
-next task, and the worker replays cold. A run whose turns are known (see
-[Staged patches](#staged-patches)) keeps the order of its turns instead,
-warm and cold.
+If a message or an outcome changes what the task may send, the Server answers
+409 (`update_not_answered`, `condition_wait_ended`, `condition_wait_not_open`),
+records nothing and hands the task out again. The worker logs that at `debug`.
 
 ### Sequences
 
@@ -655,9 +640,8 @@ Outcomes:
 - a 409 on `complete` or `fail` (a cancelled run, a stale attempt) is logged
   and dropped. The activity may have been cancelled before the function could
   notice, so the worker then reads `/status` and acknowledges the stop in the
-  same way. SDK 0.4.9 and earlier didn't, and the run waited for good
-  (https://github.com/durable-workflow/sdk-typescript/issues/144). Both requests
-  are sent again after every answer that decides nothing, also a 5xx with its own
+  same way (https://github.com/durable-workflow/sdk-typescript/issues/144). Both
+  requests are sent again after every answer that decides nothing, also a 5xx with its own
   reason: Native accepts the acknowledgement after the lease too.
 
 ### Heartbeat resume
@@ -787,7 +771,7 @@ their work here:
   faults (an async validator, a durable call).
 - `test/workflow/waits.test.ts`: several signal and condition waits open at
   once, timed signal waits, signal waits, conditions and a child group as
-  race members, condition reopenings in a race, conditions in all-groups,
+  race members, conditions in all-groups,
   and the refused wait shapes, warm and cold, each followed by a cold
   replay.
 - `test/workflow/local-activities.test.ts`: local activities run through

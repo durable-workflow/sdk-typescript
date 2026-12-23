@@ -518,7 +518,3 @@ export function segment(value: string): string {
   }
   return encodeURIComponent(value);
 }
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}

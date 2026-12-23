@@ -60,7 +60,6 @@ import {
   validStickyIdentity,
 } from '../workflow/sticky.ts';
 import type {
-  Command,
   HistoryEvent,
   HostFeature,
   LocalActivityAttemptReport,
