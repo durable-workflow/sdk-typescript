@@ -114,6 +114,28 @@ describe('runs of 0.5.8, whose history holds the values as they were at the end 
     assert.equal(outcome, 'open');
   });
 
+  test('a result that the workflow still changes in its last task replays as it was recorded', async () => {
+    const body = async (ctx: WorkflowContext): Promise<unknown> => {
+      const state = { done: 0, closed: false };
+      const job = ctx.activity(work, { v: 1 });
+      void job.then(async () => {
+        for (let turn = 0; turn < 4; turn++) {
+          await null;
+        }
+        state.closed = true;
+      });
+      state.done = await job;
+      return state;
+    };
+    const events = [
+      { sequence: 1, event_type: 'WorkflowStarted', payload: {} },
+      { sequence: 2, event_type: 'ActivityScheduled', payload: { sequence: 1, activity_type: 'u.act', activity_execution_id: 'a' } },
+      { sequence: 3, event_type: 'ActivityCompleted', payload: { sequence: 1, activity_execution_id: 'a', result: 7 } },
+      { sequence: 4, event_type: 'WorkflowCompleted', payload: { output: { done: 7, closed: true } } },
+    ] as unknown as HistoryEvent[];
+    assert.equal(await run(body, events), 'completed');
+  });
+
   test('a changed side effect gets the change twice, and ctx.patched() keeps it out of the old run', async () => {
     assert.match(String(await run((ctx) => count(ctx, true), old.sideEffect)), /scheduled activity u\.other, where history records activity u\.act/);
     assert.equal(await run(async (ctx) => count(ctx, await ctx.patched('count-once')), old.sideEffect), 'open');
