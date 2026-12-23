@@ -1146,6 +1146,9 @@ function isApplication(event: HistoryEvent): boolean {
 
 const DELIVERY_EVENTS: ReadonlySet<string> = new Set(['CancellationScopeDeliveryPrepared', 'CooperativeCancellationDelivered']);
 
+/** A scope's or the run's cancellation, from its request to its delivery. */
+const CANCELLATION_EVENTS: ReadonlySet<string> = new Set([...DELIVERY_EVENTS, 'CancellationScopeRequested', 'CancellationScopeDelivered', 'CooperativeCancellationRequested']);
+
 /** Outcomes that Native records by itself, also while a workflow task is leased. */
 const OUTSIDE_OUTCOMES: ReadonlySet<string> = new Set([
   'ActivityCompleted',
@@ -5263,7 +5266,7 @@ class RunCore {
    */
   #aheadOfLocals(): boolean {
     const rest = this.#history.slice(this.#cursor);
-    if (this.#runRequest !== null || rest.some((event) => event.event_type.includes('Cancel'))) {
+    if (this.#runRequest !== null || this.#scopes.some((scope) => this.#scopePending(scope)) || rest.some((event) => CANCELLATION_EVENTS.has(event.event_type))) {
       return false; // a cancellation is delivered at the step that waits for it
     }
     return rest.length > 0 || this.#claim?.kind === 'signal';

@@ -21,7 +21,8 @@
   and the workflow then called a local activity, the handler ran after the local activity.
   A replay ran it before, so a workflow that used what the handler had set could stop with
   a nondeterminism error after a restart. A local activity now runs after the signal, as on
-  replay ([#189](https://github.com/durable-workflow/sdk-typescript/issues/189)).
+  replay. So if the handler throws, the run fails, even if the workflow returns right after
+  the local activity ([#189](https://github.com/durable-workflow/sdk-typescript/issues/189)).
 - **A wrong token is named.** If the first program stopped its worker because
   `client.start()` had failed, `worker.run()` ended with `register worker: aborted`, and
   that hid the real error. A worker that is stopped while it registers now ends without an

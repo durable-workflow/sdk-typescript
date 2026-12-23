@@ -94,9 +94,9 @@ export class DurablePromise<T> implements PromiseLike<T> {
 
   /**
    * Says that the workflow leaves out the `await` on purpose, so the worker
-   * doesn't report the step as forgotten. The step runs like any other, and
-   * its failure is ignored. If the workflow ends first, the step is cancelled,
-   * or never starts.
+   * doesn't report the step as forgotten, and its failure is ignored. The step
+   * isn't certain to run: if the workflow ends first, it's cancelled, or it
+   * never starts. A last notification needs an `await`.
    *
    * ```ts
    * ctx.activity(warmUpCache, order).ignore();
