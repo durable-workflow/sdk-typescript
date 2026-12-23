@@ -13,7 +13,7 @@ import { conformanceFixture } from './support.ts';
 
 const { causes, encoded_causes_bytes: size } = conformanceFixture<{ causes: ActivityFailureCause[]; encoded_causes_bytes: number }>('failures/activity-failure-causes-v1.json');
 const DESCRIPTOR = { version: 1, ...CAUSE_LIMITS };
-const post = defineActivity<[], string>('ledger.post');
+const post = defineActivity<[], string>('ledger.post', { retryPolicy: { maxAttempts: 1 } });
 
 /** A failure over `chain`, the immediate cause first. */
 function failure(chain: readonly ActivityFailureCause[], last?: unknown): ApplicationFailure {

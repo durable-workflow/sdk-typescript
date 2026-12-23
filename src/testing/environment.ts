@@ -48,6 +48,15 @@ const MISSING: readonly HostFeature[] = ['worker_sessions', 'timeout_cleanup', '
 /** How many turns of the event loop work that is under way gets to finish before a call returns. */
 const QUIET_TURNS = 3;
 
+/** The waits between attempts of an activity whose policy names none, in seconds; the last repeats. */
+const DEFAULT_BACKOFF = [1, 2, 4, 8, 16, 32, 64, 100];
+
+/** How many attempts of an activity history takes one by one; of the later ones it takes the last. */
+const ATTEMPTS_IN_HISTORY = 10;
+
+/** After how many failures in a row an activity without a limit counts as one that never succeeds, if the run waits for nothing else. */
+const HOPELESS_ATTEMPTS = 100;
+
 /** The longest delay `setTimeout` takes, in ms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -61,6 +70,8 @@ interface Alarm {
   at: number;
   order: number;
   fire: () => void;
+  /** Set for the retry of an activity that only fails: what to tell the test if nothing else is left. */
+  hopeless?: string;
 }
 
 /** One activity execution of a run. */
@@ -159,7 +170,9 @@ interface Goal {
  * Workflow code runs on the engine a worker uses, and every workflow task
  * replays the run from its history, so code that isn't deterministic fails
  * here too. Timers, timeouts and retry delays don't take real time: the
- * environment's clock skips to the next one.
+ * environment's clock skips to the next one. An activity that never succeeds
+ * and has no limit fails the test after 100 attempts, unless the run waits
+ * for something else as well.
  *
  * ```ts
  * const env = new WorkflowTestEnvironment({ workflows: [fulfil] });
@@ -559,6 +572,13 @@ export class WorkflowTestEnvironment {
         return;
       }
     }
+    const hopeless = alarm?.hopeless;
+    if (hopeless !== undefined && until === Number.POSITIVE_INFINITY && this.#alarms.every((each) => each.hopeless !== undefined)) {
+      for (const goal of this.#goals.splice(0)) {
+        goal.reject(new Error(hopeless));
+      }
+      return;
+    }
     if (alarm !== null && alarm.at <= until) {
       this.#alarms.splice(this.#alarms.indexOf(alarm), 1);
       this.#now = Math.max(this.#now, alarm.at);
@@ -918,7 +938,9 @@ export class WorkflowTestEnvironment {
     const controller = new AbortController();
     execution.controller = controller;
     execution.running = true;
-    this.#at(run).add('ActivityStarted', { sequence, activity_type: type, attempt_number: attempt });
+    if (attempt <= ATTEMPTS_IN_HISTORY) {
+      this.#at(run).add('ActivityStarted', { sequence, activity_type: type, attempt_number: attempt });
+    }
     const due = this.#now + activity.takes * 1000;
     const current = (): boolean => !execution.closed && execution.attempt === attempt && !controller.signal.aborted;
     const timeouts: Array<[string, number | undefined]> = [
@@ -981,8 +1003,17 @@ export class WorkflowTestEnvironment {
       this.#dropAlarm(alarm);
     }
     const history = this.#at(run);
+    const type = String(execution.command['activity_type']);
+    const number = execution.attempt;
+    const lastAttempt = (): void => {
+      if (number > ATTEMPTS_IN_HISTORY) {
+        const first = ATTEMPTS_IN_HISTORY + 1;
+        history.add('ActivityStarted', { sequence, activity_type: type, attempt_number: number, ...(number > first ? { attempts_not_recorded: { first, last: number - 1 } } : {}) });
+      }
+    };
     if (attempt.kind === 'completed') {
       execution.closed = true;
+      lastAttempt();
       history.complete(sequence, attempt.result);
       this.#settled(run, sequence, true);
       this.#wake(run);
@@ -990,23 +1021,30 @@ export class WorkflowTestEnvironment {
     }
     const policy = execution.command['retry_policy'] as LocalActivityRequest['retry_policy'];
     const failed = localFailure(attempt, policy);
-    const type = String(execution.command['activity_type']);
-    if (localRetries(execution.attempt, Math.max(1, policy?.max_attempts ?? 1), failed)) {
-      const backoff = localBackoff(policy, execution.attempt);
-      history.add('ActivityRetryScheduled', { sequence, activity_type: type, retry_after_attempt: execution.attempt, retry_backoff_seconds: backoff, message: failed.message, exception_type: failed.type });
+    const limit = policy?.max_attempts ?? Number.POSITIVE_INFINITY;
+    if (localRetries(number, limit, failed)) {
+      const backoff = localBackoff({ backoff_seconds: policy?.backoff_seconds ?? DEFAULT_BACKOFF }, number);
+      if (number <= ATTEMPTS_IN_HISTORY) {
+        history.add('ActivityRetryScheduled', { sequence, activity_type: type, retry_after_attempt: number, retry_backoff_seconds: backoff, message: failed.message, exception_type: failed.type });
+      }
       const again = (): void => {
         if (!execution.closed) {
           this.#attempt(run, sequence, execution);
         }
       };
-      execution.alarms.push(this.#alarm(this.#now + backoff * 1000, again));
+      const retry = this.#alarm(this.#now + backoff * 1000, again);
+      execution.alarms.push(retry);
       const total = later(execution.scheduledAt, execution.command['schedule_to_close_timeout']);
+      if (limit === Number.POSITIVE_INFINITY && total === undefined && number >= HOPELESS_ATTEMPTS) {
+        retry.hopeless = `activity ${JSON.stringify(type)} failed ${number} times in a row: ${failed.message}. Without retryPolicy.maxAttempts it is tried until it succeeds. To test what the workflow does when it fails for good, set maxAttempts or throw ApplicationFailure.nonRetryable().`;
+      }
       if (total !== undefined && total < this.#now + backoff * 1000) {
         execution.alarms.push(this.#alarm(total, () => this.#attemptEnded(run, sequence, execution, { kind: 'timed_out', timeoutKind: 'schedule_to_close', heartbeats: [] }, total)));
       }
       return;
     }
     execution.closed = true;
+    lastAttempt();
     this.#recordFailure(history, sequence, type, failed, deadline);
     this.#settled(run, sequence, false);
     this.#wake(run);

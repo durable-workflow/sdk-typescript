@@ -773,7 +773,7 @@ describe('Workflow tasks', () => {
     await running(worker(server, { activities: [] }), async () => {
       const [failure] = await server.until('/fail');
       assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'NondeterminismError');
-      assert.match(String((failure?.body['failure'] as Record<string, unknown>)['message']), /[^.]\. The workflow code no longer .*ctx\.patched\(\).*dw workflow:repair/);
+      assert.match(String((failure?.body['failure'] as Record<string, unknown>)['message']), /[^.]\. The workflow code no longer .*ctx\.patched\(\).*the run then goes on by itself$/);
       assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'workflow_nondeterministic');
     });
   });
@@ -815,7 +815,7 @@ describe('Workflow tasks', () => {
       await running(worker(server, { changedArguments: 'block' }), async () => {
         const failure = (await server.until('/fail'))[0]?.body['failure'] as Record<string, unknown>;
         assert.equal(failure['reason'], 'activity_identity_mismatch');
-        assert.match(String(failure['message']), /^the arguments of activity "test\.greet" \(step 1\) differ from the recorded ones at \[0\]\. Deploy .*dw workflow:repair/);
+        assert.match(String(failure['message']), /^the arguments of activity "test\.greet" \(step 1\) differ from the recorded ones at \[0\]\. Deploy .*the run then goes on by itself$/);
         assert.doesNotMatch(JSON.stringify(failure), /secret/);
       });
     });

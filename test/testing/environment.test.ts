@@ -81,6 +81,33 @@ describe('time', () => {
     assert.equal(env.now().getTime() - start, (10 + 5 + 10 + 60 + 10) * 1000);
   });
 
+  test('an activity without a policy is tried until it succeeds, with growing waits', async () => {
+    const env = new WorkflowTestEnvironment();
+    const at: number[] = [];
+    const start = env.now().getTime();
+    env.mockActivity(greet, () => {
+      at.push((env.now().getTime() - start) / 1000);
+      if (at.length < 10) {
+        throw new Error('not yet');
+      }
+      return 'hello';
+    });
+    const handle = await env.start(defineWorkflow('greets', async (ctx) => ctx.activity(greet, 'ada')));
+    assert.equal(await handle.result(), 'hello');
+    assert.deepEqual(at, [0, 1, 3, 7, 15, 31, 63, 127, 227, 327]);
+  });
+
+  test('an activity that never succeeds fails the test, unless something else can end the wait', async () => {
+    const env = new WorkflowTestEnvironment();
+    env.mockActivity(greet, () => {
+      throw new Error('no answer');
+    });
+    const handle = await env.start(defineWorkflow('greets', async (ctx) => ctx.activity(greet, 'ada')));
+    await assert.rejects(handle.result(), /^Error: activity "greet" failed 100 times in a row: no answer\. Without retryPolicy\.maxAttempts it is tried until it succeeds\./);
+    const limited = await env.start(defineWorkflow('greets-within', async (ctx) => (await ctx.race({ greeted: ctx.activity(greet, 'ada'), limit: ctx.sleep(3 * DAY) })).key));
+    assert.equal(await limited.result(), 'limit');
+  });
+
   test('the schedule-to-close timeout covers all attempts', async () => {
     const env = new WorkflowTestEnvironment();
     env.mockActivity('charge', () => {
@@ -250,7 +277,7 @@ describe('cancellation and timeouts', () => {
   const kinds = (events: ReadonlyArray<{ event_type: string }>): string[] => events.map((event) => event.event_type);
 
   test('an activity that only ends when it is aborted times out', async () => {
-    const hangs = defineActivity<[], string>('hangs', { startToCloseTimeout: 1 });
+    const hangs = defineActivity<[], string>('hangs', { startToCloseTimeout: 1, retryPolicy: { maxAttempts: 1 } });
     const env = new WorkflowTestEnvironment().mockActivity(hangs, (ctx) => new Promise((_resolve, reject) => {
       ctx.signal.addEventListener('abort', () => {
         reject(ctx.signal.reason as Error);
@@ -261,7 +288,7 @@ describe('cancellation and timeouts', () => {
   });
 
   test('sleep() goes past the timeout of a function that hangs, without waiting for it', async () => {
-    const hangs = defineActivity<[], string>('hangs', { startToCloseTimeout: 3600 });
+    const hangs = defineActivity<[], string>('hangs', { startToCloseTimeout: 3600, retryPolicy: { maxAttempts: 1 } });
     const env = new WorkflowTestEnvironment().mockActivity(hangs, () => new Promise<never>(() => undefined));
     const handle = await env.start(defineWorkflow('hangs', async (ctx) => ctx.activity(hangs)));
     await env.sleep(3601);

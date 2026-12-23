@@ -165,8 +165,8 @@ export interface WorkerOptions extends TransportOptions {
    *
    * - `'off'` (default): nothing.
    * - `'warn'`: logs the step and the places that differ, once per run and step.
-   * - `'block'`: fails the workflow task. The Server holds the run until you
-   *   deploy code that passes the recorded arguments and repair the run.
+   * - `'block'`: fails the workflow task. The run goes on once you deploy code
+   *   that passes the recorded arguments.
    *
    * Logs and failures name no values. `replay()` always compares, so a replay
    * test finds such a change before you deploy it.
@@ -407,26 +407,27 @@ const CAUSES_REFUSED: ReadonlySet<string> = new Set(['activity_failure_causes_re
 function afterLoss(task: ActivityTask): string {
   const attempts = task.retry_policy?.max_attempts;
   if (typeof attempts !== 'number') {
-    return 'the Server runs the activity again if its retry policy allows another attempt';
+    return `the Server runs the activity again, as attempt ${task.attempt_number + 1}`;
   }
   return task.attempt_number < attempts ? `the Server runs the activity again, as attempt ${task.attempt_number + 1} of ${attempts}` : `the activity fails: this was its last attempt of ${attempts}`;
 }
 
 /** What follows a failed attempt under the activity's retry policy, in words, or null when the claim carries none. */
 function afterFailure(task: ActivityTask, failure: FailureReport): string | null {
-  const attempts = task.retry_policy?.max_attempts;
-  if (typeof attempts !== 'number') {
+  if (task.retry_policy === undefined || task.retry_policy === null) {
     return null;
   }
-  if (failure.non_retryable || task.retry_policy?.non_retryable_error_types?.includes(failure.type) === true) {
+  // No number means no limit.
+  const attempts = task.retry_policy.max_attempts ?? Number.POSITIVE_INFINITY;
+  if (failure.non_retryable || task.retry_policy.non_retryable_error_types?.includes(failure.type) === true) {
     return 'no retry: the failure is non-retryable';
   }
   if (task.attempt_number >= attempts) {
-    return attempts === 1 ? "no retry: the activity has one attempt; set its retryPolicy to allow more" : `no retry: it was the last of ${attempts} attempts`;
+    return attempts === 1 ? 'no retry: its retryPolicy allows one attempt' : `no retry: it was the last of ${attempts} attempts`;
   }
-  const backoff = task.retry_policy?.backoff_seconds ?? [];
+  const backoff = task.retry_policy.backoff_seconds ?? [];
   const wait = backoff[Math.min(task.attempt_number, backoff.length) - 1] ?? 0;
-  return `attempt ${task.attempt_number + 1} of ${attempts} follows${wait === 0 ? '' : ` in ${wait} s`}`;
+  return `attempt ${task.attempt_number + 1}${attempts === Number.POSITIVE_INFINITY ? '' : ` of ${attempts}`} follows${wait === 0 ? '' : ` in ${wait} s`}`;
 }
 
 /** What an activity claim says about heartbeat resume: nothing, a checkpoint or none, or a claim that does not hold together. */
@@ -1091,11 +1092,11 @@ const MAX_CONFIRMED_STALE_POLLS = 10;
 
 const MAX_REREGISTRATION_DELAY_MS = 60_000;
 
-/** What to do about a run that replay can't follow, which the Server holds until it is repaired. */
+/** What to do about a run that replay can't follow. The Server tries it again from time to time, and when a new worker registers. */
 const CHANGED_CODE_ADVICE =
-  'The workflow code no longer does what this run already did. Keep the old steps for such runs with ctx.patched() (https://durable-workflow.com/docs/features/versioning/), restart the worker, and then repair the run: dw workflow:repair <workflow id>';
+  'The workflow code no longer does what this run already did. Keep the old steps for such runs with ctx.patched() (https://durable-workflow.com/docs/features/versioning/) and restart the worker; the run then goes on by itself';
 /** The same if only a step's arguments differ. */
-const CHANGED_ARGUMENTS_ADVICE = 'Deploy workflow code that passes the recorded arguments, and then repair the run: dw workflow:repair <workflow id>';
+const CHANGED_ARGUMENTS_ADVICE = 'Deploy workflow code that passes the recorded arguments; the run then goes on by itself';
 
 /**
  * The wait before the nth registration in a row that replaces a lost one:

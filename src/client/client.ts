@@ -1424,10 +1424,11 @@ export class WorkflowHandle<Result = unknown> {
   }
 
   /**
-   * Asks Native to repair the run. Repair recovers an open run whose
-   * progress depends on a task that is missing, overdue, held by an expired
-   * lease, or blocked after a replay failure (for example a worker's
-   * nondeterminism report): Native returns that task to ready, or creates the
+   * Asks Native to repair the run. A run that is blocked after a replay
+   * failure goes on by itself once the code is right, and repair makes the
+   * Server try at once. It also recovers an open run whose
+   * progress depends on a task that is missing, overdue or held by an expired
+   * lease: Native returns that task to ready, or creates the
    * missing one, dispatches it, and records `RepairRequested` in the run's
    * history. A run that already has the task it needs is left alone, and the
    * receipt's outcome is `repair_not_needed`.

@@ -55,8 +55,9 @@ const nested = defineWorkflow(
 );
 
 const work = defineActivity<[number], string>('outage.work');
+const once = defineActivity<[number], string>('outage.work', { retryPolicy: { maxAttempts: 1 } });
 const single = defineWorkflow('outage.single', async (ctx, ms: number): Promise<string> => ctx.activity(work, ms));
-const failing = defineWorkflow('outage.failing', async (ctx): Promise<string> => ctx.activity(work, -1).catch((error: unknown) => (error as Error).name));
+const failing = defineWorkflow('outage.failing', async (ctx): Promise<string> => ctx.activity(once, -1).catch((error: unknown) => (error as Error).name));
 
 /** Runs one workflow on a worker whose requests go through `fetchFor`, and returns what happened. */
 async function run(

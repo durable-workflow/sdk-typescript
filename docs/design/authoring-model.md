@@ -145,7 +145,7 @@ is explicit, as in Go.
 | `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition and a losing signal wait need no cancellation; an open losing child or child group throws a `TypeError`, because Native cancels only activity and timer losers. |
 | `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason)` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
 | `ctx.cancellationShield(body)` | Nothing. It holds back `deliver-cancellation`; see [Sagas](#sagas). |
-| `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). |
+| `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). A retry policy sends only what it names, and the Server fills in the rest: no limit on attempts, and waits of 1, 2, 4 and so on up to 100 seconds. |
 | `ctx.child(workflow, { cancellationPolicy })` | `cancellation_policy` on `start_child_workflow`: what a scope cancellation does to the child. |
 
 A condition that already holds settles as soon as it is attached and sends
@@ -417,7 +417,7 @@ scope, Native requires them committed first
 (`cancellation_scope_sequence_mismatch` otherwise), so the engine sends them
 through `cancellation-scopes/checkpoint` (`checkpoint_id`
 `ts:scope-prefix:<first sequence>`) and leaves them out of the completion. A
-scope that would open after a signal or condition wait, a local activity or a
+scope that would open after a signal or condition wait or a
 terminal command in the same task cannot be checkpointed and is refused with
 `unsupported_operation`.
 
@@ -754,7 +754,8 @@ called for it. Without the route (a query task, update validation, offline
   gap between heartbeats. The worker enforces them. With none of the three
   set, each attempt gets a 3,600-second start-to-close timeout, the default
   in Go and Rust.
-- `retryPolicy` allows at most 100 attempts, at most `maxAttempts - 1`
+- Without a `retryPolicy` a local activity has one attempt, because each retry
+  keeps the workflow task waiting. The policy allows at most 100 attempts, at most `maxAttempts - 1`
   backoff entries of at most 86,400 seconds each, and no repeated
   non-retryable type.
 - `cancellationPolicy` `try_cancel` and `wait_cancellation_completed` are
@@ -811,11 +812,6 @@ through the prepared routes. History like that is refused with
   local activity settles inside the task that runs it. The Server's
   `prepared_local_activity_groups` admits local leaves only through the
   prepared routes, which is also the only way Go offers it.
-- **A scope opened after a local activity in the same task**
-  (`unsupported_operation`), because a scope-prefix checkpoint cannot carry
-  `record_local_activity`, and Native creates no next task in which the scope
-  could open
-  ([server#2101](https://github.com/durable-workflow/server/issues/2101)).
 
 **Where this differs from Go and Rust:**
 
@@ -831,8 +827,9 @@ through the prepared routes. History like that is refused with
 
 `ctx.child(workflow, { retryPolicy })` sends `retry_policy` on
 `start_child_workflow`, with the activity retry policy's shape and checks:
-`max_attempts` (`maxAttempts`, default 1), `backoff_seconds` and
-`non_retryable_error_types`. A bad policy throws a `TypeError` before
+`max_attempts` (`maxAttempts`), `backoff_seconds` and
+`non_retryable_error_types`. Unlike an activity, a child has one attempt unless
+the policy names more. A bad policy throws a `TypeError` before
 anything is sent.
 
 Native retries the child itself: after a failed child run it starts the
@@ -937,7 +934,8 @@ attempts, fires timers and closes children.
   hangs runs into its own timeout. `env.sleep()` goes there at once.
 - **Errors that a Server would answer with endless retries end the test:** a
   divergence, a refused call, a missing implementation. Nothing in a test would deploy
-  a fixed version.
+  a fixed version. An activity without a limit that failed 100 times in a row ends it
+  too, unless the run waits for something else as well.
 - **The Server is the reference.** `test/testing/cases.ts` has workflows that run in
   the environment and on a Server. The integration test compares their ends and event
   types directly. `test/testing/server-results.json` keeps what the Server did, for the

@@ -55,6 +55,12 @@ function sequences(steps: Step[]): Array<[string, number | null]> {
 }
 
 describe('explicit identities', () => {
+  test('a retry policy sends only what it names, and no policy sends none', async () => {
+    const policies = [undefined, {}, { backoffSeconds: [5] }, { backoffSeconds: [] }, { maxAttempts: 1 }];
+    const { steps } = await firstTask((ctx) => ctx.all(policies.map((retryPolicy) => ctx.activity(defineActivity<[], string>('test.a', retryPolicy === undefined ? {} : { retryPolicy })))));
+    assert.deepEqual(steps.map((step) => (step.kind === 'command' ? step.command['retry_policy'] : null)), [undefined, {}, { backoff_seconds: [5] }, { backoff_seconds: [] }, { max_attempts: 1 }]);
+  });
+
   test('wire names are the strings authors pass, never Function.name', () => {
     const definition = defineWorkflow('orders.fulfil', async function minifiedName() {
       return null;

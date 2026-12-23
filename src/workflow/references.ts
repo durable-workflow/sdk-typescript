@@ -35,11 +35,18 @@ declare const resultType: unique symbol;
 /** What the Server does with an activity whose cancellation scope (or run) is cancelled. */
 export type ActivityCancellationPolicy = 'try_cancel' | 'wait_cancellation_completed' | 'abandon';
 
-/** How the Server retries a failed activity attempt. */
+/** How a failed attempt of an activity, a local activity or a child workflow is retried. */
 export interface ActivityRetryPolicy {
-  /** Attempts in all, including the first. One (no retries) when a policy omits it. */
+  /**
+   * Attempts in all, including the first. Without it an activity has no limit,
+   * while a local activity and a child workflow have one attempt.
+   */
   maxAttempts?: number;
-  /** Whole seconds to wait before each retry; the last entry repeats. */
+  /**
+   * Whole seconds to wait before each retry; the last entry repeats. Without
+   * it an activity waits 1, 2, 4 and so on up to 100 seconds. An empty list
+   * retries at once.
+   */
   backoffSeconds?: readonly number[];
   /** Failure types that are never retried. */
   nonRetryableErrorTypes?: readonly string[];
@@ -366,7 +373,11 @@ export function frozenRetryPolicy(retry: NonNullable<ActivityOptions['retryPolic
  * An activity type, called from workflow code with `ctx.activity(reference, ...args)`.
  * `options` apply to every call; `withActivityOptions` derives a reference with others.
  *
- * Without a retry policy an activity gets one attempt.
+ * An activity is tried until it succeeds, with growing waits of up to 100
+ * seconds, and a worker that is lost counts as a failed attempt. What ends it
+ * sooner is a failure marked as not retryable, a `scheduleToCloseTimeout` or
+ * `retryPolicy.maxAttempts`. An activity that must not run twice needs
+ * `maxAttempts: 1`.
  *
  * ```ts
  * const charge = defineActivity<[orderId: string, amount: number], string>('orders.charge', {
@@ -494,9 +505,12 @@ export function activityOptionFields(options: Readonly<ActivityOptions> | undefi
   return fields;
 }
 
-/** The `retry_policy` field of `schedule_activity` and `start_child_workflow` for a checked policy. */
+/** The `retry_policy` field of a command for a checked policy: what it names, for the Server fills in the rest. */
 export function retryPolicyField(retry: Readonly<ActivityRetryPolicy>): Record<string, unknown> {
-  const policy: Record<string, unknown> = { max_attempts: retry.maxAttempts ?? 1 };
+  const policy: Record<string, unknown> = {};
+  if (retry.maxAttempts !== undefined) {
+    policy['max_attempts'] = retry.maxAttempts;
+  }
   if (retry.backoffSeconds !== undefined) {
     policy['backoff_seconds'] = [...retry.backoffSeconds];
   }

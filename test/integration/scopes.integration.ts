@@ -176,6 +176,32 @@ describe('cancellation scopes against a real Native Server', { skip }, () => {
     });
   });
 
+  test('a scope opens right after a local activity, whether it succeeds or fails', async () => {
+    const taskQueue = unique('ts-it-scopes');
+    const local = defineActivity<[string], string>('it.scopes.local');
+    const afterLocal = defineWorkflow('it.scopes.after-local', async (ctx) => {
+      const first = await ctx.localActivity(local, 'a');
+      const second = await ctx.cancellationScope((scope) => scope.sleep(1).then(() => 'slept'));
+      const third = await ctx.localActivity(local, 'no').catch((error: unknown) => (error as Error).message);
+      const fourth = await ctx.cancellationScope((scope) => scope.sleep(1).then(() => 'slept'));
+      return [first, second, third, fourth];
+    });
+    let calls = 0;
+    const run = (_ctx: unknown, value: string): string => {
+      calls++;
+      if (value === 'no') {
+        throw new Error('refused');
+      }
+      return value;
+    };
+    await withWorker({ taskQueue, workflows: [afterLocal], activities: [implementActivity(local, run)] }, async () => {
+      const handle = await client().start(afterLocal, { workflowId: unique('after-local'), taskQueue });
+      assert.deepEqual(await handle.result({ timeoutMs: 60_000 }), ['a', 'slept', 'refused', 'slept']);
+      assert.equal(calls, 2);
+      assert.equal(await replayRecorded(afterLocal as never, (await handle.history()) as unknown as HistoryEvent[]), 'completed');
+    });
+  });
+
   test('delivery at a parallel group await', async () => {
     const { result, events } = await runScoped(atGroup as never, 'TimerScheduled');
     assert.deepEqual(result, { inScope: 'cancelled:stop signal', cleanup: 'cleanup:done' });

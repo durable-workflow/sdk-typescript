@@ -182,7 +182,6 @@ const RUN_DELIVERY_FENCES: ReadonlySet<string> = new Set(['ActivityCancelled', '
 const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
   'open_signal_wait',
   'open_condition_wait',
-  'record_local_activity',
   'complete_workflow',
   'fail_workflow',
   'continue_as_new',
@@ -1344,14 +1343,7 @@ function localRetryPolicy(retry: NonNullable<ActivityOptions['retryPolicy']>): {
   if (new Set(types.map(phpTrim)).size !== types.length || types.some((type) => phpTrim(type) === '')) {
     return { refusal: 'its non-retryable error types repeat a type or name an empty one' };
   }
-  const policy: Record<string, unknown> = { max_attempts: attempts };
-  if (retry.backoffSeconds !== undefined) {
-    policy['backoff_seconds'] = [...retry.backoffSeconds];
-  }
-  if (retry.nonRetryableErrorTypes !== undefined) {
-    policy['non_retryable_error_types'] = [...retry.nonRetryableErrorTypes];
-  }
-  return { policy };
+  return { policy: { max_attempts: 1, ...retryPolicyField(retry) } };
 }
 
 const LOCAL_OUTCOMES: ReadonlySet<string> = new Set(['completed', 'failed', 'timed_out']);
@@ -3410,7 +3402,7 @@ class RunCore {
       fields['cancellation_policy'] = options.cancellationPolicy;
     }
     if (options.retryPolicy !== undefined) {
-      fields['retry_policy'] = retryPolicyField(options.retryPolicy);
+      fields['retry_policy'] = { max_attempts: 1, ...retryPolicyField(options.retryPolicy) };
     }
     if (options.timeoutCleanupSeconds !== undefined) {
       fields['timeout_cleanup_seconds'] = options.timeoutCleanupSeconds;
@@ -7662,9 +7654,9 @@ export class WorkflowContext {
    * });
    * ```
    *
-   * A scope can't open after a signal or condition wait or a local activity in
-   * the same workflow task, and a child workflow inside a group can't belong to
-   * one. The Server must advertise `cancellation_scopes`.
+   * A scope can't open after a signal or condition wait in the same
+   * workflow task, and a child workflow inside a group can't belong to
+   * one.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,

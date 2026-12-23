@@ -405,15 +405,20 @@ describe('refused local activity shapes', () => {
     });
   }
 
-  test('a scope opened after a local activity in the same task is refused, as Native cannot checkpoint it', async () => {
+  test('a scope opened after a local activity in the same task checkpoints its result first', async () => {
     const routes = localRoutes(() => completed(1));
     const definition = defineWorkflow('test.local.then-scope', async (ctx) => {
       await ctx.localActivity(charge, 1);
       return ctx.cancellationScope(() => ctx.sleep(1));
     });
     const result = await firstTask(definition as Definition, routes);
-    assert.equal(refusal(result)?.kind, 'unsupported_operation');
-    assert.match(refusal(result)?.message ?? '', /record_local_activity/);
+    assert.equal(result.outcome, 'open', JSON.stringify(result));
+    const [checkpoint, open, timer] = result.steps;
+    assert.ok(checkpoint?.kind === 'route' && checkpoint.route === 'cancellation-scopes/checkpoint' && 'commands' in checkpoint);
+    assert.deepEqual(checkpoint.commands.map(({ command }) => command.type), ['record_local_activity']);
+    assert.ok(open?.kind === 'route' && open.route === 'cancellation-scopes/open');
+    assert.equal(timer?.kind === 'command' ? timer.command.type : null, 'start_timer');
+    assert.equal(routes.requests.length, 1);
   });
 
   test('explicit timeouts replace the default and are sent with the report', async () => {

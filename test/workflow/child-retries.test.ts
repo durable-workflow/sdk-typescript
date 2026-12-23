@@ -82,7 +82,7 @@ describe('child workflow retry policies', () => {
     });
   }
 
-  test('a policy without attempts sends max_attempts 1, as for an activity', async () => {
+  test('a policy without attempts sends max_attempts 1, which an activity leaves out', async () => {
     const once = defineWorkflow('test.child-retry.once', async (ctx) => ctx.child(child, { retryPolicy: {} })) as Definition;
     const run = new WorkflowRun(once, options());
     try {

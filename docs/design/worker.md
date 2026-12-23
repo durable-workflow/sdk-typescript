@@ -327,7 +327,7 @@ step other arguments, the run goes on with the result of the old ones.
 signals to other workflows, and shows both values. In a worker, `changedArguments`
 decides: `off` (the default) compares nothing, `warn` logs a step once per run,
 and `block` fails the task with the reason `activity_identity_mismatch`, for
-which the Server holds the run until it is repaired. Logs and failures name only
+which the Server tries the task again from time to time, until the code is right. Logs and failures name only
 the places that differ, because arguments can be confidential. All SDKs share
 the rules and their cases (`conformance/argument-comparison` in
 durable-workflow/.github). Arguments that can't be read are not compared.
@@ -370,7 +370,7 @@ durable-workflow/.github). Arguments that can't be read are not compared.
 | `open` with no commands | `fail` with `WorkflowTaskWaitingForHistory`, as Go does; Native refuses an empty completion |
 | `completed` / `failed` / `continued` | `complete` with the terminal command; the run is disposed. A `fail_workflow` for an activity failure the workflow let escape (as is or through `Error.cause`) carries `failed_step_sequence` and `failed_activity_execution_id`, which make the run redrivable |
 | `refused` | `fail` with type `WorkflowRefusal:<kind>`; the Server retries the task with backoff, so a fixed deployment resumes the run |
-| `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native holds the run for repair |
+| `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native tries the task again from time to time, and soon after a new worker registers |
 
 ### Claims: signals, updates and condition input
 

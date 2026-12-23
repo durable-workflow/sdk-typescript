@@ -124,8 +124,16 @@ export const cases: Case[] = [
     workflow: defineWorkflow('env.exhausted', async (ctx) => attempt(() => ctx.activity(flakyWith(2, 0), 5))),
   },
   {
-    name: 'an activity without a policy runs once, and its failure ends the run',
-    workflow: defineWorkflow('env.fails', async (ctx) => ctx.activity(flaky, 2)),
+    name: 'an activity without a policy is tried until it succeeds',
+    workflow: defineWorkflow('env.unlimited', async (ctx) => ctx.activity(defineActivity<[number], string>('env.flaky', { retryPolicy: {} }), 3)),
+  },
+  {
+    name: 'history takes the first ten attempts of an activity and the last',
+    workflow: defineWorkflow('env.many', async (ctx) => ctx.activity(defineActivity<[number], string>('env.flaky', { retryPolicy: { backoffSeconds: [] } }), 14)),
+  },
+  {
+    name: 'an activity with one attempt fails, and its failure ends the run',
+    workflow: defineWorkflow('env.fails', async (ctx) => ctx.activity(flakyWith(1, 0), 2)),
   },
   {
     name: 'a failure that must not be retried keeps its details',
@@ -133,7 +141,7 @@ export const cases: Case[] = [
   },
   {
     name: 'an activity passes its start-to-close timeout',
-    workflow: defineWorkflow('env.timed-out', async (ctx) => attempt(() => ctx.activity(defineActivity<[], string>('env.slow', { startToCloseTimeout: 1 })))),
+    workflow: defineWorkflow('env.timed-out', async (ctx) => attempt(() => ctx.activity(defineActivity<[], string>('env.slow', { startToCloseTimeout: 1, retryPolicy: { maxAttempts: 1 } })))),
   },
   {
     name: 'local activities',

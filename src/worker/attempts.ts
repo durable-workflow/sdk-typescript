@@ -14,7 +14,7 @@ const MAX_LOCAL_FAILURE_DETAILS_BYTES = 65_536;
 export const MAX_LOCAL_HEARTBEATS = 1000;
 
 /** The backoff after attempt `number` (from one): the policy's entry, the last one repeating, or none. */
-export function localBackoff(policy: LocalActivityRequest['retry_policy'], number: number): number {
+export function localBackoff(policy: { backoff_seconds?: readonly number[] } | undefined, number: number): number {
   const list = policy?.backoff_seconds ?? [];
   return list.length === 0 ? 0 : (list[Math.min(number, list.length) - 1] as number);
 }

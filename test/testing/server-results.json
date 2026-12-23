@@ -60,7 +60,57 @@
    "WorkflowCompleted"
   ]
  },
- "an activity without a policy runs once, and its failure ends the run": {
+ "an activity without a policy is tried until it succeeds": {
+  "end": {
+   "result": "attempt 3"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "history takes the first ten attempts of an activity and the last": {
+  "end": {
+   "result": "attempt 14"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityRetryScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "an activity with one attempt fails, and its failure ends the run": {
   "end": {
    "error": {
     "name": "WorkflowFailedError",
