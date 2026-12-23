@@ -8,11 +8,15 @@
  * its input, so that a second replay reads the same ones.
  *
  * It copies what the codec takes: arrays, plain objects, maps with string keys
- * and bytes. Everything else stays as it is, and the codec refuses it with its
- * own message.
+ * and bytes. Everything else stays as it is, also a value that can't be read,
+ * and the codec refuses it with its own message.
  */
 export function snapshot<T>(value: T): T {
-  return copy(value, new Map(), 0) as T;
+  try {
+    return copy(value, new Map(), 0) as T;
+  } catch {
+    return value;
+  }
 }
 
 /** Deeper than the codec goes. */
@@ -28,8 +32,8 @@ function copy(value: unknown, seen: Map<object, unknown>, depth: number): unknow
   }
   const prototype: unknown = Object.getPrototypeOf(value);
   if (Array.isArray(value)) {
-    if (Reflect.ownKeys(value).length !== value.length + 1) {
-      return value; // sparse, or with other properties
+    if (prototype !== Array.prototype || Reflect.ownKeys(value).length !== value.length + 1) {
+      return value; // a subclass, sparse, or with other properties
     }
     const items: unknown[] = [];
     seen.set(value, items);

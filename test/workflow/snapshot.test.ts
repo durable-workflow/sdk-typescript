@@ -121,6 +121,19 @@ describe('runs of 0.5.8, whose history holds the values as they were at the end 
 });
 
 describe('snapshot()', () => {
+  test("leaves what the codec refuses, so that it says why", async () => {
+    class Rows extends Array<number> {}
+    const rows = Rows.from([1, 2]);
+    const unreadable = new Proxy(new Map([['a', 1]]), {});
+    for (const [value, why] of [[rows, /a Rows instance is not a payload value/], [unreadable, /could not be read/]] as const) {
+      assert.equal(snapshot(value as object), value);
+      assert.throws(() => encodeValue(snapshot(value as object)), why);
+      // The run ends, and the worker reports the codec's error.
+      const result = await replay(defineWorkflow('odd', async () => value), [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }] as unknown as HistoryEvent[]);
+      assert.equal(result.outcome === 'completed' && result.result, value);
+    }
+  });
+
   test('copies what the codec takes, and the copy encodes to the same bytes', () => {
     const bytes = Uint8Array.of(1, 2);
     const value = { b: [1, null, [avroDouble(7)]], bytes, buffer: Buffer.from('x'), map: new Map([['k', { n: 1n }]]), bare: Object.assign(Object.create(null) as object, { x: '' }), ['__proto__']: 1 };
