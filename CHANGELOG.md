@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.2 - 2026-12-23
+
+- **A wait with its own time limit in a race no longer stands still after a signal.** Take a
+  race such as
+  `ctx.race({ late: ctx.sleep(week), ok: ctx.condition('approved', () => approved, { timeout: day }) })`.
+  If a signal arrived and the condition was still false, the Server refused every workflow
+  task from then on (`development_parallel_group_unqualified`), and the run stood still.
+  The same happened in `ctx.all()`. The wait now goes on after such a signal, and it still
+  ends when its first time limit does
+  ([#196](https://github.com/durable-workflow/sdk-typescript/issues/196)). A condition
+  that isn't in a race or a group was never affected.
+
+  **Runs that stand still today** go on by themselves once every worker of their task queue
+  has 0.6.2. For a wait that began with an earlier version, the Server accepts only the
+  whole time limit again. So its limit starts again with each signal that leaves it false.
+  The first signal after the original end still ends it.
+- Workflow replay understands condition waits that move `ctx.now()` to the time of the
+  signal or update that made them true. This version doesn't record such waits yet. A later
+  version will, and a worker with 0.6.2 can then continue its runs.
+
 ## 0.6.1 - 2026-12-23
 
 - **A forgotten `await` no longer looks like a success.** A workflow that returned right

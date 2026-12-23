@@ -232,3 +232,81 @@ test('an update does not close a condition', async () => {
   const { results } = await drive(definition, [(h) => h.update('add')], options());
   assert.deepEqual(results.map(sent), [['open_condition_wait two', 'open_condition_wait one'], ['complete_update 3']]);
 });
+
+// sdk-typescript#196: a signal ends the wait of a condition in a race. If the
+// condition is still false, the worker opens it again. The Server refused the
+// remaining time, so the run stood still.
+describe('a race with a limited condition, after a signal that leaves it false', () => {
+  const approval = (count: number): Definition =>
+    counting(async (ctx, n) => {
+      const race = await ctx.race({ late: ctx.sleep(60), approved: ctx.condition('approved', () => n() >= count, { timeout: 12 }) });
+      return [race.key, race.value];
+    });
+  const newer = options({ capabilities: { ...options().capabilities, condition_wait_occurrence_deadline: true } });
+  /** SDK 0.6.1 and earlier, or a Server without the capability, left the deadline open. */
+  const older = options();
+  const outcome = (result: ActivationResult | undefined): unknown => (result?.outcome === 'completed' ? result.result : result?.outcome);
+
+  const opened = (result: ActivationResult | undefined): unknown[] =>
+    (result?.steps ?? []).flatMap((step) =>
+      step.kind === 'command' && step.command.type === 'open_condition_wait'
+        ? [[step.command['timeout_seconds'], step.command['deadline_policy'], step.command['condition_wait_timeout_budget_seconds']]]
+        : [],
+    );
+
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`it keeps the end of its first opening (${mode})`, async () => {
+      const definition = approval(9);
+      const { results, history } = await drive(
+        definition,
+        [(server) => server.advance(6).signal('go'), (server) => server.advance(4).signal('go'), (server) => server.advance(2).conditionTimeout(4)],
+        newer,
+        mode,
+      );
+      assert.deepEqual(results.map(opened), [[[12, 'occurrence', 12]], [[6, 'occurrence', 12]], [[2, 'occurrence', 12]], []]);
+      assert.equal(results.at(-1)?.outcome, 'completed');
+      assert.deepEqual(outcome(results.at(-1)), ['approved', false]);
+      await replayable(definition, history.events);
+    });
+
+    test(`a later signal makes it true (${mode})`, async () => {
+      const definition = approval(2);
+      const { results, history } = await drive(definition, [(server) => server.advance(6).signal('go'), (server) => server.advance(4).signal('go')], newer, mode);
+      assert.deepEqual(outcome(results.at(-1)), ['approved', true]);
+      await replayable(definition, history.events);
+    });
+
+    test(`a run that an older release began goes on, and its limit starts again (${mode})`, async () => {
+      const definition = approval(9);
+      const before = await drive(definition, [(server) => server.advance(6).signal('go')], older, mode);
+      assert.deepEqual(before.results.map(opened), [[[12, undefined, undefined]], [[12, undefined, undefined]]]);
+      // The first opening is in history without a fixed end. A release that could fix it doesn't.
+      const begun = before.history.events.slice(0, before.history.events.findIndex((event) => event.event_type === 'SignalReceived') + 1);
+      const claim = { kind: 'signal' as const, signalId: String(begun.at(-1)?.payload['signal_id']) };
+      const run = new WorkflowRun(definition, newer);
+      assert.deepEqual(opened(await run.activate(begun, claim)), [[12, undefined, undefined]]);
+      run.dispose();
+      await replayable(definition, before.history.events);
+    });
+
+    test(`the first signal after the original end ends such a run (${mode})`, async () => {
+      const definition = approval(9);
+      const { results, history } = await drive(definition, [(server) => server.advance(6).signal('go'), (server) => server.advance(7).signal('go')], older, mode);
+      assert.deepEqual(outcome(results.at(-1)), ['approved', false]);
+      await replayable(definition, history.events);
+    });
+  }
+
+  test('a limited condition in ctx.all() keeps its end too', async () => {
+    const definition = counting(async (ctx, n) => await ctx.all([ctx.activity(note, 1), ctx.condition('approved', () => n() >= 9, { timeout: 12 })]));
+    const { results, history } = await drive(definition, [(server) => server.advance(6).signal('go')], newer);
+    assert.deepEqual(results.map(opened), [[[12, 'occurrence', 12]], [[6, 'occurrence', 12]]]);
+    await replayable(definition, history.events);
+  });
+
+  test('a condition on its own is opened as before', async () => {
+    const definition = counting(async (ctx, n) => await ctx.condition('approved', () => n() >= 9, { timeout: 12 }));
+    const { results } = await drive(definition, [(server) => server.advance(6).signal('go')], newer);
+    assert.deepEqual(results.map(opened), [[[12, undefined, undefined]], [[6, undefined, undefined]]]);
+  });
+});
