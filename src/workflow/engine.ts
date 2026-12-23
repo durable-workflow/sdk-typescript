@@ -6167,14 +6167,6 @@ class RunCore {
     return best;
   }
 
-  #admitBoundary(boundary: Boundary, owner: string): void {
-    if (boundary.combinator?.type === 'group' && boundary.combinator.members.some((member) => member.op?.kind === 'child')) {
-      throw this.#poison(
-        new WorkflowShapeError('unsupported_delivery_boundary', `the cancellation of ${owner} reached a parallel group that holds a child workflow, where the Server does not deliver it`),
-      );
-    }
-  }
-
   /** The sequence a new authored step would take, without taking it. */
   #peekSequence(): number {
     const recorded = this.#nextRecord()?.payload['sequence'];
@@ -6441,9 +6433,9 @@ class RunCore {
    * the outcome. If the workflow took the outcome and had no further step, it
    * would never learn of the cancellation.
    *
-   * Native refuses the delivery at a group or selection that holds a child or
-   * a condition (durable-workflow/server#2049). There the workflow takes the
-   * outcome, and its next step sees the cancellation.
+   * Server 3.76.0 refused the delivery at a group or race that holds a child or
+   * a condition. In a run from there the outcome counts if history has the
+   * delivery at a later step.
    *
    * The same goes for a step that started after a scope had seen its
    * cancellation: that is a cleanup in a shield, and what it achieved counts.
@@ -6453,8 +6445,8 @@ class RunCore {
       return null;
     }
     const boundary = this.#boundary(this.rootScope, false);
-    const deliverable = boundary?.combinator == null || boundaryOps(boundary).every((op) => op.kind === 'activity' || op.kind === 'timer');
-    if (boundary === null || !deliverable) {
+    const recorded = this.#history.slice(this.#cursor + 1).find(({ event_type: type }) => type === 'CooperativeCancellationDelivered');
+    if (boundary === null || (recorded !== undefined && !this.#boundaryMatches(recorded.payload, boundary, boundary.sequence ?? (recorded.payload['sequence'] as number)))) {
       return null;
     }
     const before = this.#history.slice(0, this.#cursor);
@@ -6610,9 +6602,6 @@ class RunCore {
   /** Delivers a scope's cancellation. `unsent` says that the outbox holds the steps of `boundary`, which the delivery replaces. */
   async #deliverScope(scope: ScopeState, boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
     const scopeId = scope.id as string;
-    if (!unsent) {
-      this.#admitBoundary(boundary, `scope ${scopeId}`);
-    }
     const sequence = boundary.sequence ?? this.#peekSequence();
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
       this.#nondeterministic(
@@ -6705,9 +6694,6 @@ class RunCore {
   /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */
   async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
     const request = this.#runRequest as RunRequest;
-    if (!unsent) {
-      this.#admitBoundary(boundary, 'the run');
-    }
     const sequence = boundary.sequence ?? (recorded === null ? this.#peekSequence() : (recorded.payload['sequence'] as number));
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
       this.#nondeterministic(
@@ -7750,27 +7736,6 @@ export class WorkflowContext {
    * return first.key;
    * ```
    *
-   * An approval that ends a race has to be a signal. If an update makes the
-   * condition in a race, a group or a cancellation scope true, the workflow
-   * waits on ([server#2153](https://github.com/durable-workflow/server/issues/2153)).
-   *
-   * A cancellation request doesn't reach a workflow that waits for a condition
-   * or a child workflow in `race`, `any` or `all`
-   * ([server#2049](https://github.com/durable-workflow/server/issues/2049)).
-   * For a race with a condition, put a scope around the race and the cleanup
-   * in a shield:
-   *
-   * ```ts
-   * try {
-   *   await ctx.cancellationScope((scope) =>
-   *     scope.race({ approved: scope.condition('approved', () => approved), tooLate: scope.sleep(172_800) }));
-   * } catch (error) {
-   *   if (error instanceof CancelledError) {
-   *     await ctx.cancellationShield(() => ctx.activity(releaseOrder, orderId));
-   *   }
-   *   throw error;
-   * }
-   * ```
    */
   race<const M extends SelectionMembers>(members: M): SelectionHandle<SelectionValue<M>> {
     const run = core(this);

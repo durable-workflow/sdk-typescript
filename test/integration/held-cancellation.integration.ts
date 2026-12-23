@@ -30,7 +30,6 @@ const child = defineWorkflow('it.held.child', async (ctx, ending: string) => {
 });
 const waited = (ctx: Pick<WorkflowContext, 'child'>, ending = 'cancelled') => ctx.child(child, { args: [ending], cancellationPolicy: 'wait_cancellation_completed' });
 
-/** Native delivers at no group or selection that holds a child (durable-workflow/server#2049). */
 const waits: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown>> = {
   'an activity': (ctx) => ctx.activity(slow),
   'an activity that returns before it notices': (ctx) => ctx.activity(unaware, 'returns'),
@@ -40,6 +39,10 @@ const waits: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown>> = {
   'a child that fails': (ctx) => waited(ctx, 'fails'),
   'all: activity, activity and a finished one': (ctx) => ctx.all([ctx.activity(slow), ctx.activity(quick), ctx.activity(slow)]),
   'allSettled: activity, activity and timer': (ctx) => ctx.allSettled([ctx.activity(slow), ctx.activity(slow), ctx.sleep(600)]),
+  'all: child and activity': (ctx) => ctx.all([waited(ctx), ctx.activity(quick)]),
+  'all: two children': (ctx) => ctx.all([waited(ctx), waited(ctx, 'returns')]),
+  'race: child and timer': (ctx) => ctx.race({ work: waited(ctx), timeout: ctx.sleep(600) }),
+  'any: child and condition': (ctx) => ctx.any({ work: waited(ctx), never: ctx.condition('never', () => false) }),
   'race: activity and timer': (ctx) => ctx.race({ work: ctx.activity(slow), timeout: ctx.sleep(600) }),
 };
 

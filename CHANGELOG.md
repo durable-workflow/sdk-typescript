@@ -6,6 +6,20 @@ This version needs Durable Workflow Server 3.77.0 or later. **Update the Server 
 the workers.** A worker checks the Server's version once when it starts and stops with a
 sentence that names both versions if the Server is older.
 
+**Names that are gone.** Workers, clients and workflows don't use them. They concern code
+that calls `replay()` or `WorkflowRun` itself:
+
+| Gone | Use instead |
+| --- | --- |
+| The option `capabilities` of `replay()` and `WorkflowRun` | Nothing. To replay as a host without a feature, name it in `missing`. |
+| The types `ServerCapabilities`, `CancellationScopeCapability` and `LocalActivitiesCapability` | Nothing |
+| `Registration.serverCapabilities` | Nothing. The worker checks the Server's version. |
+| The type `TaskClaim`, the second argument of `WorkflowRun.activate()` | `TaskStart`, with the time at which the task was handed out |
+| `WorkflowTurns.readOnly` | `TaskStart.readOnly` |
+| The refusal `unsupported_delivery_boundary` | Nothing. Such a cancellation is delivered now. |
+
+**What changed**
+
 - **Activities are retried by default.** An activity without a `retryPolicy` is now tried
   until it succeeds. The waits are 1, 2, 4 seconds and so on, up to 100. So a run no longer
   fails for good because a worker was restarted or a service was down for a minute.
@@ -31,6 +45,14 @@ sentence that names both versions if the Server is older.
   - A race that begins with a condition that is already true starts nothing else.
 - **A task handles every signal and update that has arrived.** Each one had a task of its own
   before. Their handlers have all run before the workflow goes on.
+- **Cancelling a run reaches every wait.** A workflow that waited in `ctx.race()`,
+  `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
+  cancellation. The Server closed the run at the deadline, without its cleanup. The
+  workflow now gets the `CancelledError` there too.
+- **An update can end a race.** If it made the condition in a race, a group or a
+  cancellation scope true, the workflow waited on.
+- **Several races can start in one task,** without a step to wait for in between. The Server
+  refused the workflow task before.
 - **A run that waited for a signal or a condition and then opened a cancellation scope
   survives a restart of its worker.** Server 3.76.0 recorded the scope before the signal, and
   the new worker reported nondeterminism. Runs that stand still for that reason go on after
@@ -50,9 +72,6 @@ sentence that names both versions if the Server is older.
   different result.
 - **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
   0.6.2 go on.
-- **Removed:** the option `capabilities` of `replay()` and `WorkflowRun`, the types
-  `ServerCapabilities`, `CancellationScopeCapability` and `LocalActivitiesCapability`, and
-  `Registration.serverCapabilities`. The version check takes their place.
 - **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
   Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.
 

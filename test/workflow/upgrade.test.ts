@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 
-import { fromEnvelope, type HistoryEvent, replay } from '../../src/index.ts';
+import { defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay } from '../../src/index.ts';
 import { upgraded } from './fixtures/upgrade/workflows.ts';
 
 interface Recorded {
@@ -56,5 +56,27 @@ describe('runs that began with SDK 0.6.2 on Server 3.76.0', () => {
     const replayed = await replay(upgraded['a scope after a signal'] as (typeof upgraded)[string], again, { decodePayload });
     assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
     assert.deepEqual(replayed.steps.map((step) => (step.kind === 'command' ? step.command.type : step.route)), ['open_condition_wait']);
+  });
+
+  test('the history that all SDKs share: a scope before the signal that led to it', async () => {
+    // From conformance/continued-runs in https://github.com/durable-workflow/.github.
+    const shared = JSON.parse(readFileSync(new URL('./fixtures/upgrade/scope-after-signal.json', import.meta.url), 'utf8')) as { history_events: Array<HistoryEvent & { type: string }> };
+    const history = shared.history_events.map((event) => ({ ...event, event_type: event.type }));
+    const go = defineSignal('go');
+    const definition = defineWorkflow(
+      'shared.scope-after-signal',
+      async (ctx) => {
+        await ctx.waitForSignal(go);
+        await ctx.cancellationScope((scope) => scope.sleep(5));
+        return 'done';
+      },
+      { signals: [go] },
+    );
+    assert.equal(history.length, 9);
+    const waiting = await replay(definition, history.slice(0, 8), { decodePayload });
+    assert.equal(waiting.outcome, 'open', JSON.stringify(waiting));
+    assert.deepEqual(waiting.steps, []);
+    const ended = await replay(definition, history, { decodePayload });
+    assert.equal(ended.outcome === 'completed' ? ended.result : ended.outcome, 'done');
   });
 });

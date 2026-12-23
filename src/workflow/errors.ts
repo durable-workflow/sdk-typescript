@@ -31,7 +31,6 @@ export type RefusalKind =
   /** A durable call was made after the workflow completed or failed. */
   | 'operation_after_completion'
   /** A scope cancellation reached an await this SDK cannot deliver at. */
-  | 'unsupported_delivery_boundary'
   /** The worker lacks an option that the shape needs, or the test environment doesn't have it. */
   | 'unsupported_capability'
   /** An operation this SDK does not implement. */

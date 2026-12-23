@@ -10,6 +10,7 @@ import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
+const child = defineWorkflow('test.child', async () => 'child');
 type Body = (ctx: WorkflowContext) => Promise<unknown>;
 const definition = (body: Body) =>
   defineWorkflow('test.overtaken', async (ctx) => {
@@ -51,6 +52,8 @@ describe('Work that ends after the run was cancelled', () => {
     ['an activity', activity, (h) => h.complete(1, 'one'), ['deliver-cancellation 1', 'schedule_activity 2']],
     ['an activity that fails', activity, (h) => h.fail(1, 'broken'), ['deliver-cancellation 1', 'schedule_activity 2']],
     ['a timer', async (ctx) => ctx.sleep(5), (h) => h.fire(1), ['deliver-cancellation 1', 'schedule_activity 2']],
+    ['a group with a child', async (ctx) => ctx.all([ctx.child(child), ctx.sleep(5)]), (h) => h.childCompleted(1, 'child').fire(2), ['deliver-cancellation 1', 'schedule_activity 3']],
+    ['a race with a child', async (ctx) => ctx.race({ child: ctx.child(child), timer: ctx.sleep(5) }), (h) => h.childCompleted(1, 'child').add('SelectionResolved', { selection_group_id: 'select-calls:1:2', member_key: 'child', member_index: 0, outcome: 'completed' }), ['deliver-cancellation 3', 'schedule_activity 4']],
     ['a group', async (ctx) => ctx.all([ctx.activity(work, '1'), ctx.sleep(5)]), (h) => h.complete(1, 'one').fire(2), ['deliver-cancellation 1', 'schedule_activity 3']],
   ];
   for (const [name, body, ends, expected] of waits) {
@@ -73,14 +76,14 @@ describe('Work that ends after the run was cancelled', () => {
     });
   }
 
-  test('a group with a child, where the Server refuses the delivery, takes the outcome', async () => {
-    const child = defineWorkflow('test.child', async () => 'child');
+  test('a group with a child in a run from Server 3.76.0, which delivered at the next step, takes the outcome', async () => {
     const body: Body = async (ctx) => {
       await ctx.all([ctx.child(child), ctx.sleep(5)]);
       return ctx.activity(work, 'next');
     };
     const history = await until(body, (h) => h.requestRunCancellation('stop').childCompleted(1, 'child').fire(2));
-    assert.deepEqual(steps(await replay(body, history.events)), ['deliver-cancellation 3', 'schedule_activity 4']);
+    history.add('CooperativeCancellationDelivered', { sequence: 3, call_kind: 'activity', sequence_span: 1 });
+    assert.deepEqual(steps(await replay(body, history.events)), ['schedule_activity 4']);
   });
 
   test('a query of a run that closed with the outcome still sees it', async () => {

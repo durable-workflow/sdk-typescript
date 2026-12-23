@@ -215,7 +215,6 @@ The refusal kinds are:
 - `step_never_awaited`
 - `operation_outside_activation`
 - `operation_after_completion`
-- `unsupported_delivery_boundary`
 - `unsupported_capability`: a session activity on a worker without
   `workerSessions`, or something the test environment doesn't have
 - `unsupported_operation`
@@ -524,8 +523,8 @@ The outcome counts, and the next step sees the cancellation, in these cases:
 
 - The outcome came before the request.
 - History has a later step, so an earlier task went on from the outcome.
-- The wait is a group or selection that holds a child or a condition. Native
-  refuses the delivery there (https://github.com/durable-workflow/server/issues/2049).
+- History has the delivery at a later step. Server 3.76.0 refused it at a group
+  or race that holds a child or a condition.
 - The step started after a scope had seen its cancellation, so it's a cleanup.
 
 **A cancellation that arrives before the next step.** The request can be
