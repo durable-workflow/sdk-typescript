@@ -7,9 +7,9 @@ import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoin
 import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
 import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
-import { type ActivationResult, EVERY_CAPABILITY, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
+import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
 import { NondeterminismError, ServiceOperationFailure, WorkflowShapeError } from '../workflow/errors.ts';
-import type { Command, DeliveryAnswer, HistoryEvent, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, ServerCapabilities, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
+import type { Command, DeliveryAnswer, HistoryEvent, HostFeature, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, Step, TaskClaim, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import type { ActivityReference, CallOptions, QueryReference, ServiceOperationReference, SignalReference, UpdateReference, WorkflowDefinition } from '../workflow/references.ts';
 import { ServerHistory } from './server-history.ts';
 
@@ -42,14 +42,8 @@ export interface TestStartOptions<Args extends readonly unknown[]> {
   workflowId?: string;
 }
 
-/** The Server features the environment has. */
-const CAPABILITIES: ServerCapabilities = {
-  ...EVERY_CAPABILITY,
-  workflow_stream_directives: false,
-  continue_as_new_target_build: false,
-  timeout_cleanup: false,
-  worker_sessions: false,
-};
+/** What the environment doesn't have. */
+const MISSING: readonly HostFeature[] = ['worker_sessions', 'timeout_cleanup', 'workflow_streams', 'target_build'];
 
 /** How many turns of the event loop work that is under way gets to finish before a call returns. */
 const QUIET_TURNS = 3;
@@ -446,7 +440,7 @@ export class WorkflowTestEnvironment {
   #newRun(run: TestRun): WorkflowRun {
     return new WorkflowRun(run.definition, {
       input: run.args,
-      capabilities: CAPABILITIES,
+      missing: MISSING,
       decodePayload: (payload) => fromEnvelope(payload),
       workflowId: run.workflowId,
       runId: run.runId,

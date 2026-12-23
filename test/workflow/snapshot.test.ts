@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { avroDouble, defineActivity, defineSignal, defineWorkflow, encodeValue, type HistoryEvent, replay, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { EVERY_CAPABILITY } from '../../src/workflow/engine.ts';
 import { snapshot } from '../../src/workflow/snapshot.ts';
 import { options } from './support.ts';
 
@@ -19,7 +18,7 @@ const paid = defineSignal<[Box]>('snap.paid');
 
 describe('a value that the workflow changes after the call', () => {
   const commands = async (body: (ctx: WorkflowContext) => Promise<unknown>): Promise<Record<string, unknown>[]> => {
-    const run = new WorkflowRun(defineWorkflow('snap', body), options({ capabilities: EVERY_CAPABILITY }));
+    const run = new WorkflowRun(defineWorkflow('snap', body), options());
     const { steps } = await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }] as unknown as HistoryEvent[]);
     run.dispose();
     return steps.flatMap((entry) => (entry.kind === 'command' ? [entry.command] : []));

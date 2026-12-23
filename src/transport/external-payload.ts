@@ -11,9 +11,7 @@
 // entry stays portable to browsers and edge runtimes.
 
 import { HttpTransport, ServerError, TransportError } from './http.ts';
-import { serverAtLeast } from './version.ts';
 
-export { serverAtLeast };
 
 const REFERENCE_SCHEMA = 'durable-workflow.v2.runtime-external-payload-reference.v1';
 const TRANSPORT_SCHEMA = 'durable-workflow.v2.runtime-external-payload-transport.v1';
@@ -241,8 +239,6 @@ interface CompletionContext {
 export interface PayloadPolicy {
   /** When it was read (ms since the epoch). */
   readonly read: number;
-  /** The Server release, `''` when not reported. */
-  readonly version: string;
   /** Whether the advertised fetch route is the one this SDK speaks. */
   readonly fetchable: boolean;
   /** Whether the advertised upload route is the one this SDK speaks. */
@@ -320,7 +316,6 @@ export function payloadPolicy(info: Record<string, unknown>, namespace: string, 
     storage['schema'] === REFERENCE_SCHEMA;
   return Object.freeze({
     read,
-    version: typeof info['version'] === 'string' ? info['version'] : '',
     fetchable: capability.fetchable,
     uploadable: namespaced.uploadable,
     completion: namespaced.completion,

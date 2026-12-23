@@ -18,7 +18,6 @@ function avroJsonInfo(overrides: Record<string, unknown> = {}): Record<string, u
     capabilities[member] = { supported: true, version: 1 };
   }
   return {
-    version: '3.68.0',
     capabilities,
     worker_protocol: { server_capabilities: { avro_json_workflow_task_responses_v2: { supported: true, version: 2 } } },
     limits: { max_payload_bytes: 2 * 1024 * 1024, max_workflow_task_completion_bytes: 32 * 1024 * 1024 },
@@ -178,18 +177,13 @@ describe('Avro JSON refusals', () => {
 });
 
 describe('Avro JSON discovery', () => {
-  test('members count only as {supported: true, version: 1} on a Server newer than 3.56.0', async () => {
+  test('members count only as {supported: true, version: 1}', async () => {
     const state = new AvroJsonState();
     const discovery = await state.discovery(async () => avroJsonInfo());
     assert.equal(state.available(discovery, AVRO_JSON_MEMBERS.update), true);
     assert.equal(discovery.responses, true);
     assert.equal(discovery.completionBytes, 32 * 1024 * 1024);
 
-    for (const version of ['3.56.0', '3.57.0-rc.1', 'garbage', '']) {
-      const old = await new AvroJsonState().discovery(async () => avroJsonInfo({ version }));
-      assert.equal(old.members.size, 0, version);
-      assert.equal(old.responses, false, version);
-    }
     const loose = await new AvroJsonState().discovery(async () =>
       avroJsonInfo({
         capabilities: { [AVRO_JSON_MEMBERS.update]: { supported: true, version: 2 }, [AVRO_JSON_MEMBERS.signal]: true },

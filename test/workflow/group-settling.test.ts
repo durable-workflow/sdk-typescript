@@ -7,7 +7,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type ScopeContext, type WorkflowContext, type WorkflowDefinition } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive, type History } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -57,7 +56,7 @@ function outcome(result: ActivationResult | undefined): string {
 const report = (values: readonly unknown[]) => values.map((value) => (value === undefined ? 'fired' : value));
 
 async function replaysTheSame(definition: WorkflowDefinition<readonly unknown[], unknown>, history: History): Promise<void> {
-  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  const replayed = await replay(definition, history.events);
   assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
   assert.deepEqual(replayed.steps, []);
 }

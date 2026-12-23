@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, WorkflowRun } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -138,7 +138,7 @@ describe('A refused task that has opened a scope', () => {
     const opened: unknown[] = [];
     const attempt = async (history: History['events']) => {
       const routes = stubRoutes();
-      const run = new WorkflowRun(refused, options({ capabilities: { ...capabilities(), signal_external_workflow: true }, routes: { ...routes, openScope: (request) => (opened.push(request.sequence), routes.openScope(request)) } }));
+      const run = new WorkflowRun(refused, options({ routes: { ...routes, openScope: (request) => (opened.push(request.sequence), routes.openScope(request)) } }));
       try {
         return await run.activate(history);
       } finally {

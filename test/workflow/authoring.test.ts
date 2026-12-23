@@ -218,15 +218,7 @@ describe('refusals before any step', () => {
     assert.equal(result.outcome, 'refused');
     if (result.outcome === 'refused') {
       assert.equal(result.refusal.kind, 'unsupported_selection_shape');
-      assert.equal(result.refusal.capability, 'selection_member_pairs');
     }
-    const narrowed = await firstTask(
-      async (ctx) => {
-        await ctx.race({ work: ctx.activity(a), tick: ctx.sleep(1) });
-      },
-      { capabilities: { selection_member_pairs: [['signal', 'signal']] } },
-    );
-    assert.equal(refusal(narrowed), 'unsupported_selection_shape');
     const threeWay = await firstTask(async (ctx) => {
       await ctx.race([
         ['x', ctx.activity(a)],
@@ -235,17 +227,6 @@ describe('refusals before any step', () => {
       ]);
     });
     assert.equal(refusal(threeWay), 'unsupported_selection_shape');
-  });
-
-  test('without a selection_member_pairs list the six original pairs are admitted', async () => {
-    const result = await firstTask(
-      async (ctx) => {
-        await ctx.race({ work: ctx.activity(a), tick: ctx.sleep(1) });
-      },
-      { capabilities: {} },
-    );
-    assert.equal(result.outcome, 'open');
-    assert.equal(result.steps.length, 2);
   });
 
   test('combinator members must be fresh, single-call and in the same scope', async () => {
@@ -312,19 +293,6 @@ describe('refusals before any step', () => {
     );
     const second = results[1] as ActivationResult;
     assert.equal(refusal(second), 'group_member_already_started');
-  });
-
-  test('cancellation scopes need the cancellation_scopes capability', async () => {
-    const result = await firstTask(
-      async (ctx) => {
-        await ctx.cancellationScope(async () => null);
-      },
-      { capabilities: {} },
-    );
-    assert.equal(result.outcome, 'refused');
-    if (result.outcome === 'refused') {
-      assert.equal(result.refusal.capability, 'cancellation_scopes');
-    }
   });
 
   test('a durable call made outside a workflow task halts the run instead of escaping', async () => {
@@ -451,15 +419,6 @@ describe('replay checks', () => {
         assert.deepEqual(last.outcome === 'completed' ? last.result : last, { winner: winner === 1 ? 'work' : 'tick', x: 'X' });
       }
     }
-  });
-
-  test('a recorded race replays without the capabilities of the Server', async () => {
-    const flow = defineWorkflow('test.recorded-race', async (ctx) => {
-      const { key } = await ctx.race({ met: ctx.condition('met', () => false, { timeout: 2 }), tick: ctx.sleep(5) });
-      return key;
-    });
-    const { history } = await drive(flow, [(h) => h.conditionTimeout(1).resolve(1)]);
-    assert.equal((await replay(flow, history.events)).outcome, 'completed');
   });
 
   test('a loser that is still open needs its recorded cancellation', async () => {

@@ -6,7 +6,6 @@ import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 
 import { defineWorkflow, WorkflowRun } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 
 interface Case {
   name: string;
@@ -39,7 +38,7 @@ describe('patched decides as in every other SDK', () => {
           skip = false;
         }
       });
-      const run = new WorkflowRun(patched, { capabilities: capabilities() });
+      const run = new WorkflowRun(patched);
       try {
         const { outcome, steps } = await run.activate(
           history.map(({ type, recorded_at, payload }, index) => ({ sequence: index + 1, id: `event-${index + 1}`, event_type: type, recorded_at, payload })),

@@ -40,7 +40,6 @@ describe('memo and search-attribute upserts against a real Native Server', { ski
       assert.deepEqual(raw['memo'], { step: 2 });
       assert.equal((raw['search_attributes'] as Record<string, unknown>)[attribute], 'finished');
       const replayed = await replay(tagged as unknown as WorkflowDefinition<readonly unknown[], unknown>, events, {
-        capabilities: { memo_upserts: true, search_attribute_upserts: true },
         decodePayload: (payload) => fromEnvelope(payload),
       });
       assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));

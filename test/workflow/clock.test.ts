@@ -10,7 +10,6 @@ import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { provedStart } from '../../src/workflow/clock.ts';
 import type { WorkflowContext } from '../../src/workflow/index.ts';
 import { conformanceFixture } from '../conformance/support.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive, options } from './support.ts';
 
 type Definition = Parameters<typeof drive>[0];
@@ -25,13 +24,13 @@ const vectors = (name: string): Vectors => conformanceFixture(`replay-clock/vect
 /**
  * Fills in what the shared histories leave out and this SDK reads: a group's
  * policy, a condition's fingerprint and occurrence, a signal's id. Their race
- * pairs two activities, which the Server doesn't admit; this SDK would call it
- * `mixed`.
+ * pairs two activities, which the Server doesn't admit, so the second becomes
+ * a timer.
  */
 const asRecorded = (event: HistoryEvent): HistoryEvent => {
   const frame = (fields: Record<string, unknown>): Record<string, unknown> => ({
     ...fields,
-    ...(fields['parallel_group_mode'] === 'select' ? { parallel_group_kind: 'mixed' } : { parallel_group_policy: 'propagate' }),
+    ...(fields['parallel_group_mode'] === 'select' ? { parallel_group_kind: 'mixed', ...(fields['parallel_group_index'] === 1 ? { selection_member_kind: 'timer' } : {}) } : { parallel_group_policy: 'propagate' }),
   });
   const path = event.payload['parallel_group_path'] as Record<string, unknown>[] | undefined;
   const { condition_wait_id: condition, workflow_command_id: command } = event.payload;
@@ -42,7 +41,15 @@ const asRecorded = (event: HistoryEvent): HistoryEvent => {
   if (typeof command === 'string') {
     return { ...event, payload: { ...event.payload, signal_id: command } };
   }
-  return path === undefined ? event : { ...event, payload: { ...frame(event.payload), parallel_group_path: path.map(frame) } };
+  if (path === undefined) {
+    return event;
+  }
+  const payload = { ...frame(event.payload), parallel_group_path: path.map(frame) };
+  if (event.payload['parallel_group_mode'] !== 'select' || event.payload['parallel_group_index'] !== 1) {
+    return { ...event, payload };
+  }
+  const { activity_type: _type, activity_execution_id: timer, ...fields } = payload as Record<string, unknown>;
+  return { ...event, event_type: event.event_type === 'ActivityScheduled' ? 'TimerScheduled' : 'TimerFired', payload: { ...fields, timer_id: timer, delay_seconds: 5 } };
 };
 const milliseconds = (time: unknown): string => new Date(String(time)).toISOString();
 
@@ -57,7 +64,7 @@ async function reads(vector: Vectors, carrier: unknown, body: (ctx: WorkflowCont
     };
     return await body(ctx, read);
   }, { signals: [approve] });
-  const run = new WorkflowRun(definition, { capabilities: { ...capabilities(), selection_member_pairs: [['activity', 'activity']] }, runId: vector.workflow.run_id, startedAt: provedStart(carrier, vector.workflow.run_id, vector.history) });
+  const run = new WorkflowRun(definition, { runId: vector.workflow.run_id, startedAt: provedStart(carrier, vector.workflow.run_id, vector.history) });
   try {
     const started: HistoryEvent[] = vector.history[0]?.event_type === 'WorkflowStarted' ? [] : [{ sequence: 1, id: 'started', event_type: 'WorkflowStarted', payload: {}, recorded_at: '2026-01-01T00:00:00Z' }];
     const history = [...started, ...vector.history].map((event, index) => ({ ...asRecorded(event), sequence: index + 1 }));
@@ -72,8 +79,8 @@ const step = defineActivity<[], unknown>('conformance.step');
 const arrived = defineSignal<[]>('test.clock.arrived');
 const child = defineWorkflow('conformance.child', async () => null);
 const races = async (ctx: WorkflowContext, vector: Vectors): Promise<void> => {
-  const [first, second] = (vector.workflow.members ?? []).map((member) => defineActivity<[], unknown>(member.activity_type));
-  assert.equal((await ctx.race({ first: ctx.activity(first as typeof step), second: ctx.activity(second as typeof step) })).key, 'first');
+  const first = defineActivity<[], unknown>(vector.workflow.members?.[0]?.activity_type ?? '');
+  assert.equal((await ctx.race({ first: ctx.activity(first), second: ctx.sleep(5) })).key, 'first');
 };
 
 describe('ctx.now() reads the times of the shared vectors', () => {
@@ -245,7 +252,6 @@ test('a timer that fires while a task runs moves the clock where the first execu
         await timer;
         read();
       }),
-      { capabilities: capabilities() },
     );
   const history = (
     [
@@ -322,7 +328,7 @@ for (const [name, wait] of [
       event(4, 'SignalApplied', signal),
     ] as unknown as HistoryEvent[];
     const at = async (history: HistoryEvent[], signalId?: string): Promise<unknown> => {
-      const run = new WorkflowRun(flow, { capabilities: capabilities(), startedAt: '2026-12-23T00:00:00Z' });
+      const run = new WorkflowRun(flow, { startedAt: '2026-12-23T00:00:00Z' });
       const activation = await run.activate(history, signalId === undefined ? undefined : { kind: 'signal', signalId }, {} as never);
       return activation.steps.at(-1);
     };

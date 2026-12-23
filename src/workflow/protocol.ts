@@ -141,72 +141,11 @@ export interface DeliverRunCancellationStep {
 /** One durable action a worker sends, in order. */
 export type Step = CommandStep | OpenScopeStep | DeliverScopeStep | CheckpointStep | DeliverRunCancellationStep;
 
-/** The Server's `cancellation_scopes` capability. */
-export interface CancellationScopeCapability {
-  /** Whether the Server supports cancellation scopes; scopes are refused unless this is `true`. */
-  supported: boolean;
-  /** The call kinds the Server admits inside a scope. */
-  member_kinds?: readonly string[];
-  /** The call kinds a scope cancellation can be delivered at; when present, delivery at any other kind is refused. */
-  delivery_call_kinds?: readonly string[];
-  /** Activity cancellation policies a scoped activity may use. */
-  activity_cancellation_policies?: readonly string[];
-  /** Child cancellation policies a scoped child may use. */
-  child_cancellation_policies?: readonly string[];
-}
-
-/** The Server's `local_activities` capability, as the worker passes it to the engine. */
-export interface LocalActivitiesCapability {
-  /** Whether the Server records `record_local_activity` from this worker; local activities run only when this is `true`. */
-  supported: boolean;
-}
-
-/** The parts of `server_capabilities` the authoring core reads. */
-export interface ServerCapabilities {
-  /**
-   * The member pairs Native admits in a two-member selection. Without the
-   * list, only the six pairs every Native release admits are used, as the Go
-   * SDK does.
-   */
-  selection_member_pairs?: ReadonlyArray<readonly [string, string]>;
-  /** Whether and how the Server supports cancellation scopes. */
-  cancellation_scopes?: CancellationScopeCapability;
-  /** Whether the Server applies `upsert_memo` (`workflow_memo_updates`). */
-  memo_upserts?: boolean;
-  /** Whether the Server applies `upsert_search_attributes` (`typed_search_attributes`). */
-  search_attribute_upserts?: boolean;
-  /** Whether the Server records local activities (`record_local_activity`). */
-  local_activities?: LocalActivitiesCapability;
-  /** Whether the Server delivers `signal_external_workflow` from workflow code. */
-  signal_external_workflow?: boolean;
-  /** Whether the Server applies the workflow stream directives of `record_side_effect`. */
-  workflow_stream_directives?: boolean;
-  /** Whether the Server takes `start_service_operation`, a call of a service operation. */
-  service_operations?: boolean;
-  /** Whether the Server delivers a run's cancellation while the workflow waits for a service operation. */
-  service_operation_cancellation?: boolean;
-  /** Whether the Server retries a failed child run under the `retry_policy` of `start_child_workflow` (`capabilities.child_workflow_retry_policy` of the cluster info). */
-  child_workflow_retry_policy?: boolean;
-  /**
-   * Whether this worker's registration negotiated
-   * `continue_as_new_target_build` (protocol 1.21), so `continue_as_new` may
-   * carry a `target_build`.
-   */
-  continue_as_new_target_build?: boolean;
-  /**
-   * Whether the Server advertises deadline-triggered timeout cleanup
-   * (`timeout_cleanup` version 1), so a child start may reserve
-   * `timeout_cleanup_seconds`.
-   */
-  timeout_cleanup?: boolean;
-  /** Whether a condition wait's first opening can fix the time it ends (`deadline_policy: 'occurrence'`). */
-  condition_wait_occurrence_deadline?: boolean;
-  /**
-   * Whether this worker opted in to `workerSessions` and the Server supports
-   * `worker_sessions`, so `schedule_activity` may carry `worker_session`.
-   */
-  worker_sessions?: boolean;
-}
+/**
+ * Something that not every host of a run has: `worker_sessions` needs the
+ * worker option `workerSessions`, and the test environment has none of them.
+ */
+export type HostFeature = 'worker_sessions' | 'timeout_cleanup' | 'workflow_streams' | 'target_build';
 
 /**
  * The history budget figures a workflow task carries, as Native sends them.
@@ -651,26 +590,22 @@ export function observableEvents(history: readonly HistoryEvent[]): number {
 /** Events Native may record before `WorkflowStarted`. */
 export const START_PREFIX_EVENTS: ReadonlySet<string> = new Set(['StartAccepted', 'ScheduleTriggered']);
 
-const ORIGINAL_SELECTION_PAIRS: ReadonlyArray<readonly [string, string]> = [
-  ['activity', 'timer'],
-  ['child', 'signal'],
-  ['child', 'condition'],
-  ['group', 'signal'],
-  ['group', 'condition'],
-  ['signal', 'signal'],
-];
+/** The kinds of two members that the Server admits in a selection, in either order. */
+const SELECTION_PAIRS: ReadonlySet<string> = new Set([
+  'activity+timer',
+  'child+signal',
+  'child+condition',
+  'child+timer',
+  'group+signal',
+  'group+condition',
+  'group+timer',
+  'signal+signal',
+  'timer+condition',
+]);
 
-/** The admitted selection pairs, in both orders, as `first+second` keys. */
-export function admittedSelectionPairs(capabilities: ServerCapabilities): ReadonlySet<string> {
-  const pairs = capabilities.selection_member_pairs ?? ORIGINAL_SELECTION_PAIRS;
-  const admitted = new Set<string>();
-  for (const pair of pairs) {
-    if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
-      admitted.add(`${pair[0]}+${pair[1]}`);
-      admitted.add(`${pair[1]}+${pair[0]}`);
-    }
-  }
-  return admitted;
+/** Whether the Server admits a selection of these two kinds. */
+export function admitsPair(first: string, second: string): boolean {
+  return SELECTION_PAIRS.has(`${first}+${second}`) || SELECTION_PAIRS.has(`${second}+${first}`);
 }
 
 /** A selection's `parallel_group_kind`: `signal` for two signals, otherwise `mixed`. */

@@ -22,7 +22,7 @@ import {
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
@@ -49,7 +49,7 @@ function result(outcome: ActivationResult | undefined): unknown {
 }
 
 async function replaysClean(definition: Definition, history: History): Promise<void> {
-  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  const replayed = await replay(definition, history.events);
   assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
   assert.notEqual(replayed.outcome, 'refused', JSON.stringify(replayed));
   assert.deepEqual(replayed.steps, []);

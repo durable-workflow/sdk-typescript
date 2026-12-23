@@ -4,7 +4,7 @@
 
 import { type ActivationResult, type Step, type TaskClaim, type WorkflowDefinition, WorkflowRun, type WorkflowRunOptions } from '../../src/index.ts';
 import { ServerHistory } from '../../src/testing/server-history.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 
 export { decodeTestEnvelopes, MESSAGE_STREAM_SIGNAL } from '../../src/testing/server-history.ts';
 
@@ -20,7 +20,7 @@ export class History extends ServerHistory {
 }
 
 export function options(extra: WorkflowRunOptions = {}): WorkflowRunOptions {
-  return { capabilities: capabilities(), routes: stubRoutes(), ...extra };
+  return { routes: stubRoutes(), ...extra };
 }
 
 /**

@@ -14,7 +14,6 @@ function info(overrides: Record<string, unknown> = {}): Record<string, unknown> 
     capabilities[member] = { supported: true, version: 1 };
   }
   return {
-    version: '3.68.0',
     capabilities,
     worker_protocol: { server_capabilities: { avro_json_workflow_task_responses_v2: { supported: true, version: 2 } } },
     ...overrides,

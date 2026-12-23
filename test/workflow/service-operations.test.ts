@@ -16,7 +16,6 @@ import {
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive, options } from './support.ts';
 
 const charge = defineServiceOperation<[number], string>('billing', 'invoices', 'charge');
@@ -25,8 +24,6 @@ const missing = defineServiceOperation<[], never>('billing', 'invoices', 'missin
 function commands(result: ActivationResult | undefined): Extract<Step, { kind: 'command' }>['command'][] {
   return (result?.steps ?? []).filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => step.command);
 }
-
-const granted = () => options({ capabilities: { ...capabilities(), service_operations: true } });
 
 const caller = defineWorkflow('test.service.caller', async (ctx) => {
   const receipt = await ctx.serviceOperation(charge, { namespace: 'billing-prod', args: [12], taskQueue: 'q', labels: { a: 'b' }, duplicatePolicy: 'use-existing' });
@@ -41,7 +38,7 @@ const caller = defineWorkflow('test.service.caller', async (ctx) => {
   return { receipt, started, failures };
 });
 
-async function refusal(body: (ctx: WorkflowContext) => Promise<unknown>, runOptions = granted()): Promise<unknown> {
+async function refusal(body: (ctx: WorkflowContext) => Promise<unknown>, runOptions = options()): Promise<unknown> {
   const { results } = await drive(defineWorkflow('test.service.refused', body) as WorkflowDefinition<readonly unknown[], unknown>, [], runOptions);
   const last = results.at(-1);
   assert.equal(last?.outcome, 'refused', JSON.stringify(last));
@@ -54,7 +51,7 @@ describe('service operations in workflow code', () => {
       const { results, history } = await drive(
         caller,
         [(h) => h.serviceCallEnded(1, 'Completed', { response_payload: 'paid' }), (h) => h, (h) => h.serviceCallEnded(3, 'Cancelled'), (h) => h],
-        granted(),
+        options(),
         mode,
       );
       const [first] = commands(results[0]);
@@ -88,14 +85,14 @@ describe('service operations in workflow code', () => {
           },
         },
       ]);
-      const replayed = await replay(caller, history.events, { capabilities: capabilities() });
+      const replayed = await replay(caller, history.events);
       assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
       assert.deepEqual(replayed.steps, []);
     }
   });
 
   test('a changed operation, namespace or wait is nondeterministic', async () => {
-    const { history } = await drive(caller, [], granted());
+    const { history } = await drive(caller, [], options());
     const other = defineServiceOperation<[number], string>('billing', 'invoices', 'refund');
     const changes: ((ctx: WorkflowContext) => Promise<unknown>)[] = [
       (ctx) => ctx.serviceOperation(other, { namespace: 'billing-prod', args: [12] }),
@@ -105,14 +102,13 @@ describe('service operations in workflow code', () => {
       (ctx) => ctx.sleep(1),
     ];
     for (const change of changes) {
-      const replayed = await replay(defineWorkflow(caller.name, async (ctx) => await change(ctx)), history.events, { capabilities: capabilities() });
+      const replayed = await replay(defineWorkflow(caller.name, async (ctx) => await change(ctx)), history.events);
       assert.equal(replayed.outcome, 'nondeterminism', String(change));
     }
   });
 
-  test('are refused where the Server takes none', async () => {
-    assert.deepEqual(await refusal(async (ctx) => await ctx.serviceOperation(charge, { args: [1] }), options({ capabilities: capabilities() })), ['unsupported_capability', 'start_service_operation']);
-    assert.deepEqual(await refusal(async (ctx) => await ctx.cancellationScope((scope) => scope.serviceOperation(charge, { args: [1] }))), ['unsupported_operation', 'start_service_operation']);
+  test('are refused in a scope and in a group', async () => {
+    assert.deepEqual(await refusal(async (ctx) => await ctx.cancellationScope((scope) => scope.serviceOperation(charge, { args: [1] }))), ['unsupported_operation', undefined]);
     assert.deepEqual(await refusal(async (ctx) => await ctx.all([ctx.serviceOperation(charge, { args: [1] }), ctx.sleep(1)])), ['unsupported_group_member', undefined]);
   });
 
@@ -131,7 +127,7 @@ describe('service operations in workflow code', () => {
       }
       return 'checked';
     });
-    const { results } = await drive(checked, [], granted());
+    const { results } = await drive(checked, [], options());
     assert.deepEqual(commands(results[0]), [{ type: 'complete_workflow', result: 'checked' }]);
   });
 });

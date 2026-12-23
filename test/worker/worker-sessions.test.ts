@@ -135,14 +135,13 @@ describe('WorkerSessionOptions validation and command fields', () => {
     );
   });
 
-  test('refuses workerSession on local activities and when worker_sessions is not negotiated', async () => {
+  test('refuses workerSession on local activities and on a worker without them', async () => {
     const localSessionFlow = defineWorkflow('sess.local-flow', async (ctx) => {
       return await ctx.localActivity(sessionWork, 'x');
     });
     const localRun = new WorkflowRun(localSessionFlow, {
       workflowId: 'wf-local-sess',
       runId: 'run-local-sess',
-      capabilities: { local_activities: { supported: true }, worker_sessions: true },
     });
     try {
       const result = await localRun.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
@@ -158,7 +157,7 @@ describe('WorkerSessionOptions validation and command fields', () => {
     const noCapRun = new WorkflowRun(sessionFlow, {
       workflowId: 'wf-nocap',
       runId: 'run-nocap',
-      capabilities: {},
+      missing: ['worker_sessions'],
     });
     try {
       const result = await noCapRun.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
@@ -173,7 +172,7 @@ describe('WorkerSessionOptions validation and command fields', () => {
     const replayRun = new WorkflowRun(sessionFlow, {
       workflowId: 'wf-replay-sess',
       runId: 'run-replay-sess',
-      capabilities: {},
+      missing: ['worker_sessions'],
     });
     try {
       const result = await replayRun.activate([
@@ -218,16 +217,6 @@ describe('Worker session registration, renewal, close and limits', () => {
         assert.deepEqual(manifest['worker_sessions'], { supported: true, minimum_protocol_version: '1.18' });
         assert.equal(reg?.body['max_concurrent_worker_sessions'], 4);
       },
-    );
-  });
-
-  test('fails registration when workerSessions is enabled and the Server does not support it', async () => {
-    const server = new FakeServer();
-    withSessionsClusterInfo(server, false);
-    const worker = createWorker(server, { workerSessions: true });
-    await assert.rejects(
-      () => worker.run(),
-      (error: unknown) => error instanceof ServerError && error.reason === 'worker_sessions_unavailable',
     );
   });
 

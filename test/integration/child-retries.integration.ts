@@ -19,17 +19,8 @@ const attempt = implementActivity(childAttempt, (_ctx, key) => {
   return count;
 });
 
-async function clusterCapabilities(): Promise<Record<string, unknown>> {
-  const info = await client().transport.request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-  return (info['capabilities'] ?? {}) as Record<string, unknown>;
-}
-
 describe('child workflow retry policies against a real Native Server', { skip }, () => {
-  test('a retried child succeeds, exhausts its attempts, or stops at a non-retryable failure, and the parent replays', async (t) => {
-    if ((await clusterCapabilities())['child_workflow_retry_policy'] !== true) {
-      t.skip('the Server does not advertise child_workflow_retry_policy');
-      return;
-    }
+  test('a retried child succeeds, exhausts its attempts, or stops at a non-retryable failure, and the parent replays', async () => {
     const taskQueue = unique('ts-it-child-retry');
     await withWorker({ taskQueue, workflows: [retryingParent, flakyChild], activities: [attempt], stickyCacheSize: 0 }, async () => {
       await registered(taskQueue);

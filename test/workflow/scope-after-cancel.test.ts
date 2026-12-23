@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { type ActivationResult, CancelledError, defineActivity, defineQuery, defineSignal, defineWorkflow, replay, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
@@ -101,7 +101,7 @@ describe('A scope opened right after scope.cancel()', () => {
   });
 
   const refusal = async (definition: ReturnType<typeof define>, script: Array<(history: History) => unknown>): Promise<string> => {
-    const { results } = await drive(definition, script, options({ capabilities: { ...capabilities(), signal_external_workflow: true } }));
+    const { results } = await drive(definition, script, options());
     const last = results.at(-1);
     assert.equal(last?.outcome, 'refused', JSON.stringify(last));
     return last?.outcome === 'refused' ? last.refusal.message : '';

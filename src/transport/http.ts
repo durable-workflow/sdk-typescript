@@ -9,7 +9,6 @@ import { readBodyWithLimit } from '../codec/body.ts';
 import { CodecError } from '../codec/errors.ts';
 import { DEFAULT_MAX_RESPONSE_BYTES } from '../codec/limits.ts';
 import { AVRO_JSON_RESPONSES_V2, AvroJsonState, avroJsonBody, avroJsonRoute, binaryEnvelopes, unsupportedPayloadCodec } from './avro-json-wire.ts';
-import { CAPABILITIES_DIGEST_HEADER, CapabilitiesDigest, type CapabilitiesPair, digestHeader, fillUnresolved, restoreCapabilities } from './capabilities-digest.ts';
 
 /** The worker protocol version this SDK speaks. */
 export const WORKER_PROTOCOL_VERSION = '1.20';
@@ -20,10 +19,12 @@ const WORKER_PROTOCOL_HEADER = 'X-Durable-Workflow-Protocol-Version';
 const CONTROL_PLANE_HEADER = 'X-Durable-Workflow-Control-Plane-Version';
 /** Refusal bodies are small; a large one is cut, not buffered. */
 const MAX_ERROR_BYTES = 64 * 1024;
-/** How long the `GET /api/cluster/info` read that recovers an unresolvable capabilities digest may take. */
-const CAPABILITIES_READ_TIMEOUT_MS = 10_000;
-/** The shape of `worker_protocol.answer_capabilities_digest`. */
-const ANSWER_DIGEST = /^sha256:[0-9a-f]{64}$/;
+/**
+ * Names the Server's capabilities in requests and answers. A worker answer
+ * repeats them (about 19 KB) unless the request already names the current ones.
+ */
+const CAPABILITIES_DIGEST_HEADER = 'X-Durable-Workflow-Server-Capabilities-Digest';
+const CAPABILITIES_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 /** The `fetch` signature the transport calls. */
 export type FetchFunction = (input: string, init: RequestInit) => Promise<Response>;
@@ -51,8 +52,7 @@ export interface TransportOptions {
    * JSON. Answers are turned back into binary envelopes of the same bytes
    * before anything reads them, so workflow code, replay and history checks
    * see what a binary worker sees. A route the answering instance refuses is
-   * resent as binary. Used only with a Server newer than Native 3.56.0,
-   * which stores maps in the order they were sent.
+   * resent as binary.
    */
   avroJson?: boolean;
 }
@@ -181,7 +181,8 @@ export class HttpTransport {
   readonly #fetch: FetchFunction;
   readonly #maxResponseBytes: number;
   readonly #avroJson: AvroJsonState | null;
-  readonly #capabilities = new CapabilitiesDigest();
+  /** What the last worker answer named, so that the next one leaves the capabilities out: nothing reads them. */
+  #capabilitiesDigest = 'none';
 
   readonly #answered: ((operation: string, status: number, refusal: ServerError | null) => void) | undefined;
 
@@ -268,9 +269,7 @@ export class HttpTransport {
   }
 
   /**
-   * Sends one JSON request and parses its answer. A worker-plane request
-   * sends the capabilities digest it holds, and its answer (or refusal body)
-   * has the capabilities put back before anything reads it.
+   * Sends one JSON request and parses its answer.
    */
   async #requestJson<T>(operation: string, path: string, method: string, body: string | undefined, options: RequestOptions): Promise<T> {
     const headers = this.#headers(options.plane);
@@ -278,10 +277,8 @@ export class HttpTransport {
       headers[WORKER_PROTOCOL_HEADER] = options.protocolVersion;
     }
     headers['Accept'] = 'application/json';
-    // Captured when the request is sent: its answer names this pair.
-    const sent = options.plane === 'worker' ? this.#capabilities.capture() : undefined;
-    if (sent !== undefined) {
-      headers[CAPABILITIES_DIGEST_HEADER] = digestHeader(sent);
+    if (options.plane === 'worker') {
+      headers[CAPABILITIES_DIGEST_HEADER] = this.#capabilitiesDigest;
     }
     const init: RequestInit = { method, headers, redirect: 'manual' };
     if (body !== undefined) {
@@ -289,97 +286,12 @@ export class HttpTransport {
       init.body = body;
     }
     const url = `${this.endpoint}/api${path}${queryString(options.query)}`;
-    let bytes: Uint8Array;
-    try {
-      ({ bytes } = await this.#send(operation, url, init, options.signal, this.#maxResponseBytes, options.timeoutMs));
-    } catch (error) {
-      if (sent !== undefined && error instanceof ServerError && error.body !== null) {
-        this.#restoreRefusal(error.body, sent);
-      }
-      throw error;
+    const { bytes, headers: answered } = await this.#send(operation, url, init, options.signal, this.#maxResponseBytes, options.timeoutMs);
+    const digest = answered.get(CAPABILITIES_DIGEST_HEADER);
+    if (options.plane === 'worker' && digest !== null && CAPABILITIES_DIGEST.test(digest)) {
+      this.#capabilitiesDigest = digest;
     }
-    const answer = this.#parseAnswer<T>(operation, bytes);
-    if (sent !== undefined) {
-      await this.#restoreAnswer(answer as Record<string, unknown>, sent, options.signal);
-    }
-    return answer;
-  }
-
-  /**
-   * Puts the capabilities back into a success answer and learns any tagged
-   * copy. A digest string it cannot resolve should not happen; the answer
-   * is never sent again to recover it, because a completion may already be
-   * committed and its answer can carry the next leased task. The answer is
-   * kept, and the capabilities are read from `GET /api/cluster/info` in its
-   * place (or left out when that read fails). When that read names the same
-   * digest for its answer capabilities, the transport holds that pair;
-   * otherwise it forgets the held digest, so the next request learns a
-   * tagged copy again.
-   */
-  async #restoreAnswer(answer: Record<string, unknown>, sent: CapabilitiesPair | null, signal: AbortSignal | undefined): Promise<void> {
-    const restored = restoreCapabilities(answer, sent);
-    if (restored.learned !== null) {
-      this.#capabilities.learn(restored.learned);
-    }
-    if (restored.unknownDigest === null) {
-      return;
-    }
-    this.#capabilities.forget();
-    const substitute = await this.#readAnswerCapabilities(signal);
-    fillUnresolved(restored.unresolved, substitute?.text ?? null);
-    // Requests sent afterwards start again from `none`, whatever was learned
-    // meanwhile, unless the read names the digest that could not be resolved.
-    const named = substitute?.digest ?? null;
-    if (substitute !== null && named !== null && restored.unknownDigests.every((digest) => digest === named)) {
-      this.#capabilities.learn({ digest: named, text: substitute.text });
-    } else {
-      this.#capabilities.forget();
-    }
-  }
-
-  /** Restores a refusal body's capabilities; an unresolvable digest is dropped, and the refusal stays the answer. */
-  #restoreRefusal(body: Record<string, unknown>, sent: CapabilitiesPair | null): void {
-    const restored = restoreCapabilities(body, sent);
-    if (restored.learned !== null) {
-      this.#capabilities.learn(restored.learned);
-    }
-    if (restored.unknownDigest !== null) {
-      this.#capabilities.forget();
-      fillUnresolved(restored.unresolved, null);
-    }
-  }
-
-  /**
-   * The capabilities a digest string stands for, read from
-   * `GET /api/cluster/info`, a read-only call, or `null`. That is
-   * `worker_protocol.answer_capabilities` with its
-   * `answer_capabilities_digest` (Native 3.72.0 and later), the object a
-   * digest names. A Server before 3.72.0 publishes only
-   * `worker_protocol.server_capabilities`, the full set, which is used in
-   * its place with no digest. It never throws: the answer being restored is
-   * already received.
-   */
-  async #readAnswerCapabilities(signal: AbortSignal | undefined): Promise<{ text: string; digest: string | null } | null> {
-    const timeout = AbortSignal.timeout(CAPABILITIES_READ_TIMEOUT_MS);
-    try {
-      const info = await this.request<Record<string, unknown>>('read server capabilities', '/cluster/info', {
-        plane: 'control',
-        signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
-      });
-      const protocol = info['worker_protocol'];
-      if (!isObject(protocol)) {
-        return null;
-      }
-      const answerCapabilities = protocol['answer_capabilities'];
-      if (isObject(answerCapabilities)) {
-        const digest = protocol['answer_capabilities_digest'];
-        return { text: JSON.stringify(answerCapabilities), digest: typeof digest === 'string' && ANSWER_DIGEST.test(digest) ? digest : null };
-      }
-      const capabilities = protocol['server_capabilities'];
-      return isObject(capabilities) ? { text: JSON.stringify(capabilities), digest: null } : null;
-    } catch {
-      return null;
-    }
+    return this.#parseAnswer<T>(operation, bytes);
   }
 
   /** The JSON object of an answer body, with any Avro JSON payloads turned back into binary envelopes. */

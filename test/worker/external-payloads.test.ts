@@ -165,39 +165,33 @@ describe('Worker external payloads', () => {
     });
   });
 
-  test('large command arguments and workflow results are stored by reference on Native 3.58.0 and later', async () => {
+  test('large command arguments and workflow results are stored by reference', async () => {
     const passthrough = defineWorkflow('test.passthrough', async (ctx, text: string) => {
       const echoed = await ctx.activity(echo, text);
       return echoed;
     });
-    for (const [version, offloadsArguments] of [
-      ['3.68.0', true],
-      ['3.57.0', false],
-    ] as const) {
-      const { server, storage, worker } = setup({ externalPayloads: { offload: true }, workflows: [passthrough], activities: [] });
-      storage.version = version;
-      server.workflowTasks.push(workflowTask({ run: `p-${version}`, type: 'test.passthrough', arguments: encodeArguments([big]), events: [['WorkflowStarted', {}]] }));
-      server.workflowTasks.push(
-        workflowTask({
-          run: `q-${version}`,
-          type: 'test.passthrough',
-          arguments: encodeArguments([big]),
-          events: [
-            ['WorkflowStarted', {}],
-            ['ActivityScheduled', { sequence: 1, activity_type: 'test.echo' }],
-            ['ActivityCompleted', { sequence: 1, result: toEnvelope(big) }],
-          ],
-        }),
-      );
-      await running(worker, async () => {
-        const completions = await server.until('/complete', 2);
-        const commands = completions.map((completion) => (completion.body['commands'] as Array<Record<string, unknown>>)[0]!);
-        const schedule = commands.find((command) => command['type'] === 'schedule_activity')!;
-        const complete = commands.find((command) => command['type'] === 'complete_workflow')!;
-        assert.equal(isExternalEnvelope(schedule['arguments']), offloadsArguments, version);
-        assert.ok(isExternalEnvelope(complete['result']), version);
-      });
-    }
+    const { server, worker } = setup({ externalPayloads: { offload: true }, workflows: [passthrough], activities: [] });
+    server.workflowTasks.push(workflowTask({ run: 'p', type: 'test.passthrough', arguments: encodeArguments([big]), events: [['WorkflowStarted', {}]] }));
+    server.workflowTasks.push(
+      workflowTask({
+        run: 'q',
+        type: 'test.passthrough',
+        arguments: encodeArguments([big]),
+        events: [
+          ['WorkflowStarted', {}],
+          ['ActivityScheduled', { sequence: 1, activity_type: 'test.echo' }],
+          ['ActivityCompleted', { sequence: 1, result: toEnvelope(big) }],
+        ],
+      }),
+    );
+    await running(worker, async () => {
+      const completions = await server.until('/complete', 2);
+      const commands = completions.map((completion) => (completion.body['commands'] as Array<Record<string, unknown>>)[0]!);
+      const schedule = commands.find((command) => command['type'] === 'schedule_activity')!;
+      const complete = commands.find((command) => command['type'] === 'complete_workflow')!;
+      assert.ok(isExternalEnvelope(schedule['arguments']));
+      assert.ok(isExternalEnvelope(complete['result']));
+    });
   });
 
   test('a query task reads its arguments and history by reference', async () => {

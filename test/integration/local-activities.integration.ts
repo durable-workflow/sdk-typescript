@@ -103,8 +103,6 @@ describe('local activities against a real Native Server', { skip }, () => {
       const calls = new Map<string, number>();
       await withWorker({ taskQueue, workflows: [checkout], activities: implementations(calls), stickyCacheSize }, async (worker) => {
         await registered(taskQueue);
-        const registration = worker.registration?.serverCapabilities['local_activities'] as Record<string, unknown> | undefined;
-        assert.equal(registration?.['supported'], true);
         const handle = await client().start(checkout, { workflowId: unique('local'), taskQueue, args: ['ada'] });
         assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(60_000) }), expected);
         const runId = handle.runId as string;

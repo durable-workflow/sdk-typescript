@@ -12,7 +12,6 @@
 
 import { avroJsonToPayload, payloadToAvroJson } from '../codec/avro-json.ts';
 import { randomUUID } from '../random.ts';
-import { serverAtLeast } from './version.ts';
 
 /** The ingress discovery members, under the top-level `capabilities` of `GET /api/cluster/info`. */
 export const AVRO_JSON_MEMBERS = {
@@ -28,12 +27,6 @@ export const AVRO_JSON_MEMBERS = {
 /** The workflow-task responses registration flag whose descriptor promises maps in stored order (server#1794). */
 export const AVRO_JSON_RESPONSES_V2 = 'avro_json_workflow_task_responses_v2';
 
-/**
- * Native 3.56.0 and older stored Avro JSON input maps in UTF-8 key order,
- * not in the order the writer sent. Avro JSON is used only with a later
- * Server, so a map replays in the order workflow code first saw.
- */
-const MAP_ORDER_RELEASE = [3, 57, 0] as const;
 const DISCOVERY_TTL_MS = 60_000;
 const DEFAULT_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_SCAN_DEPTH = 1024;
@@ -492,15 +485,11 @@ export class AvroJsonState {
   }
 
   #remember(info: Record<string, unknown>): AvroJsonDiscovery {
-    const version = typeof info['version'] === 'string' ? info['version'] : '';
-    const ordered = serverAtLeast(version, MAP_ORDER_RELEASE);
     const capabilities = record(info['capabilities']) ?? {};
     const members = new Set<string>();
-    if (ordered) {
-      for (const member of Object.values(AVRO_JSON_MEMBERS)) {
-        if (advertised(capabilities[member], 1)) {
-          members.add(member);
-        }
+    for (const member of Object.values(AVRO_JSON_MEMBERS)) {
+      if (advertised(capabilities[member], 1)) {
+        members.add(member);
       }
     }
     const worker = record(record(info['worker_protocol'])?.['server_capabilities']) ?? {};
@@ -510,7 +499,7 @@ export class AvroJsonState {
     const discovery = Object.freeze({
       read: this.#now(),
       members,
-      responses: ordered && advertised(worker[AVRO_JSON_RESPONSES_V2], 2),
+      responses: advertised(worker[AVRO_JSON_RESPONSES_V2], 2),
       payloadBytes,
       completionBytes: positive(limits?.['max_workflow_task_completion_bytes'], payloadBytes),
     });

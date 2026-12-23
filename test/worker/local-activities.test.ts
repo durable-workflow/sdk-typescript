@@ -23,14 +23,6 @@ import { FakeServer, workflowTask } from './fake-server.ts';
 
 const charge = defineActivity<[string], string>('test.charge');
 
-const LOCAL_CAPABILITY = { supported: true, version: 1, command_type: 'record_local_activity' };
-
-function localServer(): FakeServer {
-  const server = new FakeServer();
-  server.capabilities = { ...server.capabilities, local_activities: LOCAL_CAPABILITY };
-  return server;
-}
-
 function worker(server: FakeServer, options: Partial<WorkerOptions>): Worker {
   return new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', workerId: 'worker-1', fetch: server.fetch, ...options });
 }
@@ -56,7 +48,7 @@ function commandsOf(body: Record<string, unknown> | undefined): Array<Record<str
 
 describe('local activity registration', () => {
   test('a workflow worker declares local_activities in its capabilities and manifest', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     const definition = defineWorkflow('test.local.noop', async () => null);
     await running(worker(server, { workflows: [definition] }), async () => {
       const [registration] = await server.until('/worker/register');
@@ -66,7 +58,7 @@ describe('local activity registration', () => {
   });
 
   test('an activity-only worker declares it unsupported', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     await running(worker(server, { activities: [implementActivity(charge, async (_ctx, _name) => 'x')] }), async () => {
       const [registration] = await server.until('/worker/register');
       assert.ok(!(registration?.body['capabilities'] as string[]).includes('local_activities'));
@@ -77,7 +69,7 @@ describe('local activity registration', () => {
 
 describe('local activities in workflow tasks', () => {
   test('runs the attempt in the task, renews the lease and sends record_local_activity with the result', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let seen: ActivityInfo | undefined;
     const definition = defineWorkflow('test.local.charge', async (ctx, name: string) => {
       const receipt = await ctx.localActivity(charge, name);
@@ -121,7 +113,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('retries a failing attempt with the policy backoff and reports every attempt', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let calls = 0;
     const retried = withActivityOptions(charge, { retryPolicy: { maxAttempts: 3, backoffSeconds: [0] } });
     const definition = defineWorkflow('test.local.retry', async (ctx) => ctx.localActivity(retried, 'x'));
@@ -155,7 +147,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('a non-retryable failure stops the retries and carries its details; the workflow sees an ActivityFailure', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let calls = 0;
     const retried = withActivityOptions(charge, { retryPolicy: { maxAttempts: 5, nonRetryableErrorTypes: ['Declined'] } });
     const definition = defineWorkflow('test.local.declined', async (ctx) => {
@@ -185,7 +177,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('an attempt past its start-to-close timeout is stopped and reported timed out', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let reason: unknown;
     const bounded = withActivityOptions(charge, { startToCloseTimeout: 1 });
     const definition = defineWorkflow('test.local.timeout', async (ctx) => {
@@ -218,7 +210,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('an activity this worker does not register fails the workflow task, so a fixed deployment resumes the run', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     const definition = defineWorkflow('test.local.missing', async (ctx) => ctx.localActivity(charge, 'x'));
     server.workflowTasks.push(startTask('r5', 'test.local.missing'));
     await running(worker(server, { workflows: [definition] }), async () => {
@@ -230,20 +222,8 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
-  test('a Server without the capability gets a refusal, and nothing runs', async () => {
-    const server = new FakeServer();
-    let calls = 0;
-    const definition = defineWorkflow('test.local.nocap', async (ctx) => ctx.localActivity(charge, 'x'));
-    server.workflowTasks.push(startTask('r6', 'test.local.nocap'));
-    await running(worker(server, { workflows: [definition], activities: [implementActivity(charge, async (_ctx, _name) => String(++calls))] }), async () => {
-      const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
-      assert.equal(calls, 0);
-    });
-  });
-
   test('a refused lease renewal abandons the claim: nothing runs and nothing is reported', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let calls = 0;
     server.handlers.set('/heartbeat', (_body, path) =>
       path.startsWith('/worker/workflow-tasks/') ? { status: 409, body: { reason: 'lease_expired', message: 'the lease expired' } } : undefined,
@@ -260,7 +240,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test("a run cancellation that arrives during the attempt stops it and abandons the claim, as Go does", async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let renewals = 0;
     let reason: unknown;
     server.handlers.set('/heartbeat', (_body, path) => {
@@ -294,7 +274,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('shutdown gives a running local attempt the grace period, then stops it and reports nothing', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let reason: unknown;
     let started = false;
     const definition = defineWorkflow('test.local.shutdown', async (ctx) => ctx.localActivity(charge, 'x'));

@@ -68,7 +68,6 @@ export {
 } from './errors.ts';
 export { Saga } from './saga.ts';
 export type {
-  CancellationScopeCapability,
   CheckpointStep,
   Command,
   CommandStep,
@@ -77,14 +76,13 @@ export type {
   DeliveryAnswer,
   HistoryBudgetFigures,
   HistoryEvent,
-  LocalActivitiesCapability,
+  HostFeature,
   LocalActivityAttemptReport,
   LocalActivityHeartbeatReport,
   LocalActivityReport,
   LocalActivityRequest,
   LocalActivityRetryPolicy,
   OpenScopeStep,
-  ServerCapabilities,
   Step,
   TaskClaim,
   WorkflowTaskRoutes,

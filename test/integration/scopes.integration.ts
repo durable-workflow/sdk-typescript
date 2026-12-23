@@ -18,7 +18,6 @@ import {
   implementActivity,
   replay,
   type ScopeContext,
-  type ServerCapabilities,
   type WorkflowDefinition,
   withActivityOptions,
 } from '../../src/index.ts';
@@ -128,19 +127,8 @@ const runCancellation = defineWorkflow('it.scopes.run', async (ctx) => {
   }
 });
 
-let serverCapabilities: ServerCapabilities | undefined;
-
-async function capabilities(): Promise<ServerCapabilities> {
-  if (serverCapabilities === undefined) {
-    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    const protocol = info['worker_protocol'] as Record<string, unknown>;
-    serverCapabilities = protocol['server_capabilities'] as ServerCapabilities;
-  }
-  return serverCapabilities;
-}
-
 async function replayRecorded(definition: WorkflowDefinition<readonly unknown[], unknown>, events: readonly HistoryEvent[]): Promise<string> {
-  const result = await replay(definition, events, { capabilities: await capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
+  const result = await replay(definition, events, { decodePayload: (payload) => fromEnvelope(payload) });
   assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
   assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
   assert.deepEqual(result.steps, [], 'replaying the recorded history sends nothing new');

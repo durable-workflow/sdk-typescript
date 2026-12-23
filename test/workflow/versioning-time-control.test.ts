@@ -231,20 +231,19 @@ describe('continue-as-new target build', () => {
     return ctx.continueAsNew([round + 1], { targetBuild: 'promoted' });
   });
 
-  test('sends target_build when the registration negotiated it, and replays without it', async () => {
-    const negotiated = options({ input: [1], capabilities: { ...options().capabilities, continue_as_new_target_build: true } });
+  test('sends target_build, and replays where it is missing', async () => {
+    const negotiated = options({ input: [1] });
     const { results, history } = await drive(promoted as Definition, [(h) => h.fire(1)], negotiated);
     assert.deepEqual(commands(results[1]), [{ type: 'continue_as_new', arguments: [2], target_build: 'promoted' }]);
-    // A recorded continuation replays on a worker that did not negotiate it.
     const replayed = await replaysClean(promoted as Definition, history, [1]);
     assert.equal(replayed.outcome, 'continued');
   });
 
-  test('a new continuation with a target build is refused without the capability', async () => {
-    const { results } = await drive(promoted as Definition, [(h) => h.fire(1)], options({ input: [1] }));
+  test('a new continuation with a target build is refused where it is missing', async () => {
+    const { results } = await drive(promoted as Definition, [(h) => h.fire(1)], options({ input: [1], missing: ['target_build'] }));
     const refused = results[1] as ActivationResult;
     assert.equal(refused.outcome, 'refused');
-    assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'continue_as_new_target_build');
+    assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'target_build');
   });
 
   test("an unknown target build is a TypeError in workflow code", async () => {
@@ -358,15 +357,15 @@ describe('timeout cleanup', () => {
 describe("a child's timeout cleanup allowance", () => {
   const child = defineWorkflow('test.cleanup-child', async () => 'child');
 
-  test('is sent as timeout_cleanup_seconds when the Server advertises timeout cleanup', async () => {
+  test('is sent as timeout_cleanup_seconds', async () => {
     const parent = defineWorkflow('test.cleanup-parent', async (ctx) => ctx.child(child, { executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }));
-    const { results } = await drive(parent as Definition, [], options({ capabilities: { ...options().capabilities, timeout_cleanup: true } }));
+    const { results } = await drive(parent as Definition, [], options());
     assert.equal(commands(results[0])[0]?.['timeout_cleanup_seconds'], 10);
   });
 
-  test('a new child that reserves it is refused when the Server does not advertise it', async () => {
+  test('a new child that reserves it is refused where it is missing', async () => {
     const parent = defineWorkflow('test.cleanup-parent-refused', async (ctx) => ctx.child(child, { runTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }));
-    const { results } = await drive(parent as Definition, []);
+    const { results } = await drive(parent as Definition, [], options({ missing: ['timeout_cleanup'] }));
     const refused = results[0] as ActivationResult;
     assert.equal(refused.outcome, 'refused');
     assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'timeout_cleanup');
@@ -380,7 +379,7 @@ describe("a child's timeout cleanup allowance", () => {
       [{ executionTimeoutSeconds: 60, runTimeoutSeconds: 10, timeoutCleanupSeconds: 10 }, /each longer/],
     ] as const) {
       const parent = defineWorkflow('test.cleanup-parent-bad', async (ctx) => ctx.child(child, options_));
-      const result = await replay(parent as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], options({ capabilities: { timeout_cleanup: true } }));
+      const result = await replay(parent as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], options());
       assert.equal(result.outcome, 'failed', JSON.stringify(options_));
       assert.match(result.outcome === 'failed' ? result.failure.message : '', pattern);
     }

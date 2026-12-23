@@ -3,6 +3,7 @@
 
 import { CodecError } from '../codec/errors.ts';
 import type { ActivityFailureCause } from '../failure.ts';
+import type { HostFeature } from './protocol.ts';
 
 /**
  * Why the SDK refused an authored shape. Every refusal happens before a
@@ -31,7 +32,7 @@ export type RefusalKind =
   | 'operation_after_completion'
   /** A scope cancellation reached an await this SDK cannot deliver at. */
   | 'unsupported_delivery_boundary'
-  /** The Server does not advertise a capability the shape needs. */
+  /** The worker lacks an option that the shape needs, or the test environment doesn't have it. */
   | 'unsupported_capability'
   /** An operation this SDK does not implement. */
   | 'unsupported_operation'
@@ -56,18 +57,18 @@ export interface Refusal {
   message: string;
   /** Always `true`: the refusal happened before any step was sent. */
   before_steps: true;
-  /** For `unsupported_capability`, the Server capability the shape needs. */
-  capability?: string;
+  /** For `unsupported_capability`, what the shape needs. */
+  capability?: HostFeature;
 }
 
 /** A typed authoring error: the workflow's shape cannot be expressed on the wire. */
 export class WorkflowShapeError extends Error {
   /** Why the shape was refused. */
   readonly kind: RefusalKind;
-  /** The Server capability the shape needs, when that is the reason. */
-  readonly capability: string | undefined;
+  /** What the shape needs and the run's host lacks, when that is the reason. */
+  readonly capability: HostFeature | undefined;
 
-  constructor(kind: RefusalKind, message: string, capability?: string) {
+  constructor(kind: RefusalKind, message: string, capability?: HostFeature) {
     super(message);
     this.name = 'WorkflowShapeError';
     this.kind = kind;

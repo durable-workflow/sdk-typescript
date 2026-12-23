@@ -71,18 +71,6 @@ async function running(subject: Worker, body: (stop: () => Promise<void>) => Pro
   }
 }
 
-function withSuffixClusterInfo(server: FakeServer, supported = true): void {
-  server.handlers.set('/cluster/info', () => ({
-    status: 200,
-    body: {
-      capabilities: {},
-      worker_protocol: {
-        server_capabilities: supported ? { sticky_history_suffix: { supported: true, version: 1 } } : {},
-      },
-    },
-  }));
-}
-
 function started(sequence = 1, args: readonly unknown[] = ['ada']): HistoryEvent {
   return {
     sequence,
@@ -120,9 +108,8 @@ function activityCompleted(sequence: number, commandSequence: number, value: str
 }
 
 describe('Sticky execution registration', () => {
-  test('registers sticky_execution and sticky_history_suffix when cluster info advertises suffixes', async () => {
+  test('registers sticky_execution and sticky_history_suffix', async () => {
     const server = new FakeServer();
-    withSuffixClusterInfo(server, true);
     await running(createWorker(server), async () => {
       const [registration] = await server.until('/worker/register');
       const caps = registration?.body['capabilities'] as string[];
@@ -133,22 +120,8 @@ describe('Sticky execution registration', () => {
     });
   });
 
-  test('omits sticky_history_suffix when cluster info does not advertise it', async () => {
-    const server = new FakeServer();
-    withSuffixClusterInfo(server, false);
-    await running(createWorker(server), async () => {
-      const [registration] = await server.until('/worker/register');
-      const caps = registration?.body['capabilities'] as string[];
-      const manifest = registration?.body['capability_manifest'] as Record<string, unknown>;
-      assert.ok(caps.includes('sticky_execution'));
-      assert.ok(!caps.includes('sticky_history_suffix'));
-      assert.deepEqual(manifest['sticky_execution'], { supported: true, minimum_protocol_version: '1.18' });
-    });
-  });
-
   test('disables sticky_execution for stickyCacheSize 0 and for activity-only workers', async () => {
     const coldServer = new FakeServer();
-    withSuffixClusterInfo(coldServer, true);
     await running(createWorker(coldServer, { stickyCacheSize: 0 }), async () => {
       const [registration] = await coldServer.until('/worker/register');
       const caps = registration?.body['capabilities'] as string[];
@@ -159,7 +132,6 @@ describe('Sticky execution registration', () => {
     });
 
     const activityOnlyServer = new FakeServer();
-    withSuffixClusterInfo(activityOnlyServer, true);
     await running(createWorker(activityOnlyServer, { workflows: [] }), async () => {
       const [registration] = await activityOnlyServer.until('/worker/register');
       const caps = registration?.body['capabilities'] as string[];
@@ -180,7 +152,6 @@ describe('Sticky execution registration', () => {
 describe('Sticky execution claims, suffix merge and miss refetch', () => {
   test('sends sticky_cache on open completions, merges suffixes on hit and omits sticky_cache on terminal close', async () => {
     const server = new FakeServer();
-    withSuffixClusterInfo(server, true);
     const e1 = started(1, ['ada']);
     const e2 = activityScheduled(2, 1, 'ada-1');
     const e3 = activityCompleted(3, 1, 'ok:ada-1');
@@ -268,32 +239,8 @@ describe('Sticky execution claims, suffix merge and miss refetch', () => {
     });
   });
 
-  test('omits history_last_sequence from sticky_cache when sticky_history_suffix was not negotiated', async () => {
-    const server = new FakeServer();
-    withSuffixClusterInfo(server, false);
-    server.workflowTasks.push(
-      rawWorkflowTask({
-        task_id: 'wt-nosuffix',
-        workflow_id: 'wf-nosuffix',
-        run_id: 'run-nosuffix',
-        workflow_type: 'sticky.two-step',
-        lease_owner: 'worker-sticky-1',
-        arguments: encodeArguments(['ada']),
-        history_events: [started(1, ['ada'])],
-      }),
-    );
-
-    await running(createWorker(server), async () => {
-      const [complete] = await server.until('/wt-nosuffix/complete');
-      const sticky = complete?.body['sticky_cache'] as Record<string, unknown>;
-      assert.equal(sticky['build_id'], `durable-workflow-typescript/${SDK_VERSION}`);
-      assert.equal('history_last_sequence' in sticky, false);
-    });
-  });
-
   test('refetches full history from sequence 1 on a suffix miss and never activates on the suffix alone', async () => {
     const server = new FakeServer();
-    withSuffixClusterInfo(server, true);
     const e1 = started(1, ['ada']);
     const e2 = activityScheduled(2, 1, 'ada-1');
     const e3 = activityCompleted(3, 1, 'ok:ada-1');
@@ -338,7 +285,6 @@ describe('Sticky execution claims, suffix merge and miss refetch', () => {
 
   test('replays cold and counts forced_cold_replay when Native sets sticky_replay_mode to forced_cold_replay', async () => {
     const server = new FakeServer();
-    withSuffixClusterInfo(server, true);
     let executions = 0;
     const counting = defineWorkflow('sticky.counting', async (ctx) => {
       executions++;
@@ -410,7 +356,6 @@ describe('An outcome recorded while a signal task was leased', () => {
       { signals: [ping] },
     );
     const server = new FakeServer();
-    withSuffixClusterInfo(server, true);
     const task = (id: string, after: number, events: HistoryEvent[], fields: Record<string, unknown> = {}): Record<string, unknown> =>
       rawWorkflowTask({
         task_id: id,
@@ -465,7 +410,6 @@ describe('Sticky histories that cannot be replayed', () => {
   ] as const) {
     test(`a refetched history that ${name} fails the task without running workflow code`, async () => {
       const server = new FakeServer();
-      withSuffixClusterInfo(server, true);
       server.handlers.set('/wt-short/history', () => ({ status: 200, body: pages() }));
       let executions = 0;
       const counting = defineWorkflow('sticky.two-step', async () => {
@@ -580,7 +524,6 @@ describe('Late SignalReceived.payload.workflow_sequence rule (OpenAPI 107)', () 
 
   test('worker hits cache on late workflow_sequence and falls back to cold replay on mismatch without failing the task', async () => {
     const server = new FakeServer();
-    withSuffixClusterInfo(server, false);
     let runs = 0;
     const trackedSignal = defineWorkflow(
       'sticky.signal-tracked',

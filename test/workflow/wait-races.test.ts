@@ -112,17 +112,8 @@ describe('a signal applied after the activity that leads to the wait', () => {
   const events = (rows: readonly Row[]): HistoryEvent[] =>
     rows.map(([event_type, payload], index) => ({ sequence: index + 1, event_type, payload, recorded_at: `2026-01-01T00:00:${String(index).padStart(2, '0')}Z` }) as unknown as HistoryEvent);
 
-  const capabilities = {
-    selection_member_pairs: [
-      ['child', 'signal'],
-      ['group', 'signal'],
-      ['signal', 'signal'],
-      ['timer', 'condition'],
-    ],
-  } as never;
-
   async function play(run: (ctx: WorkflowContext) => Promise<unknown>, rows: readonly Row[], claimed?: string, inTask = claimed !== undefined) {
-    const workflow = new WorkflowRun(defineWorkflow('late', run, { signals: [go, stop] }) as never, { capabilities, decodePayload: (payload) => fromEnvelope(payload) });
+    const workflow = new WorkflowRun(defineWorkflow('late', run, { signals: [go, stop] }) as never, { decodePayload: (payload) => fromEnvelope(payload) });
     try {
       const result = await workflow.activate(events(rows), claimed === undefined ? undefined : { kind: 'signal', signalId: claimed }, inTask ? ({} as never) : undefined);
       return {
@@ -365,7 +356,7 @@ describe('a signal applied after the activity that leads to the wait', () => {
 
         test(`${name}: a run kept in memory goes on the same way`, async () => {
           const rows = [start, received(signal, 's1', 'ada')];
-          const workflow = new WorkflowRun(defineWorkflow('late', code, { signals: [go, stop] }) as never, { capabilities, decodePayload: (payload) => fromEnvelope(payload) });
+          const workflow = new WorkflowRun(defineWorkflow('late', code, { signals: [go, stop] }) as never, { decodePayload: (payload) => fromEnvelope(payload) });
           assert.deepEqual((await workflow.activate(events(rows), undefined, {} as never)).steps, []);
           const next = await workflow.activate(events(rows), { kind: 'signal', signalId: 's1' }, {} as never);
           assert.deepEqual(next.steps.map((step) => (step.kind === 'command' ? step.command['type'] : step.kind)), ['schedule_activity']);

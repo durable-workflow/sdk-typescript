@@ -59,13 +59,7 @@ const localImplementation = implementActivity(localProbe, (ctx) => {
 });
 
 describe('heartbeat resume against a real Native Server', { skip }, () => {
-  test('a retry resumes from the checkpoint the failed attempt heartbeated', async (t) => {
-    const info = await client().transport.request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    const advertised = ((info['worker_protocol'] as Record<string, unknown>)['server_capabilities'] as Record<string, unknown>)['activity_heartbeat_resume'];
-    if ((advertised as Record<string, unknown> | undefined)?.['supported'] !== true) {
-      t.skip('the Server does not advertise activity_heartbeat_resume');
-      return;
-    }
+  test('a retry resumes from the checkpoint the failed attempt heartbeated', async () => {
     const taskQueue = unique('ts-it-heartbeat-resume');
     await withWorker({ taskQueue, workflows: [batchWorkflow], activities: [batchImplementation, localImplementation] }, async () => {
       await registered(taskQueue);

@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { ApplicationFailure, defineSignal, defineUpdate, defineWorkflow, WorkflowRun } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive } from './support.ts';
 
 const add = defineSignal<[number]>('test.add');
@@ -41,7 +40,7 @@ const account = defineWorkflow(
 
 async function replayed(signals: number[]): Promise<WorkflowRun> {
   const { history } = await drive(account, signals.map((amount) => (h) => h.signal('test.add', [amount])));
-  const run = new WorkflowRun(account, { capabilities: capabilities() });
+  const run = new WorkflowRun(account);
   const result = await run.activate(history.events);
   assert.equal(result.outcome, 'open', JSON.stringify(result));
   return run;
@@ -89,7 +88,7 @@ describe('update validators', () => {
         },
         { signals: [done], updates: [withdraw], updateValidators: [withdraw] },
       );
-      const run = new WorkflowRun(definition, { capabilities: capabilities() });
+      const run = new WorkflowRun(definition);
       await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
       const verdict = run.validateUpdate('test.withdraw', [1]);
       assert.equal(verdict.found, true);

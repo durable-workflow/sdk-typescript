@@ -48,13 +48,14 @@ import {
   WorkflowShapeError,
 } from './errors.ts';
 import {
-  admittedSelectionPairs,
+  admitsPair,
   type Command,
   type DeliverScopeStep,
   FRAME_FIELDS,
   groupPrefix,
   type HistoryBudgetFigures,
   type HistoryEvent,
+  type HostFeature,
   INFORMATION_EVENTS,
   isRecordEvent,
   type LocalActivityReport,
@@ -64,7 +65,6 @@ import {
   resumesAtAdmission,
   START_PREFIX_EVENTS,
   selectionKind,
-  type ServerCapabilities,
   type Step,
   type TaskClaim,
   timeoutCleanupOutcome,
@@ -175,21 +175,8 @@ const CALL_KIND: Record<OpKind, string> = {
   service: 'service_operation',
 };
 
-/** The scope member kind of each operation, as `cancellation_scopes.member_kinds` names it. */
-const MEMBER_KIND: Record<OpKind, string> = {
-  activity: 'activity',
-  timer: 'timer',
-  signal: 'signal_wait',
-  condition: 'condition_wait',
-  child: 'child_workflow',
-  service: 'service_operation',
-};
-
-/** A Server whose capability has no `delivery_call_kinds` delivers at every kind except `selection_handle`. */
 /** The fences a run delivery records before `CooperativeCancellationDelivered`. */
 const RUN_DELIVERY_FENCES: ReadonlySet<string> = new Set(['ActivityCancelled', 'TimerCancelled', 'SignalWaitCancelled', 'ConditionWaitCancelled']);
-
-const DEFAULT_DELIVERY_CALL_KINDS: readonly string[] = ['activity', 'local_activity', 'timer', 'condition', 'signal', 'child', 'parallel'];
 
 /** Commands a scope-prefix checkpoint cannot carry: they close the turn or report an outcome. */
 const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
@@ -453,11 +440,8 @@ export interface ChaosOptions {
 export interface WorkflowRunOptions {
   /** The workflow's input arguments. */
   input?: readonly unknown[];
-  /**
-   * The Server's capabilities, as worker registration or discovery returned
-   * them. {@link replay} assumes all of them without this option.
-   */
-  capabilities?: ServerCapabilities;
+  /** What the run's host lacks (default nothing). A workflow that uses one of these is refused. */
+  missing?: readonly HostFeature[];
   /** Synchronous workflow-task routes for steps history has not recorded yet. */
   routes?: WorkflowTaskRoutes;
   /** Converts a recorded result payload into the value workflow code sees. */
@@ -815,7 +799,7 @@ export interface ChildWorkflowOptions {
    * non-retryable, or whose type `nonRetryableErrorTypes` lists, is not
    * retried. Without a policy the child runs once. Each retry is a new run
    * of the same child workflow id, and the parent sees only the last run's
-   * outcome. Needs the Server's `child_workflow_retry_policy` capability.
+   * outcome.
    */
   retryPolicy?: ActivityRetryPolicy;
   /**
@@ -824,8 +808,8 @@ export interface ChildWorkflowOptions {
    * deadline the child's workflow code receives a {@link CancelledError}
    * with `cancellationCause: 'timeout'` and may clean up before the hard
    * deadline. Needs `executionTimeoutSeconds` or `runTimeoutSeconds`, each
-   * longer than the allowance, and the Server's `timeout_cleanup`
-   * capability; a worker on the child's queue must advertise it too.
+   * longer than the allowance, and a worker on the child's queue that runs
+   * this workflow type.
    */
   timeoutCleanupSeconds?: number;
 }
@@ -839,10 +823,9 @@ export interface ContinueAsNewOptions {
   /**
    * The build the new run starts on: `inherited` (the Server's default)
    * keeps this run's build, and `promoted` moves it to the task queue's
-   * promoted build. Needs the `continue_as_new_target_build` capability,
-   * which the worker negotiates at registration (protocol 1.21). When the
-   * queue has no promoted build, the Server refuses the completion and the
-   * worker fails the task, so it is retried later.
+   * promoted build. When the queue has no promoted build, the Server
+   * refuses the completion and the worker fails the task, so it is retried
+   * later.
    */
   targetBuild?: 'inherited' | 'promoted';
 }
@@ -1438,7 +1421,6 @@ class RunCore {
   readonly notCompared: string[] = [];
   #argumentsChanged = false;
   readonly #options: WorkflowRunOptions;
-  readonly #pairs: ReadonlySet<string>;
   readonly #scheduler: MacrotaskScheduler;
   #definition: WorkflowDefinition<readonly unknown[], unknown> | null;
   #history: HistoryEvent[] = [];
@@ -1574,7 +1556,6 @@ class RunCore {
     }
     this.#definition = definition;
     this.#options = options;
-    this.#pairs = admittedSelectionPairs(options.capabilities ?? {});
     this.#stagedPatches = checkStagedPatchIds('stagedPatchIds', options.stagedPatchIds ?? []);
     this.#scheduler = options.scheduler ?? defaultScheduler();
     this.rootScope = this.#newScope(null, false);
@@ -1945,7 +1926,6 @@ class RunCore {
           new WorkflowShapeError(
             'unsupported_history_event',
             `history records ${external.label} at sequence ${sequence} without its outcome; Native records ExternalSignalDelivered or ExternalSignalFailed in the completion that sends the signal`,
-            'signal_external_workflow',
           ),
         );
         return;
@@ -1957,7 +1937,6 @@ class RunCore {
           new WorkflowShapeError(
             'unsupported_history_event',
             `history records ${local.label} at sequence ${sequence} without its outcome; this SDK records a local activity's attempts and outcome together and cannot continue an attempt started through the prepared local activity routes`,
-            'local_activities',
           ),
         );
         return;
@@ -2459,7 +2438,7 @@ class RunCore {
       return promise;
     }
     if (!scope.root) {
-      this.#admitScopeMember(kind, member !== null, fields, label);
+      this.#admitScopeMember(kind, member !== null, label);
     }
     const op: OpState = {
       kind,
@@ -2502,22 +2481,18 @@ class RunCore {
     return promise;
   }
 
-  /** Refuses, before anything is sent, a scope member the Server's `cancellation_scopes` capability does not admit. */
-  #admitScopeMember(kind: OpKind, grouped: boolean, fields: Record<string, unknown>, label: string): void {
-    const capability = this.#options.capabilities?.cancellation_scopes;
-    let refusal: string | null = null;
-    const policy = fields['cancellation_policy'];
-    if (capability?.member_kinds !== undefined && !capability.member_kinds.includes(MEMBER_KIND[kind])) {
-      refusal = `the Server does not admit a ${MEMBER_KIND[kind]} in a cancellation scope (member_kinds)`;
-    } else if (kind === 'child' && grouped) {
-      refusal = 'Native does not admit a grouped child workflow in a cancellation scope';
-    } else if (kind === 'activity' && typeof policy === 'string' && capability?.activity_cancellation_policies !== undefined && !capability.activity_cancellation_policies.includes(policy)) {
-      refusal = `the Server does not admit cancellation policy ${policy} for a scoped activity (activity_cancellation_policies)`;
-    } else if (kind === 'child' && typeof policy === 'string' && capability?.child_cancellation_policies !== undefined && !capability.child_cancellation_policies.includes(policy)) {
-      refusal = `the Server does not admit cancellation policy ${policy} for a scoped child workflow (child_cancellation_policies)`;
+  /** Whether the run's host lacks something that a new step needs. A recorded step replays anywhere. */
+  #lacks(feature: HostFeature): boolean {
+    return this.#options.missing?.includes(feature) === true;
+  }
+
+  /** Refuses, before anything is sent, a scope member that the Server does not admit. */
+  #admitScopeMember(kind: OpKind, grouped: boolean, label: string): void {
+    if (kind === 'service') {
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot run in a cancellation scope: the Server does not admit a service operation there`));
     }
-    if (refusal !== null) {
-      throw this.#poison(new WorkflowShapeError('unsupported_capability', `${label} cannot join its cancellation scope: ${refusal}`, 'cancellation_scopes'));
+    if (kind === 'child' && grouped) {
+      throw this.#poison(new WorkflowShapeError('unsupported_group_member', `${label} cannot be grouped in a cancellation scope: the Server does not admit a grouped child workflow there`));
     }
   }
 
@@ -2578,7 +2553,6 @@ class RunCore {
         new WorkflowShapeError(
           'unsupported_selection_shape',
           `${label} takes exactly two members; Native selections have two`,
-          'selection_member_pairs',
         ),
       );
     }
@@ -2749,7 +2723,7 @@ class RunCore {
     }
     if (op.kind === 'child' && !combinator.scope.root) {
       throw this.#poison(
-        new WorkflowShapeError('unsupported_capability', `${combinator.label} member ${index} (${op.label}) cannot be grouped in a cancellation scope; Native does not admit a grouped child workflow in a scope`, 'cancellation_scopes'),
+        new WorkflowShapeError('unsupported_group_member', `${combinator.label} member ${index} (${op.label}) cannot be grouped in a cancellation scope: the Server does not admit a grouped child workflow there`),
       );
     }
     if (op.scope !== combinator.scope) {
@@ -2854,13 +2828,11 @@ class RunCore {
 
   #checkPair(combinator: CombinatorState): void {
     const [first, second] = combinator.members.map((member) => (member.held ? member.heldKind : member.group !== null ? 'group' : (member.op as OpState).kind));
-    // A recorded pair replays on any Server, and offline.
-    if (!this.#pairs.has(`${String(first)}+${String(second)}`) && this.#nextRecord() === undefined) {
+    if (!admitsPair(String(first), String(second))) {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_selection_shape',
-          `${combinator.label} of a ${String(first)} and a ${String(second)} is not in server_capabilities.selection_member_pairs; Native would refuse it, and ungrouped commands would not record which member won`,
-          'selection_member_pairs',
+          `${combinator.label} of a ${String(first)} and a ${String(second)} is a pair that the Server refuses, and ungrouped commands would not record which member won`,
         ),
       );
     }
@@ -2907,15 +2879,6 @@ class RunCore {
     this.#assertCanSchedule();
     if (typeof body !== 'function') {
       throw new TypeError('ctx.cancellationScope() takes an async function');
-    }
-    if (this.#options.capabilities?.cancellation_scopes?.supported !== true) {
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_capability',
-          'the Server does not advertise cancellation_scopes (worker protocol 1.20)',
-          'cancellation_scopes',
-        ),
-      );
     }
     const handle = this.#track(new DurablePromise<T>());
     parent = this.#target(parent);
@@ -3465,7 +3428,7 @@ class RunCore {
         ? 'was called while the run cleans up after its cancellation; Native does not accept start_service_operation then'
         : null;
     if (refusal !== null) {
-      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} ${refusal}`, 'start_service_operation'));
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} ${refusal}`));
     }
     return this.createOp(scope, null, 'service', fields, label);
   }
@@ -3514,18 +3477,6 @@ class RunCore {
   /** Records a memo or search-attribute upsert at its place in the command stream. */
   upsert(kind: 'memo' | 'search attributes', command: Command): void {
     this.#assertCanSchedule();
-    const capability = kind === 'memo' ? 'memo_upserts' : 'search_attribute_upserts';
-    if (this.#options.capabilities?.[capability] !== true) {
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_capability',
-          kind === 'memo'
-            ? 'the Server does not advertise workflow_memo_updates, so a workflow cannot upsert its memo'
-            : 'the Server does not advertise typed_search_attributes, so a workflow cannot upsert search attributes',
-          kind === 'memo' ? 'workflow_memo_updates' : 'typed_search_attributes',
-        ),
-      );
-    }
     this.#slots.push({
       type: 'upsert',
       command,
@@ -3550,7 +3501,6 @@ class RunCore {
         new WorkflowShapeError(
           'unsupported_operation',
           `${label} was sent in a cancellation scope; Native does not admit signal_external_workflow as a scope member. Send it outside the scope`,
-          'signal_external_workflow',
         ),
       );
     }
@@ -3559,7 +3509,6 @@ class RunCore {
         new WorkflowShapeError(
           'unsupported_operation',
           `${label} was sent while the run cleans up after its cancellation; Native does not accept signal_external_workflow then`,
-          'signal_external_workflow',
         ),
       );
     }
@@ -3580,13 +3529,12 @@ class RunCore {
         new WorkflowShapeError(
           'unsupported_operation',
           `${label} was called in a cancellation scope; Native admits a local activity into a scope only through its prepared local activity routes, which this SDK does not use. Call it outside the scope`,
-          'local_activities',
         ),
       );
     }
     const checked = localActivityFields(options);
     if ('refusal' in checked) {
-      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot be sent: ${checked.refusal}`, 'local_activities'));
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot be sent: ${checked.refusal}`));
     }
     const promise = this.#track(new DurablePromise<unknown>());
     const call = callSite(WorkflowContext.prototype.localActivity);
@@ -4704,7 +4652,6 @@ class RunCore {
         new WorkflowShapeError(
           'unsupported_operation',
           `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}. Open the scope before it, or after waiting for an activity or a timer`,
-          'cancellation_scopes',
         ),
       );
     }
@@ -4856,13 +4803,12 @@ class RunCore {
 
   /** Sends continue-as-new. */
   #commitContinue(command: Command): void {
-    if (command['target_build'] !== undefined && this.#nextRecord() === undefined && this.#options.capabilities?.continue_as_new_target_build !== true) {
-      // A recorded continuation replays on any worker; a new one needs the negotiated capability.
+    if (command['target_build'] !== undefined && this.#nextRecord() === undefined && this.#lacks('target_build')) {
       this.#refuse(
         new WorkflowShapeError(
           'unsupported_capability',
-          "continue-as-new with a target build needs the continue_as_new_target_build capability, which this worker's registration did not negotiate",
-          'continue_as_new_target_build',
+          'continue-as-new with a target build needs a Server that routes runs to builds',
+          'target_build',
         ),
       );
       return;
@@ -5107,10 +5053,9 @@ class RunCore {
       this.#nondeterministic(`the workflow made ${slot.label} where history records ${recordedLabel(recorded)}`, typeof at === 'number' ? at : null, recorded.event_type);
       return false;
     }
-    if (recorded === undefined && this.#options.capabilities?.workflow_stream_directives !== true) {
-      // A recorded directive replays on any Server; a new one needs a Server that applies it.
+    if (recorded === undefined && this.#lacks('workflow_streams')) {
       this.#refuse(
-        new WorkflowShapeError('unsupported_capability', `${slot.label} needs the Server's workflow_stream_directives capability, which it does not advertise`, 'workflow_stream_directives'),
+        new WorkflowShapeError('unsupported_capability', `${slot.label} needs a Server that stores workflow streams`, 'workflow_streams'),
       );
       return false;
     }
@@ -5135,13 +5080,6 @@ class RunCore {
     if (recorded !== undefined && recorded.event_type !== 'ExternalSignalRequested') {
       const at = recorded.payload['sequence'];
       this.#nondeterministic(`the workflow sent a ${slot.label} where history records ${recordedLabel(recorded)}`, typeof at === 'number' ? at : null, recorded.event_type);
-      return false;
-    }
-    if (recorded === undefined && this.#options.capabilities?.signal_external_workflow !== true) {
-      // A recorded signal replays on any Server; a new one needs the command.
-      this.#refuse(
-        new WorkflowShapeError('unsupported_capability', `${slot.label} needs the Server's signal_external_workflow capability, which it does not advertise`, 'signal_external_workflow'),
-      );
       return false;
     }
     const sequence = this.#allocate();
@@ -5239,12 +5177,6 @@ class RunCore {
       // A query or update validation replays without running anything; the
       // call stays pending at the frontier, as a side effect's would not.
       return true;
-    }
-    if (this.#options.capabilities?.local_activities?.supported !== true) {
-      this.#refuse(
-        new WorkflowShapeError('unsupported_capability', `${slot.label} needs the Server's local_activities capability, which it does not advertise`, 'local_activities'),
-      );
-      return false;
     }
     if (this.#refuseMadeText(slot.args)) {
       return false;
@@ -5444,34 +5376,12 @@ class RunCore {
   }
 
   #commitOp(op: OpState, sequence: number): void {
-    if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#options.capabilities?.worker_sessions !== true && this.#nextRecord() === undefined) {
-      // A recorded session activity replays on any worker; a new one needs
-      // workerSessions on the workflow worker and Server support.
+    if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#lacks('worker_sessions') && this.#nextRecord() === undefined) {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_capability',
-          `${op.label} runs in a worker session, which needs workerSessions on the workflow worker and a Server that supports worker_sessions`,
+          `${op.label} runs in a worker session, which needs the option workerSessions on the workflow worker`,
           'worker_sessions',
-        ),
-      );
-    }
-    if (op.kind === 'child' && op.fields['retry_policy'] !== undefined && this.#options.capabilities?.child_workflow_retry_policy !== true && this.#nextRecord() === undefined) {
-      // A recorded child replays on any Server; a new one needs the field.
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_capability',
-          `${op.label} sets a retry policy, which needs the Server's child_workflow_retry_policy capability; it does not advertise it`,
-          'child_workflow_retry_policy',
-        ),
-      );
-    }
-    if (op.kind === 'service' && this.#options.capabilities?.service_operations !== true && this.#nextRecord() === undefined) {
-      // A recorded call replays on any Server; a new one needs the command.
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_capability',
-          `${op.label} needs the start_service_operation command, which the Server does not advertise`,
-          'start_service_operation',
         ),
       );
     }
@@ -5516,7 +5426,7 @@ class RunCore {
       return {};
     }
     if (!op.reopen) {
-      condition.fixedDeadline = this.#options.capabilities?.condition_wait_occurrence_deadline === true;
+      condition.fixedDeadline = true;
     }
     return condition.fixedDeadline
       ? { deadline_policy: 'occurrence', condition_wait_timeout_budget_seconds: condition.timeout }
@@ -5524,16 +5434,15 @@ class RunCore {
   }
 
   /**
-   * Refuses a new child that reserves timeout cleanup when the Server does
-   * not advertise it. A recorded child replays on any Server.
+   * Refuses a new child that reserves timeout cleanup where the host has none.
    */
   #refusesNewChild(ops: ReadonlyArray<OpState | null>): boolean {
     const reserves = ops.some((op) => op !== null && op.kind === 'child' && op.fields['timeout_cleanup_seconds'] !== undefined);
-    if (!reserves || this.#options.capabilities?.timeout_cleanup === true || this.#nextRecord() !== undefined) {
+    if (!reserves || !this.#lacks('timeout_cleanup') || this.#nextRecord() !== undefined) {
       return false;
     }
     this.#refuse(
-      new WorkflowShapeError('unsupported_capability', "a child's timeoutCleanupSeconds needs the Server's timeout_cleanup capability, which it does not advertise", 'timeout_cleanup'),
+      new WorkflowShapeError('unsupported_capability', "a child's timeoutCleanupSeconds needs a Server that gives a run time to clean up", 'timeout_cleanup'),
     );
     return true;
   }
@@ -5911,7 +5820,6 @@ class RunCore {
         new WorkflowShapeError(
           'unsupported_operation',
           `a cancellation scope was opened right after scope.cancel() on a scope whose cancellation was already requested, which leaves the run without a next task on Native. Open the scope before scope.cancel(), or after waiting for an activity or a timer`,
-          'cancellation_scopes',
         ),
       );
     }
@@ -6109,20 +6017,9 @@ class RunCore {
   }
 
   #admitBoundary(boundary: Boundary, owner: string): void {
-    const kinds = this.#options.capabilities?.cancellation_scopes?.delivery_call_kinds ?? DEFAULT_DELIVERY_CALL_KINDS;
-    let refusal: string | null = null;
-    if (boundary.call_kind === 'service_operation') {
-      if (this.#options.capabilities?.service_operation_cancellation !== true) {
-        refusal = 'the Server does not advertise nexus_cooperative_cancellation';
-      }
-    } else if (!kinds.includes(boundary.call_kind)) {
-      refusal = `the Server does not deliver at a ${boundary.call_kind} await (delivery_call_kinds)`;
-    } else if (boundary.combinator?.type === 'group' && boundary.combinator.members.some((member) => member.op?.kind === 'child')) {
-      refusal = 'Native does not deliver at a parallel group that holds a child workflow';
-    }
-    if (refusal !== null) {
+    if (boundary.combinator?.type === 'group' && boundary.combinator.members.some((member) => member.op?.kind === 'child')) {
       throw this.#poison(
-        new WorkflowShapeError('unsupported_delivery_boundary', `the cancellation of ${owner} reached a ${boundary.call_kind} await; ${refusal}`, 'cancellation_scopes'),
+        new WorkflowShapeError('unsupported_delivery_boundary', `the cancellation of ${owner} reached a parallel group that holds a child workflow, where the Server does not deliver it`),
       );
     }
   }
@@ -6310,7 +6207,6 @@ class RunCore {
         new WorkflowShapeError(
           'unsupported_operation',
           `${type} was called after scope.cancel() and before the next await in that scope, in the workflow task that also opened another scope. Call it before scope.cancel(), or after waiting for an activity or a timer`,
-          'cancellation_scopes',
         ),
       );
     }
@@ -7682,9 +7578,10 @@ export class WorkflowContext {
 
   /**
    * A two-member durable selection. The member that `SelectionResolved`
-   * names wins, whether it succeeded or failed. The pair must be in
-   * `server_capabilities.selection_member_pairs`, or the race is refused
-   * before anything is sent.
+   * names wins, whether it succeeded or failed. The Server takes these
+   * pairs, in either order: an activity and a timer; a child workflow or a
+   * group with a signal, a condition or a timer; a timer and a condition; and
+   * two signals. Any other race is refused before anything is sent.
    *
    * If a member is already decided when the race begins (a signal that has
    * arrived, a condition that is true), it wins at once and the race starts
@@ -8746,38 +8643,6 @@ function withRecorded(run: RecordedRun, options: ReplayOptions): ReplayOptions {
   return complete;
 }
 
-/** A Server that has every feature this SDK uses. */
-export const EVERY_CAPABILITY: ServerCapabilities = {
-  selection_member_pairs: [
-    ['activity', 'timer'],
-    ['child', 'signal'],
-    ['child', 'condition'],
-    ['group', 'signal'],
-    ['group', 'condition'],
-    ['signal', 'signal'],
-    ['child', 'timer'],
-    ['group', 'timer'],
-    ['timer', 'condition'],
-  ],
-  memo_upserts: true,
-  search_attribute_upserts: true,
-  child_workflow_retry_policy: true,
-  service_operations: true,
-  service_operation_cancellation: true,
-  local_activities: { supported: true },
-  signal_external_workflow: true,
-  workflow_stream_directives: true,
-  continue_as_new_target_build: true,
-  timeout_cleanup: true,
-  condition_wait_occurrence_deadline: true,
-  worker_sessions: true,
-  cancellation_scopes: {
-    supported: true,
-    member_kinds: ['activity', 'timer', 'child_workflow', 'local_activity', 'signal_wait', 'condition_wait'],
-    delivery_call_kinds: ['activity', 'local_activity', 'timer', 'condition', 'signal', 'child', 'parallel', 'selection_handle'],
-  },
-};
-
 /**
  * Replays a complete history offline and disposes the run.
  *
@@ -8823,8 +8688,6 @@ export async function replay(
   }
   const { turns, acceptChangedArguments = [], ...complete } = withRecorded(recorded, options);
   const run = new WorkflowRun(definition, {
-    // The question is whether the code fits the history, not what some Server can do.
-    capabilities: EVERY_CAPABILITY,
     // A history written by hand may hold plain values. An external or foreign payload is refused, not passed on as it is.
     decodePayload: (payload) => (typeof (payload as Record<string, unknown> | null)?.['codec'] === 'string' ? fromEnvelope(payload) : snapshot(payload)),
     onChangedArguments: (change) =>

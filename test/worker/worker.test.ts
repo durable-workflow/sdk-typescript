@@ -20,6 +20,8 @@ import {
   Worker,
   type WorkerOptions,
 } from '../../src/index.ts';
+import { ServerError } from '../../src/transport/http.ts';
+import { MINIMUM_SERVER_VERSION } from '../../src/transport/version.ts';
 import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
 
 const greet = defineActivity<[string], string>('test.greet');
@@ -689,17 +691,6 @@ describe('Workflow tasks', () => {
     });
   });
 
-  test('a signal to another workflow is refused when the Server lists commands without it', async () => {
-    const sender = defineWorkflow('test.sender', async (ctx) => ctx.signalExternalWorkflow('order-1', 'test.ping'));
-    const server = new FakeServer();
-    server.capabilities = { ...server.capabilities, signal_external_workflow: true, supported_workflow_task_commands: ['schedule_activity'] };
-    server.workflowTasks.push(workflowTask({ run: 'r11', type: 'test.sender', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
-    await running(worker(server, { workflows: [sender], activities: [] }), async () => {
-      const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
-    });
-  });
-
   test('an ApplicationFailure fails the workflow with a structured exception', async () => {
     const failing = defineWorkflow('test.failing', async () => {
       throw ApplicationFailure.nonRetryable('card declined', 'PaymentDeclined', { code: 51 });
@@ -982,7 +973,6 @@ describe('Versioning and time control', () => {
   test('a negotiated target build completes at protocol 1.21; a missing promoted build fails the task with its reason', async () => {
     const server = new FakeServer();
     server.registrationAnswer = { protocol_version: '1.21' };
-    server.registrationCapabilities = { continue_as_new_target_build: true };
     server.handlers.set('/complete', () => ({ status: 409, body: { reason: 'promoted_build_unavailable', retryable: true, message: 'no promoted build' } }));
     server.workflowTasks.push(workflowTask({ run: 'r-target', type: 'test.continuing', events: [['WorkflowStarted', {}]] }));
     await running(worker(server, { workflows: [continuing], activities: [] }), async () => {
@@ -998,17 +988,6 @@ describe('Versioning and time control', () => {
       });
       // Polls keep the worker's own protocol version.
       assert.ok(server.calls('/poll').every((poll) => poll.protocol === '1.20'));
-    });
-  });
-
-  test('without the negotiated protocol, a continuation with a target build is refused before anything is sent', async () => {
-    const server = new FakeServer();
-    server.registrationCapabilities = { continue_as_new_target_build: true };
-    server.workflowTasks.push(workflowTask({ run: 'r-target-refused', type: 'test.continuing', events: [['WorkflowStarted', {}]] }));
-    await running(worker(server, { workflows: [continuing], activities: [] }), async () => {
-      const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
-      assert.equal(server.calls('/complete').length, 0);
     });
   });
 
@@ -1045,81 +1024,93 @@ describe('Versioning and time control', () => {
     });
   });
 
-  test("a child's cleanup allowance is sent when the Server advertises timeout cleanup version 1", async () => {
-    for (const [advertised, expected] of [
-      [{ supported: true, version: 1 }, 'start_child_workflow'],
-      [{ supported: true, version: 2 }, null],
-      [undefined, null],
-    ] as const) {
-      const server = new FakeServer();
-      if (advertised !== undefined) {
-        server.capabilities = { ...server.capabilities, timeout_cleanup: advertised };
-      }
-      server.workflowTasks.push(workflowTask({ run: 'r-child', type: 'test.cleanup-parent', events: [['WorkflowStarted', {}]] }));
-      await running(worker(server, { workflows: [parent, child], activities: [] }), async () => {
-        if (expected === null) {
-          const [failure] = await server.until('/fail');
-          assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
-          return;
-        }
-        const [completion] = await server.until('/complete');
-        const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
-        assert.equal(command?.['type'], expected);
-        assert.equal(command?.['timeout_cleanup_seconds'], 5);
-      });
-    }
+  test("a child's cleanup allowance is sent", async () => {
+    const server = new FakeServer();
+    server.workflowTasks.push(workflowTask({ run: 'r-child', type: 'test.cleanup-parent', events: [['WorkflowStarted', {}]] }));
+    await running(worker(server, { workflows: [parent, child], activities: [] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(command?.['type'], 'start_child_workflow');
+      assert.equal(command?.['timeout_cleanup_seconds'], 5);
+    });
   });
 });
 
 describe('Capabilities digest', () => {
-  test('learns the capabilities at registration, then polls with their digest and reads them in full', async () => {
+  test('each request names what the last answer named, so that answers leave the capabilities out', async () => {
     const server = new FakeServer();
-    server.digests = true;
-    const subject = worker(server);
-    await running(subject, async () => {
-      await server.until('/worker/workflow-tasks/poll', 3);
-      const [registration] = server.calls('/worker/register');
-      assert.equal(registration?.digest, 'none');
-      const polls = server.calls('/poll');
-      assert.ok(polls.length >= 3);
-      assert.ok(polls.every((call) => call.digest === server.digest), 'every poll after registration sends the held digest');
-      assert.deepEqual(subject.registration?.serverCapabilities, server.capabilities);
-    });
-  });
-
-  test('a changed digest refreshes the capabilities from the same answer, before the task it carries runs', async () => {
-    const sender = defineWorkflow('test.sender', async (ctx) => ctx.signalExternalWorkflow('order-1', 'test.ping'));
-    const server = new FakeServer();
-    server.digests = true;
-    server.capabilities = { ...server.capabilities, signal_external_workflow: true, supported_workflow_task_commands: ['schedule_activity'] };
-    const subject = worker(server, { workflows: [sender], activities: [] });
-    await running(subject, async () => {
-      await server.until('/worker/workflow-tasks/poll', 2);
-      const before = server.digest;
-      // The Server now admits the command. The next poll answer names the
-      // change with a tagged copy and carries a task that needs it.
-      server.capabilities = { ...server.capabilities, supported_workflow_task_commands: ['schedule_activity', 'signal_external_workflow'] };
-      server.workflowTasks.push(workflowTask({ run: 'r-digest', type: 'test.sender', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
-      server.wake();
-      const [completion] = await server.until('/complete');
-      assert.equal((completion?.body['commands'] as Array<Record<string, unknown>>)[0]?.['type'], 'signal_external_workflow');
-      assert.equal(server.calls('/fail').length, 0);
-      assert.deepEqual(subject.registration?.serverCapabilities, server.capabilities);
+    const first = `sha256:${'1'.repeat(64)}`;
+    const second = `sha256:${'2'.repeat(64)}`;
+    server.digest = first;
+    await running(worker(server), async () => {
+      const polls = await server.until('/poll', 3);
+      assert.equal(server.calls('/worker/register')[0]?.digest, 'none');
+      assert.ok(polls.every((call) => call.digest === first));
+      server.digest = second;
       const count = server.calls('/worker/workflow-tasks/poll').length;
-      await server.until('/worker/workflow-tasks/poll', count + 1);
-      const polls = server.calls('/worker/workflow-tasks/poll');
-      assert.equal(polls.at(-1)?.digest, server.digest);
-      assert.notEqual(server.digest, before);
+      assert.equal((await server.until('/worker/workflow-tasks/poll', count + 3)).at(-1)?.digest, second);
+    });
+  });
+});
+
+describe('Server version', () => {
+  const refused = (found: string) => new Error(`This SDK needs Durable Workflow Server ${MINIMUM_SERVER_VERSION} or later. The Server at http://server ${found}.`);
+
+  for (const version of [MINIMUM_SERVER_VERSION, '3.77.1', '3.80.0-rc.1', '4.0.0', '0.0.0', '0.0.0-dev']) {
+    test(`a worker starts with a Server that is ${version}`, async () => {
+      const server = new FakeServer();
+      server.version = version;
+      await running(worker(server), async () => {
+        await server.until('/worker/register');
+      });
+    });
+  }
+
+  for (const [version, found] of [
+    ['3.76.9', 'is 3.76.9'],
+    ['3.77.0-rc.1', 'is 3.77.0-rc.1'],
+    ['2.99.0', 'is 2.99.0'],
+    ['latest', 'is latest'],
+    ['', "didn't say which version it is"],
+    [377, "didn't say which version it is"],
+    [undefined, "didn't say which version it is"],
+  ] as const) {
+    test(`a worker ends its start when the Server's version is ${JSON.stringify(version)}`, async () => {
+      const server = new FakeServer();
+      server.version = version;
+      await assert.rejects(worker(server).run({ signal: AbortSignal.timeout(3000) }), refused(found));
+      assert.deepEqual(server.received.map((call) => call.path), ['/cluster/info']);
+    });
+  }
+
+  test('a refused read counts as no version, and names the refusal as its cause', async () => {
+    const server = new FakeServer();
+    server.handlers.set('/cluster/info', () => ({ status: 404, body: { reason: 'not_found' } }));
+    await assert.rejects(worker(server).run({ signal: AbortSignal.timeout(3000) }), (error: Error) => {
+      assert.equal(error.message, refused("didn't say which version it is").message);
+      assert.equal((error.cause as ServerError).status, 404);
+      return true;
     });
   });
 
-  test('a Server that ignores the header answers in full, and the worker reads it unchanged', async () => {
+  test('a Server that is not there yet is waited for', async () => {
     const server = new FakeServer();
-    const subject = worker(server);
-    await running(subject, async () => {
-      await server.until('/worker/workflow-tasks/poll', 3);
-      assert.ok(server.received.filter((call) => call.path.startsWith('/worker/')).every((call) => call.digest === 'none'));
-      assert.deepEqual(subject.registration?.serverCapabilities, server.capabilities);
+    let calls = 0;
+    server.handlers.set('/cluster/info', () => (++calls < 3 ? { status: 503, body: { reason: 'starting' } } : undefined));
+    await running(worker(server), async () => {
+      await server.until('/worker/register', 1, 10_000);
+      assert.equal(calls, 3);
+    });
+  });
+
+  test('the version is checked once: a worker that registers again keeps running', async () => {
+    const server = new FakeServer();
+    await running(worker(server), async () => {
+      await server.until('/worker/workflow-tasks/poll');
+      server.version = '3.76.0';
+      server.handlers.set('/worker/heartbeat', () => ({ status: 404, body: { reason: 'worker_not_found' } }));
+      server.handlers.set('/worker/workflow-tasks/poll', () => (server.calls('/worker/register').length === 1 ? { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } } : undefined));
+      await server.until('/worker/register', 2, 10_000);
     });
   });
 });

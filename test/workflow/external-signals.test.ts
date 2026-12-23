@@ -20,17 +20,12 @@ import {
   WorkflowRun,
   type WorkflowLogSink,
 } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
 const approve = defineSignal<[string, number]>('test.external.approve');
 const work = defineActivity<[string], string>('test.external.work');
-
-function enabled(extra: Parameters<typeof options>[0] = {}) {
-  return options({ capabilities: { ...capabilities(), signal_external_workflow: true }, ...extra });
-}
 
 function commands(result: ActivationResult | undefined): Array<Record<string, unknown>> {
   return (result?.steps ?? []).flatMap((step: Step) => (step.kind === 'command' ? [{ sequence: step.sequence, ...step.command }] : []));
@@ -40,7 +35,7 @@ function refusal(result: ActivationResult | undefined): { kind: string; message:
   return result?.outcome === 'refused' ? result.refusal : undefined;
 }
 
-async function firstTask(definition: Definition, runOptions = enabled()): Promise<ActivationResult> {
+async function firstTask(definition: Definition, runOptions = options()): Promise<ActivationResult> {
   const run = new WorkflowRun(definition, runOptions);
   try {
     return await run.activate(new History().events);
@@ -62,7 +57,7 @@ describe('ctx.signalExternalWorkflow', () => {
       const { results } = await drive(
         sender,
         [(h) => h.complete(1, 'b'), () => undefined, (h) => h.complete(3, 'a')],
-        { ...enabled(), input: ['order-7'] },
+        { ...options(), input: ['order-7'] },
         mode,
       );
       assert.deepEqual(commands(results[1]), [
@@ -98,7 +93,7 @@ describe('ctx.signalExternalWorkflow', () => {
     }) as Definition;
     const history = new History();
     history.externalSignal = () => ({ outcome: 'target_closed', reason: 'historical_run', message: 'the run was continued' });
-    const run = new WorkflowRun(definition, enabled());
+    const run = new WorkflowRun(definition, options());
     try {
       const first = await run.activate(history.events);
       assert.equal(commands(first)[0]?.['run_id'], 'run-old');
@@ -123,7 +118,7 @@ describe('ctx.signalExternalWorkflow', () => {
       await timer;
       return result.delivered;
     }) as Definition;
-    const { results } = await drive(definition, [() => undefined, (h) => h.fire(2)], enabled(), 'cold');
+    const { results } = await drive(definition, [() => undefined, (h) => h.fire(2)], options(), 'cold');
     assert.deepEqual(commands(results[0]).map((command) => [command['sequence'], command['type']]), [
       [1, 'signal_external_workflow'],
       [2, 'start_timer'],
@@ -133,7 +128,7 @@ describe('ctx.signalExternalWorkflow', () => {
   });
 
   test('offline replay returns the recorded result and sends nothing', async () => {
-    const { history, results } = await drive(sender, [(h) => h.complete(1, 'b'), () => undefined, (h) => h.complete(3, 'a')], { ...enabled(), input: ['order-7'] });
+    const { history, results } = await drive(sender, [(h) => h.complete(1, 'b'), () => undefined, (h) => h.complete(3, 'a')], { ...options(), input: ['order-7'] });
     const replayed = await replay(sender, history.events, { input: ['order-7'] });
     assert.equal(replayed.outcome, 'completed');
     assert.deepEqual(replayed.steps, []);
@@ -141,7 +136,7 @@ describe('ctx.signalExternalWorkflow', () => {
   });
 
   test('a changed target or signal name at the recorded sequence is nondeterminism', async () => {
-    const { history } = await drive(sender, [(h) => h.complete(1, 'b'), () => undefined, (h) => h.complete(3, 'a')], { ...enabled(), input: ['order-7'] });
+    const { history } = await drive(sender, [(h) => h.complete(1, 'b'), () => undefined, (h) => h.complete(3, 'a')], { ...options(), input: ['order-7'] });
     const changed = await replay(sender, history.events, { input: ['order-8'] });
     assert.equal(changed.outcome, 'nondeterminism', JSON.stringify(changed));
     assert.match((changed as { nondeterminism: { message: string } }).nondeterminism.message, /signal test\.external\.approve to workflow order-8.*history records signal test\.external\.approve to workflow order-7/);
@@ -170,7 +165,7 @@ describe('ctx.signalExternalWorkflow', () => {
         recorded_at: new Date(0).toISOString(),
       },
     ];
-    const run = new WorkflowRun(definition, enabled());
+    const run = new WorkflowRun(definition, options());
     try {
       const result = await run.activate(events);
       assert.equal(refusal(result)?.kind, 'unsupported_history_event', JSON.stringify(result));
@@ -190,15 +185,14 @@ describe('ctx.signalExternalWorkflow', () => {
         await ctx.sleep(1);
         ctx.logger.info('done');
       }) as Definition;
-      await drive(definition, [() => undefined, (h) => h.fire(2)], enabled({ logger }), mode);
+      await drive(definition, [() => undefined, (h) => h.fire(2)], options({ logger }), mode);
       assert.deepEqual(lines, ['sending', 'delivered', 'done'], mode);
     }
   });
 });
 
 describe('refused signalExternalWorkflow shapes', () => {
-  const shapes: Array<[string, (ctx: WorkflowContext) => Promise<unknown>, string, Parameters<typeof options>[0]?]> = [
-    ['a Server without the capability', (ctx) => ctx.signalExternalWorkflow('order-1', approve, 'a', 1), 'unsupported_capability', options()],
+  const shapes: Array<[string, (ctx: WorkflowContext) => Promise<unknown>, string]> = [
     ['a signal in a cancellation scope', (ctx) => ctx.cancellationScope((scope) => scope.signalExternalWorkflow('order-1', approve, 'a', 1)), 'unsupported_operation'],
     ['a combinator member', (ctx) => ctx.all([ctx.signalExternalWorkflow('order-1', approve, 'a', 1), ctx.sleep(1)] as never), 'unsupported_group_member'],
     [
@@ -207,14 +201,11 @@ describe('refused signalExternalWorkflow shapes', () => {
       'ungrouped_concurrent_await',
     ],
   ];
-  for (const [name, body, kind, runOptions] of shapes) {
+  for (const [name, body, kind] of shapes) {
     test(`${name} is refused before anything is sent`, async () => {
-      const result = await firstTask(defineWorkflow(`test.external.refused.${name}`, async (ctx) => body(ctx)) as Definition, runOptions ?? enabled());
+      const result = await firstTask(defineWorkflow(`test.external.refused.${name}`, async (ctx) => body(ctx)) as Definition, options());
       assert.equal(refusal(result)?.kind, kind, JSON.stringify(result));
       assert.deepEqual(result.steps, []);
-      if (kind === 'unsupported_capability') {
-        assert.equal(refusal(result)?.capability, 'signal_external_workflow');
-      }
     });
   }
 
@@ -229,7 +220,7 @@ describe('refused signalExternalWorkflow shapes', () => {
         throw error;
       }
     }) as Definition;
-    const { results } = await drive(definition, [(h) => h.requestRunCancellation('stop')], enabled());
+    const { results } = await drive(definition, [(h) => h.requestRunCancellation('stop')], options());
     const last = results.at(-1);
     assert.equal(refusal(last)?.kind, 'unsupported_operation', JSON.stringify(last));
     assert.match(refusal(last)?.message ?? '', /cleans up after its cancellation/);

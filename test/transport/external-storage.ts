@@ -58,7 +58,6 @@ export class ExternalStorage {
   readonly fetches: string[] = [];
   discoveries = 0;
   namespace = 'default';
-  version = '3.68.0';
   configured = true;
   status = 'available';
   threshold: number | null = 1024;
@@ -71,7 +70,7 @@ export class ExternalStorage {
 
   info(): Record<string, unknown> {
     return {
-      version: this.version,
+      version: '3.77.0',
       limits: { max_payload_bytes: this.maxPayloadBytes, max_workflow_task_completion_bytes: 32 * 1024 * 1024 },
       namespace: {
         name: this.namespace,

@@ -19,7 +19,7 @@ function serving(discovery: Record<string, unknown> = BOTH, answer: Record<strin
   const server = new FakeServer();
   server.handlers.set('/cluster/info', () => ({ status: 200, body: { capabilities: {}, worker_protocol: { server_capabilities: discovery } } }));
   server.registrationAnswer = answer;
-  server.registrationCapabilities = { continue_as_new_target_build: true, ...acknowledged };
+  server.capabilities = acknowledged;
   return server;
 }
 

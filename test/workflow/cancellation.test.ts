@@ -21,7 +21,7 @@ import {
   type WorkflowTaskRoutes,
   withActivityOptions,
 } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const a = defineActivity<[], string>('test.a');
@@ -48,7 +48,7 @@ function outcome(error: unknown): string {
 
 /** Replays the recorded history cold and checks it sends nothing new. */
 async function replaysClean(definition: WorkflowDefinition<readonly unknown[], unknown>, history: History): Promise<void> {
-  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  const replayed = await replay(definition, history.events);
   assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
   assert.notEqual(replayed.outcome, 'refused', JSON.stringify(replayed));
   assert.deepEqual(replayed.steps, []);
@@ -142,7 +142,6 @@ describe('cancellation scopes', () => {
     assert.equal(first.outcome, 'refused');
     if (first.outcome === 'refused') {
       assert.equal(first.refusal.kind, 'unsupported_operation');
-      assert.equal(first.refusal.capability, 'cancellation_scopes');
     }
   });
 
@@ -211,23 +210,6 @@ describe('cancellation scopes', () => {
       cancellation_policy: 'abandon',
       cancellation_scope_id: 'scope-1',
     });
-  });
-
-  test('a scoped member the Server does not admit is refused before anything is sent', async () => {
-    const base = capabilities();
-    const limited = {
-      ...base,
-      cancellation_scopes: { ...(base.cancellation_scopes as NonNullable<typeof base.cancellation_scopes>), activity_cancellation_policies: ['try_cancel'] },
-    };
-    const abandoned = withActivityOptions(a, { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 30 });
-    const { results } = await drive(
-      workflow(async (ctx) => ctx.cancellationScope(async (scope) => scope.activity(abandoned))),
-      [],
-      options({ capabilities: limited }),
-    );
-    const first = results[0] as ActivationResult;
-    assert.equal(first.outcome, 'refused', JSON.stringify(first));
-    assert.deepEqual(first.steps, []);
   });
 
   test('a child in a group inside a scope is refused', async () => {

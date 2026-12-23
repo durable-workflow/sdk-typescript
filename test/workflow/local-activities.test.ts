@@ -18,7 +18,6 @@ import {
   type LocalActivityReport,
   type LocalActivityRequest,
   replay,
-  type ServerCapabilities,
   type WorkflowDefinition,
   WorkflowRun,
   type WorkflowRunOptions,
@@ -26,7 +25,7 @@ import {
   withActivityOptions,
   toEnvelope,
 } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
@@ -35,10 +34,6 @@ const charge = defineActivity<[number], number>('test.charge');
 const ship = defineActivity<[number], string>('test.ship');
 const note = defineSignal<[string]>('note');
 const flaky = defineActivity<[], string>('test.flaky', { retryPolicy: { maxAttempts: 3, backoffSeconds: [1, 2] }, startToCloseTimeout: 10 });
-
-function localCapabilities(): ServerCapabilities {
-  return { ...capabilities(), local_activities: { supported: true } };
-}
 
 interface LocalRoutes extends WorkflowTaskRoutes {
   requests: LocalActivityRequest[];
@@ -59,7 +54,7 @@ function localRoutes(answer: (request: LocalActivityRequest) => LocalActivityRep
 }
 
 function runOptions(routes: WorkflowTaskRoutes, extra: WorkflowRunOptions = {}): WorkflowRunOptions {
-  return { capabilities: localCapabilities(), routes, ...extra };
+  return { routes, ...extra };
 }
 
 function completed(result: unknown, attempts = 1): LocalActivityReport {
@@ -81,7 +76,7 @@ function sequencesOf(result: ActivationResult | undefined): Array<number | null>
 
 async function replayed(definition: Definition, history: History): Promise<ActivationResult> {
   // No routes: a full replay must never need to run a local activity.
-  const result = await replay(definition, history.events, { capabilities: localCapabilities() });
+  const result = await replay(definition, history.events);
   assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
   assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
   assert.deepEqual(result.steps, [], 'a full replay sends nothing new');
@@ -374,7 +369,7 @@ describe('local activity replay', () => {
       await ctx.localActivity(charge, 1);
       state = 'after';
     });
-    const run = new WorkflowRun(definition as Definition, { capabilities: localCapabilities() });
+    const run = new WorkflowRun(definition as Definition);
     try {
       const result = await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
       assert.deepEqual(result, { outcome: 'open', steps: [] });
@@ -409,14 +404,6 @@ describe('refused local activity shapes', () => {
       assert.equal(routes.requests.length, 0);
     });
   }
-
-  test('a Server without the local_activities capability refuses it before it runs', async () => {
-    const routes = localRoutes(() => completed(1));
-    const result = await firstTask(defineWorkflow('test.local.nocap', async (ctx) => ctx.localActivity(charge, 1)) as Definition, routes, { capabilities: capabilities() });
-    assert.equal(refusal(result)?.kind, 'unsupported_capability');
-    assert.equal(result.outcome === 'refused' ? result.refusal.capability : null, 'local_activities');
-    assert.equal(routes.requests.length, 0);
-  });
 
   test('a scope opened after a local activity in the same task is refused, as Native cannot checkpoint it', async () => {
     const routes = localRoutes(() => completed(1));

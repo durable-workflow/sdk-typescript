@@ -16,7 +16,6 @@ import {
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive, type History } from './support.ts';
 
 const a = defineActivity<[], string>('test.a');
@@ -46,7 +45,7 @@ function refusal(result: ActivationResult | undefined): string {
 }
 
 async function replaysClean(definition: WorkflowDefinition<readonly unknown[], unknown>, history: History): Promise<void> {
-  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  const replayed = await replay(definition, history.events);
   assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
   assert.notEqual(replayed.outcome, 'refused', JSON.stringify(replayed));
   assert.deepEqual(replayed.steps, []);
