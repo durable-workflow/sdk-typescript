@@ -662,10 +662,13 @@ from a wait that was sent:
   effect first.
 
 A recorded wait that is still open although the buffer holds a signal of its
-name is one that an earlier release left stuck. The next workflow task of that
-run gives it the signal and records the version marker
-`durable-workflow:signal-wait:<sequence>`, so a replay does it at the same
-place. Queries and offline replays don't: they show the run as it is. The
+name would stay open for good. Either an earlier release opened it although
+the signal was there, or the signal arrived while the task that opens the wait
+was running, and Native gave it to an earlier wait that had lost its race. The
+run's next workflow task gives the wait the signal and records the version
+marker `durable-workflow:signal-wait:<sequence>`, so a replay does it at the
+same place. An open race gets its winner in the same way. Native doesn't know
+that winner, so `cancelLosers()` sends nothing for it. Queries and offline replays don't: they show the run as it is. The
 Server still has that wait open and binds the next signal of the name to it,
 which goes on like one that no wait took. The same holds for the wait that
 lost a race.

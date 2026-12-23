@@ -300,9 +300,10 @@ interface CombinatorState {
   readonly handle: DurablePromise<unknown>;
   readonly label: string;
   /**
-   * A signal decided this race before it was sent, and it was sent all the
-   * same, as SDK 0.5.6 and earlier did. The Server doesn't know the winner, so
-   * the one it records when another member ends doesn't count.
+   * A signal decided this race, but the Server doesn't know: SDK 0.5.6 and
+   * earlier sent a decided race all the same, and the Server may give a signal
+   * to an earlier wait that lost. So the winner that it records when another
+   * member ends doesn't count, and it refuses to cancel a loser.
    */
   decidedUnsent: boolean;
   /** The run's counters before the members were numbered. */
@@ -2641,7 +2642,7 @@ class RunCore {
     if (combinator.winner === null) {
       throw new TypeError(`${combinator.label}.cancelLosers() needs a resolved selection`);
     }
-    for (const member of combinator.members) {
+    for (const member of combinator.decidedUnsent ? [] : combinator.members) {
       const op = member.op;
       if (member.group !== null && member.index !== combinator.winner && !member.settled) {
         throw new TypeError(`${combinator.label}.cancelLosers() cancels activity and timer losers; Native does not cancel a losing child group`);
@@ -3597,14 +3598,16 @@ class RunCore {
    * signal, and the run then waited forever. History tells: the wait `op` is
    * recorded and still open, and a signal of its name is in the buffer. Such
    * a run goes on once a task finds it, which gives the wait the signal and
-   * records that, so that a replay does it at the same place.
+   * records that, so that a replay does it at the same place. The same happens
+   * to a signal that arrives while the task that opens a wait or a race runs,
+   * if the Server gives it to an earlier wait that lost its race.
    */
   #releaseStuckWait(): boolean {
     if (this.#routes === undefined || this.#turns?.readOnly === true || this.#completion !== null || this.#closed) {
       return false;
     }
     for (const op of this.#ops.values()) {
-      if (op.kind === 'signal' && op.role === 'standalone' && op.identity !== null && this.#giveBuffered(op)) {
+      if (op.kind === 'signal' && op.identity !== null && !this.#passesSignalOn(op) && this.#giveBuffered(op)) {
         return true;
       }
     }
@@ -3627,7 +3630,11 @@ class RunCore {
     }
     const waitSequence = op.seq as number;
     this.#releasedWaits.add(waitSequence);
-    this.#pushVersionMarker({ changeId: `${RELEASED_WAIT}${waitSequence}`, min: 1, max: 1 }, 1);
+    // This task records it, even if it sends nothing else: the next task may have another signal.
+    this.#pushVersionMarker({ changeId: `${RELEASED_WAIT}${waitSequence}`, min: 1, max: 1, staged: true }, 1);
+    if (op.combinator !== null) {
+      op.combinator.decidedUnsent = true;
+    }
     settle(op.promise, true, buffered.shift());
     return true;
   }
