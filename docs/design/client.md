@@ -64,10 +64,10 @@ A workflow without a revision registers none, and Native refuses to redrive
 its runs (`workflow_definition_unavailable_or_changed`), as it refuses a run
 whose workers now register another revision.
 
-The failed step must be an activity failure the workflow let escape, as is
+The failed step must be the failure or timeout of an activity that the workflow let escape, as is
 or wrapped through `Error.cause`: the worker names its `failed_step_sequence`
 and `failed_activity_execution_id` on `fail_workflow`, and Native records
-them on `WorkflowFailed` when that `ActivityFailed` is the run's last event.
+them on `WorkflowFailed` when that activity's end is the run's last event.
 A failure in workflow code records no boundary (`unrecorded_failure_boundary`).
 Native also refuses a run that applied a signal or update, completed a child
 workflow, or upserted memo or search attributes before it failed

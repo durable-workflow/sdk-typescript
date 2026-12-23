@@ -25,6 +25,8 @@ sentence that names both versions if the Server is older.
   code. The Server tries it again, so `dw workflow:repair` is no longer needed.
 - **A cancellation scope can open right after a local activity.** The workflow task was
   refused before.
+- **A run that failed because an activity timed out can be redriven,** as one whose
+  activity failed ([#89](https://github.com/durable-workflow/sdk-typescript/issues/89)).
 - **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
   0.6.2 go on.
 - **Removed:** the option `capabilities` of `replay()` and `WorkflowRun`, the types

@@ -159,6 +159,11 @@ describe('fail_workflow names the failed activity step', () => {
     assert.equal(wrapped['message'], 'checkout failed');
     assert.equal(wrapped['failed_step_sequence'], 1);
     assert.equal(wrapped['failed_activity_execution_id'], 'ax-1');
+    const timedOut = await failCommand((error) => {
+      throw error;
+    }, events([...scheduled('test.charge'), ['ActivityTimedOut', { sequence: 1, activity_type: 'test.charge', activity_execution_id: 'ax-1', timeout_kind: 'start_to_close' }]]));
+    assert.equal(timedOut['failed_step_sequence'], 1);
+    assert.equal(timedOut['failed_activity_execution_id'], 'ax-1');
   });
 
   test('other failures name no step', async () => {
@@ -174,10 +179,6 @@ describe('fail_workflow names the failed activity step', () => {
       throw error;
     }, events(failed({ activity_execution_id: undefined })));
     assert.equal('failed_step_sequence' in anonymous, false);
-    const timedOut = await failCommand((error) => {
-      throw error;
-    }, events([...scheduled('test.charge'), ['ActivityTimedOut', { sequence: 1, activity_type: 'test.charge', activity_execution_id: 'ax-1', timeout_kind: 'start_to_close' }]]));
-    assert.equal('failed_step_sequence' in timedOut, false);
     const looped = await failCommand(() => {
       const error = new Error('loop');
       (error as { cause?: unknown }).cause = error;

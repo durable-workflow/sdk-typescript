@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   ApplicationFailure,
@@ -166,6 +167,30 @@ describe('redrive against a real Native Server', { skip }, () => {
           )}\n`,
         );
       }
+    });
+  });
+
+  test('a run whose activity timed out is redriven and completes', async () => {
+    const taskQueue = unique('ts-it-redrive-timeout');
+    const slow = defineActivity<[], string>('it.redrive.slow', { startToCloseTimeout: 1, retryPolicy: { maxAttempts: 1 } });
+    const waits = defineWorkflow('it.redrive.waits', async (ctx) => ctx.activity(slow), { revision: 'r1' });
+    let calls = 0;
+    const run = async (): Promise<string> => {
+      calls++;
+      if (calls === 1) {
+        await sleep(3_000);
+      }
+      return 'done';
+    };
+    await withWorker({ taskQueue, workflows: [waits], activities: [implementActivity(slow, run)] }, async () => {
+      await registered(taskQueue);
+      const workflowId = unique('redrive-timeout');
+      const source = await client().start(waits, { workflowId, taskQueue });
+      await failed(source.result({ signal: AbortSignal.timeout(60_000) }));
+      assert.equal(lastEvent(await history(workflowId, source.runId as string), 'WorkflowFailed')['failed_step_sequence'], 1);
+      const redriven = await source.redrive();
+      assert.equal(await redriven.handle.result({ signal: AbortSignal.timeout(60_000) }), 'done');
+      assert.equal(calls, 2);
     });
   });
 

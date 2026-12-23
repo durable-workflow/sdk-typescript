@@ -4556,7 +4556,7 @@ class RunCore {
       case 'ActivityTimedOut': {
         const failure = recordedActivityFailure(type, payload, String(op.fields['activity_type']), (value) => this.#recordedValue(value, event));
         const executionId = text(payload['activity_execution_id']);
-        if (type === 'ActivityFailed' && typeof payload['sequence'] === 'number' && Number.isSafeInteger(payload['sequence']) && payload['sequence'] > 0 && executionId !== null) {
+        if (typeof payload['sequence'] === 'number' && Number.isSafeInteger(payload['sequence']) && payload['sequence'] > 0 && executionId !== null) {
           failedActivities.set(failure, { sequence: payload['sequence'], executionId });
         }
         settle(op.promise, false, failure);
@@ -7181,8 +7181,8 @@ function waitTimeoutMismatch(op: OpState, payload: Record<string, unknown>): str
 }
 
 /**
- * The step and execution of each remote activity's recorded `ActivityFailed`,
- * by the `ActivityFailure` that settled its call. A failure that escapes the
+ * The step and execution of each remote activity that history records as failed
+ * or timed out, by the `ActivityFailure` that settled its call. A failure that escapes the
  * workflow names its step on `fail_workflow`.
  */
 const failedActivities = new WeakMap<ActivityFailure, { sequence: number; executionId: string }>();
@@ -7193,7 +7193,7 @@ const MAX_CAUSE_DEPTH = 32;
 /**
  * The recorded activity failure `error` is or wraps through its `cause`
  * chain, as a `fail_workflow` boundary. Native records the step on
- * `WorkflowFailed` only when that `ActivityFailed` is the run's last event,
+ * `WorkflowFailed` only when the activity's end is the run's last event,
  * which makes the run redrivable from that step.
  */
 function failedActivityBoundary(error: unknown): { sequence: number; executionId: string } | null {
