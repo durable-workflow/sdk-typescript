@@ -122,7 +122,9 @@ const runCancellation = defineWorkflow('it.scopes.run', async (ctx) => {
     await ctx.sleep(600);
     return 'slept';
   } catch (error) {
-    const cleanup = await ctx.activity(quick, `cleanup-${String(aborted)}`);
+    const request = error instanceof CancelledError ? error.request : null;
+    const minutes = request === null ? 0 : (request.cleanupDeadlineAt.getTime() - request.requestedAt.getTime()) / 60_000;
+    const cleanup = await ctx.activity(quick, `cleanup-${String(aborted)}-${request?.reason}-${request?.source}-${minutes}`);
     return { caught: outcome(error), cleanup };
   }
 });
@@ -278,7 +280,7 @@ describe('cancellation scopes against a real Native Server', { skip }, () => {
         assert.ok(types.includes(type), `history records ${type}`);
       }
       const cleanup = events.find((event) => event.event_type === 'ActivityCompleted');
-      assert.equal(fromEnvelope(cleanup?.payload['result']), 'cleanup-true:done');
+      assert.equal(fromEnvelope(cleanup?.payload['result']), 'cleanup-true-operator asked-control_plane-10:done');
       assert.equal(await replayRecorded(runCancellation as never, events), 'completed');
     });
   });

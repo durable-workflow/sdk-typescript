@@ -341,6 +341,58 @@ describe('timeout cleanup', () => {
     assert.equal(closing?.['failure'], undefined);
   });
 
+  test('the error says who cancelled the run, why, and how long the cleanup may take', async () => {
+    const seen: unknown[] = [];
+    const cancelled = defineWorkflow('test.cancelled-by', async (ctx) => {
+      try {
+        await ctx.sleep(3600);
+      } catch (error) {
+        seen.push((error as CancelledError).request);
+        throw error;
+      }
+    });
+    const entry = (request: string, workflow: string) => ({ request_id: request, workflow_instance_id: workflow, workflow_run_id: `${workflow}-run` });
+    const context = {
+      schema: 'durable-workflow.cancellation-context/v1',
+      request_id: 'run-request-1',
+      root_request_id: 'request-0',
+      root_workflow_instance_id: 'parent',
+      root_workflow_run_id: 'parent-run',
+      parent_request_id: 'request-0',
+      reason: 'order withdrawn',
+      requester: { type: 'auth:token', id: 'shop', label: 'Shop' },
+      source: 'control_plane',
+      requested_at: '2026-12-23T10:00:00.250000Z',
+      cleanup_deadline_at: '2026-12-23T10:10:00.250000Z',
+      lineage: [entry('request-0', 'parent'), entry('run-request-1', 'child')],
+    };
+    const cancel = (cancellation: unknown) => (h: Parameters<NonNullable<Parameters<typeof drive>[1]>[number]>[0]) => {
+      h.requestRunCancellation('order withdrawn');
+      (h.events.findLast((event) => event.event_type === 'CooperativeCancellationRequested') as HistoryEvent).payload['cancellation'] = cancellation;
+    };
+    const { history } = await drive(cancelled as Definition, [cancel(context)]);
+    await replaysClean(cancelled as Definition, history);
+    const expected = {
+      requestId: 'run-request-1',
+      reason: 'order withdrawn',
+      requester: { type: 'auth:token', id: 'shop', label: 'Shop' },
+      source: 'control_plane',
+      requestedAt: new Date('2026-12-23T10:00:00.250Z'),
+      cleanupDeadlineAt: new Date('2026-12-23T10:10:00.250Z'),
+      lineage: [
+        { requestId: 'request-0', workflowId: 'parent', runId: 'parent-run' },
+        { requestId: 'run-request-1', workflowId: 'child', runId: 'child-run' },
+      ],
+    };
+    assert.ok(seen.length >= 2);
+    for (const request of seen) {
+      assert.deepEqual(request, expected);
+    }
+    seen.length = 0;
+    await drive(cancelled as Definition, [cancel({ schema: 'durable-workflow.cancellation-context/v1' })]);
+    assert.deepEqual(new Set(seen), new Set([null]));
+  });
+
   test('a timed-out close without a cleanup outcome is not a record of the workflow\'s command', async () => {
     const events: HistoryEvent[] = [
       { sequence: 1, event_type: 'WorkflowStarted', payload: {} },

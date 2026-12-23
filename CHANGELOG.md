@@ -27,6 +27,10 @@ sentence that names both versions if the Server is older.
   refused before.
 - **A run that failed because an activity timed out can be redriven,** as one whose
   activity failed ([#89](https://github.com/durable-workflow/sdk-typescript/issues/89)).
+- **A cancelled workflow can read who cancelled it and why.** `CancelledError.request` has
+  the caller, the reason, the time and the deadline for the cleanup, and for a child
+  workflow the parent's request
+  ([#171](https://github.com/durable-workflow/sdk-typescript/issues/171)).
 - **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
   0.6.2 go on.
 - **Removed:** the option `capabilities` of `replay()` and `WorkflowRun`, the types

@@ -39,6 +39,7 @@ import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onText, passedSince, settle, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
+  type CancellationRequest,
   CancelledError,
   ChildWorkflowFailure,
   HistoryPayloadError,
@@ -1086,6 +1087,35 @@ function serviceOperationFailure(event: HistoryEvent, op: OpState): ServiceOpera
   );
 }
 
+/** The run's cooperative cancellation request. */
+interface RunRequest {
+  requestId: string;
+  reason: string | null;
+  delivered: boolean;
+  cause: 'cancellation' | 'timeout';
+  rootTimeout: boolean;
+  recorded: CancellationRequest | null;
+}
+
+/** The request as a cancellation context (`durable-workflow.cancellation-context/v1` or `/v2`) records it. */
+function recordedRequest(context: Record<string, unknown>): CancellationRequest | null {
+  const { request_id: requestId, requester, source, lineage } = context;
+  const requestedAt = new Date(String(context['requested_at']));
+  const cleanupDeadlineAt = new Date(String(context['cleanup_deadline_at']));
+  if (typeof requestId !== 'string' || typeof source !== 'string' || !isRecord(requester) || !Array.isArray(lineage) || Number.isNaN(requestedAt.getTime()) || Number.isNaN(cleanupDeadlineAt.getTime())) {
+    return null;
+  }
+  return {
+    requestId,
+    reason: text(context['reason']),
+    requester: { ...requester },
+    source,
+    requestedAt,
+    cleanupDeadlineAt,
+    lineage: lineage.filter(isRecord).map((entry) => ({ requestId: String(entry['request_id']), workflowId: String(entry['workflow_instance_id']), runId: String(entry['workflow_run_id']) })),
+  };
+}
+
 /** The reason a recorded cancellation request carries, if any. */
 function recordedReason(payload: Record<string, unknown>): string | null {
   const direct = text(payload['reason']);
@@ -1465,7 +1495,7 @@ class RunCore {
   /** The task ends without steps: a delivery waits for history, or Native released the task. */
   #halt: 'waiting' | 'released' | null = null;
   /** The run's cooperative cancellation request, from CooperativeCancellationRequested. */
-  #runRequest: { requestId: string; reason: string | null; delivered: boolean; cause: 'cancellation' | 'timeout'; rootTimeout: boolean } | null = null;
+  #runRequest: RunRequest | null = null;
   /** The interruption a root timeout-cleanup delivery gave workflow code; `fail_workflow` marks it when it escapes unchanged. */
   #timeoutInterruption: CancelledError | null = null;
   #appliedSignals = new Set<string>();
@@ -4423,7 +4453,7 @@ class RunCore {
         text(context['request_id']) === requestId &&
         text(context['root_request_id']) === requestId &&
         (context['parent_request_id'] ?? null) === null;
-      this.#runRequest = { requestId, reason: text(payload['reason']), delivered: false, cause, rootTimeout };
+      this.#runRequest = { requestId, reason: text(payload['reason']), delivered: false, cause, rootTimeout, recorded: recordedRequest(context) };
     }
   }
 
@@ -6543,7 +6573,7 @@ class RunCore {
 
   /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */
   async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
-    const request = this.#runRequest as { requestId: string; reason: string | null; delivered: boolean; cause: 'cancellation' | 'timeout'; rootTimeout: boolean };
+    const request = this.#runRequest as RunRequest;
     if (!unsent) {
       this.#admitBoundary(boundary, 'the run');
     }
@@ -6603,6 +6633,7 @@ class RunCore {
       'root',
       request.reason,
       request.cause,
+      request.recorded,
     );
     if (request.rootTimeout) {
       this.#timeoutInterruption = reason;

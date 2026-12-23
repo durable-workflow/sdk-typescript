@@ -55,6 +55,7 @@ export {
 } from './engine.ts';
 export {
   ActivityFailure,
+  type CancellationRequest,
   CancelledError,
   ChildWorkflowFailure,
   HistoryPayloadError,

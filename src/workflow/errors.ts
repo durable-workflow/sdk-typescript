@@ -119,6 +119,24 @@ export class UnsupportedWorkflowPatchError extends Error {
   }
 }
 
+/** Who cancelled a run, and why, as the Server recorded it with the request. */
+export interface CancellationRequest {
+  readonly requestId: string;
+  readonly reason: string | null;
+  /** The caller. Its fields depend on how the caller signed in; `type` is `system` for the Server's own requests. */
+  readonly requester: { readonly type?: string; readonly id?: string; readonly label?: string };
+  /** Where the request came from, for example `control_plane` for a client, or `system`. */
+  readonly source: string;
+  readonly requestedAt: Date;
+  /** When the Server closes the run, whether its cleanup is done or not. */
+  readonly cleanupDeadlineAt: Date;
+  /**
+   * The first request and those that followed from it, ending with this run's own. There
+   * is more than one entry if a cancelled parent workflow passed its cancellation on.
+   */
+  readonly lineage: readonly { readonly requestId: string; readonly workflowId: string; readonly runId: string }[];
+}
+
 /**
  * A durable operation was cancelled: a selection loser, a group sibling, or a scope member.
  *
@@ -148,13 +166,22 @@ export class CancelledError extends Error {
    * cancellation scope's cancellation.
    */
   readonly cancellationCause: 'cancellation' | 'timeout' | null;
+  /** Who cancelled the run, and how long its cleanup may take. `null` where `cancellationCause` is. */
+  readonly request: CancellationRequest | null;
 
-  constructor(message: string, scopeId: string | null = null, reason: string | null = null, cancellationCause: 'cancellation' | 'timeout' | null = null) {
+  constructor(
+    message: string,
+    scopeId: string | null = null,
+    reason: string | null = null,
+    cancellationCause: 'cancellation' | 'timeout' | null = null,
+    request: CancellationRequest | null = null,
+  ) {
     super(message);
     this.name = 'CancelledError';
     this.scopeId = scopeId;
     this.reason = reason;
     this.cancellationCause = cancellationCause;
+    this.request = request;
   }
 }
 

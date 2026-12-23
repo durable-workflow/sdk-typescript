@@ -51,6 +51,9 @@ const QUIET_TURNS = 3;
 /** The waits between attempts of an activity whose policy names none, in seconds; the last repeats. */
 const DEFAULT_BACKOFF = [1, 2, 4, 8, 16, 32, 64, 100];
 
+/** How long the Server gives a cancelled run to clean up. */
+const CLEANUP_MS = 600_000;
+
 /** How many attempts of an activity history takes one by one; of the later ones it takes the last. */
 const ATTEMPTS_IN_HISTORY = 10;
 
@@ -763,7 +766,17 @@ export class WorkflowTestEnvironment {
 
   #requestCancellation(run: TestRun, reason: string | null | undefined): void {
     if (run.history.runCancellation === null) {
-      this.#at(run).requestRunCancellation(reason ?? null);
+      const at = new Date(this.#now);
+      this.#at(run).requestRunCancellation(reason ?? null, {
+        schema: 'durable-workflow.cancellation-context/v1',
+        request_id: 'run-request-1',
+        reason: reason ?? null,
+        requester: { type: 'test' },
+        source: 'control_plane',
+        requested_at: at.toISOString(),
+        cleanup_deadline_at: new Date(at.getTime() + CLEANUP_MS).toISOString(),
+        lineage: [{ request_id: 'run-request-1', workflow_instance_id: run.workflowId, workflow_run_id: run.runId }],
+      });
       this.#wake(run);
     }
   }

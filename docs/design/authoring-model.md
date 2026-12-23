@@ -518,7 +518,11 @@ workflow closes with is recorded as `WorkflowCancelled` with
 `cancellation_cleanup`. If Native releases the task instead (`delivered:
 false`), the result is `outcome: 'released'` and the worker reports nothing.
 `handle.cancel()` is unchanged: Native closes the run at once. The error's
-`cancellationCause` is `cancellation`.
+`cancellationCause` is `cancellation`, and its `request` holds what Native
+recorded with the request: who asked, why, when, until when cleanup may run,
+and the parents' requests that led to this one. The workflow sees it only at
+the delivery, so a replay sees it at the same place. For timeout cleanup it is
+the Server's own request. A scope's cancellation has none.
 
 **Work that ends between the request and the delivery.** No worker may be free
 when the run is cancelled, and the activity, timer, child or signal that the

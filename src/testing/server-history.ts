@@ -123,9 +123,9 @@ export class ServerHistory {
   childScheduled: (sequence: number) => void = () => undefined;
 
   /** A client requests the run's cooperative cancellation. */
-  requestRunCancellation(reason: string | null = null): this {
+  requestRunCancellation(reason: string | null = null, cancellation?: Record<string, unknown>): this {
     this.runCancellation = 'run-request-1';
-    this.add('CooperativeCancellationRequested', { workflow_command_id: this.runCancellation, reason });
+    this.add('CooperativeCancellationRequested', { workflow_command_id: this.runCancellation, reason, ...(cancellation === undefined ? {} : { cancellation }) });
     this.#propagate('root');
     return this;
   }
