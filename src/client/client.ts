@@ -1445,7 +1445,7 @@ export class WorkflowHandle<Result = unknown> {
     do {
       const options: { plane: 'control'; query?: Record<string, string>; signal?: AbortSignal } = { plane: 'control' };
       if (pageToken !== null) {
-        options.query = { page_token: pageToken };
+        options.query = { next_page_token: pageToken };
       }
       if (signal !== undefined) {
         options.signal = signal;
@@ -1460,7 +1460,11 @@ export class WorkflowHandle<Result = unknown> {
         // This route calls the time `timestamp`; a worker's history and an export call it `recorded_at`.
         events.push(...(batch as (HistoryEvent & { timestamp?: string })[]).map((event) => ({ ...event, recorded_at: event.recorded_at ?? event.timestamp ?? null })));
       }
-      pageToken = text(page['next_page_token']);
+      const next = text(page['next_page_token']);
+      if (next !== null && next === pageToken) {
+        throw new TransportError('read workflow history', 'invalid_response', 'the Server answered with the same page of the history twice');
+      }
+      pageToken = next;
     } while (pageToken !== null);
     return events;
   }

@@ -56,6 +56,9 @@
   of the same name, the wait gets the new signal, and the next wait gets the missed one.
   With two waits for the same signal open at once, the second signal could be lost in the
   same way. Each wait now gets its signal.
+- **`handle.history()` never returned for a run with more than 100 events**, and used up the
+  memory of the process. This affects every release up to 0.5.6. It asked the Server for the
+  first page again and again.
 - **`ctx.race()` sees what has already happened.** A race with a signal that had arrived
   was refused or missed the signal, and one with a condition that such a signal makes true
   could miss it too. Now the member that is already decided wins at once and the race
