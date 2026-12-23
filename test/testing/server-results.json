@@ -303,8 +303,8 @@
    "ActivityScheduled",
    "ActivityScheduled",
    "ActivityStarted",
-   "ActivityCompleted",
    "ActivityStarted",
+   "ActivityCompleted",
    "ActivityFailed",
    "WorkflowCompleted"
   ]
@@ -359,8 +359,6 @@
    "ConditionWaitOpened",
    "SignalReceived",
    "SignalApplied",
-   "ConditionWaitSatisfied",
-   "ConditionWaitOpened",
    "SignalReceived",
    "SignalApplied",
    "ConditionWaitSatisfied",
@@ -420,6 +418,7 @@
    "UpdateApplied",
    "UpdateCompleted",
    "UpdateAccepted",
+   "UpdateApplied",
    "UpdateCompleted",
    "UpdateRejected",
    "UpdateAccepted",
