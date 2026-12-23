@@ -507,6 +507,13 @@ export interface WorkflowRunOptions {
    * the replay. Without it, arguments aren't compared.
    */
   onChangedArguments?: (change: ChangedArguments) => string | null;
+  /**
+   * Whether new condition waits follow the rule that `ctx.now()` moves on when
+   * a signal or an update makes them true. Recorded waits keep their own rule.
+   *
+   * @internal
+   */
+  conditionsMoveClock?: boolean;
 }
 
 /**
@@ -1494,6 +1501,8 @@ class RunCore {
   #signalBuffer = new Map<string, unknown[][]>();
   /** When each signal arrived, by its arguments. */
   readonly #signalTimes = new WeakMap<unknown[], number>();
+  /** When the signal or update that was applied last had arrived. */
+  #messageAt: number | null = null;
   /** Signals a wait took ahead of their application, by signal id, and whether the run has reached that application. */
   #takenAhead = new Map<string, 'taken' | 'applied'>();
   /** A wait or a race was decided ahead and recorded nothing, and no step was sent since. */
@@ -3084,6 +3093,13 @@ class RunCore {
     this.#wakeConditions(at, event);
   }
 
+  /** Notes the signal or update that is applied: a condition it makes true resolves at the time it arrived. */
+  #noteMessage(event: HistoryEvent | undefined): void {
+    if (event?.event_type === 'SignalReceived' || event?.event_type === 'UpdateAccepted') {
+      this.#messageAt = recordedTime(event);
+    }
+  }
+
   #noteArrival(args: unknown[], event: HistoryEvent | undefined): void {
     const at = event?.event_type === 'SignalReceived' ? recordedTime(event) : null;
     if (at !== null) {
@@ -3160,6 +3176,7 @@ class RunCore {
    * still false opens again, and any other false one is still open.
    */
   #wakeConditions(at: number | null, received?: HistoryEvent): void {
+    this.#noteMessage(received);
     const closed = this.#closedConditions(received?.payload['signal_id']);
     for (const op of closed) {
       this.#openConditions.delete(op.seq as number);
@@ -3232,7 +3249,7 @@ class RunCore {
     const fields: Record<string, unknown> = {
       condition_key: key,
       condition_definition_fingerprint: `revision:v1:${options.revision ?? '1'}`,
-      condition_wait_occurrence_id: `ts:condition:v1:${ordinal}`,
+      condition_wait_occurrence_id: `${this.#options.conditionsMoveClock === true ? CLOCKED_CONDITION : UNCLOCKED_CONDITION}${ordinal}`,
     };
     const condition: ConditionState = {
       promise,
@@ -3335,15 +3352,7 @@ class RunCore {
     }
     if (holds || timedOut || (timeout !== null && timeout <= 0)) {
       condition.done = true;
-      if (!holds) {
-        const opening = condition.origin;
-        if (opening?.role === 'member') {
-          opening.at = condition.firedAt;
-        } else {
-          this.#advance(condition.firedAt);
-        }
-      }
-      settle(condition.promise, true, holds);
+      this.#settleCondition(condition, holds, timedOut);
       this.#resettle = true;
       return;
     }
@@ -3351,6 +3360,20 @@ class RunCore {
     // or where history records it.
     condition.current = condition.reopened ?? (this.#completion === null ? this.#reopen(condition, timeout) : this.#reopenAfterEnd(condition, timeout));
     condition.reopened = null;
+  }
+
+  /** Settles a condition. The clock moves on to its timeout, or to when the signal or update that made it true arrived. */
+  #settleCondition(condition: ConditionState, holds: boolean, timedOut: boolean): void {
+    // One that is decided before history has its opening leaves the clock, like one that is true at the start.
+    const opened = condition.origin !== null && condition.origin.identity !== null;
+    const clocked = opened && String(condition.fields['condition_wait_occurrence_id']).startsWith(CLOCKED_CONDITION);
+    const at = !holds ? condition.firedAt : clocked && !timedOut ? this.#messageAt : null;
+    if (condition.origin?.role === 'member') {
+      condition.origin.at = at;
+    } else {
+      this.#advance(at);
+    }
+    settle(condition.promise, true, holds);
   }
 
   /** Opens a condition again at the next sequence. A combinator member keeps its original frame. */
@@ -3719,6 +3742,7 @@ class RunCore {
       }
     }
     this.#handledUpdates.add(updateId);
+    this.#noteMessage(this.#findEvent('UpdateAccepted', (payload) => payload['update_id'] === updateId));
     const outcome: UpdateOutcome = { settled: false, ok: false, value: undefined };
     // The reply goes before any step the handler makes, so Native records
     // UpdateApplied first and replay runs the handler before matching them.
@@ -4183,7 +4207,7 @@ class RunCore {
       },
       null,
     );
-    settle(condition.promise, true, true);
+    this.#settleCondition(condition, true, false);
     return true;
   }
 
@@ -5494,9 +5518,11 @@ class RunCore {
       }
       if (op.kind === 'condition') {
         this.#openConditions.set(sequence, op);
-        if (op.condition !== null) {
-          op.condition.fixedDeadline = event.payload['deadline_policy'] === 'occurrence';
-        }
+        const condition = op.condition as ConditionState;
+        condition.fixedDeadline = event.payload['deadline_policy'] === 'occurrence';
+        // The recorded wait says which rule for the clock it follows, also when it opens again.
+        op.fields['condition_wait_occurrence_id'] = event.payload['condition_wait_occurrence_id'];
+        condition.fields['condition_wait_occurrence_id'] = event.payload['condition_wait_occurrence_id'];
       }
       this.#takeBufferedSignal(op);
     });
@@ -7288,10 +7314,23 @@ function signalWaitMismatch(op: OpState, payload: Record<string, unknown>): stri
   return waitTimeoutMismatch(op, payload);
 }
 
+/**
+ * The IDs of condition waits. A signal or an update that makes a wait true
+ * moves `ctx.now()` on only for the waits recorded with the second form.
+ */
+const UNCLOCKED_CONDITION = 'ts:condition:v1:';
+const CLOCKED_CONDITION = 'ts:condition:v2:';
+
+/** A condition wait's ID without the rule it follows. */
+function conditionOrdinal(occurrence: unknown): unknown {
+  return typeof occurrence === 'string' && occurrence.startsWith(CLOCKED_CONDITION) ? UNCLOCKED_CONDITION + occurrence.slice(CLOCKED_CONDITION.length) : occurrence;
+}
+
 /** How a recorded condition wait differs from the condition wait op, or null. */
 function conditionWaitMismatch(op: OpState, payload: Record<string, unknown>): string | null {
   for (const field of ['condition_key', 'condition_definition_fingerprint', 'condition_wait_occurrence_id']) {
-    if (payload[field] !== op.fields[field]) {
+    const same = field === 'condition_wait_occurrence_id' ? conditionOrdinal(payload[field]) === conditionOrdinal(op.fields[field]) : payload[field] === op.fields[field];
+    if (!same) {
       return `the workflow opened ${op.label} with ${field} ${String(op.fields[field])}, where history records ${String(payload[field])}`;
     }
   }

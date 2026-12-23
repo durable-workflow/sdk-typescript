@@ -5,12 +5,15 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineQuery, defineSignal, defineWorkflow, encodeArguments, type HistoryEvent, toEnvelope, WorkflowRun } from '../../src/index.ts';
+import { defineActivity, defineQuery, defineSignal, defineUpdate, defineWorkflow, encodeArguments, type HistoryEvent, toEnvelope, WorkflowRun } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { provedStart } from '../../src/workflow/clock.ts';
 import type { WorkflowContext } from '../../src/workflow/index.ts';
 import { conformanceFixture } from '../conformance/support.ts';
 import { capabilities } from '../corpus/harness.ts';
+import { drive, options } from './support.ts';
+
+type Definition = Parameters<typeof drive>[0];
 
 interface Vectors {
   workflow: { run_id: string; deadline_at?: string; members?: { key: string; activity_type: string }[]; waits?: { key: string; timeout_seconds: number | null }[] };
@@ -328,3 +331,68 @@ for (const [name, wait] of [
     assert.deepEqual(await at(events), live);
   });
 }
+
+// The rule of https://github.com/durable-workflow/.github/issues/957 for conditions.
+// The wait's recorded ID says whether it follows it: `v2` does, `v1` keeps the time.
+describe('a condition that a signal or an update makes true', () => {
+  const add = defineUpdate<[number], number>('test.clock.add');
+  const counted = defineWorkflow(
+    'test.clock.condition',
+    async (ctx) => {
+      let count = 0;
+      const times: string[] = [];
+      const read = (): void => void times.push(ctx.now().toISOString().slice(17, 19));
+      ctx.setSignalHandler(arrived, () => void count++);
+      ctx.setUpdateHandler(add, (by) => (count += by));
+      await ctx.activity(step);
+      read();
+      await ctx.condition('three', () => count >= 3, { timeout: 60 });
+      read();
+      await ctx.race({ more: ctx.condition('more', () => count >= 4), late: ctx.sleep(50) });
+      read();
+      await ctx.activity(step);
+      read();
+      return times;
+    },
+    { signals: [arrived], updates: [add] },
+  ) as Definition;
+  // The scripted Server's clock moves by a second for each event.
+  const drives = async (conditionsMoveClock: boolean, mode: 'warm' | 'cold') => {
+    const { results, history } = await drive(
+      counted,
+      [
+        (h) => h.complete(1, 'done'),
+        (h) => h.signal('test.clock.arrived'),
+        (h) => h.signal('test.clock.arrived'),
+        (h) => h.signal('test.clock.arrived'),
+        (h) => h.update('test.clock.add', [2]),
+        (h) => h.conditionInput(String(h.events.findLast((event) => event.event_type === 'UpdateApplied')?.payload['update_id'])),
+        (h) => h.complete(Math.max(...h.events.filter((event) => event.event_type === 'ActivityScheduled').map((event) => Number(event.payload['sequence']))), 'done'),
+      ],
+      options({ startedAt: '2026-01-01T00:00:00Z', conditionsMoveClock }),
+      mode,
+      (h) => { const add = h.add.bind(h); h.add = (type, payload) => { h.now += 1000; return add(type, payload); }; },
+    );
+    return { end: results.at(-1), history };
+  };
+  for (const mode of ['warm', 'cold'] as const) {
+    for (const moves of [true, false]) {
+      test(`${moves ? 'moves the time to when that arrived' : 'keeps the time as before'} (${mode}), and any worker reads the same`, async () => {
+        const { end, history } = await drives(moves, mode);
+        assert.equal(end?.outcome, 'completed', JSON.stringify(end));
+        const times = (end as { result: string[] }).result;
+        const at = (type: string, nth: number): string => String(history.events.filter((event) => event.event_type === type).at(nth)?.recorded_at).slice(17, 19);
+        const first = at('ActivityCompleted', 0);
+        assert.deepEqual(times.slice(0, 3), moves ? [first, at('SignalReceived', 2), at('UpdateAccepted', 0)] : [first, first, first]);
+        assert.equal(times[3], at('ActivityCompleted', 1));
+        const opened = history.events.filter((event) => event.event_type === 'ConditionWaitOpened').map((event) => String(event.payload['condition_wait_occurrence_id']));
+        assert.ok(opened.length > 2 && opened.every((id) => id.startsWith(moves ? 'ts:condition:v2:' : 'ts:condition:v1:')), opened.join());
+        for (const conditionsMoveClock of [true, false]) {
+          const run = new WorkflowRun(counted, options({ startedAt: '2026-01-01T00:00:00Z', conditionsMoveClock }));
+          assert.deepEqual((await run.activate(history.events) as { result?: unknown }).result, times);
+          run.dispose();
+        }
+      });
+    }
+  }
+});
