@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 - 2026-12-22
+## 0.6.0 - 2026-12-23
 
 - **Workflow streams.** A workflow shows its progress or a model's tokens while it
   runs: `ctx.appendWorkflowStream(name, items)` writes to a durable output stream of
