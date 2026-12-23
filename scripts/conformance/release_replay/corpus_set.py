@@ -11,7 +11,7 @@ that directory. The decision record follows the Go builder
 
   corpus_set.py reorder DATABASE CASE_DIR      swap the two checkpoint results in a stopped Native's SQLite copy
   corpus_set.py confirm CASE_DIR               the live reader saw the reordered checkpoint prefix
-  corpus_set.py fetch CORPUS DEST IDENTITY RUNTIME_VERSION IMAGE_INDEX
+  corpus_set.py fetch CORPUS DEST IDENTITY
                                                copy and verify the predecessor's retained set
   corpus_set.py compare OUTPUT                 compare the release (or a packed candidate) with its predecessor
   corpus_set.py run-record PATH RUNTIME_VERSION IMAGE_INDEX CORPUS_REVISION
@@ -267,8 +267,8 @@ def read_corpus(corpus, relative):
     return (Path(corpus) / relative).read_bytes()
 
 
-def fetch(corpus, destination, identity_path, runtime_version, image_index):
-    """Copy the predecessor's retained set and check it was recorded by the same tarball on the same Native."""
+def fetch(corpus, destination, identity_path):
+    """Copy the predecessor's retained set and check it was recorded by the same tarball."""
     identity = read_json(identity_path)
     base = set_path(identity["version"])
     destination = Path(destination)
@@ -283,9 +283,6 @@ def fetch(corpus, destination, identity_path, runtime_version, image_index):
             f"the retained {identity['version']} set was recorded by another tarball than the registry serves")
     require(manifest["source_revision"] == identity["source_revision"],
             f"the retained {identity['version']} set names another source revision than the v{identity['version']} tag")
-    require(manifest["runtime"] == {"kind": "native", "backend": BACKEND, "version": runtime_version,
-                                    "image_index": image_index},
-            f"the retained {identity['version']} set was recorded on another Native image")
     require(sorted(manifest["cases"]) == sorted(FAMILIES), "the retained set does not hold the six families")
     for family in FAMILIES:
         body = read_corpus(corpus, f"{base}/{family}.json")
@@ -331,11 +328,12 @@ def compare(output):
             "the predecessor must be a lower release")
     retained = read_json(output / ".corpus" / "manifest.json")
     candidate = {family: case_record(output / "cases" / family) for family in FAMILIES}
+    predecessor = {family: case_record(output / "compare" / "predecessor" / family) for family in FAMILIES}
     # upgrade: the predecessor wrote and the release resumed, so the records
-    # must equal the predecessor's retained ones; rollback: the release wrote
-    # and the predecessor resumed, so they must equal the release's own.
+    # must equal the predecessor's own on the same Native; rollback: the release
+    # wrote and the predecessor resumed, so they must equal the release's own.
     producers = {
-        "upgrade": (previous, identity, {family: retained["cases"][family] for family in FAMILIES}),
+        "upgrade": (previous, identity, predecessor),
         "rollback": (identity, previous, candidate),
     }
     live = {}
@@ -448,8 +446,8 @@ def main(arguments):
             reorder(database, case_dir)
         case ["confirm", case_dir]:
             confirm(case_dir)
-        case ["fetch", corpus, destination, identity, runtime_version, image_index]:
-            fetch(corpus, destination, identity, runtime_version, image_index)
+        case ["fetch", corpus, destination, identity]:
+            fetch(corpus, destination, identity)
         case ["compare", output]:
             compare(output)
         case ["run-record", path, runtime_version, image_index, corpus_revision]:

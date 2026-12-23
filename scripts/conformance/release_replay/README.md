@@ -67,9 +67,9 @@ release's set goes to durable-workflow/.github at
 With a predecessor, `run.sh` first copies the predecessor's retained set
 from durable-workflow/.github at `corpus_revision`, the commit pinned in
 `run.sh`. `corpus_set.py fetch` refuses the set unless its manifest names
-the tarball SHA-256 the registry serves, the `vVERSION` tag commit and the
-same Native image, and every export and the control match the manifest's
-digests. Move `corpus_revision` to the commit that retained the predecessor's
+the tarball SHA-256 the registry serves and the `vVERSION` tag commit, and
+every export and the control match the manifest's digests. The set can come
+from an older Native image. Move `corpus_revision` to the commit that retained the predecessor's
 set before each release. Then, on the same Native image:
 
 - **offline**: the release replays the predecessor's six retained exports to
@@ -79,13 +79,14 @@ set before each release. Then, on the same Native image:
 - **upgrade**: on a new database, the predecessor writes each case and stops
   at its checkpoint; a new process with the release completes the original
   run. Both releases replay the completed export offline. The reorder
-  control is written by the predecessor and read live by the release.
+  control is written by the predecessor and read live by the release. The
+  predecessor also completes its own runs there, as the record to compare with.
 - **rollback**: the same with the roles swapped.
 
 `corpus_set.py compare` requires each resumed run's decision record (the
 checkpoint, every authored decision and the terminal result) to equal the
-producer's: the predecessor's retained record for upgrade, and the release's
-own for rollback. Every reorder report, live and offline, must be the
+producer's: the predecessor's own runs for upgrade, and the release's own for
+rollback. Every reorder report, live and offline, must be the
 retained `workflow_history_shape_mismatch` at the same history sequence. It
 writes `OUTPUT/compare/report.json`, and only then does `build` name the
 predecessor in the set.

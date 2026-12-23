@@ -14,8 +14,7 @@
 # durable-workflow/.github conformance/cross-release-replay/sets/typescript/durable-workflow-sdk/VERSION/sqlite.
 #
 # With PREDECESSOR, the predecessor's set must be retained in the shared
-# corpus at corpus_revision, recorded by the same npm tarball on the same
-# Native image. Each release replays the other's exports offline, and each
+# corpus at corpus_revision, recorded by the same npm tarball. Each release replays the other's exports offline, and each
 # resumes the other's live runs after the checkpoint; OUTPUT/compare/report.json
 # is the comparison, and the set names PREDECESSOR. Without it, the set is
 # the first of its chain and its predecessor is null.
@@ -104,8 +103,7 @@ else
     install_release "$version" "$out/identity.json"
 fi
 if [[ -n "$predecessor" ]]; then
-    python3 -I "$here/corpus_set.py" fetch "$corpus" "$out/.corpus" "$out/predecessor-identity.json" \
-        "$native_version" "$image_index"
+    python3 -I "$here/corpus_set.py" fetch "$corpus" "$out/.corpus" "$out/predecessor-identity.json"
 fi
 
 start_native() {
@@ -191,7 +189,10 @@ if [[ -n "$predecessor" ]]; then
     driver "$predecessor" mismatch-offline "$out/cases/$reorder/reordered.json" > "$out/compare/candidate-control-report.json"
     # Live, in both directions: upgrade (the predecessor writes, the release
     # resumes) and rollback (the release writes, the predecessor resumes),
-    # each on its own database.
+    # each on its own database. The predecessor alone gives the records that
+    # upgrade must equal: its retained set can come from an older Native, which
+    # records other options.
+    run_cases "$predecessor" "$predecessor" "$out/compare/predecessor" predecessor
     run_cases "$predecessor" "$version" "$out/compare/upgrade" upgrade
     run_cases "$version" "$predecessor" "$out/compare/rollback" rollback
     python3 -I "$here/corpus_set.py" compare "$out"
