@@ -370,6 +370,16 @@ again. An activity failure that escapes the workflow, as is or through
 makes the run redrivable; `test/workflow/redrive.test.ts` and the recorded
 fixture `fixtures/replay/redrive.json` cover both.
 
+**What has to match.** The type and the order of the steps, and what identifies
+each one: an activity's type, a child's type and its `workflowId`, a signal's
+name, a condition's key and version, the scope around the step, the members of a
+group or race, and whether a group waits for all its members. The option
+`changedArguments` decides about arguments. No other option is compared, and the
+recorded one counts: a recorded `shield_parent` decides which cancellation
+reaches the scope, and a recorded `cancellation_policy` whether the delivery
+waits for the activity. All five SDKs follow this rule
+(`conformance/continued-runs` in https://github.com/durable-workflow/.github).
+
 ## Corpus conformance
 
 `fixtures/async-ordering/scenarios-v1.json` is pinned to a `.github` commit in
@@ -812,8 +822,6 @@ through the prepared routes. History like that is refused with
   `ActivityNotRegistered` failure instead.
 - The worker declares local activities whenever it runs a workflow type. Go
   and Rust need a worker option to turn them on.
-- Replay compares the recorded activity type. Go also compares the
-  arguments and the retry policy.
 
 ## Child retries
 
@@ -832,7 +840,7 @@ retries), and one `ChildRunCompleted` or `ChildRunFailed` for the last run.
 The child's promise settles on that event, so it settles once, with the
 last run's result or failure; a run that fails with a type in
 `non_retryable_error_types`, or a non-retryable failure, ends the retries.
-Replay reads the extra `ChildRunStarted` events as information. The policy is not compared on replay, as an activity's options are not.
+Replay reads the extra `ChildRunStarted` events as information. The policy is not compared on replay, as no option is.
 
 `timeout_cleanup_seconds` and `await: started` are not sent from
 `ctx.child()`.

@@ -11,15 +11,17 @@ const recorded = () => JSON.parse(readFileSync(new URL('./fixtures/fetched-run.j
 
 const charge = defineActivity<[id: string, cents: number], { id: string; cents: number }>('orders.charge');
 const approve = defineSignal<[string]>('orders.approve');
-const body = (pause: number) => async (ctx: WorkflowContext, id: string, cents: number) => {
+const body = (extra: number) => async (ctx: WorkflowContext, id: string, cents: number) => {
   ctx.now(); // needs the start time
   const { id: receipt, cents: paid } = await ctx.activity(charge, id, cents);
-  await ctx.sleep(pause);
+  for (let pause = 0; pause <= extra; pause++) {
+    await ctx.sleep(1);
+  }
   const [who] = await ctx.waitForSignal(approve);
   return { first: receipt, second: (await ctx.activity(charge, `${receipt}-${who}`, paid)).id };
 };
-const fulfil = defineWorkflow('orders.fulfil', body(1), { signals: [approve] });
-const changed = defineWorkflow('orders.fulfil', body(2), { signals: [approve] });
+const fulfil = defineWorkflow('orders.fulfil', body(0), { signals: [approve] });
+const changed = defineWorkflow('orders.fulfil', body(1), { signals: [approve] });
 
 describe('replay() of a run fetched from a Server', () => {
   for (const form of ['history', 'export'] as const) {

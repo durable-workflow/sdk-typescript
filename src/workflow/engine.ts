@@ -5626,6 +5626,10 @@ class RunCore {
     }, (event) => {
       const identity = event.payload[IDENTITY_FIELD[op.kind]];
       op.identity = typeof identity === 'string' ? identity : null;
+      if (op.kind === 'activity' || op.kind === 'child') {
+        const surface = isRecord(event.payload['activity']) ? event.payload['activity'] : event.payload;
+        op.fields['cancellation_policy'] = surface['cancellation_policy'] ?? op.fields['cancellation_policy'];
+      }
       if (op.kind === 'activity') {
         this.#checkArguments('activity', op.fields['activity_type'], sequence, op.fields['arguments'], event);
       }
@@ -5661,7 +5665,7 @@ class RunCore {
     }
     for (const field of FRAME_FIELDS) {
       const authored = op.frame?.[field];
-      if (!deepEqual(authored, payload[field])) {
+      if (!deepEqual(withoutSiblings(authored), withoutSiblings(payload[field]))) {
         return `${op.label} at sequence ${sequence} has ${field} ${JSON.stringify(authored)}, where history records ${JSON.stringify(payload[field])}`;
       }
     }
@@ -5728,7 +5732,7 @@ class RunCore {
     if (sent.length === 0) {
       return;
     }
-    if (combinator.policy === 'cancel_remaining') {
+    if (combinator.policy === 'cancel_remaining' && this.#nextRecord() === undefined) {
       // Native refuses a cancel_remaining member that waits for its own
       // cancellation to complete (parallel_group_wait_cancellation_unqualified).
       const waiting = sent.find((member) => member.op?.fields['cancellation_policy'] === 'wait_cancellation_completed');
@@ -5866,6 +5870,7 @@ class RunCore {
     const recorded = this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence);
     if (recorded !== undefined) {
       scope.id = String(recorded.payload['scope_id']);
+      scope.shieldParent = recorded.payload['shield_parent'] === true;
     } else {
       const routes = this.#routes;
       if (routes === undefined) {
@@ -5890,8 +5895,7 @@ class RunCore {
         event.event_type === 'CancellationScopeOpened' &&
         event.payload['sequence'] === sequence &&
         event.payload['scope_id'] === scopeId &&
-        event.payload['parent_scope_id'] === parentId &&
-        event.payload['shield_parent'] === scope.shieldParent
+        event.payload['parent_scope_id'] === parentId
           ? null
           : `the workflow opened a cancellation scope at sequence ${sequence}, where history records ${event.event_type}`,
     );
@@ -7247,23 +7251,29 @@ function boundaryOps(boundary: Boundary): OpState[] {
   return boundary.combinator === null ? (boundary.op === null ? [] : [boundary.op]) : of(boundary.combinator);
 }
 
+/**
+ * A frame field without what a failure does to the other members of the
+ * group. That is an option, and replay compares no options: the recorded ones
+ * apply to a step that is in history.
+ */
+function withoutSiblings(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((frame) => (isRecord(frame) && 'parallel_group_policy' in frame ? { ...frame, parallel_group_policy: withoutSiblings(frame['parallel_group_policy']) } : frame));
+  }
+  return value === 'cancel_remaining' ? 'propagate' : value;
+}
+
 /** How the recorded scheduling of an op differs from the op in what its kind schedules, or null. */
 function opKindMismatch(op: OpState, sequence: number, payload: Record<string, unknown>): string | null {
   switch (op.kind) {
     case 'activity':
       return activityMismatch(op, sequence, payload);
-    case 'timer':
-      return payload['delay_seconds'] === op.fields['delay_seconds']
-        ? null
-        : `the workflow started ${op.label}, where history records a ${String(payload['delay_seconds'])}-second timer`;
     case 'signal':
-      return signalWaitMismatch(op, payload);
+      return payload['signal_name'] === op.fields['signal_name'] ? null : `the workflow opened ${op.label}, where history records a wait for signal ${String(payload['signal_name'])}`;
     case 'condition':
       return conditionWaitMismatch(op, payload);
     case 'child':
-      return (payload['child_workflow_type'] ?? payload['workflow_type']) === op.fields['workflow_type']
-        ? null
-        : `the workflow started ${op.label}, where history records child workflow ${String(payload['child_workflow_type'] ?? payload['workflow_type'])}`;
+      return childMismatch(op, payload);
     case 'service':
       return serviceOperationMismatch(op, payload);
     default:
@@ -7299,12 +7309,17 @@ function activityMismatch(op: OpState, sequence: number, payload: Record<string,
   return null;
 }
 
-/** How a recorded signal wait differs from the signal wait op, or null. */
-function signalWaitMismatch(op: OpState, payload: Record<string, unknown>): string | null {
-  if (payload['signal_name'] !== op.fields['signal_name']) {
-    return `the workflow opened ${op.label}, where history records a wait for signal ${String(payload['signal_name'])}`;
+/** How a recorded child workflow differs from the child op, or null. */
+function childMismatch(op: OpState, payload: Record<string, unknown>): string | null {
+  const type = payload['child_workflow_type'] ?? payload['workflow_type'];
+  if (type !== op.fields['workflow_type']) {
+    return `the workflow started ${op.label}, where history records child workflow ${String(type)}`;
   }
-  return waitTimeoutMismatch(op, payload);
+  const authored = op.fields['workflow_id'];
+  const recorded = payload['child_workflow_instance_id'];
+  return authored === undefined || recorded === undefined || recorded === authored
+    ? null
+    : `the workflow started ${op.label} with the workflow ID ${String(authored)}, where history records ${String(recorded)}`;
 }
 
 /** Until 3.78.0: the waits of SDK 0.6.2 whose message moves `ctx.now()` on. */
@@ -7316,14 +7331,6 @@ function conditionWaitMismatch(op: OpState, payload: Record<string, unknown>): s
     if (payload[field] !== op.fields[field]) {
       return `the workflow opened ${op.label} with ${field} ${String(op.fields[field])}, where history records ${String(payload[field])}`;
     }
-  }
-  return waitTimeoutMismatch(op, payload);
-}
-
-/** How a recorded wait's timeout differs from the op's, or null. */
-function waitTimeoutMismatch(op: OpState, payload: Record<string, unknown>): string | null {
-  if ((payload['timeout_seconds'] ?? null) !== (op.fields['timeout_seconds'] ?? null)) {
-    return `the workflow opened ${op.label} with a ${String(op.fields['timeout_seconds'] ?? 'no')} second timeout, where history records ${String(payload['timeout_seconds'] ?? 'none')}`;
   }
   return null;
 }

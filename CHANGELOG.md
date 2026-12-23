@@ -53,6 +53,13 @@ that calls `replay()` or `WorkflowRun` itself:
   cancellation scope true, the workflow waited on.
 - **Several races can start in one task,** without a step to wait for in between. The Server
   refused the workflow task before.
+- **You can change a step's options while runs are open.** On replay, only the type and the
+  order of the steps have to match. The recorded options apply to a step that is already in
+  history, and the new ones from the next step on. Until now, another duration for
+  `ctx.sleep()`, another time limit for a condition or another `shieldParent` was reported
+  as nondeterminism.
+- **A child workflow with another `workflowId` is reported as nondeterminism.** The workflow
+  could signal the child by that ID later, and the signal wouldn't arrive.
 - **A run that waited for a signal or a condition and then opened a cancellation scope
   survives a restart of its worker.** Server 3.76.0 recorded the scope before the signal, and
   the new worker reported nondeterminism. Runs that stand still for that reason go on after
