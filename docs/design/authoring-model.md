@@ -98,7 +98,7 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 | `ctx.deprecatePatch(changeId)` | `getVersion(changeId, -1, 1)` with the result discarded, as in the Go, Python and Rust SDKs. It replaces `patched(changeId)` at the same place once no open run took the legacy branch: a new run records the same marker (version 1), and runs that recorded it still find a matching call. |
 | `ctx.historyBudget()` | `record_side_effect` with `{ type: "durable-workflow.history-budget", event_count, size_bytes, fan_out, continue_as_new_recommended, pressure, pressure_dimensions }`, the value the Go, PHP, Python and Rust SDKs record, read from the workflow task's `total_history_events` (or `last_history_sequence`, or the history the run received), `history_size_bytes`, `history_fan_out`, `continue_as_new_recommended`, `history_budget_pressure` and `history_budget_pressure_dimensions`. Resolves with a frozen `HistoryBudget` (`eventCount`, `sizeBytes`, `fanOut`, `continueAsNewRecommended`, `pressure`, `pressureDimensions`); a missing figure is `null`. Replay returns the recorded reading. A recorded side effect at that position that does not have exactly these fields, with the tag, is nondeterminism. |
 | `ctx.scheduleOrigin()` | No command. The run's first `ScheduleTriggered` event (recorded before `WorkflowStarted`) as `{ scheduleId, occurrenceTime, triggerNumber }`, or `null` when no schedule started the run. `occurrenceTime` is the time the scheduler evaluated, and `null` for a fire recorded without one, such as a manual trigger. |
-| `ctx.signalExternalWorkflow(target, signal, ...args)` | `signal_external_workflow` with `workflow_id`, `run_id` (from `{ workflowId, runId }`, or `null`), `signal_name` and the Avro `arguments`; it takes the next authored sequence. Native delivers the signal in the completion, keyed on the target as `workflow-signal:<run id>:<sequence>`, and records `ExternalSignalRequested` and then `ExternalSignalDelivered` or `ExternalSignalFailed` at that sequence. The promise settles on the next task with an `ExternalSignalResult`: `delivered`, `outcome` (`delivered`, `target_not_found`, `target_closed`, `rejected`), `reason`, `message`, the target ids, `requestId` and `retained`. A failed outcome is a result, not a rejection. Replay settles it from the recorded outcome and sends nothing; a different target, run or signal name at the recorded sequence is nondeterminism. A signal in a cancellation scope, or after the run's cancellation was delivered, is `unsupported_operation`, and as a combinator member `unsupported_group_member`. |
+| `ctx.signalExternalWorkflow(target, signal, ...args)` | `signal_external_workflow` with `workflow_id`, `run_id` (from `{ workflowId, runId }`, or `null`), `signal_name` and the Avro `arguments`; it takes the next authored sequence. Native delivers the signal in the completion, keyed on the target as `workflow-signal:<run id>:<sequence>`, and records `ExternalSignalRequested` and then `ExternalSignalDelivered` or `ExternalSignalFailed` at that sequence. The promise settles on the next task with an `ExternalSignalResult`: `delivered`, `outcome` (`delivered`, `target_not_found`, `target_closed`, `rejected`), `reason`, `message`, the target ids, `requestId` and `retained`. A failed outcome is a result, not a rejection. Replay settles it from the recorded outcome and sends nothing; a different target, run or signal name at the recorded sequence is nondeterminism. A signal in a cancellation scope is `unsupported_operation`, and as a combinator member `unsupported_group_member`. |
 | `ctx.messageStream(name).receive(maxItems)`, `.receiveOne()` | No command of its own. Native delivers each appended message as the reserved signal `__durable_workflow_message_stream` (`schema: durable-workflow.v2.message-stream.message`, `stream_name`, `message_id`, `position`, `payload_envelope`); the run holds messages by stream in position order, dropping one at or below the stream's cursor or with a held position or message id. A receive with no held message opens `open_condition_wait` with `condition_key: message-stream:<name>:<cursor>`, which a message satisfies. It resolves with up to `maxItems` (1 to 100) held messages, frozen `{ streamName, messageId, position, args }`, and moves the cursor to the last. Each completion sends `message_stream_cursors` (`{ stream_name, through_position }` per stream the run consumed) and `message_stream_waits` (`{ stream_name, after_position }` per stream a receive waits on); Native records `MessageCursorAdvanced`. A continued run receives a cursor checkpoint (`schema: durable-workflow.v2.message-stream.cursor`, `through_position`) and the unconsumed messages; checkpoints count from the run's history before the first task. Replay delivers each one at its `SignalApplied`. A receive is awaited on its own (not a combinator member), as in the PHP, Python and Rust SDKs. Stream names are 1 to 128 of `[A-Za-z0-9._:-]`. |
 | `ctx.continueAsNew(args, { workflowType, taskQueue, targetBuild })` | `continue_as_new`, a terminal command. The returned promise never settles. `targetBuild` (`inherited` or `promoted`) is sent as `target_build` at protocol 1.21. |
 
@@ -451,8 +451,8 @@ only while the run has no other open one, so the task that brings the outcome
 may be the last (#130). Once history records a later step, a task has already
 gone on from the outcome, and the delivery waits for the next awaited call.
 
-When the run itself is being cancelled, Native refuses most new steps in a scope
-as well. A scope's delivery then takes the place of a wait that was never sent,
+When the run itself is being cancelled, a scope starts no new step either. A
+scope's delivery then takes the place of a wait that was never sent,
 as the run's delivery does (see "A cancellation that arrives before the next
 step"). A group or selection is one `parallel` boundary here too, but Native
 counts every member: the next step comes after the whole span.
@@ -539,8 +539,8 @@ The outcome counts, and the next step sees the cancellation, in these cases:
 
 **A cancellation that arrives before the next step.** The request can be
 recorded before the run's first task, or between two steps. The step the
-workflow then waits on isn't sent, because Native refuses most steps until the
-workflow has observed the cancellation. The delivery takes the step's place:
+workflow then waits on isn't sent, because it would only be started to be
+cancelled. The delivery takes the step's place:
 
 - A single call is delivered at the call's own kind and sequence.
 - A group, a race or an `any` that was never sent is delivered as one
@@ -551,11 +551,9 @@ workflow has observed the cancellation. The delivery takes the step's place:
   awaited, are sent first, by themselves. Native then offers another task for
   the delivery.
 
-Native 3.73.0 refuses a version marker, a memo or search attribute upsert, a
-signal to another workflow and the opening of a cancellation scope in such a
-task (https://github.com/durable-workflow/server/issues/2056). A run that needs
-one of them before its next wait ends at its cleanup deadline, and its cleanup
-code doesn't run.
+After the delivery, the cleanup can use every step
+(https://github.com/durable-workflow/server/issues/2073). The deadline is its only
+limit. `ctx.continueAsNew()` closes the run as cancelled and starts no other.
 
 **A run cancelled while the workflow waits in a scope.** Native sends the request
 on to every unshielded scope, so there are two deliveries: the scope's, and the

@@ -10,6 +10,7 @@ import {
   type ActivationResult,
   CancelledError,
   defineActivity,
+  defineServiceOperation,
   defineSignal,
   defineWorkflow,
   type HistoryEvent,
@@ -209,21 +210,23 @@ describe('refused signalExternalWorkflow shapes', () => {
     });
   }
 
-  test('a signal while the run cleans up after its cancellation is refused', async () => {
+  test('the cleanup of a cancelled run can signal another workflow and call a service', async () => {
     const definition = defineWorkflow('test.external.cleanup', async (ctx) => {
       try {
         await ctx.sleep(60);
       } catch (error) {
-        if (error instanceof CancelledError) {
-          await ctx.signalExternalWorkflow('order-1', approve, 'bye', 0);
-        }
+        const { delivered } = await ctx.signalExternalWorkflow('order-1', approve, 'bye', 0);
+        const answer = await ctx.serviceOperation(defineServiceOperation<[], string>('billing', 'invoices', 'missing')).catch(() => 'no service');
+        await ctx.sideEffect(() => `${delivered}, ${answer}`);
         throw error;
       }
     }) as Definition;
-    const { results } = await drive(definition, [(h) => h.requestRunCancellation('stop')], options());
-    const last = results.at(-1);
-    assert.equal(refusal(last)?.kind, 'unsupported_operation', JSON.stringify(last));
-    assert.match(refusal(last)?.message ?? '', /cleans up after its cancellation/);
+    const { results, history } = await drive(definition, [(h) => h.requestRunCancellation('stop'), () => undefined, () => undefined], options());
+    assert.equal(results.at(-1)?.outcome, 'failed', JSON.stringify(results.at(-1)));
+    assert.deepEqual(
+      history.events.map(({ event_type }) => event_type).filter((type) => /^(ExternalSignal|ServiceCall|SideEffect)/.test(type)),
+      ['ExternalSignalRequested', 'ExternalSignalDelivered', 'ServiceCallFailed', 'SideEffectRecorded'],
+    );
   });
 
   test('a target or name the Server would refuse is a TypeError in workflow code', async () => {

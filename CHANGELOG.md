@@ -55,6 +55,13 @@ sentence that names both versions if the Server is older.
     says that the run closed at once because no worker had begun it.
   - The meaning changes when you upgrade the Server, also for clients with an older version
     of this SDK. Their `requestCancellation()` gets a 404 until you upgrade them.
+- **The cleanup of a cancelled run can use every step.** `ctx.all()`, `ctx.race()`, a child
+  workflow, a scope, a wait for a signal or a condition, a signal to another workflow and a
+  service operation were refused there. The run then stood still until the deadline, and the
+  rest of its cleanup was lost. The time for the cleanup is the only limit now.
+  - A scope that the cleanup opens isn't cancelled with the run. The workflow can cancel it.
+  - `ctx.continueAsNew()` ends the cleanup. The run closes as cancelled and starts no other.
+  - An update that arrives during the cleanup isn't handled. Wait for a signal instead.
 - **Cancelling a run reaches every wait.** A workflow that waited in `ctx.race()`,
   `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
   cancellation. The Server closed the run at the deadline, without its cleanup. The
