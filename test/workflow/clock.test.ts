@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineQuery, defineSignal, defineWorkflow, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
+import { defineActivity, defineQuery, defineSignal, defineWorkflow, encodeArguments, type HistoryEvent, toEnvelope, WorkflowRun } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { provedStart } from '../../src/workflow/clock.ts';
 import type { WorkflowContext } from '../../src/workflow/index.ts';
@@ -66,6 +66,7 @@ async function reads(vector: Vectors, carrier: unknown, body: (ctx: WorkflowCont
 
 const approve = defineSignal<[string]>('approve');
 const step = defineActivity<[], unknown>('conformance.step');
+const arrived = defineSignal<[]>('test.clock.arrived');
 const child = defineWorkflow('conformance.child', async () => null);
 const races = async (ctx: WorkflowContext, vector: Vectors): Promise<void> => {
   const [first, second] = (vector.workflow.members ?? []).map((member) => defineActivity<[], unknown>(member.activity_type));
@@ -288,3 +289,37 @@ test('a local activity leaves the clock, also for handlers while the run waits',
   await handle.signal(go);
   assert.deepEqual(await handle.result(), [0, 0]);
 });
+
+for (const [name, wait] of [
+  ['a wait', (ctx: WorkflowContext) => ctx.waitForSignal(arrived)],
+  ['a race', (ctx: WorkflowContext) => ctx.race({ late: ctx.sleep(60), arrived: ctx.condition('arrived', () => true) })],
+] as const) {
+  test(`${name} that a signal decided before it began leaves the clock, live and on replay`, async () => {
+    const flow = defineWorkflow(
+      'test.clock.early',
+      async (ctx) => {
+        await ctx.activity(step);
+        await wait(ctx);
+        return ctx.now().toISOString();
+      },
+      { signals: [arrived] },
+    );
+    const event = (second: number, event_type: string, payload: Record<string, unknown>) => ({ sequence: second + 1, event_type, recorded_at: `2026-12-23T00:00:0${second}Z`, payload });
+    const signal = { signal_id: 's1', signal_name: 'test.clock.arrived', signal_wait_id: 'signal-command:s1' };
+    const events = [
+      event(0, 'WorkflowStarted', {}),
+      event(1, 'ActivityScheduled', { sequence: 1, activity_type: step.name }),
+      event(2, 'SignalReceived', { ...signal, arguments: encodeArguments([]) }),
+      event(3, 'ActivityCompleted', { sequence: 1, activity_type: step.name, result: toEnvelope('done') }),
+      event(4, 'SignalApplied', signal),
+    ] as unknown as HistoryEvent[];
+    const at = async (history: HistoryEvent[], signalId?: string): Promise<unknown> => {
+      const run = new WorkflowRun(flow, { capabilities: capabilities(), startedAt: '2026-12-23T00:00:00Z' });
+      const activation = await run.activate(history, signalId === undefined ? undefined : { kind: 'signal', signalId }, {} as never);
+      return activation.steps.at(-1);
+    };
+    const live = await at(events.slice(0, 4), 's1');
+    assert.match(JSON.stringify(live), /00:00:03\.000Z/);
+    assert.deepEqual(await at(events), live);
+  });
+}

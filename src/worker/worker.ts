@@ -566,11 +566,20 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
 const MIN_REPORT_DRAIN_MS = 5_000;
 /** How long one request about a claimed task may take while the worker stops. */
 const STOPPING_REQUEST_TIMEOUT_MS = 10_000;
+/** The longest pause between two of those requests while the worker stops. */
+const STOPPING_PAUSE_MS = 1_000;
 /** How long a stopping worker waits for the answer when it closes a session or deregisters. */
 const GOODBYE_TIMEOUT_MS = 5_000;
 /** The same after an outcome got lost: the Server doesn't answer, and the platform soon kills the process. */
 const GOODBYE_AFTER_LOSS_MS = 2_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
+/** What is reported for an activity that the end of the shutdown time interrupted. */
+const WORKER_LOST: FailureReport = {
+  type: 'worker_lost',
+  message: 'The worker stopped before the activity produced an outcome',
+  non_retryable: false,
+  details: toEnvelope({ reason: 'worker_lost', cause: 'worker_shutdown' }),
+};
 /** Reasons that name an outage rather than a refusal of the request. */
 const OUTAGE_REASONS: ReadonlySet<string> = new Set(['request_refused', 'server_error', 'storage_unavailable', 'backend_unavailable']);
 
@@ -644,6 +653,22 @@ function stopRequest(answer: Record<string, unknown>): StopRequest | null {
   }
   const left = typeof deadline === 'string' ? Date.parse(deadline) - Date.now() : Number.NaN;
   return { id, ends: performance.now() + (Number.isFinite(left) ? Math.max(left, STOP_CONFIRM_MS) : STOP_RETRY_MS) };
+}
+
+/** Settles as `request` does, but rejects when `signal` aborts, also if the request takes no notice of it. */
+async function unlessAborted<T>(operation: string, request: Promise<T>, signal: AbortSignal): Promise<T> {
+  const ended = Promise.withResolvers<never>();
+  const onAbort = (): void => ended.reject(new TransportError(operation, 'aborted', 'the request was given up', signal.reason));
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    return await Promise.race([request, ended.promise]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /** Whether a report failed without the Server deciding about it. */
@@ -2151,7 +2176,8 @@ export class Worker {
     try {
       for (let failures = 0; ; ) {
         try {
-          return await send(AbortSignal.any([over.signal, attempt.signal]), failures > 0);
+          const signal = AbortSignal.any([over.signal, attempt.signal]);
+          return await unlessAborted(operation, send(signal, failures > 0), signal);
         } catch (failure) {
           if (over.signal.aborted) {
             throw last ?? failure;
@@ -2162,7 +2188,9 @@ export class Worker {
           }
           last = error;
           failures++;
-          const delayMs = Math.round(tokenRefused(error) ? backoff(failures) : repeatDelay(failures, error));
+          const wanted = Math.round(tokenRefused(error) ? backoff(failures) : repeatDelay(failures, error));
+          // A stopping worker has little time, and a longer pause could end after it.
+          const delayMs = stop?.aborted === true ? Math.min(wanted, STOPPING_PAUSE_MS) : wanted;
           if (performance.now() + delayMs >= ends) {
             throw error;
           }
@@ -3609,12 +3637,7 @@ export class Worker {
       return;
     }
     if (stopped?.reason === 'worker_shutdown' && classifyFailure(error) === null) {
-      await this.#failActivity(task, {
-        type: 'worker_lost',
-        message: 'The worker stopped before the activity produced an outcome',
-        non_retryable: false,
-        details: toEnvelope({ reason: 'worker_lost', cause: 'worker_shutdown' }),
-      });
+      await this.#failActivity(task, WORKER_LOST);
       return;
     }
     const causes = failureCauses(error, this.#causeLimits ?? CAUSE_LIMITS);
@@ -3687,6 +3710,7 @@ export class Worker {
 
   /** Stores a large activity result by reference; false once the failure that stops it was reported. */
   async #offloadActivityResult(task: ActivityTask, body: Record<string, unknown>): Promise<boolean> {
+    this.#reported.add(task);
     try {
       if (task.namespace !== undefined && task.namespace.toLowerCase() !== this.#transport.namespace.toLowerCase() && this.#payloads.offloads) {
         throw new ExternalPayloadError('upload activity result', 'external_payload_completion_invalid', `the activity claim names namespace ${task.namespace}, not this worker's`);
@@ -3703,6 +3727,10 @@ export class Worker {
     } catch (error) {
       if (error instanceof ExternalPayloadError) {
         await this.#failActivity(task, { type: 'ExternalPayloadFailure', message: error.message, non_retryable: !error.retryable });
+        return false;
+      }
+      if (undelivered(error)) {
+        this.#outcomeLost(task, 'complete', error);
         return false;
       }
       throw error;
@@ -3860,6 +3888,34 @@ export class Worker {
   }
 
   /**
+   * Logs that an attempt's outcome never reached the Server. If the worker
+   * is stopping, `run()` rejects with it, unless the activity was `interrupted`
+   * and so has no outcome of its own.
+   */
+  #outcomeLost(task: ActivityTask, action: 'complete' | 'fail', error: unknown, interrupted = false): void {
+    const { activity_type: activityType, attempt_number: attempt } = task;
+    const stopping = this.#stop?.signal.aborted === true;
+    const when = stopping ? 'before the worker stopped' : 'while the claim lasted';
+    const fields = {
+      taskId: task.task_id,
+      activityType,
+      workflowId: task.workflow_id,
+      runId: task.run_id,
+      attempt,
+      next: afterLoss(task),
+      error: String(error),
+    };
+    if (interrupted) {
+      this.#logger.warn?.(`the Server could not be told ${when} that the activity was interrupted`, fields);
+      return;
+    }
+    this.#logger.error?.(`activity ${action} could not be delivered ${when}, so its outcome is lost`, fields);
+    if (stopping) {
+      this.#lost.push({ outcome: { activityType, workflowId: task.workflow_id ?? null, runId: task.run_id ?? null, attempt }, error });
+    }
+  }
+
+  /**
    * Reports an attempt's outcome, repeating the report until the Server answers
    * it or the lease ends. When the Server refuses the causes of a failure, it
    * recorded nothing, and `withoutCauses` is sent.
@@ -3913,19 +3969,7 @@ export class Worker {
         return;
       }
       if (undelivered(error)) {
-        const { activity_type: activityType, attempt_number: attempt } = task;
-        const stopping = this.#stop?.signal.aborted === true;
-        this.#logger.error?.(`activity ${action} could not be delivered ${stopping ? 'before the worker stopped' : 'while the claim lasted'}, so its outcome is lost`, {
-          ...named,
-          workflowId: task.workflow_id,
-          runId: task.run_id,
-          attempt,
-          next: afterLoss(task),
-          error: String(error),
-        });
-        if (stopping) {
-          this.#lost.push({ outcome: { activityType, workflowId: task.workflow_id ?? null, runId: task.run_id ?? null, attempt }, error });
-        }
+        this.#outcomeLost(task, action, error, fields['failure'] === WORKER_LOST);
         return;
       }
       throw error;

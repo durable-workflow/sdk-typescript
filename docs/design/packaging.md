@@ -258,15 +258,19 @@ downloaded tarball without them. It lists every problem and exits 1 unless:
 
 - `conformance/receipts/<version>/release-replay/candidate/evidence.json`
   exists (`no release-replay evidence for <version>: ... is missing`);
-- it is a `durable-workflow.typescript-release-candidate.v1` document for
+- it is a `durable-workflow.typescript-release-candidate.v2` document for
   this version, its result is `pass` and it is not a rehearsal;
+- it lists every payload decode-recovery case with the expected status
+  (`payload decode recovery: update_input did not run`);
 - the candidate commit is an ancestor of the tagged commit with the tree
   the evidence names, and the tagged commit adds exactly the four receipt
   files to it (`the tagged commit differs from the candidate commit by more
   than the candidate receipt`). The tagged commit can't be the candidate
   commit itself, because a receipt can't be part of the commit it describes;
 - `comparison.json` has the digest in `evidence.json` and is a passing
-  comparison of this tarball, commit and predecessor;
+  comparison of this tarball, commit and predecessor, with every case offline
+  and live in both directions (`release replay: live, rollback: signal-wait
+  did not run`);
 - the tarball's SHA-256 and SHA-512 integrity equal the candidate's
   (`the tarball differs from the candidate tarball the evidence was
   recorded for`). The receipt files are not in the tarball, and `npm pack`
@@ -287,7 +291,11 @@ After the release is published, record its set from the npm tarball with
 receipts under `conformance/receipts/<version>/release-replay/` and move
 `corpus_revision` to the commit that retained it, as the
 [release comparison](../../scripts/conformance/release_replay/README.md)
-describes.
+describes. The receipts of the decode-recovery and worker-lifecycle checks of
+the npm tarball go next to them. `scripts/receipts.ts` says which cases each
+receipt must have, and the unit tests fail while the receipt of an earlier
+release is missing or incomplete. So the next release can't be prepared before
+the last one has its receipts.
 
 On every change, the CI `Publish dry run` job packs the package with an
 unpublishable prerelease version (npm refuses a dry run over the published
