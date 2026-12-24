@@ -72,6 +72,11 @@ Server is older.
   - A scope that the cleanup opens isn't cancelled with the run. The workflow can cancel it.
   - `ctx.continueAsNew()` ends the cleanup. The run closes as cancelled and starts no other.
   - An update that arrives during the cleanup isn't handled. Wait for a signal instead.
+- **`scope.cancel()` takes `cleanupTimeoutSeconds`,** from 1 to 3,600. Without it, a scope
+  that the workflow cancels has 30 seconds to end. If no worker runs in that time, the
+  Server no longer delivers the cancellation, and the run stays open. With
+  `scope.cancel('stopped', { cleanupTimeoutSeconds: 300 })`, it goes on after a longer
+  break. Runs that were recorded without the option replay as before.
 - **A cleanup that fails is visible.** If a cancelled workflow ends with another error than
   the cancellation, for example because the refund was refused, the run closes as cancelled
   with the closed reason `cleanup_failed`. `handle.result()` throws a `WorkflowClosedError`

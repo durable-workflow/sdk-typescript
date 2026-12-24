@@ -127,6 +127,7 @@ const HISTORY_BUDGET_PRESSURES: ReadonlySet<string> = new Set(['ok', 'approachin
 const HISTORY_BUDGET_DIMENSIONS: ReadonlySet<string> = new Set(['event_count', 'size_bytes', 'fan_out']);
 const HISTORY_BUDGET_FIELDS = ['type', 'event_count', 'size_bytes', 'fan_out', 'continue_as_new_recommended', 'pressure', 'pressure_dimensions'];
 const MAX_SCOPE_REASON_LENGTH = 1000;
+const MAX_SCOPE_CLEANUP_SECONDS = 3_600;
 
 /**
  * The start-to-close timeout of a local activity that sets no start-to-close,
@@ -240,6 +241,7 @@ interface ScopeState {
   seq: number | null;
   requested: boolean;
   reason: string | null;
+  cleanupTimeoutSeconds: number | null;
   requestId: string | null;
   accepted: boolean;
   delivered: boolean;
@@ -894,6 +896,17 @@ export interface HistoryBudget {
 export interface CancellationScopeOptions {
   /** A shielded scope is not cancelled when its parent is. */
   shieldParent?: boolean;
+}
+
+/** Options for {@link ScopeContext.cancel}. */
+export interface ScopeCancelOptions {
+  /**
+   * How many seconds the scope has to end after the request: 1 to 3,600
+   * (default 30). A longer time helps when all workers can be away for a
+   * while: once it is over, the Server no longer delivers the cancellation,
+   * and the run stays open.
+   */
+  cleanupTimeoutSeconds?: number;
 }
 
 /** A combinator member: a durable promise from the same context, or a member branch. */
@@ -3168,6 +3181,7 @@ class RunCore {
       requested: false,
       cancelCalled: false,
       reason: null,
+      cleanupTimeoutSeconds: null,
       requestId: null,
       accepted: false,
       delivered: false,
@@ -3179,13 +3193,17 @@ class RunCore {
     return scope;
   }
 
-  requestCancellation(scope: ScopeState, reason: string | undefined): void {
+  requestCancellation(scope: ScopeState, reason: string | undefined, options: ScopeCancelOptions): void {
     this.#assertCanSchedule();
     if (scope.root) {
       throw new TypeError('the root scope is cancelled by cancelling the workflow run');
     }
     if (reason !== undefined && (typeof reason !== 'string' || reason.length > MAX_SCOPE_REASON_LENGTH)) {
       throw new TypeError(`a scope cancellation reason is a string of at most ${MAX_SCOPE_REASON_LENGTH} characters`);
+    }
+    const seconds = options.cleanupTimeoutSeconds;
+    if (seconds !== undefined && (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_SCOPE_CLEANUP_SECONDS)) {
+      throw new TypeError(`cleanupTimeoutSeconds is a whole number of seconds from 1 to ${MAX_SCOPE_CLEANUP_SECONDS}`);
     }
     if (scope.cancelCalled) {
       return;
@@ -3195,6 +3213,7 @@ class RunCore {
     if (!alreadyRequested) {
       scope.requested = true;
       scope.reason = reason ?? null;
+      scope.cleanupTimeoutSeconds = seconds ?? null;
     }
     this.#slots.push({ type: 'request-cancel', scope, alreadyRequested });
   }
@@ -6236,6 +6255,9 @@ class RunCore {
     if (scope.reason !== null) {
       command['reason'] = scope.reason;
     }
+    if (scope.cleanupTimeoutSeconds !== null) {
+      command['cleanup_timeout_seconds'] = scope.cleanupTimeoutSeconds;
+    }
     this.#push(
       { kind: 'command', sequence, command },
       sequence,
@@ -8678,6 +8700,9 @@ export class WorkflowContext {
    * the cancelled scope's context. While `body` runs, a new cancellation of a
    * scope around the shield isn't held back. The Server's cleanup deadline
    * stays as it is.
+   *
+   * In a shield inside a scope, start the steps with `ctx`, not with the scope:
+   * a step of the scope is cancelled with it, also in a shield.
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
   cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {
@@ -8755,12 +8780,16 @@ export class ScopeContext extends WorkflowContext {
    * Requests cancellation of this scope (`request_scope_cancellation`, the
    * next authored sequence). Workflow code observes it once the Server
    * accepts it and the SDK delivers it at the scope's current await.
+   *
+   * ```ts
+   * scope.cancel('stopped by operator', { cleanupTimeoutSeconds: 300 });
+   * ```
    */
-  cancel(reason?: string): void {
+  cancel(reason?: string, options: ScopeCancelOptions = {}): void {
     const run = core(this);
     guarded(
       run,
-      () => run.requestCancellation(scopeOf.get(this) as ScopeState, reason),
+      () => run.requestCancellation(scopeOf.get(this) as ScopeState, reason, options),
       () => undefined,
     );
   }

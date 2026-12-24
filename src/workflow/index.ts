@@ -15,6 +15,7 @@ export {
   type ActivationResult,
   type AllOptions,
   type CancellationScopeOptions,
+  type ScopeCancelOptions,
   type ChaosOptions,
   type ChildWorkflowOptions,
   type ConditionOptions,

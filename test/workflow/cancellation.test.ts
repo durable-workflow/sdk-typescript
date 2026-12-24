@@ -14,6 +14,7 @@ import {
   defineSignal,
   defineWorkflow,
   replay,
+  type ScopeCancelOptions,
   type ScopeContext,
   type Step,
   type WorkflowContext,
@@ -69,6 +70,50 @@ function cancelledBySignal(body: (scope: ScopeContext) => PromiseLike<unknown>) 
 }
 
 describe('cancellation scopes', () => {
+  test('cancel() sends the time for the cleanup, and replay takes the recorded one', async () => {
+    const cancelling = (cancel: ScopeCancelOptions | undefined) =>
+      workflow(async (ctx) => {
+        const tick = ctx.sleep(5);
+        return await ctx.cancellationScope(async (scope) => {
+          const work = scope.activity(a);
+          await tick;
+          scope.cancel('tick', cancel);
+          return work.then(() => 'finished', outcome);
+        });
+      });
+    const variants = [undefined, {}, { cleanupTimeoutSeconds: 300 }, { cleanupTimeoutSeconds: 3_600 }];
+    for (const recorded of variants) {
+      const { results, history } = await drive(cancelling(recorded), [(h) => h.fire(1), () => undefined], options({ routes: stubRoutes() }));
+      const request = results.flatMap((task) => task.steps).find((step) => step.kind === 'command' && step.command.type === 'request_scope_cancellation');
+      assert.deepEqual(request?.kind === 'command' ? { ...request.command, scope_id: 'x' } : null, {
+        type: 'request_scope_cancellation',
+        scope_id: 'x',
+        reason: 'tick',
+        ...(recorded?.cleanupTimeoutSeconds === undefined ? {} : { cleanup_timeout_seconds: recorded.cleanupTimeoutSeconds }),
+      });
+      for (const changed of variants) {
+        await replaysClean(cancelling(changed), history);
+      }
+    }
+  });
+
+  test('cancel() refuses a time for the cleanup that the Server would refuse', async () => {
+    for (const cleanupTimeoutSeconds of [0, -1, 1.5, 3_601, Number.NaN, '300' as unknown as number]) {
+      const definition = workflow((ctx) =>
+        ctx.cancellationScope(async (scope) => {
+          try {
+            scope.cancel('tick', { cleanupTimeoutSeconds });
+          } catch (error) {
+            return String(error);
+          }
+          return 'accepted';
+        }),
+      );
+      const { results } = await drive(definition, [], options({ routes: stubRoutes() }));
+      assert.match(String(result(results.at(-1))), /TypeError: cleanupTimeoutSeconds is a whole number of seconds from 1 to 3600/);
+    }
+  });
+
   test('a scope opened after other commands in the same task checkpoints them first', async () => {
     const routes = stubRoutes();
     const definition = workflow(async (ctx) => {
