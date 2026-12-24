@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-This version needs Durable Workflow Server 3.77.0 or later. **Update the Server first, then
-the workers.** A worker checks the Server's version once when it starts and stops with a
+This version needs Durable Workflow Server 3.77.0 or later. **Stop the workers, update
+the Server, then start the workers with this version.** A worker checks the Server's version once when it starts and stops with a
 sentence that names both versions if the Server is older.
 
 **Names that are gone.** Most of them only matter to code that calls `replay()` or
