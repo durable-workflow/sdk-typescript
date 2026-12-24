@@ -113,6 +113,12 @@ Server is older.
   The worker now repeats these requests until the task's lease is over, as it already did
   for the result of a task. A running local activity also goes on until the lease is
   over when its renewals fail. Until now it stopped 15 seconds earlier.
+- **A local activity that blocks the event loop no longer runs without end.** While it
+  computes for longer than the workflow task's lease, about a minute, the worker can't renew
+  that lease. The Server then offered the task again, and the activity started over each
+  time. The worker now logs a warning, keeps the outcome and uses it for the next task of the
+  run. Another worker process may still run the activity in the meantime, so move long
+  computations to a worker thread.
 - **An update can end a race.** If it made the condition in a race, a group or a
   cancellation scope true, the workflow waited on.
 - **Several races can start in one task,** without a step to wait for in between. The Server

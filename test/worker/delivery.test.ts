@@ -514,6 +514,50 @@ describe('A local activity', () => {
   });
 });
 
+describe('A local activity that blocks the event loop for longer than the lease', () => {
+  for (const [name, result, outcome] of [
+    ['result', () => 'charged', 'completed'],
+    [
+      'failure',
+      () => {
+        throw new Error('declined');
+      },
+      'failed',
+    ],
+  ] as Array<[string, () => string, string]>) {
+    test(`runs once, and the next task of the run records its ${name}`, async () => {
+      const server = new FakeServer();
+      server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+      const first = startTask('r1', 'test.local');
+      let over = false;
+      server.handlers.set('/wt-r1-1/heartbeat', () => (over ? outage(409, { reason: 'lease_expired' }) : { status: 200, body: { renewed: true, lease_expires_at: inMs(300) } }));
+      server.handlers.set('/wt-r1-1/complete', () => outage(409, { reason: 'lease_expired' }));
+      server.workflowTasks.push({ ...first, lease_expires_at: inMs(300) });
+      let starts = 0;
+      const blocking = implementActivity(charge, async () => {
+        starts++;
+        // The Server offers the task again while the loop is blocked.
+        server.workflowTasks.push({ ...first, task_id: 'wt-r1-again', workflow_task_attempt: 2, lease_expires_at: inMs(60_000) });
+        server.wake();
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+        over = true;
+        return result();
+      });
+      const flow = defineWorkflow('test.local', async (ctx) => ctx.localActivity(charge).catch(() => 'caught'));
+      const { subject, lines } = worker(server, { workflows: [flow], activities: [blocking] });
+      await running(subject, async () => {
+        await server.until('/wt-r1-again/complete');
+        await settle();
+      });
+      const [sent] = server.calls('/wt-r1-again/complete');
+      const [recorded] = sent?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual([starts, recorded?.['type'], recorded?.['outcome']], [1, 'record_local_activity', outcome]);
+      assert.equal(server.calls('/fail').length, 0);
+      assert.ok(lines.some(({ level, message, fields }) => level === 'warn' && message.includes('blocks the event loop') && fields['activityType'] === 'test.charge'));
+    });
+  }
+});
+
 describe('A request that a workflow task needs before it goes on', () => {
   const opened = (id: string) => ({ status: 200, body: { opened: true, scope_id: id, sequence: 2 } });
   const cases: Record<string, { path: string; answer: Answer; events?: Array<[string, Record<string, unknown>]>; withoutLocal?: boolean; run: (ctx: WorkflowContext) => Promise<unknown> }> = {

@@ -556,6 +556,8 @@ const GOODBYE_AFTER_LOSS_MS = 2_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
 /** For how many steps the worker remembers that it warned about their arguments. */
 const MAX_WARNED_ARGUMENTS = 10_000;
+/** For how many runs the worker keeps outcomes of local activities that no completion has recorded yet. */
+const MAX_KEPT_LOCAL_RUNS = 100;
 /** What is reported for an activity that the end of the shutdown time interrupted. */
 const WORKER_LOST: FailureReport = {
   type: 'worker_lost',
@@ -1132,6 +1134,13 @@ export class Worker {
   readonly #changedArguments: 'off' | 'warn' | 'block';
   /** The steps that `changedArguments: 'warn'` has logged, as run ID and sequence. */
   readonly #warnedArguments = new Set<string>();
+  /**
+   * How local activities ended, by run ID and then by sequence and call, until
+   * their workflow task ends. If its lease ran out first, the outcome stays for
+   * the next task of the run. An activity that blocks the event loop for longer
+   * than the lease would otherwise run again and again.
+   */
+  readonly #localOutcomes = new Map<string, Map<string, LocalActivityReport>>();
   /** Set while the worker runs with a registration. */
   #refusals: TokenRefusals | null = null;
   readonly #options: WorkerOptions;
@@ -2727,6 +2736,9 @@ export class Worker {
     try {
       await this.#processWorkflowTask(task);
     } finally {
+      if (performance.now() < this.#claimEnds(task)) {
+        this.#localOutcomes.delete(task.run_id);
+      }
       this.#activeWorkflowTasks--;
     }
   }
@@ -3147,13 +3159,47 @@ export class Worker {
 
   // ---------------------------------------------------------- local activities
 
+  /** Runs a local activity, or returns how it ended in an earlier task of the run whose lease ran out before the Server had the outcome. */
+  async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
+    const call = JSON.stringify([request.sequence, request.activity_type, encodeArguments(request.arguments)]);
+    const kept = this.#localOutcomes.get(task.run_id)?.get(call);
+    const report = kept ?? (await this.#localAttempts(task, request, claim));
+    if (report === null) {
+      return null;
+    }
+    // Before the renewal: the next task of the run may already be here.
+    if (kept === undefined) {
+      this.#keepLocalOutcome(task, request, call, report);
+    }
+    await claim.renew();
+    return report;
+  }
+
+  /** Keeps how a local activity ended until its workflow task has recorded it. */
+  #keepLocalOutcome(task: WorkflowTask, request: LocalActivityRequest, call: string, report: LocalActivityReport): void {
+    const outcomes = this.#localOutcomes.get(task.run_id) ?? new Map<string, LocalActivityReport>();
+    outcomes.set(call, report);
+    this.#localOutcomes.delete(task.run_id);
+    this.#localOutcomes.set(task.run_id, outcomes);
+    const oldest = this.#localOutcomes.size > MAX_KEPT_LOCAL_RUNS ? this.#localOutcomes.keys().next().value : undefined;
+    if (oldest !== undefined) {
+      this.#localOutcomes.delete(oldest);
+    }
+    if (performance.now() >= this.#claimEnds(task)) {
+      this.#logger.warn?.(
+        "a local activity ended after its workflow task's lease; the worker keeps the outcome for the run's next task. The lease can't be renewed while an activity blocks the event loop",
+        { workflowId: task.workflow_id, runId: task.run_id, workflowType: task.workflow_type, activityType: request.activity_type },
+      );
+    }
+  }
+
   /**
    * Runs every attempt of one local activity in this process, renewing the
    * workflow task's lease, and reports how it ended. Retries wait out their
    * backoff here, within the schedule-to-close timeout, as Go and Rust do.
    * Null when the run was cancelled before the activity had an outcome.
    */
-  async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
+  async #localAttempts(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
     const implementation = this.#activities.get(request.activity_type);
     if (implementation === undefined) {
       throw new Error(
@@ -3193,7 +3239,6 @@ export class Worker {
       };
       if (attempt.kind === 'completed') {
         attempts.push(report);
-        await claim.renew();
         return { outcome: 'completed', attempts, result: attempt.result };
       }
       const failed = localFailure(attempt, policy);
@@ -3207,7 +3252,6 @@ export class Worker {
         continue;
       }
       attempts.push(report);
-      await claim.renew();
       return terminalLocalReport(report.outcome, attempts, failed);
     }
   }

@@ -299,6 +299,8 @@ is gone stops it at once.
   the activity decides what to do, as in the Go and Python SDKs.
 - **Local activities** go on while the Server gives no answer to a lease
   renewal, until 1 second before the end of the lease that was confirmed last.
+  One that blocks the event loop can outlast its lease. Its outcome stays in
+  memory (`#localOutcomes`) for the run's next task, for at most 100 runs.
 
 ## Polling and concurrency
 
@@ -581,7 +583,7 @@ worker:
 `renewed: true` ends the claim. The attempt's signal aborts with `lease_lost`
 and the worker reports nothing for the task: no completion, no failure.
 Native's repair reclaims the task once its lease expires, and the next task
-runs the local activity again.
+runs the local activity again, unless this worker still has its outcome.
 
 **The run is cancelled meanwhile.** A renewal can carry a
 `cancellation_request` that the task's claim did not. The attempt's signal
