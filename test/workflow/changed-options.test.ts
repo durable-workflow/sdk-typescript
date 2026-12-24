@@ -20,7 +20,7 @@ const flow = (body: Body) => defineWorkflow('flow', async (ctx) => body(ctx), { 
 
 test('the history that all SDKs share: other options for every step', async () => {
   // From conformance/continued-runs in https://github.com/durable-workflow/.github.
-  const shared = JSON.parse(readFileSync(new URL('./fixtures/upgrade/changed-options.json', import.meta.url), 'utf8')) as { history_events: Array<HistoryEvent & { type: string }> };
+  const shared = JSON.parse(readFileSync(new URL('./fixtures/shared/changed-options.json', import.meta.url), 'utf8')) as { history_events: Array<HistoryEvent & { type: string }> };
   const history = shared.history_events.map((event) => ({ ...event, event_type: event.type }));
   const activity = withActivityOptions(defineActivity<[{ n: number }], string>('shared.changed-options-activity'), {
     taskQueue: 'another-queue',
@@ -47,7 +47,7 @@ test('the history that all SDKs share: other options for every step', async () =
 });
 
 test('a child whose recorded policy request_cancel is gone goes on with request_cancellation', async () => {
-  const shared = readFileSync(new URL('./fixtures/upgrade/changed-options.json', import.meta.url), 'utf8').replaceAll('"parent_close_policy": "terminate"', '"parent_close_policy": "request_cancel"');
+  const shared = readFileSync(new URL('./fixtures/shared/changed-options.json', import.meta.url), 'utf8').replaceAll('"parent_close_policy": "terminate"', '"parent_close_policy": "request_cancel"');
   assert.match(shared, /"request_cancel"/);
   const history = (JSON.parse(shared) as { history_events: Array<HistoryEvent & { type: string }> }).history_events.map((event) => ({ ...event, event_type: event.type }));
   const definition = defineWorkflow('shared.changed-options', async (ctx) => {

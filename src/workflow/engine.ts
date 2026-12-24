@@ -283,10 +283,6 @@ interface ConditionState {
   readonly options: ConditionOptions;
   /** Whether it was true when the workflow reached it or its race began. It is not evaluated again. */
   held: boolean;
-  /** Until 3.78.0: the ID that SDK 0.6.2 gave the wait, which its reopenings repeat. */
-  occurrence: string | null;
-  /** Until 3.78.0: the sequence of its last reopening, which names the wait on the Server. */
-  reopened: number | null;
   done: boolean;
 }
 
@@ -336,8 +332,7 @@ interface CombinatorState {
   readonly label: string;
   /**
    * A signal decided this race, but the Server doesn't know: it had given the
-   * signal to an earlier wait that lost, or SDK 0.6.2 went on from a condition
-   * without a record. So the winner that it records when
+   * signal to an earlier wait that lost. So the winner that it records when
    * another member ends doesn't count, and it refuses to cancel a loser.
    */
   decidedUnsent: boolean;
@@ -365,8 +360,6 @@ type Slot =
   | { type: 'scope'; scope: ScopeState }
   | { type: 'request-cancel'; scope: ScopeState; alreadyRequested: boolean }
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
-  /** Until 3.78.0. */
-  | { type: 'condition-check'; op: OpState; ended: boolean; firedAt: number | null }
   | {
       type: 'side-effect';
       promise: DurablePromise<unknown>;
@@ -1171,24 +1164,14 @@ function externalSignalResult(event: HistoryEvent): ExternalSignalResult {
   });
 }
 
-/** Outcomes a workflow-task completion records, besides the steps it sends. */
-const TASK_OUTCOME_EVENTS: ReadonlySet<string> = new Set(['SignalApplied', 'UpdateApplied', 'UpdateCompleted', 'ConditionWaitSatisfied']);
-
-/** Whether the event records what a task's completion applied: a signal, an update or a satisfied condition. */
-function isApplication(event: HistoryEvent): boolean {
-  return TASK_OUTCOME_EVENTS.has(event.event_type) || event.event_type === 'MessageCursorAdvanced';
+/** Whether `event` is a signal or an update that the Server applied when it handed out a task. */
+function isArrival({ event_type: type }: HistoryEvent): boolean {
+  return type === 'SignalApplied' || type === 'UpdateApplied';
 }
 
-/**
- * Whether `event` is a signal or an update that the Server applied when it
- * handed out a task. Until 3.78.0: Server 3.76.0 recorded one when its task
- * completed, a signal with its `value`, an update directly before its answer.
- */
-function isArrival(event: HistoryEvent, next: HistoryEvent | undefined): boolean {
-  if (event.event_type === 'SignalApplied') {
-    return event.payload['value'] === undefined;
-  }
-  return event.event_type === 'UpdateApplied' && !(next?.event_type === 'UpdateCompleted' && next.payload['update_id'] === event.payload['update_id']);
+/** Whether a task's completion records `event` behind its steps: the answer to an update, or a condition that it found true. */
+function isTaskOutcome({ event_type: type }: HistoryEvent): boolean {
+  return type === 'UpdateCompleted' || type === 'ConditionWaitSatisfied';
 }
 
 const DELIVERY_EVENTS: ReadonlySet<string> = new Set(['CancellationScopeDeliveryPrepared', 'CooperativeCancellationDelivered']);
@@ -1284,19 +1267,8 @@ function reusedFrom(event: HistoryEvent): string | null {
 
 /** Whether a workflow task wrote the event: one of its steps, or an outcome its completion recorded. */
 function writtenByTask(event: HistoryEvent): boolean {
-  return isRecordEvent(event) || TASK_OUTCOME_EVENTS.has(event.event_type) || isLocalRecord(event.payload ?? {});
+  return isRecordEvent(event) || isArrival(event) || isTaskOutcome(event) || isLocalRecord(event.payload ?? {});
 }
-
-/** What history has of a slot that isn't always recorded as a step. */
-const SOMETIMES_RECORDED: Partial<Record<Slot['type'], readonly string[]>> = {
-  'cancel-selection': ['SelectionOperationCancelled'],
-  'request-cancel': ['ScopeCancellationRequested'],
-  'condition-check': [],
-  update: [],
-};
-
-/** What the marker of a released wait begins with; its sequence follows. */
-const RELEASED_WAIT = 'durable-workflow:signal-wait:';
 
 /** Whether a recorded `ActivityScheduled` is a local activity's. */
 function isLocalRecord(payload: Record<string, unknown>): boolean {
@@ -1531,36 +1503,24 @@ class RunCore {
   #runRequest: RunRequest | null = null;
   /** The interruption a root timeout-cleanup delivery gave workflow code; `fail_workflow` marks it when it escapes unchanged. */
   #timeoutInterruption: CancelledError | null = null;
-  #appliedSignals = new Set<string>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
   /** Where history applied each signal, by its arguments. */
   readonly #appliedAt = new WeakMap<unknown[], number>();
   /** When each signal arrived, by its arguments. */
   readonly #signalTimes = new WeakMap<unknown[], number>();
-  /** When the signal or update that was applied last had arrived. */
-  #messageAt: number | null = null;
-  /** Signals a wait took ahead of their application, by signal id, and whether the run has reached that application. */
-  #takenAhead = new Map<string, 'taken' | 'applied'>();
-  /** A wait or a race was decided ahead and recorded nothing, and no step was sent since. */
-  #decidedAhead = false;
-  /** Sequences of the waits that {@link #releaseStuckWait} gave a signal, and that the Server still has open. */
   /** Received, unconsumed message stream messages by stream, in position order. */
   #streamMessages = new Map<string, MessageStreamMessage[]>();
   /** The highest consumed (or checkpointed) position of each stream. */
   #streamCursors = new Map<string, number>();
   /** The position each waiting `receive` waits after. */
   #streamWaits = new Map<string, number>();
-  /** Buffered signals by the wait identity Native gave them, for a wait that takes one when it opens. */
-  #bufferedByWait = new Map<string, { name: string; args: unknown[] }>();
   #signalHandlers = new Map<string, HandlerFunction>();
   #queryHandlers = new Map<string, HandlerFunction>();
   #updateHandlers = new Map<string, HandlerFunction>();
   #updateValidators = new Map<string, HandlerFunction>();
   /** The open signal and condition waits. */
   #messageWaits = new Set<OpState>();
-  /** The signals and updates that the Server applied when it handed out a task, by history sequence. */
-  readonly #arrivals = new Set<number>();
   /** The `UpdateCompleted` of each update that was answered. */
   readonly #answers = new Map<string, HistoryEvent>();
   /** Applied updates whose handler the workflow has not set yet. */
@@ -1573,10 +1533,6 @@ class RunCore {
   readonly #foundTrue = new Map<number, HistoryEvent[]>();
   /** Where replay last went on from one. */
   #foundTrueAt = -1;
-  /** Until 3.78.0: the condition waits by the ID that SDK 0.6.2 gave them, null until replay reaches their opening. */
-  readonly #occurrences = new Map<string, OpState | null>();
-  /** Until 3.78.0: the history sequences at which one of these waits opened again. */
-  readonly #reopenings = new Set<number>();
   /** Waits that settled as they were created and sent nothing: a condition that already held, or a wait that took a signal applied earlier. */
   #heldWaits = new WeakMap<DurablePromise<unknown>, HeldWait>();
   /** Calls made in a scope that was already cancelled: rejected at once, never sent. */
@@ -1825,7 +1781,7 @@ class RunCore {
         this.#turnCursor.enterAfter(this.#cursor);
       }
       const next = this.#history[this.#cursor];
-      if (step === 'next' && next !== undefined && (this.#arrivals.has(next.sequence) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
+      if (step === 'next' && next !== undefined && (isArrival(next) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
         continue;
       }
       if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead())) {
@@ -1848,16 +1804,9 @@ class RunCore {
         break;
       }
       if (step === 'apply') {
-        let event = this.#history[this.#cursor] as HistoryEvent;
-        const ahead = this.#applicationAhead(event) ?? this.#applicationBehindScope(event);
-        if (ahead !== null) {
-          this.#appliedAhead.add(ahead.sequence);
-          event = ahead;
-        } else {
-          this.#cursor++;
-          if (this.#appliedAhead.has(event.sequence) || this.#unseenByReader(event)) {
-            continue;
-          }
+        const event = this.#history[this.#cursor++] as HistoryEvent;
+        if (this.#appliedAhead.has(event.sequence) || this.#unseenByReader(event)) {
+          continue;
         }
         await this.#chaosHops();
         this.#dropUnhandledUpdates(event);
@@ -1884,7 +1833,7 @@ class RunCore {
     // Native records a selection's winner right after the outcome that won.
     const cause = event.event_type === 'SelectionResolved' ? (this.#history[event.sequence - 2] ?? event) : event;
     // The Server applies a task's messages before it opens the task's turn.
-    if (writtenByTask(cause) || (isApplication(cause) && !this.#arrivals.has(cause.sequence))) {
+    if (writtenByTask(cause)) {
       this.#turnCursor.enterWriterOf(event.sequence);
     } else {
       this.#turnCursor.enterAfter(event.sequence);
@@ -1898,12 +1847,12 @@ class RunCore {
    * step, or something else that a completion or a delivery records.
    */
   #recordedByTask(event: HistoryEvent): boolean {
-    return this.#isRecord(event) || DELIVERY_EVENTS.has(event.event_type) || (isApplication(event) && event.event_type !== 'MessageCursorAdvanced' && !this.#arrivals.has(event.sequence));
+    return this.#isRecord(event) || DELIVERY_EVENTS.has(event.event_type) || isTaskOutcome(event);
   }
 
   /** Whether the workflow goes on from the step it waits for when `event` is applied. */
   #goesOnAfter(event: HistoryEvent): boolean {
-    if (this.#arrivals.has(event.sequence)) {
+    if (isArrival(event)) {
       return this.#takenByWait(event);
     }
     if (event.event_type === 'SelectionResolved' && (this.#selections.get(String(event.payload['selection_group_id']))?.winner ?? null) !== null) {
@@ -1914,7 +1863,7 @@ class RunCore {
 
   /** Whether `event` is an outcome from outside a workflow task, or a signal that a wait takes. */
   #endsWait(event: HistoryEvent): boolean {
-    return isOutsideOutcome(event) || (this.#arrivals.has(event.sequence) && this.#takenByWait(event));
+    return isOutsideOutcome(event) || (isArrival(event) && this.#takenByWait(event));
   }
 
   /** Whether `event` is a signal that a wait of the workflow takes. */
@@ -1949,7 +1898,7 @@ class RunCore {
   #nextArrival(from: number): HistoryEvent | undefined {
     for (let index = from; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
-      if (this.#arrivals.has(event.sequence)) {
+      if (isArrival(event)) {
         if (!this.#appliedAhead.has(event.sequence) && !this.#takenByWait(event) && !this.#unseenByReader(event)) {
           return event;
         }
@@ -1992,16 +1941,16 @@ class RunCore {
       return;
     }
     const recorded = this.#history.findLastIndex((event) => this.#recordedByTask(event));
-    const wentOn = (event: HistoryEvent): boolean => (this.#arrivals.has(event.sequence) ? this.#givenToWait.has(event.sequence) : isOutsideOutcome(event));
+    const wentOn = (event: HistoryEvent): boolean => (isArrival(event) ? this.#givenToWait.has(event.sequence) : isOutsideOutcome(event));
     if (!this.#history.slice(recorded + 1).some(wentOn)) {
       return;
     }
     for (let index = this.#history.length; index < events.length; index++) {
       const event = events[index] as HistoryEvent;
-      if (isArrival(event, events[index + 1])) {
+      if (isArrival(event)) {
         throw new OutdatedRunError();
       }
-      if (isRecordEvent(event) || isApplication(event) || DELIVERY_EVENTS.has(event.event_type)) {
+      if (isRecordEvent(event) || isTaskOutcome(event) || event.event_type === 'MessageCursorAdvanced' || DELIVERY_EVENTS.has(event.event_type)) {
         return;
       }
     }
@@ -2023,7 +1972,7 @@ class RunCore {
 
   /** The task that applied an update ended before the workflow set a handler for it. */
   #dropUnhandledUpdates(next: HistoryEvent): void {
-    if (this.#unhandledUpdates.length === 0 || (!this.#arrivals.has(next.sequence) && !this.#goesOnAfter(next))) {
+    if (this.#unhandledUpdates.length === 0 || (!isArrival(next) && !this.#goesOnAfter(next))) {
       return;
     }
     this.#unhandledUpdates = this.#unhandledUpdates.filter(({ event, answer }) => {
@@ -2099,7 +2048,7 @@ class RunCore {
   #nameCondition(op: OpState): void {
     const condition = op.condition as ConditionState;
     condition.done = true;
-    this.#pushReply({ type: 'resolve_condition_wait', sequence: condition.reopened ?? (op.seq as number) });
+    this.#pushReply({ type: 'resolve_condition_wait', sequence: op.seq as number });
   }
 
   /**
@@ -2187,7 +2136,7 @@ class RunCore {
       this.#readOnly &&
       this.#turns !== undefined &&
       (WAKE_EVENTS.has(event.event_type) || event.event_type.startsWith('Timer')) &&
-      (!writtenByTask(event) || this.#arrivals.has(event.sequence)) &&
+      (!writtenByTask(event) || isArrival(event)) &&
       !this.#turnCursor.committed(event.sequence)
     );
   }
@@ -2226,18 +2175,12 @@ class RunCore {
    */
   #historyStep(): 'stop' | 'settle' | 'apply' {
     if (this.#poisoned() || this.#cursor >= this.#history.length) {
-      return !this.#poisoned() && (this.#dueLocals.length > 0 || this.#releaseStuckWait() || this.#nameTrueConditions()) ? 'settle' : 'stop';
+      return !this.#poisoned() && (this.#dueLocals.length > 0 || this.#nameTrueConditions()) ? 'settle' : 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
-    if (this.#releasedBefore(event)) {
-      return 'settle';
-    }
     if (this.#isRecord(event)) {
-      if (this.#replayRelease(event) || (this.#unsentSteps().length === 0 && this.#rejectConditions(this.#throwingConditions()))) {
+      if (this.#unsentSteps().length === 0 && this.#rejectConditions(this.#throwingConditions())) {
         return 'settle';
-      }
-      if (this.#applicationBehindScope(event) !== null) {
-        return 'apply';
       }
       this.#nondeterministic(
         `history records ${event.event_type} at sequence ${String(event.payload['sequence'] ?? 'none')}, which this workflow did not produce`,
@@ -2306,16 +2249,12 @@ class RunCore {
     this.#history = [];
     this.#definition = null;
     this.#signalBuffer.clear();
-    this.#bufferedByWait.clear();
     this.#signalHandlers.clear();
     this.#queryHandlers.clear();
     this.#updateHandlers.clear();
     this.#updateValidators.clear();
     this.#messageWaits.clear();
-    this.#arrivals.clear();
     this.#answers.clear();
-    this.#occurrences.clear();
-    this.#reopenings.clear();
     this.#unhandledUpdates = [];
     this.#trueConditions = [];
     this.#namedAtOnce = [];
@@ -2356,21 +2295,18 @@ class RunCore {
       if (this.#settlesAtAdmission(event)) {
         this.#reusedResults.add(event.sequence);
       }
-      if (isArrival(event, events[index + 1])) {
-        this.#arrivals.add(event.sequence);
-      } else if (writtenByTask(event) || this.#reusedResults.has(event.sequence)) {
+      if (!isArrival(event) && (writtenByTask(event) || this.#reusedResults.has(event.sequence))) {
         this.#horizon = index + 1;
       }
       if (event.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] === 'number') {
-        // Its task had delivered a cancellation, or released a wait, before it looked at the conditions.
-        const before = this.#history.findLast(({ event_type: type, payload }) => DELIVERY_EVENTS.has(type) || String(payload['change_id'] ?? '').startsWith(RELEASED_WAIT));
+        // Its task may have delivered a cancellation before it looked at the conditions.
+        const before = this.#history.findLast(({ event_type: type }) => DELIVERY_EVENTS.has(type));
         const seen = Math.max(event.payload['history_sequence'], before?.sequence ?? 0);
         this.#foundTrue.set(seen, [...(this.#foundTrue.get(seen) ?? []), event]);
       }
       if (event.event_type === 'UpdateCompleted') {
         this.#answers.set(String(event.payload['update_id']), event);
       }
-      this.#noteReopening(event);
       this.#seedStreamCheckpoint(event);
     }
     this.#observable = observableEvents(events);
@@ -2516,7 +2452,7 @@ class RunCore {
    * wait that opened again isn't one.
    */
   #isRecord(event: HistoryEvent): boolean {
-    return (isRecordEvent(event) && !this.#reopenings.has(event.sequence)) || (this.#reusedResults.has(event.sequence) && !this.#reusedMatched.has(event.sequence));
+    return isRecordEvent(event) || (this.#reusedResults.has(event.sequence) && !this.#reusedMatched.has(event.sequence));
   }
 
   /**
@@ -3353,11 +3289,10 @@ class RunCore {
     const { signal_name: signal, signal_id: signalId, sequence } = event.payload;
     const name = String(signal);
     const received = this.#receivedSignal(String(signalId));
-    const args = this.#appliedSignalArgs(event, received);
+    const args = this.#recordedArgs(received?.payload['arguments'], received);
     this.#appliedAt.set(args, event.sequence);
     if (name === MESSAGE_STREAM_SIGNAL) {
-      this.#appliedSignals.add(String(signalId));
-      this.#acceptMessageStream(args, received ?? event);
+        this.#acceptMessageStream(args, received ?? event);
       return;
     }
     this.#noteArrival(args, received);
@@ -3460,7 +3395,7 @@ class RunCore {
     const promise = this.createOp(scope, null, 'condition', fields, label, existing);
     const op = this.#opsByPromise.get(promise);
     if (op !== undefined) {
-      op.condition = { key, predicate, options, held, occurrence: null, reopened: null, done: false };
+      op.condition = { key, predicate, options, held, done: false };
       this.#messageWaits.add(op);
     }
     return promise;
@@ -3725,7 +3660,6 @@ class RunCore {
     const name = String(event.payload['update_name']);
     const handler = this.#updateHandlers.get(name) as HandlerFunction;
     const accepted = this.#findEvent('UpdateAccepted', (payload) => payload['update_id'] === updateId);
-    this.#noteMessage(accepted);
     const outcome: UpdateOutcome = { settled: false, ok: false, value: undefined };
     if (answer === undefined) {
       this.#slots.push({ type: 'update', updateId, name, outcome });
@@ -3855,11 +3789,10 @@ class RunCore {
     if (typeof at === 'number') {
       sequence = at;
     } else {
-      this.#live = Math.max(this.#live ?? this.#authored, this.#reopenedThrough()) + 1;
+      this.#live = (this.#live ?? this.#authored) + 1;
       sequence = this.#live;
     }
     this.#authored = Math.max(this.#authored, sequence);
-    this.#decidedAhead = false;
     return sequence;
   }
 
@@ -3873,18 +3806,6 @@ class RunCore {
 
   #receivedSignal(signalId: string): HistoryEvent | undefined {
     return this.#findEvent('SignalReceived', (candidate) => candidate['signal_id'] === signalId);
-  }
-
-  #appliedSignalArgs(event: HistoryEvent, received: HistoryEvent | undefined): unknown[] {
-    if (received !== undefined) {
-      return this.#recordedArgs(received.payload['arguments'], received);
-    }
-    // SignalApplied's value is the one argument, the argument list, or true for none.
-    const value = this.#recordedValue(event.payload['value'] ?? null, event);
-    if (Array.isArray(value)) {
-      return [...(value as unknown[])];
-    }
-    return value === true || value === null ? [] : [value];
   }
 
   #applyWaitTimer(event: HistoryEvent): void {
@@ -3905,134 +3826,9 @@ class RunCore {
     if (op === undefined || condition === null) {
       return;
     }
-    if (event.event_type !== 'TimerFired' || condition.done || sequence !== (condition.reopened ?? op.seq)) {
-      return;
-    }
-    if (condition.occurrence === null) {
+    if (event.event_type === 'TimerFired' && !condition.done) {
       this.#endCondition(op, false, outcomeInstant(event));
-    } else {
-      this.#slots.push({ type: 'condition-check', op, ended: true, firedAt: outcomeInstant(event) });
     }
-  }
-
-  // ------------------------------ histories from Server 3.76.0, until 3.78.0
-
-  // The Server recorded a message when its task completed, one a task. A
-  // signal closed the condition waits, and SDK 0.6.2 opened the ones again that
-  // it left false, with the same `condition_wait_occurrence_id`. A condition
-  // that was true at once, a wait whose signal was already there, and a race
-  // that one of them decided left nothing in history.
-
-  // Two rules let a run go on whose own SDK 0.6.2 can only go on from memory:
-  // `streamWaitRecorded` and `#scopesBeforeSignal`. They go with the rest of
-  // this section when 0.6.2 is no longer the previous release.
-
-  /** Whether `event` is from Server 3.76.0. The next one records each message that it applies, before anything that depends on it. */
-  #recordedByPrevious(event: HistoryEvent): boolean {
-    const [firstArrival = Infinity] = this.#arrivals;
-    return event.sequence < firstArrival;
-  }
-
-  /**
-   * Whether history opens the wait `key` of a stream, although a message is
-   * there. The run's cursor had passed a message that the task hadn't seen.
-   */
-  streamWaitRecorded(key: string): boolean {
-    const opening = this.#lookahead('ConditionWaitOpened', (payload) => payload['condition_key'] === key);
-    return opening !== undefined && this.#recordedByPrevious(opening);
-  }
-
-  /**
-   * How many scopes that this task opened can stand in history before a signal
-   * that a wait in them took. None if the wait was sent.
-   */
-  #scopesBeforeSignal(): number {
-    const next = this.#history.slice(this.#cursor).find((event) => this.#isRecord(event) && event.event_type !== 'CancellationScopeOpened');
-    return next?.event_type === 'SignalWaitOpened' ? 0 : this.#outbox.filter(({ step }) => step.kind === 'route' && step.route === 'cancellation-scopes/open').length;
-  }
-
-  /**
-   * Whether the task sent `op` although a signal for it was there: it had gone
-   * to `ended`, whose wait a cancellation had ended. The next task gave it on.
-   */
-  #sentBehindCancelled(op: OpState, ended: OpState): boolean {
-    const { settled, fulfilled } = inspect(ended.promise);
-    const next = this.#history.slice(this.#cursor).find((event) => this.#isRecord(event));
-    return settled && !fulfilled && next?.event_type === 'SignalWaitOpened' && next.payload['signal_name'] === op.fields['signal_name'];
-  }
-
-  /** Notes a condition wait that opens again. It is still the same wait. */
-  #noteReopening(event: HistoryEvent): void {
-    const occurrence = event.event_type === 'ConditionWaitOpened' ? text(event.payload['condition_wait_occurrence_id']) : null;
-    if (occurrence !== null && this.#occurrences.has(occurrence)) {
-      this.#reopenings.add(event.sequence);
-    } else if (occurrence !== null) {
-      this.#occurrences.set(occurrence, null);
-    }
-  }
-
-  /** A member of a race or a group keeps its place. A wait of its own stands where it opened last. */
-  #applyReopening({ event_type: type, payload }: HistoryEvent): void {
-    const op = this.#occurrences.get(String(payload['condition_wait_occurrence_id'])) ?? null;
-    const sequence = payload['sequence'] as number;
-    if (op === null) {
-      this.#nondeterministic(`history opens a condition wait at sequence ${sequence} again, which this workflow did not open`, sequence, type);
-      return;
-    }
-    this.#ops.set(sequence, op);
-    this.#authored = Math.max(this.#authored, sequence);
-    (op.condition as ConditionState).reopened = sequence;
-    if (op.combinator === null) {
-      op.seq = sequence;
-      op.identity = text(payload['condition_wait_id']);
-    }
-  }
-
-  /** The highest sequence at which a wait opens again in the rest of history, or 0: a task of SDK 0.6.2 follows then. */
-  #reopenedThrough(): number {
-    let last = 0;
-    for (const at of this.#reopenings) {
-      if (at > this.#cursor) {
-        last = Math.max(last, (this.#history[at - 1] as HistoryEvent).payload['sequence'] as number);
-      }
-    }
-    return last;
-  }
-
-  /** Whether the wait that `event` closes opens again. */
-  #opensAgain(op: OpState, event: HistoryEvent): boolean {
-    const { occurrence } = op.condition as ConditionState;
-    return this.#history.slice(event.sequence).some((later) => this.#reopenings.has(later.sequence) && later.payload['condition_wait_occurrence_id'] === occurrence);
-  }
-
-  /**
-   * Whether a condition that is true at once has its wait in history, `offset`
-   * steps after the next one that history records, or gets it from this task.
-   */
-  #opensHeld(op: OpState, offset: number): boolean {
-    const recorded = this.#nextRecord();
-    if (recorded === undefined) {
-      return this.#reopenedThrough() === 0;
-    }
-    if (DELIVERY_EVENTS.has(recorded.event_type) && op.combinator?.type === 'group' && recorded.payload['call_kind'] === 'parallel') {
-      return this.#replacesGroup(recorded, op.combinator);
-    }
-    // A cancellation that comes next was delivered at an earlier step, or at the one behind this condition.
-    const next = DELIVERY_EVENTS.has(recorded.event_type) ? this.#peekSequence() : (recorded.payload['sequence'] as number);
-    const at = next + offset;
-    const opening = this.#lookahead('ConditionWaitOpened', ({ sequence }) => sequence === at);
-    return opening !== undefined && conditionWaitMismatch(op, opening.payload) === null && this.#openedAndNamed(opening);
-  }
-
-  /** Whether `event` is a cancellation that took the place of the whole `group`, and so counts its members. */
-  #replacesGroup(event: HistoryEvent | undefined, group: CombinatorState): boolean {
-    return (
-      event !== undefined &&
-      DELIVERY_EVENTS.has(event.event_type) &&
-      group.type === 'group' &&
-      event.payload['call_kind'] === 'parallel' &&
-      (event.payload['sequence_span'] ?? 1) === group.members.filter((member) => !member.held && !member.settled).length
-    );
   }
 
   /** Whether one task opened the wait and named it as true. */
@@ -4050,391 +3846,6 @@ class RunCore {
       return held(this.#opsByPromise.get(promise));
     }
     return waitsFor.type === 'selection' ? waitsFor.members.some(({ op }) => held(op)) : waitsFor.members.every(({ op }) => held(op));
-  }
-
-  /** Whether `promise` waits for conditions that were true at once and left nothing in history. */
-  #passesUnrecorded(promise: DurablePromise<unknown>): boolean {
-    if (this.#nextRecord() === undefined && this.#reopenedThrough() === 0) {
-      return false;
-    }
-    const passes = (op: OpState | null | undefined): boolean =>
-      op?.condition?.held === true &&
-      op.seq === null &&
-      !this.#history.slice(this.#cursor).some((event) => event.event_type === 'ConditionWaitOpened' && conditionWaitMismatch(op, event.payload) === null && this.#openedAndNamed(event));
-    const slot = this.#slots.find((candidate) => candidate.type === 'combinator' && candidate.combinator.handle === promise);
-    if (slot?.type !== 'combinator') {
-      return passes(this.#opsByPromise.get(promise));
-    }
-    const { type, members } = slot.combinator;
-    return type === 'selection' ? members.some(({ op }) => passes(op)) : members.every(({ op }) => passes(op));
-  }
-
-  /**
-   * Until 3.78.0: a condition that was true at once let the workflow go on
-   * before any other new step was recorded. So such conditions pass first, and
-   * the other slots keep their order. One that history can't have yet, behind
-   * more new steps than it records, doesn't. False when none passes first.
-   */
-  #passBeforeOthers(): boolean {
-    if (this.#slots.length < 2 || DELIVERY_EVENTS.has(this.#nextRecord()?.event_type ?? '')) {
-      return false;
-    }
-    const records = this.#history.slice(this.#cursor).filter((event) => this.#isRecord(event));
-    let next = this.#outbox.filter(({ auto }) => auto !== true).length;
-    const first: Array<Extract<Slot, { type: 'op' | 'combinator' }>> = [];
-    const rest: Slot[] = [];
-    for (const slot of this.#slots) {
-      const promise = slot.type === 'op' ? slot.op.promise : slot.type === 'combinator' ? slot.combinator.handle : null;
-      const replaced = slot.type === 'combinator' && this.#replacesGroup(records[next], slot.combinator);
-      if (next < records.length && promise !== null && !replaced && this.#passesUnrecorded(promise)) {
-        first.push(slot as Extract<Slot, { type: 'op' | 'combinator' }>);
-      } else {
-        rest.push(slot);
-        next += this.#recordsOf(slot, records.slice(next));
-      }
-    }
-    if (first.length === 0 || rest.length === 0) {
-      return false;
-    }
-    this.#slots = rest;
-    this.#resettle = true;
-    first.every((slot) => this.#commitSlot(slot));
-    return true;
-  }
-
-  /** How many of `records` the steps of `slot` have. One that a message ended before it was sent has none. */
-  #recordsOf(slot: Slot, records: readonly HistoryEvent[]): number {
-    const events = slot.type === 'op' && slot.op.kind === 'signal' ? ['SignalWaitOpened', 'SideEffectRecorded'] : SOMETIMES_RECORDED[slot.type];
-    if (events !== undefined && records.length > 0) {
-      return events.includes(records[0]?.event_type ?? '') ? 1 : 0;
-    }
-    if (slot.type !== 'combinator') {
-      return 1;
-    }
-    const { type, members } = slot.combinator;
-    const steps = members.reduce((count, { group }) => count + (group?.members.length ?? 1), 0);
-    const [first] = records;
-    if (type === 'group' || first === undefined) {
-      return this.#endsAtOnce(slot) ? 1 : steps;
-    }
-    if (first.payload['parallel_group_mode'] === 'select') {
-      return steps;
-    }
-    // A race that a condition decided has only the condition's own wait.
-    return first.event_type === 'ConditionWaitOpened' && members.some(({ op }) => op?.condition != null && conditionWaitMismatch(op, first.payload) === null) ? 1 : 0;
-  }
-
-  /** The workflow goes on from a condition that was true at once and left nothing in history. */
-  #passUnrecorded(op: OpState): void {
-    op.scope.ops.delete(op);
-    this.#endCondition(op, true, null);
-    this.#resettle = true;
-  }
-
-  /**
-   * The message or the end of a wait that led to `event`, a step that no wait
-   * of the workflow has produced yet. Server 3.76.0 recorded a scope when the
-   * worker opened it, and what the task had applied when it completed. If its
-   * worker died in between, Server 3.77.0 applied that for the next worker.
-   * Null when `event` isn't such a scope, or a step sent before one.
-   */
-  #applicationBehindScope(event: HistoryEvent): HistoryEvent | null {
-    if (!this.#isRecord(event)) {
-      return null;
-    }
-    let last: HistoryEvent = event;
-    for (const later of this.#history.slice(this.#cursor)) {
-      if (isApplication(later)) {
-        if (last.event_type !== 'CancellationScopeOpened') {
-          return null;
-        }
-        if (!this.#appliedAhead.has(later.sequence)) {
-          return later;
-        }
-      } else if (isRecordEvent(later)) {
-        if (this.#appliedAhead.has(later.sequence - 1)) {
-          return null;
-        }
-        last = later;
-      }
-    }
-    return null;
-  }
-
-  /**
-   * The message that a turn applied before `event`, an outcome recorded while
-   * the turn held its lease: Server 3.76.0 recorded the message after it.
-   * Null for any other event, and for a run without turns.
-   */
-  #applicationAhead(event: HistoryEvent): HistoryEvent | null {
-    if (this.#turns === undefined || writtenByTask(event) || !WAKE_EVENTS.has(event.event_type)) {
-      return null;
-    }
-    const end = this.#turnCursor.leaseEnd(event.sequence);
-    if (end === null) {
-      return null;
-    }
-    for (let index = this.#cursor + 1; index < this.#history.length; index++) {
-      const later = this.#history[index] as HistoryEvent;
-      if (later.sequence > end) {
-        break;
-      }
-      if (isApplication(later) && !this.#arrivals.has(later.sequence) && !this.#appliedAhead.has(later.sequence)) {
-        return later;
-      }
-    }
-    return null;
-  }
-
-  #applyRecordedSignal(event: HistoryEvent): void {
-    const payload = event.payload;
-    const signalId = String(payload['signal_id']);
-    if (this.#appliedSignals.has(signalId)) {
-      this.#reachTakenSignal(signalId);
-      return;
-    }
-    this.#appliedSignals.add(signalId);
-    const name = String(payload['signal_name']);
-    const received = this.#receivedSignal(signalId);
-    const args = this.#appliedSignalArgs(event, received);
-    const sequence = payload['sequence'];
-    if (typeof sequence === 'number') {
-      const op = this.#ops.get(sequence);
-      if (op === undefined || op.kind !== 'signal' || op.fields['signal_name'] !== name) {
-        this.#nondeterministic(`SignalApplied resolves sequence ${sequence}, which this workflow did not open as a wait for signal ${name}`, sequence, 'SignalApplied');
-        return;
-      }
-      this.#applyBoundSignal(op, name, args, received ?? event);
-      return;
-    }
-    const waitId = payload['signal_wait_id'];
-    this.#deliverSignal(name, args, typeof waitId === 'string' ? waitId : null, received ?? event);
-  }
-
-  /** A signal bound to the wait `op`. The workflow may have gone on without that wait. */
-  #applyBoundSignal(op: OpState, name: string, args: unknown[], received: HistoryEvent): void {
-    if (this.#passesSignalOn(op)) {
-      this.#deliverSignal(name, args, null, received);
-      return;
-    }
-    this.#noteArrival(args, received);
-    this.#receive(op, args);
-    this.#wakeConditions(received);
-  }
-
-  /** A signal applied outside a signal wait: the handler takes it, or it waits for the next `waitForSignal`. */
-  #deliverSignal(name: string, args: unknown[], waitId: string | null, event: HistoryEvent | undefined): void {
-    if (name === MESSAGE_STREAM_SIGNAL) {
-      // Native's reserved delivery goes to the message streams, never to
-      // a signal wait or handler, and wakes the conditions receives wait on.
-      this.#acceptMessageStream(args, event);
-      this.#wakeConditions(event);
-      return;
-    }
-    this.#noteArrival(args, event);
-    const handler = this.#signalHandlers.get(name);
-    const taker = waitId === null ? undefined : this.#waitWithIdentity(waitId, name);
-    if (taker !== undefined) {
-      // A wait whose opening took this signal's identity receives it.
-      this.#receive(taker, args);
-    } else if (handler !== undefined) {
-      this.#invokeSignalHandler(handler, args);
-    } else if (!this.#decideRace(name, args)) {
-      const buffered = this.#signalBuffer.get(name) ?? [];
-      buffered.push(args);
-      this.#signalBuffer.set(name, buffered);
-      if (waitId !== null) {
-        this.#bufferedByWait.set(waitId, { name, args });
-      }
-    }
-    this.#wakeConditions(event);
-  }
-
-  /** An unsettled wait for `name` whose recorded opening took the identity `waitId`. */
-  #waitWithIdentity(waitId: string, name: string): OpState | undefined {
-    if (!waitId.startsWith('signal-command:')) {
-      return undefined;
-    }
-    for (const op of this.#messageWaits) {
-      if (op.kind === 'signal' && op.identity === waitId && op.fields['signal_name'] === name && !inspect(op.promise).settled) {
-        return op;
-      }
-    }
-    return undefined;
-  }
-
-  /**
-   * A wait Native opened in the completion that applied a buffered signal
-   * takes that signal's identity (`signal-command:…`) and receives it, as in
-   * the Go SDK. Called when the wait's opening is matched.
-   */
-  #takeBufferedSignal(op: OpState): void {
-    const identity = op.identity;
-    if (op.kind !== 'signal' || identity === null || !identity.startsWith('signal-command:') || inspect(op.promise).settled) {
-      return;
-    }
-    const entry = this.#bufferedByWait.get(identity);
-    if (entry === undefined || entry.name !== op.fields['signal_name']) {
-      return;
-    }
-    this.#bufferedByWait.delete(identity);
-    const buffered = this.#signalBuffer.get(entry.name) ?? [];
-    const index = buffered.indexOf(entry.args);
-    if (index < 0) {
-      // Workflow code or a handler already took it.
-      return;
-    }
-    buffered.splice(index, 1);
-    if (buffered.length === 0) {
-      this.#signalBuffer.delete(entry.name);
-    }
-    this.#receive(op, entry.args);
-    this.#resettle = true;
-  }
-
-  /**
-   * Gives the unsent wait `op` a signal whose application follows the outcome
-   * that brought the workflow to the wait. SDK 0.6.2 sent nothing for it then,
-   * unless a condition had opened again in between: it sent the wait, and its
-   * next task gave it the signal ({@link #releaseStuckWait}).
-   */
-  #takeSignalAhead(op: OpState): boolean {
-    let reopened = false;
-    let scopes = this.#scopesBeforeSignal();
-    for (let index = this.#cursor; index < this.#history.length; index++) {
-      const event = this.#history[index] as HistoryEvent;
-      if (this.#isRecord(event) && (event.event_type !== 'CancellationScopeOpened' || scopes-- <= 0)) {
-        break;
-      }
-      reopened ||= this.#reopenings.has(event.sequence);
-      if (reopened && event.event_type === 'SignalApplied' && closesCondition(this.#history[index + 1])) {
-        return false;
-      }
-      const { sequence } = event.payload;
-      const bound = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
-      const passes = typeof sequence !== 'number' || (bound !== undefined && this.#passesSignalOn(bound) && !this.#sentBehindCancelled(op, bound));
-      if (event.event_type === 'SignalApplied' && !this.#arrivals.has(event.sequence) && passes && this.#takeSignal(op, event)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** Gives the wait `op` the signal of `event`, unless it's another one or something else takes it. */
-  #takeSignal(op: OpState, event: HistoryEvent): boolean {
-    const name = event.payload['signal_name'];
-    const id = String(event.payload['signal_id']);
-    const waitId = event.payload['signal_wait_id'];
-    if (
-      op.fields['signal_name'] !== name ||
-      this.#appliedSignals.has(id) ||
-      this.#signalHandlers.has(String(name)) ||
-      // The signal belongs to the wait whose recorded opening took its identity.
-      this.#lookahead('SignalWaitOpened', (payload) => payload['signal_wait_id'] === waitId) !== undefined ||
-      [...this.#messageWaits].some((wait) => wait.kind === 'signal' && wait.identity !== null && wait.identity === waitId && !this.#passesSignalOn(wait))
-    ) {
-      return false;
-    }
-    this.#appliedSignals.add(id);
-    this.#takenAhead.set(id, 'taken');
-    this.#messageWaits.delete(op);
-    op.scope.ops.delete(op);
-    settle(op.promise, true, this.#appliedSignalArgs(event, this.#receivedSignal(id)));
-    this.#resettle = true;
-    return true;
-  }
-
-  /** Reaches the application of a signal that a wait took ahead of it: the open conditions are checked now. */
-  #reachTakenSignal(signalId: string): boolean {
-    if (this.#takenAhead.get(signalId) !== 'taken') {
-      return false;
-    }
-    this.#takenAhead.set(signalId, 'applied');
-    this.#wakeConditions(this.#receivedSignal(signalId));
-    return true;
-  }
-
-  /** Notes the signal or update that is applied: a condition it makes true resolves at the time it arrived. */
-  #noteMessage(event: HistoryEvent | undefined): void {
-    if (event?.event_type === 'SignalReceived' || event?.event_type === 'UpdateAccepted') {
-      this.#messageAt = recordedTime(event);
-    }
-  }
-
-  /**
-   * Evaluates the open conditions after a message. In a race that wasn't sent
-   * yet, one that is true takes the race back.
-   */
-  #wakeConditions(received: HistoryEvent | undefined): void {
-    this.#noteMessage(received);
-    for (const op of this.#messageWaits) {
-      if (op.condition === null || op.condition.done) {
-        continue;
-      }
-      if (op.identity === null && op.combinator !== null) {
-        if (!predicateHolds(op.condition)) {
-          continue;
-        }
-        if (this.#withdrawRace(op.combinator)) {
-          this.#endCondition(op, true, null);
-          this.#resettle = true;
-          continue;
-        }
-        if (this.#openedByPrevious(op)) {
-          op.combinator.decidedUnsent = true;
-        }
-      }
-      if (op.identity !== null || this.#openedByPrevious(op)) {
-        this.#slots.push({ type: 'condition-check', op, ended: false, firedAt: null });
-      }
-    }
-  }
-
-  /** Whether SDK 0.6.2 recorded the opening of `op`. This SDK names a wait of its own when it's true. */
-  #openedByPrevious(op: OpState): boolean {
-    return this.#lookahead('ConditionWaitOpened', ({ sequence, condition_wait_occurrence_id: occurrence }) => sequence === op.seq && text(occurrence) !== null) !== undefined;
-  }
-
-  /** Whether the Server recorded the condition `op` as the winner of its race. */
-  #wonRecorded(op: OpState): boolean {
-    return this.#lookahead('SelectionResolved', (payload) => payload['selection_group_id'] === op.combinator?.id && op.combinator?.members[payload['member_index'] as number]?.op === op) !== undefined;
-  }
-
-  /** `ended` says that history closed the wait: a condition that is false then had no time left. */
-  #checkCondition({ op, ended, firedAt }: Extract<Slot, { type: 'condition-check' }>): void {
-    const condition = op.condition as ConditionState;
-    if (condition.done) {
-      return;
-    }
-    let holds: boolean;
-    try {
-      holds = Boolean(condition.predicate());
-    } catch (error) {
-      this.#rejectConditions([{ op, error }]);
-      this.#resettle = true;
-      return;
-    }
-    if (holds && !ended && op.combinator?.type === 'selection' && !this.#wonRecorded(op)) {
-      // The run went on from it, and the Server may still name another winner.
-      op.combinator.decidedUnsent = true;
-    }
-    if (holds || ended) {
-      const clocked = firedAt === null && condition.occurrence?.startsWith(CLOCKED_CONDITION) === true;
-      this.#endCondition(op, holds, !holds ? firedAt : clocked ? this.#messageAt : null);
-      this.#resettle = true;
-    }
-  }
-
-  /** Gives the signal to a member of the race that this task was about to send, and takes the race back. */
-  #decideRace(name: string, args: unknown[]): boolean {
-    const race = [...this.#selections.values()].at(-1);
-    const op = race?.members.find((member) => member.op?.kind === 'signal' && member.op.fields['signal_name'] === name)?.op;
-    if (race === undefined || op === undefined || op === null || !this.#withdrawRace(race)) {
-      return false;
-    }
-    this.#receive(op, args);
-    this.#resettle = true;
-    return true;
   }
 
   /**
@@ -4459,8 +3870,7 @@ class RunCore {
       return false;
     }
     this.#outbox.splice(at, span);
-    // A condition that opened again in between keeps its number.
-    this.#authored = [...this.#reopenings].reduce((last, at) => (at > this.#cursor ? last : Math.max(last, (this.#history[at - 1] as HistoryEvent).payload['sequence'] as number)), before.authored);
+    this.#authored = before.authored;
     this.#live = before.live === null ? null : Math.max(before.live, this.#authored);
     this.#selections.delete(race.id as string);
     race.base = null;
@@ -4478,127 +3888,7 @@ class RunCore {
         op.frame = null;
       }
     }
-    this.#decidedAhead = true;
     return true;
-  }
-
-  /**
-   * SDK 0.6.2 recorded an empty side effect when the last wait or race was
-   * decided without a record, and nothing was recorded since.
-   */
-  #separate(): void {
-    const recorded = this.#decidedAhead ? this.#nextRecord() : undefined;
-    if (recorded?.event_type === 'SideEffectRecorded' && this.#recordedValue(recorded.payload['result'] ?? null, recorded) === null) {
-      const sequence = this.#allocate();
-      this.#push({ kind: 'command', sequence, command: { type: 'record_side_effect', result: null } }, sequence, () => null);
-    }
-  }
-
-  /**
-   * A signal that arrives while the task that opens a wait or a race runs can
-   * go to an earlier wait that lost its race. The new wait is then open, and
-   * its signal is in the buffer. The next task gives the wait the signal and
-   * records that, so that a replay does it at the same place.
-   */
-  #releaseStuckWait(): boolean {
-    if (this.#routes === undefined || this.#readOnly || this.#completion !== null || this.#closed) {
-      return false;
-    }
-    for (const op of this.#ops.values()) {
-      if (op.kind === 'signal' && op.identity !== null && !this.#passesSignalOn(op) && this.#giveBuffered(op)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** Replays what {@link #releaseStuckWait} recorded. Returns whether `event` is such a record. */
-  #replayRelease(event: HistoryEvent): boolean {
-    const op = this.#releasedWait(event);
-    return op !== undefined && op.kind === 'signal' && this.#giveBuffered(op);
-  }
-
-  /** The wait that `event` releases, if it records that. */
-  #releasedWait(event: HistoryEvent | undefined): OpState | undefined {
-    const id = event?.event_type === 'VersionMarkerRecorded' ? String(event.payload['change_id']) : '';
-    return id.startsWith(RELEASED_WAIT) ? this.#ops.get(Number(id.slice(RELEASED_WAIT.length))) : undefined;
-  }
-
-  /**
-   * Whether the task that released a wait couldn't see `event`: it was recorded
-   * while that task ran, and would have decided the race of the wait.
-   */
-  #releasedBefore(event: HistoryEvent): boolean {
-    const { sequence } = event.payload;
-    if (!isOutsideOutcome(event)) {
-      return false;
-    }
-    const release = this.#history.slice(this.#cursor + 1).find((later) => this.#recordedByTask(later));
-    const wait = this.#releasedWait(release);
-    const members = wait?.combinator?.type === 'selection' ? wait.combinator.members : [];
-    return members.some(({ op, group }) => op?.seq === sequence || group?.members.some((leaf) => leaf.op?.seq === sequence)) && this.#replayRelease(release as HistoryEvent);
-  }
-
-  /** Gives the recorded wait `op` the oldest buffered signal of its name, and records it. */
-  #giveBuffered(op: OpState): boolean {
-    const name = String(op.fields['signal_name']);
-    const buffered = this.#signalBuffer.get(name) ?? [];
-    if (buffered.length === 0 || inspect(op.promise).settled) {
-      return false;
-    }
-    const waitSequence = op.seq as number;
-    // This task records it, even if it sends nothing else: the next task may have another signal.
-    this.#pushVersionMarker({ changeId: `${RELEASED_WAIT}${waitSequence}`, min: 1, max: 1, staged: true }, 1);
-    if (op.combinator !== null) {
-      op.combinator.decidedUnsent = true;
-    }
-    this.#receive(op, buffered.shift() as unknown[]);
-    return true;
-  }
-
-  /**
-   * Until 3.78.0: Server 3.76.0 records no `SignalApplied` for its reserved
-   * message stream signal. The task that applied one records the instance's
-   * message cursor moving past the signal's `message_sequence` first, so
-   * replay applies each reserved signal the cursor passed there, in message
-   * order, as the live task applied its claim.
-   */
-  #applyInstanceCursor(event: HistoryEvent): void {
-    const key = event.payload['stream_key'];
-    const previous = streamPosition(event.payload['previous_position'], 0);
-    const next = streamPosition(event.payload['new_position'], 0);
-    if (typeof key !== 'string' || !key.startsWith('instance:') || previous === null || next === null) {
-      return;
-    }
-    const passed: Array<{ sequence: number; signalId: string }> = [];
-    for (const candidate of this.#history) {
-      if (candidate.event_type !== 'SignalReceived' || candidate.payload['signal_name'] !== MESSAGE_STREAM_SIGNAL) {
-        continue;
-      }
-      const command = candidate.payload['command'];
-      const sequence = isRecord(command) ? streamPosition(command['message_sequence'], 1) : null;
-      const signalId = candidate.payload['signal_id'];
-      if (sequence !== null && sequence > previous && sequence <= next && typeof signalId === 'string') {
-        passed.push({ sequence, signalId });
-      }
-    }
-    passed.sort((left, right) => left.sequence - right.sequence);
-    for (const { signalId } of passed) {
-      this.#applyStreamDelivery(signalId);
-    }
-  }
-
-  /** Applies a recorded reserved message stream signal once. */
-  #applyStreamDelivery(signalId: string): void {
-    if (this.#appliedSignals.has(signalId)) {
-      return;
-    }
-    const received = this.#findEvent('SignalReceived', (payload) => payload['signal_id'] === signalId);
-    if (received === undefined || received.payload['signal_name'] !== MESSAGE_STREAM_SIGNAL) {
-      return;
-    }
-    this.#appliedSignals.add(signalId);
-    this.#deliverSignal(MESSAGE_STREAM_SIGNAL, this.#recordedArgs(received.payload['arguments'], received), null, received);
   }
 
   // ----------------------------------------------------------- settlement
@@ -4777,13 +4067,6 @@ class RunCore {
       return true;
     }
     if (type === 'MessageCursorAdvanced') {
-      if (this.#recordedByPrevious(event)) {
-        this.#applyInstanceCursor(event);
-      }
-      return true;
-    }
-    if (this.#reopenings.has(event.sequence)) {
-      this.#applyReopening(event);
       return true;
     }
     if (INFORMATION_EVENTS.has(type)) {
@@ -4842,30 +4125,16 @@ class RunCore {
         this.#applyWaitCancelled(payload, sequence);
         return true;
       case 'SignalApplied':
-        if (this.#arrivals.has(event.sequence)) {
-          this.#applySignal(event);
-        } else {
-          this.#applyRecordedSignal(event);
-        }
+        this.#applySignal(event);
         return true;
       case 'UpdateApplied':
         this.#applyUpdate(event, this.#answers.get(String(payload['update_id'])));
         return true;
       case 'UpdateCompleted':
-        if (failedUpdate(event)) {
-          // Until 3.78.0: Server 3.76.0 records no UpdateApplied for it.
-          this.#applyUpdate(event, event);
-        }
         return true;
-      case 'ConditionWaitSatisfied': {
-        // A message that satisfied the wait was applied by the same task.
-        const signalId = payload['workflow_signal_id'];
-        if (payload['signal_name'] === MESSAGE_STREAM_SIGNAL && typeof signalId === 'string') {
-          this.#applyStreamDelivery(signalId);
-        }
+      case 'ConditionWaitSatisfied':
         this.#applyConditionSatisfied(event, sequence);
         return true;
-      }
       case 'ExternalSignalDelivered':
       case 'ExternalSignalFailed':
         this.#applyExternalSignalOutcome(event, sequence);
@@ -4925,13 +4194,8 @@ class RunCore {
       this.#nondeterministic(`ConditionWaitSatisfied closes sequence ${String(sequence)}, which this workflow did not open as a condition wait`, typeof sequence === 'number' ? sequence : null, event.event_type);
       return;
     }
-    if (condition.done || sequence !== (condition.reopened ?? op.seq)) {
-      return;
-    }
-    if (event.payload['history_sequence'] !== undefined) {
+    if (!condition.done) {
       this.#endCondition(op, true, instant(text(event.payload['resolved_at'])));
-    } else if (!this.#opensAgain(op, event)) {
-      this.#slots.push({ type: 'condition-check', op, ended: true, firedAt: null });
     }
   }
 
@@ -5124,7 +4388,7 @@ class RunCore {
     if (slot.type === 'op') {
       return slot.op.condition?.held === true;
     }
-    return slot.type === 'combinator' && (slot.combinator.type === 'selection' ? slot.combinator.members.some(({ op }) => op?.condition?.held === true) : this.#passesUnrecorded(slot.combinator.handle));
+    return slot.type === 'combinator' && (slot.combinator.type === 'selection' ? slot.combinator.members.some(({ op }) => op?.condition?.held === true) : false);
   }
 
   /** Whether history has the receipt of a cancelled loser, which stands behind the loser's own outcome. */
@@ -5152,16 +4416,9 @@ class RunCore {
     if (!this.#checkSlots()) {
       return;
     }
-    if (this.#passBeforeOthers()) {
-      return;
-    }
     const slots = this.#slots;
     this.#slots = [];
     for (const [index, slot] of slots.entries()) {
-      if (slot.type === 'op' && slot.op.kind === 'signal' && this.#takeSignalAhead(slot.op)) {
-        this.#decidedAhead = true;
-        continue;
-      }
       if (slot.type === 'scope') {
         if (this.#opensInNextTask() || this.#cannotOpen()) {
           this.#heldSlots = slots.slice(index);
@@ -5246,15 +4503,8 @@ class RunCore {
         if (this.#refusesNewChild([slot.op])) {
           return false;
         }
-        if (slot.op.kind === 'signal') {
-          if (inspect(slot.op.promise).settled) {
-            return true; // the task's messages had its signal
-          }
-          this.#separate();
-        }
-        if (slot.op.condition?.held === true && !this.#opensHeld(slot.op, 0)) {
-          this.#passUnrecorded(slot.op);
-          return true;
+        if (slot.op.kind === 'signal' && inspect(slot.op.promise).settled) {
+          return true; // the task's messages had its signal
         }
         if (slot.op.condition?.held === true) {
           this.#commitHeld(slot.op, this.#allocate());
@@ -5275,9 +4525,6 @@ class RunCore {
         return true;
       case 'cancel-selection':
         this.#commitCancelSelection(slot.combinator, slot.member);
-        return true;
-      case 'condition-check':
-        this.#checkCondition(slot);
         return true;
       case 'update':
         return this.#commitUpdate(slot);
@@ -5974,14 +5221,6 @@ class RunCore {
       if (op.kind === 'activity') {
         this.#checkArguments('activity', op.fields['activity_type'], sequence, op.fields['arguments'], event);
       }
-      if (op.kind === 'condition') {
-        const condition = op.condition as ConditionState;
-        condition.occurrence = text(event.payload['condition_wait_occurrence_id']);
-        if (condition.occurrence !== null) {
-          this.#occurrences.set(condition.occurrence, op);
-        }
-      }
-      this.#takeBufferedSignal(op);
     });
   }
 
@@ -6063,12 +5302,6 @@ class RunCore {
       // A race that is decided when it begins starts nothing else.
       return;
     }
-    const conditions = combinator.members.flatMap(({ op, index }) => (op?.condition?.held === true ? [{ op, index }] : []));
-    if (conditions.length > 0 && !conditions.some(({ op, index }) => this.#opensHeld(op, index))) {
-      for (const { op } of conditions) {
-        this.#passUnrecorded(op);
-      }
-    }
     const sent = combinator.members.filter((member) => !member.held && !member.settled);
     if (sent.length === 0) {
       return;
@@ -6085,9 +5318,6 @@ class RunCore {
           ),
         );
       }
-    }
-    if (combinator.type === 'selection') {
-      this.#separate();
     }
     combinator.before = { authored: this.#authored, live: this.#live };
     const next = this.#nextRecord();
@@ -6173,22 +5403,19 @@ class RunCore {
     const conditions = race.members.flatMap(({ op }) => (op?.condition ? [op] : []));
     const recorded = this.#nextRecord();
     let op: OpState | undefined;
-    if (recorded === undefined && this.#reopenedThrough() === 0) {
+    if (recorded === undefined) {
       op = conditions.find((candidate) => (candidate.condition as ConditionState).held || predicateHolds(candidate.condition as ConditionState));
-    } else if (recorded !== undefined && DELIVERY_EVENTS.has(recorded.event_type)) {
-      op = conditions.find((candidate) => this.#opensHeld(candidate, 0));
-    } else if (recorded?.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && this.#openedAndNamed(recorded)) {
-      op = conditions.find((candidate) => conditionWaitMismatch(candidate, recorded.payload) === null);
+    } else {
+      // A cancellation that comes next was delivered at an earlier step, or at the one behind this condition.
+      const opening = DELIVERY_EVENTS.has(recorded.event_type) ? this.#lookahead('ConditionWaitOpened', ({ sequence }) => sequence === this.#peekSequence()) : recorded;
+      if (opening?.event_type === 'ConditionWaitOpened' && opening.payload['parallel_group_path'] === undefined && this.#openedAndNamed(opening)) {
+        op = conditions.find((candidate) => conditionWaitMismatch(candidate, opening.payload) === null);
+      }
     }
     if (op === undefined) {
-      const held = conditions.find((candidate) => candidate.condition?.held === true);
-      if (held !== undefined) {
-        this.#passUnrecorded(held);
-      }
-      return held !== undefined;
+      return false;
     }
     (op.condition as ConditionState).held = true;
-    this.#separate();
     race.alone = op;
     race.base = this.#allocate();
     race.span = 1;
@@ -6834,10 +6061,6 @@ class RunCore {
    * the outcome. If the workflow took the outcome and had no further step, it
    * would never learn of the cancellation.
    *
-   * Server 3.76.0 refused the delivery at a group or race that holds a child or
-   * a condition. In a run from there the outcome counts if history has the
-   * delivery at a later step.
-   *
    * The same goes for a step that started after a scope had seen its
    * cancellation: that is a cleanup in a shield, and what it achieved counts.
    */
@@ -6846,8 +6069,7 @@ class RunCore {
       return null;
     }
     const boundary = this.#boundary(this.rootScope, false);
-    const recorded = this.#history.slice(this.#cursor + 1).find(({ event_type: type }) => type === 'CooperativeCancellationDelivered');
-    if (boundary === null || (recorded !== undefined && !this.#boundaryMatches(recorded.payload, boundary, boundary.sequence ?? (recorded.payload['sequence'] as number)))) {
+    if (boundary === null) {
       return null;
     }
     const before = this.#history.slice(0, this.#cursor);
@@ -7555,7 +6777,6 @@ const MAX_STREAM_ITEMS = 100;
 
 /** The command types a slot sends, other than for an op or a combinator. */
 const SLOT_COMMAND_TYPES: ReadonlyMap<string, string> = new Map([
-  ['condition-check', 'open_condition_wait'],
   ['cancel-selection', 'cancel_selection_operation'],
   ['request-cancel', 'request_scope_cancellation'],
   ['update', 'complete_update'],
@@ -7736,14 +6957,6 @@ function childMismatch(op: OpState, payload: Record<string, unknown>): string | 
     ? null
     : `the workflow started ${op.label} with the workflow ID ${String(authored)}, where history records ${String(recorded)}`;
 }
-
-/** Until 3.78.0: whether `event` is the end that Server 3.76.0 gave an open condition with each message. */
-function closesCondition(event: HistoryEvent | undefined): boolean {
-  return event?.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] !== 'number';
-}
-
-/** Until 3.78.0: the waits of SDK 0.6.2 whose message moves `ctx.now()` on. */
-const CLOCKED_CONDITION = 'ts:condition:v2:';
 
 /** How a recorded condition wait differs from the condition wait op, or null. */
 function conditionWaitMismatch(op: OpState, payload: Record<string, unknown>): string | null {
@@ -8876,7 +8089,7 @@ export class MessageStream {
     const name = this.name;
     const cursor = run.streamCursor(name);
     const key = `message-stream:${name}:${cursor}`;
-    for (let recorded = run.streamWaitRecorded(key); recorded || !run.streamPending(name); recorded = false) {
+    while (!run.streamPending(name)) {
       run.setStreamWait(name, cursor);
       let opened = false;
       try {

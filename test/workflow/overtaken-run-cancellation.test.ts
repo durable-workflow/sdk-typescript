@@ -76,16 +76,6 @@ describe('Work that ends after the run was cancelled', () => {
     });
   }
 
-  test('a group with a child in a run from Server 3.76.0, which delivered at the next step, takes the outcome', async () => {
-    const body: Body = async (ctx) => {
-      await ctx.all([ctx.child(child), ctx.sleep(5)]);
-      return ctx.activity(work, 'next');
-    };
-    const history = await until(body, (h) => h.requestRunCancellation('stop').childCompleted(1, 'child').fire(2));
-    history.add('CooperativeCancellationDelivered', { sequence: 3, call_kind: 'activity', sequence_span: 1 });
-    assert.deepEqual(steps(await replay(body, history.events)), ['schedule_activity 4']);
-  });
-
   test('a query of a run that closed with the outcome still sees it', async () => {
     const history = await until(activity, (h) => h.requestRunCancellation('stop').complete(1, 'one'));
     const result = await replay(activity, history.events, false);

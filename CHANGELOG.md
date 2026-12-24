@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Runs that began before 0.7.0 have to finish before the upgrade.** Runs of 0.7.0 on
+  Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded.
+
 ## 0.7.0 - 2026-12-24
 
 This version needs Durable Workflow Server 3.77.1 or later. **Stop the workers, update

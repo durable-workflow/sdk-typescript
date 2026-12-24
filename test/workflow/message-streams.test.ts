@@ -222,56 +222,6 @@ describe('message streams', () => {
     assert.deepEqual((replayed.steps as CommandStep[]).map(({ command }) => [command.type, command['condition_key']]), [['open_condition_wait', 'message-stream:orders:0']]);
   });
 
-  describe('a wait of SDK 0.6.2 for a message that the cursor of Server 3.76.0 had passed', () => {
-    const go = defineSignal('go');
-    const message = { schema: 'durable-workflow.v2.message-stream.message', stream_name: 'orders', message_id: 'm1', position: 1, payload_envelope: { codec: 'test', blob: [] } };
-    const events = (...rows: Row[]): HistoryEvent[] => [['WorkflowStarted', {}] as Row, ...rows].map(([event_type, payload], index) => ({ sequence: index + 1, event_type, payload }));
-    const arrived: Row[] = [
-      ['SignalReceived', { signal_id: 'signal-1', signal_name: MESSAGE_STREAM_SIGNAL, arguments: [message], command: { message_sequence: 1 } }],
-      ['SignalReceived', { signal_id: 'signal-2', signal_name: 'go', signal_wait_id: 'wait-1', arguments: [], command: { message_sequence: 2 } }],
-    ];
-    const cursor: Row = ['MessageCursorAdvanced', { stream_key: 'instance:test', previous_position: 0, new_position: 2 }];
-    const opened = (sequence: number, after: number): Row => [
-      'ConditionWaitOpened',
-      { sequence, condition_key: `message-stream:orders:${after}`, condition_definition_fingerprint: 'revision:v1:1', condition_wait_id: `wait-${sequence}`, condition_wait_occurrence_id: `ts:condition:v1:${sequence}` },
-    ];
-    const sent = async (definition: unknown, history: HistoryEvent[]): Promise<unknown[]> => {
-      const replayed = await replay(definition as Definition, history, { decodePayload: decodeTestEnvelopes });
-      assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
-      return (replayed.steps as CommandStep[]).map(({ command }) => command.type);
-    };
-
-    test('the wait ends with the next task', async () => {
-      const definition = defineWorkflow(
-        'test.streams.passed',
-        async (ctx) => {
-          await ctx.waitForSignal(go);
-          await ctx.messageStream('orders').receiveOne();
-          await ctx.sleep(5);
-        },
-        { signals: [go] },
-      );
-      const rows: Row[] = [['SignalWaitOpened', { sequence: 1, signal_name: 'go', signal_wait_id: 'wait-1' }], ...arrived, cursor, ['SignalApplied', { signal_id: 'signal-2', signal_name: 'go', sequence: 1, signal_wait_id: 'wait-1', value: [] }]];
-      assert.deepEqual(await sent(definition, events(...rows)), ['start_timer']);
-      assert.deepEqual(await sent(definition, events(...rows, opened(2, 0))), ['resolve_condition_wait', 'start_timer']);
-    });
-
-    test('its own task went on to the next wait', async () => {
-      const definition = defineWorkflow(
-        'test.streams.passed-twice',
-        async (ctx) => {
-          ctx.setSignalHandler(go, () => {});
-          await ctx.sleep(1);
-          await ctx.messageStream('orders').receiveOne();
-          await ctx.messageStream('orders').receiveOne();
-        },
-        { signals: [go] },
-      );
-      const rows: Row[] = [['TimerScheduled', { sequence: 1, delay_seconds: 1 }], ...arrived, ['TimerFired', { sequence: 1 }], cursor, ['SignalApplied', { signal_id: 'signal-2', signal_name: 'go', value: [] }], opened(2, 0), opened(3, 1)];
-      assert.deepEqual(await sent(definition, events(...rows)), []);
-    });
-  });
-
   test('streams are independent, and the reserved signal never reaches a signal handler', async () => {
     let handled = 0;
     const definition = defineWorkflow('test.streams.two', async (ctx) => {

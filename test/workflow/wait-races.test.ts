@@ -70,27 +70,6 @@ describe('messages applied in the activation that first opens a wait', () => {
     assert.equal(result.outcome, 'completed', JSON.stringify(result));
   });
 
-  test('a wait that takes the buffered signal identity receives the signal (#23)', async () => {
-    const flow = defineWorkflow(
-      'min',
-      async (ctx) => {
-        await ctx.sleep(5);
-        const [who] = await ctx.waitForSignal(go);
-        return who;
-      },
-      { signals: [go] },
-    );
-    const events = [
-      ...prefix(),
-      { sequence: 8, event_type: 'SignalWaitOpened', payload: { signal_name: 'go', signal_wait_id: 'signal-command:c1', sequence: 2 } },
-    ] as HistoryEvent[];
-    const result = await run(flow, events);
-    assert.equal(result.outcome, 'completed', JSON.stringify(result));
-    assert.deepEqual(
-      result.steps.map((step) => (step.kind === 'command' ? step.command : step.kind)),
-      [{ type: 'complete_workflow', result: 'ada' }],
-    );
-  });
 });
 
 // Native records a signal's application when the signal's task ends. An
@@ -102,7 +81,7 @@ describe('a signal applied after the activity that leads to the wait', () => {
 
   type Row = readonly [type: string, payload: Record<string, unknown>];
   const received = (name: string, id: string, value: string): Row => ['SignalReceived', { signal_id: id, signal_name: name, signal_wait_id: `signal-command:${id}`, arguments: encodeArguments([value]) }];
-  const applied = (name: string, id: string, value: string): Row => ['SignalApplied', { signal_id: id, signal_name: name, signal_wait_id: `signal-command:${id}`, value: toEnvelope(value) }];
+  const applied = (name: string, id: string): Row => ['SignalApplied', { signal_id: id, signal_name: name, signal_wait_id: `signal-command:${id}` }];
   const scheduled = (sequence: number, type: string): Row => ['ActivityScheduled', { sequence, activity_type: type }];
   const completed = (sequence: number, type: string): Row => ['ActivityCompleted', { sequence, activity_type: type, result: toEnvelope(type) }];
   const opened = (sequence: number, more: Record<string, unknown> = {}): Row => ['SignalWaitOpened', { sequence, signal_name: 'go', signal_wait_id: `wait-${sequence}`, ...more }];
@@ -115,7 +94,7 @@ describe('a signal applied after the activity that leads to the wait', () => {
   ];
 
   const charged: Row[] = [['WorkflowStarted', {}], scheduled(1, 'charge'), received('go', 's1', 'ada'), completed(1, 'charge')];
-  const late: Row[] = [...charged, applied('go', 's1', 'ada')];
+  const late: Row[] = [...charged, applied('go', 's1')];
   const events = (rows: readonly Row[]): HistoryEvent[] =>
     rows.map(([event_type, payload], index) => ({ sequence: index + 1, event_type, payload, recorded_at: `2026-01-01T00:00:${String(index).padStart(2, '0')}Z` }) as unknown as HistoryEvent);
 
@@ -226,9 +205,6 @@ describe('a signal applied after the activity that leads to the wait', () => {
     });
   });
 
-  /** What an earlier SDK recorded between a wait or race that was already decided and the next one. */
-  const separator: Row = ['SideEffectRecorded', { sequence: 2, result: toEnvelope(null) }];
-
   test('each wait of a loop takes one signal, in order', async () => {
     const loop = async (ctx: WorkflowContext): Promise<unknown> => {
       await ctx.activity(charge);
@@ -238,9 +214,9 @@ describe('a signal applied after the activity that leads to the wait', () => {
       }
       return names;
     };
-    const two: Row[] = [...charged, received('go', 's2', 'bob'), applied('go', 's1', 'ada'), applied('go', 's2', 'bob')];
+    const two: Row[] = [...charged, received('go', 's2', 'bob'), applied('go', 's1'), applied('go', 's2')];
     assert.deepEqual((await play(loop, two)).sent, ['open_signal_wait 2']);
-    const third: Row[] = [separator, opened(3), received('go', 's3', 'eve'), ['SignalApplied', { signal_id: 's3', signal_name: 'go', signal_wait_id: 'wait-3', sequence: 3, value: toEnvelope('eve') }]];
+    const third: Row[] = [opened(2), received('go', 's3', 'eve'), ...handedOut([['go', 's3', 2]])];
     assert.deepEqual((await play(loop, [...two, ...third])).result, ['ada', 'bob', 'eve']);
   });
 
@@ -269,7 +245,7 @@ describe('a signal applied after the activity that leads to the wait', () => {
       };
       return { ...fields, parallel_group_path: [fields] };
     };
-    const early: Row[] = [...charged.slice(0, 3), applied('go', 's1', 'ada'), completed(1, 'charge')];
+    const early: Row[] = [...charged.slice(0, 3), applied('go', 's1'), completed(1, 'charge')];
     const race = async (ctx: WorkflowContext): Promise<unknown> => {
       await ctx.activity(charge);
       const { key } = await ctx.race({ work: ctx.child('work'), go: ctx.waitForSignal(go) });
@@ -374,10 +350,10 @@ describe('a signal applied after the activity that leads to the wait', () => {
         const first = await ctx.race({ stop: ctx.waitForSignal(stop), go: ctx.waitForSignal(go) });
         return [first.key, ...(await ctx.waitForSignal(first.key === 'go' ? stop : go))];
       };
-      const sent = [received('stop', 's2', 'now'), applied('go', 's1', 'ada'), applied('stop', 's2', 'now')];
+      const sent = [received('stop', 's2', 'now'), applied('go', 's1'), applied('stop', 's2')];
       assert.deepEqual((await play(both, [...charged.slice(0, 3), ...sent, completed(1, 'charge')])).result, ['stop', 'ada']);
-      // Signals that are applied after the race began decide it in their order: a task sees only its own.
-      assert.deepEqual((await play(both, [...charged, ...sent])).result, ['go', 'now']);
+      // A task applies its signals before the workflow goes on, also from an outcome that history has before them.
+      assert.deepEqual((await play(both, [...charged, ...sent])).result, ['stop', 'ada']);
     });
 
     test('a handler of another signal runs before the signal that decides the race, as it did in its own task', async () => {
@@ -413,10 +389,10 @@ describe('a signal applied after the activity that leads to the wait', () => {
       };
       assert.deepEqual((await play(loop, late)).sent, ['start_child_workflow 2', 'open_signal_wait 3']);
       const second: Row[] = [
-        separator,
-        ...openRace(3),
+        ...openRace(2),
         received('go', 's2', 'bob'),
-        ['SignalApplied', { signal_id: 's2', signal_name: 'go', signal_wait_id: 'wait-4', sequence: 4, value: toEnvelope('bob') }],
+        ...handedOut([['go', 's2', 3]]).slice(0, 1),
+        ['SelectionResolved', { selection_group_id: 'select-calls:2:2', member_key: 'go', member_index: 1, outcome: 'completed' }],
       ];
       assert.deepEqual((await play(loop, [...late, ...second])).result, ['ada', 'bob']);
     });
@@ -435,23 +411,6 @@ describe('a signal applied after the activity that leads to the wait', () => {
       const sent = ['open_condition_wait 2', 'resolve_condition_wait null', 'schedule_activity 3'];
       assert.deepEqual((await play(conditionRace, early)).sent, sent);
       assert.deepEqual((await play(conditionRace, charged, [['go', 's1']])).sent, sent);
-      // Server 3.76.0 has no record of a condition that was already true.
-      assert.deepEqual((await play(conditionRace, [...late, scheduled(2, 'ship'), completed(2, 'ship')])).result, ['known', 'ship']);
-    });
-
-    test('on Server 3.76.0 it ended before the steps that other branches record', async () => {
-      const branches = async (ctx: WorkflowContext): Promise<unknown> => {
-        await ctx.activity(charge);
-        const notes = async (): Promise<unknown> => [await ctx.sideEffect(() => 'first'), await ctx.activity(ship)];
-        const wait = async (): Promise<unknown> => {
-          await ctx.condition('known', () => true);
-          return await ctx.sideEffect(() => 'second');
-        };
-        return await Promise.all([notes(), wait()]);
-      };
-      const noted = (sequence: number, value: string): Row => ['SideEffectRecorded', { sequence, result: toEnvelope(value) }];
-      const rows: Row[] = [...charged, noted(2, 'first'), noted(3, 'second'), scheduled(4, 'ship'), completed(4, 'ship')];
-      assert.deepEqual((await play(branches, rows)).result, [['first', 'ship'], 'second']);
     });
 
     test("stands beside another branch's wait without a combinator", async () => {
@@ -461,39 +420,6 @@ describe('a signal applied after the activity that leads to the wait', () => {
         return await Promise.all([ctx.activity(ship), ctx.condition('known', () => true), race()]);
       };
       assert.deepEqual((await play(branches, charged, [])).sent, ['schedule_activity 2', 'open_condition_wait 3', 'resolve_condition_wait null', 'open_condition_wait 4', 'resolve_condition_wait null']);
-    });
-
-    test('on Server 3.76.0 a cancellation was delivered at the step behind it', async () => {
-      const cancellation = { request_id: 'r1', reason: 'stop' };
-      const rows: Row[] = [
-        ['WorkflowStarted', {}],
-        scheduled(1, 'charge'),
-        completed(1, 'charge'),
-        ['CooperativeCancellationRequested', { workflow_command_id: 'r1', cancellation }],
-        ['CooperativeCancellationDelivered', { workflow_command_id: 'r1', sequence: 2, call_kind: 'activity', cancellation }],
-        scheduled(3, 'ship'),
-        completed(3, 'ship'),
-      ];
-      const waits: Array<(ctx: WorkflowContext) => PromiseLike<unknown>> = [
-        (ctx) => ctx.condition('known', () => true),
-        (ctx) => ctx.race({ known: ctx.condition('known', () => true), late: ctx.sleep(60) }),
-        (ctx) => ctx.all([ctx.condition('known', () => true)]),
-      ];
-      for (const wait of waits) {
-        const cancelled = async (ctx: WorkflowContext): Promise<unknown> => {
-          let at = 'charge';
-          try {
-            await ctx.activity(charge);
-            at = 'condition';
-            await wait(ctx);
-            at = 'next';
-            return await ctx.activity(charge);
-          } catch {
-            return [at, await ctx.activity(ship)];
-          }
-        };
-        assert.deepEqual((await play(cancelled, rows)).result, ['next', 'ship']);
-      }
     });
 
     test('cancelLosers() has nothing to do for a member that never started', async () => {
@@ -535,16 +461,6 @@ describe('a signal applied after the activity that leads to the wait', () => {
       ];
       assert.deepEqual((await play(again, rows, [['go', 's1', 2]])).sent, ['schedule_activity 5']);
       assert.deepEqual((await play(again, [...rows, ...handedOut([['go', 's1', 2]]), scheduled(5, 'ship'), completed(5, 'ship')])).result, ['work', 'go', 'ship']);
-      // SDK 0.6.2 recorded it with a marker.
-      const applied: Row = ['SignalApplied', { signal_id: 's1', signal_name: 'go', signal_wait_id: 'wait-2', sequence: 2, value: toEnvelope('ada') }];
-      const marker: Row = ['VersionMarkerRecorded', { sequence: 5, change_id: 'durable-workflow:signal-wait:4', version: 1, min_supported: 1, max_supported: 1 }];
-      assert.deepEqual((await play(again, [...rows, applied, marker, scheduled(6, 'ship'), completed(6, 'ship')])).result, ['work', 'go', 'ship']);
-      // The child ended while that task ran, so the task didn't know.
-      const ended: Row[] = [
-        ['ChildRunCompleted', { sequence: 3, output: toEnvelope('ok') }],
-        ['SelectionResolved', { selection_group_id: 'select-calls:3:2', member_key: 'work', member_index: 0, outcome: 'completed' }],
-      ];
-      assert.deepEqual((await play(again, [...rows, applied, ...ended, marker, scheduled(6, 'ship'), completed(6, 'ship')])).result, ['work', 'go', 'ship']);
     });
   });
 });
