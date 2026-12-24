@@ -3005,13 +3005,18 @@ export class Worker {
 
   /** The synchronous routes the engine calls while it holds this task's claim. */
   #taskRoutes(task: WorkflowTask): WorkflowTaskRoutes {
-    const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    const send = async (operation: string, path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
         timeoutMs: TASK_ROUTE_TIMEOUT_MS,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
+        ...(signal === undefined ? {} : { signal }),
         ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
       });
+    // Native records a repeat once. Without the repeat the task would start
+    // again, and with it the local activities that it ran.
+    const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      this.#deliver(operation, this.#claimEnds(task), { runId: task.run_id }, (signal) => send(operation, path, body, signal));
     const pending = (error: unknown): boolean =>
       error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
     return {
@@ -3075,7 +3080,7 @@ export class Worker {
           let answer: Record<string, unknown>;
           const sentAt = performance.now();
           try {
-            answer = await route('heartbeat workflow task', 'heartbeat', {});
+            answer = await send('heartbeat workflow task', 'heartbeat', {});
           } catch (error) {
             // The local activity goes on while the lease it was given lasts.
             if ((transient(error) || tokenRefused(error)) && performance.now() + LOCAL_LEASE_MARGIN_MS < (this.#leases.get(task) ?? 0)) {

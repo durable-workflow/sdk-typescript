@@ -8053,18 +8053,26 @@ export class WorkflowContext {
 
   /**
    * Runs `body` in a new cancellation scope, opened at the next authored
-   * sequence. If the run itself is cancelled while the workflow waits in the
-   * scope, the scope rejects with its own {@link CancelledError}, and the next
-   * call outside it rejects with the run's, whose `scopeId` is `'root'`. Clean
-   * up with {@link WorkflowContext.saga}, which holds the second one back, or
-   * make the interrupted call again.
+   * sequence. The steps in it can be cancelled together, for example by a signal:
    *
    * ```ts
-   * const enrichment = ctx.cancellationScope(async (scope) => {
-   *   ctx.setSignalHandler(skip, () => scope.cancel('skipped by operator'));
-   *   await scope.activity(enrich, orderId);
-   * });
+   * try {
+   *   await ctx.cancellationScope(async (scope) => {
+   *     ctx.setSignalHandler(stop, () => scope.cancel('stopped by operator'));
+   *     await scope.activity(ship, orderId);
+   *   });
+   * } catch (error) {
+   *   await ctx.cancellationShield(() => ctx.activity(releaseStock, orderId));
+   *   throw error;
+   * }
    * ```
+   *
+   * A cleanup after a scope needs {@link WorkflowContext.cancellationShield}. If
+   * the run itself is cancelled while the workflow waits in the scope, the scope
+   * rejects with its own {@link CancelledError}, and the next step outside it gets
+   * the run's, whose `scopeId` is `'root'`. Without the shield, that is the first
+   * step of the cleanup, and it never starts. {@link WorkflowContext.saga} has a
+   * shield of its own.
    *
    * A scope can't open after a signal or condition wait in the same
    * workflow task, and a child workflow inside a group can't belong to
@@ -9050,7 +9058,10 @@ function withRecorded(run: RecordedRun, options: ReplayOptions): ReplayOptions {
  * Replays a complete history offline and disposes the run.
  *
  * ```ts
- * const { outcome, nondeterminism } = await replay(fulfil, await handle.history());
+ * const result = await replay(fulfil, await handle.history());
+ * if (result.outcome === 'nondeterminism') {
+ *   throw new Error(result.nondeterminism.message);
+ * }
  * ```
  *
  * It also takes an export of the run, as `dw workflow:history-export` writes it:

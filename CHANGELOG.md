@@ -72,6 +72,22 @@ Server is older.
     the cancellation as its `cause` counts as a failed cleanup.
   - A parent sees it in `closedReason` of the `ChildWorkflowFailure`: `cancelled`,
     `cleanup_failed` or `cleanup_timed_out`. It was always `cancelled`.
+- **A cleanup after a cancellation scope still needs `ctx.cancellationShield()`.** This hasn't
+  changed, but it's easy to miss. If the run is cancelled while the workflow waits in a
+  scope, the next step after the scope gets the run's cancellation too. Without the shield,
+  that is the first step of the cleanup. It never starts, and the run closes as `cancelled`
+  without a sign that something is missing:
+
+  ```ts
+  try {
+    await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
+  } catch (error) {
+    await ctx.cancellationShield(() => ctx.activity(releaseStock, orderId));
+    throw error;
+  }
+  ```
+
+  `ctx.saga()` has a shield of its own.
 - **Cancelling a run reaches every wait.** A workflow that waited in `ctx.race()`,
   `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
   cancellation. The Server closed the run at the deadline, without its cleanup. The
@@ -91,6 +107,11 @@ Server is older.
   - A local activity that the workflow calls after the cancellation doesn't start. Until
     now it ran. A cleanup that needs it calls it in `ctx.cancellationShield()`, or after the
     `CancelledError`.
+- **A short outage of the Server no longer makes a local activity run twice.** If the Server
+  didn't answer while a workflow task opened a cancellation scope or delivered a
+  cancellation, the worker gave the task up, and the next one ran the local activity again.
+  The worker now repeats these requests until the task's lease is over, as it already did
+  for the result of a task.
 - **An update can end a race.** If it made the condition in a race, a group or a
   cancellation scope true, the workflow waited on.
 - **Several races can start in one task,** without a step to wait for in between. The Server

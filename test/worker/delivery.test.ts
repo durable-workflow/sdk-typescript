@@ -17,6 +17,7 @@ import {
   implementActivity,
   Worker,
   type WorkerOptions,
+  type WorkflowContext,
 } from '../../src/index.ts';
 import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
 
@@ -455,6 +456,52 @@ describe('A workflow task', () => {
     assert.ok(server.calls('/wt-r1-1/heartbeat').length >= 2);
     assert.deepEqual([starts, aborted], [1, false]);
   });
+});
+
+describe('A request that a workflow task needs before it goes on', () => {
+  const opened = (id: string) => ({ status: 200, body: { opened: true, scope_id: id, sequence: 2 } });
+  const cases: Record<string, { path: string; answer: Answer; events?: Array<[string, Record<string, unknown>]>; withoutLocal?: boolean; run: (ctx: WorkflowContext) => Promise<unknown> }> = {
+    'the checkpoint before a scope': {
+      path: '/cancellation-scopes/checkpoint',
+      answer: { status: 200, body: { checkpointed: true, next_sequence: 2 } },
+      run: async (ctx) => ctx.cancellationScope(async () => 'done'),
+    },
+    'the opening of a scope': { path: '/cancellation-scopes/open', answer: opened('s1'), run: async (ctx) => ctx.cancellationScope(async () => 'done') },
+    "the delivery of the run's cancellation": {
+      path: '/deliver-cancellation',
+      answer: { status: 200, body: { delivered: true } },
+      // The local activity would go to the Server first, and the delivery would be the next task's.
+      withoutLocal: true,
+      events: [['CooperativeCancellationRequested', { workflow_command_id: 'c1', reason: 'stop' }]],
+      run: async (ctx) => ctx.sleep(600),
+    },
+  };
+  for (const [name, { path, answer, events = [], withoutLocal = false, run }] of Object.entries(cases)) {
+    test(`${name}: is sent again after a 503 and a lost connection${withoutLocal ? '' : ', and the local activity before it runs once'}`, async () => {
+      const server = new FakeServer();
+      server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+      for (const other of Object.values(cases)) {
+        server.handlers.set(other.path, () => other.answer);
+      }
+      script(server, path, () => outage(), lost, () => answer);
+      const flow = defineWorkflow('test.local', async (ctx) => {
+        if (!withoutLocal) {
+          await ctx.localActivity(charge);
+        }
+        return run(ctx);
+      });
+      server.workflowTasks.push({ ...workflowTask({ run: 'r1', type: 'test.local', arguments: encodeArguments([]), events: [['WorkflowStarted', {}], ...events] }), lease_expires_at: inMs(60_000) });
+      const { subject, lines, starts } = worker(server, { workflows: [flow] });
+      await running(subject, async () => {
+        await server.until('/complete', 1, 6_000);
+      });
+      const sent = server.calls(path);
+      assert.equal(sent.length, 3);
+      assert.deepEqual(sent[2]?.body, sent[0]?.body);
+      assert.deepEqual([starts(), server.calls('/fail').length], [withoutLocal ? 0 : 1, 0]);
+      assert.deepEqual(lines.map(({ level }) => level), ['warn']);
+    });
+  }
 });
 
 describe('An update validation', () => {
