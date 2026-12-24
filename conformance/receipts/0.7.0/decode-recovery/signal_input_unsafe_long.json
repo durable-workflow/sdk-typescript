@@ -14,8 +14,8 @@
     "blob": "wwHioz3/VYAiNwT+//////////8B",
     "value_pointer": "/arguments/0"
   },
-  "workflow_id": "general-ts040-dr-signal-input-unsafe-long-f26ae88d",
-  "run_id": "01MAHC2BQBSAAE6PCW3EYBXATK",
+  "workflow_id": "general-ts040-dr-signal-input-unsafe-long-6c766402",
+  "run_id": "01MAMPH8AJZ5F9ADA97H5W1DF5",
   "fault_event": "SignalReceived",
   "fault_sequence": 4,
   "codec_error": {
@@ -24,12 +24,12 @@
   },
   "faults": [
     {
-      "task_id": "01MAHC2BZC3YHE022J5B7XSB8F",
+      "task_id": "01MAMPH8HFXFANDETVG8AHSVNJ",
       "polled": {
-        "lease_owner": "general-ts040-dr-signal-input-unsafe-long-f26ae88d-incompatible-933b7fae",
+        "lease_owner": "general-ts040-dr-signal-input-unsafe-long-6c766402-incompatible-27dc4f6c",
         "workflow_task_attempt": 1
       },
-      "lease_owner": "general-ts040-dr-signal-input-unsafe-long-f26ae88d-incompatible-933b7fae",
+      "lease_owner": "general-ts040-dr-signal-input-unsafe-long-6c766402-incompatible-27dc4f6c",
       "workflow_task_attempt": 1,
       "status": 200,
       "type": "PayloadDecodeFailure",
@@ -37,19 +37,19 @@
       "sequence": 4,
       "message": "workflow history payload could not be decoded: unsafe_integer in SignalReceived at history sequence 4",
       "codec_error": "unsafe_integer",
-      "at_ms": 402,
+      "at_ms": 270,
       "consecutive_fault_count": 1,
-      "available_at": "2026-12-23T11:55:00.578000Z",
+      "available_at": "2026-12-24T18:55:37.563000Z",
       "run_status": "waiting",
       "history_unchanged": true
     },
     {
-      "task_id": "01MAHC2C195QHMWQC02X14AFY0",
+      "task_id": "01MAMPH8HFXFANDETVG8AHSVNJ",
       "polled": {
-        "lease_owner": "general-ts040-dr-signal-input-unsafe-long-f26ae88d-incompatible-933b7fae",
+        "lease_owner": "general-ts040-dr-signal-input-unsafe-long-6c766402-incompatible-27dc4f6c",
         "workflow_task_attempt": 2
       },
-      "lease_owner": "general-ts040-dr-signal-input-unsafe-long-f26ae88d-incompatible-933b7fae",
+      "lease_owner": "general-ts040-dr-signal-input-unsafe-long-6c766402-incompatible-27dc4f6c",
       "workflow_task_attempt": 2,
       "status": 200,
       "type": "PayloadDecodeFailure",
@@ -57,14 +57,14 @@
       "sequence": 4,
       "message": "workflow history payload could not be decoded: unsafe_integer in SignalReceived at history sequence 4",
       "codec_error": "unsafe_integer",
-      "at_ms": 1633,
+      "at_ms": 1476,
       "consecutive_fault_count": 2,
-      "available_at": "2026-12-23T11:55:02.807000Z",
+      "available_at": "2026-12-24T18:55:39.856000Z",
       "run_status": "waiting",
       "history_unchanged": true
     }
   ],
-  "second_attempt_delay_ms": 1193,
+  "second_attempt_delay_ms": 1200,
   "prefix_preserved": true,
   "final_status": "completed",
   "settled_work": {

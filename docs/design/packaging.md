@@ -243,6 +243,12 @@ pushed. It has no manual trigger and holds no npm token:
    release carries a provenance statement for this repository, workflow and
    commit. A version with a prerelease part (`1.0.0-rc.1`) is published
    under the `next` dist-tag; any other under `latest`.
+
+   A green job doesn't mean that users get the version. npm goes on
+   processing it, then lists it as `latest`, and serves the file some
+   minutes later. For 0.7.0 that took 7 minutes, and in the last 3 of them
+   every new installation failed with 404. Call the release out only after
+   `npm install @durable-workflow/sdk` has worked in an empty directory.
 3. **GitHub release** (`contents: write`). The same validated tarball is
    attached to a release for the tag, with generated notes.
 
