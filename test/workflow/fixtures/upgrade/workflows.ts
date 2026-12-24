@@ -2,11 +2,13 @@
 // this SDK on Server 3.77.0. runs.json has what the Servers recorded.
 // Both go when runs from 0.6.2 no longer matter.
 
-import { defineActivity, defineSignal, defineWorkflow, type WorkflowContext, type WorkflowDefinition } from '../../../../src/index.ts';
+import { CancelledError, defineActivity, defineSignal, defineWorkflow, type WorkflowContext, type WorkflowDefinition } from '../../../../src/index.ts';
 
 export const vote = defineSignal<[amount: number]>('vote');
 /** Sent once, before the upgrade. */
 export const approve = defineSignal('approve');
+const given = defineSignal<[value: number]>('a');
+const act = defineActivity<[value: number | string], unknown>('act');
 export const work = defineActivity<[name: string], string>('it.upgrade.work');
 
 function voting(name: string, run: (ctx: WorkflowContext, reached: (votes: number) => () => boolean) => Promise<unknown>): WorkflowDefinition<readonly unknown[], unknown> {
@@ -72,4 +74,26 @@ export const upgraded: Record<string, WorkflowDefinition<readonly unknown[], unk
     await ctx.waitForSignal(approve);
     return await ctx.cancellationScope(async () => [await ctx.condition('two', reached(2)), await ctx.activity(work, 'after')]);
   }),
+  // SDK 0.6.2 sent these waits although a signal was there: it had gone to the wait that the scope gave up.
+  'waits for a signal whose first wait was given up': defineWorkflow(
+    'wait-one',
+    async (ctx) => {
+      try {
+        await ctx.cancellationScope(async (scope) => {
+          scope.cancel('x');
+          await scope.waitForSignal(given);
+        });
+      } catch (error) {
+        if (!(error instanceof CancelledError)) {
+          throw error;
+        }
+      }
+      await ctx.activity(act, 1);
+      const got = [(await ctx.waitForSignal(given))[0], (await ctx.waitForSignal(given))[0]];
+      await ctx.activity(act, got.join());
+      await ctx.sleep(24);
+      return JSON.stringify(got);
+    },
+    { signals: [given] },
+  ) as unknown as WorkflowDefinition<readonly unknown[], unknown>,
 };

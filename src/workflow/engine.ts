@@ -3927,6 +3927,16 @@ class RunCore {
     return next?.event_type === 'SignalWaitOpened' ? 0 : this.#outbox.filter(({ step }) => step.kind === 'route' && step.route === 'cancellation-scopes/open').length;
   }
 
+  /**
+   * Whether the task sent `op` although a signal for it was there: it had gone
+   * to `ended`, whose wait a cancellation had ended. The next task gave it on.
+   */
+  #sentBehindCancelled(op: OpState, ended: OpState): boolean {
+    const { settled, fulfilled } = inspect(ended.promise);
+    const next = this.#history.slice(this.#cursor).find((event) => this.#isRecord(event));
+    return settled && !fulfilled && next?.event_type === 'SignalWaitOpened' && next.payload['signal_name'] === op.fields['signal_name'];
+  }
+
   /** Notes a condition wait that opens again. It is still the same wait. */
   #noteReopening(event: HistoryEvent): void {
     const occurrence = event.event_type === 'ConditionWaitOpened' ? text(event.payload['condition_wait_occurrence_id']) : null;
@@ -4278,7 +4288,7 @@ class RunCore {
       }
       const { sequence } = event.payload;
       const bound = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
-      const passes = typeof sequence !== 'number' || (bound !== undefined && this.#passesSignalOn(bound));
+      const passes = typeof sequence !== 'number' || (bound !== undefined && this.#passesSignalOn(bound) && !this.#sentBehindCancelled(op, bound));
       if (event.event_type === 'SignalApplied' && !this.#arrivals.has(event.sequence) && passes && this.#takeSignal(op, event)) {
         return true;
       }
