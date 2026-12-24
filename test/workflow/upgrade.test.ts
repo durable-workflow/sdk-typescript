@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 
-import { defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay } from '../../src/index.ts';
 import { upgraded } from './fixtures/upgrade/workflows.ts';
 
 interface Recorded {
@@ -78,5 +78,80 @@ describe('runs that began with SDK 0.6.2 on Server 3.76.0', () => {
     assert.deepEqual(waiting.steps, []);
     const ended = await replay(definition, history, { decodePayload });
     assert.equal(ended.outcome === 'completed' ? ended.result : ended.outcome, 'done');
+  });
+});
+
+describe('what SDK 0.6.2 recorded beside a step that is awaited later', () => {
+  const go = defineSignal<[string]>('go');
+  const more = defineSignal('more');
+  const work = defineActivity<[string], string>('test.work');
+  const events = (list: Array<[type: string, payload: Record<string, unknown>]>): HistoryEvent[] =>
+    [['WorkflowStarted', {}] as const, ...list].map(([event_type, payload], index) => ({ sequence: index + 1, event_type, payload }));
+  const signal = (id: number, name: string): Array<[string, Record<string, unknown>]> => [
+    ['SignalReceived', { signal_id: `signal-${id}`, signal_name: name, signal_wait_id: `signal-command:signal-${id}`, arguments: [`${name} ${id}`], command: { message_sequence: id } }],
+    ['MessageCursorAdvanced', { stream_key: 'instance:test', previous_position: id - 1, new_position: id }],
+    ['SignalApplied', { signal_id: `signal-${id}`, signal_name: name, signal_wait_id: `signal-command:signal-${id}`, value: `${name} ${id}` }],
+  ];
+  const condition = (sequence: number): [string, Record<string, unknown>] => [
+    'ConditionWaitOpened',
+    { sequence, condition_wait_id: `condition-${sequence}`, condition_key: 'enough', condition_definition_fingerprint: 'revision:v1:1', condition_wait_occurrence_id: 'ts:condition:v1:1' },
+  ];
+  const satisfied = (sequence: number, by: number): [string, Record<string, unknown>] => ['ConditionWaitSatisfied', { sequence, condition_wait_id: `condition-${sequence}`, workflow_signal_id: `signal-${by}` }];
+
+  test('a condition, and a signal wait that opened although its signal had just arrived', async () => {
+    const definition = defineWorkflow(
+      'test.enough',
+      async (ctx) => {
+        const enough = ctx.condition('enough', () => false);
+        await ctx.child('test.child');
+        const first = await ctx.waitForSignal(go);
+        const noted = await ctx.sideEffect(() => 'noted');
+        const second = await ctx.waitForSignal(go);
+        await ctx.sideEffect(() => [first, noted, second]);
+        await enough;
+      },
+      { signals: [go] },
+    );
+    const [arrived, ...applied] = signal(1, 'go');
+    const history = events([
+      condition(1),
+      ['ChildWorkflowScheduled', { sequence: 2, child_workflow_type: 'test.child' }],
+      arrived as [string, Record<string, unknown>],
+      ['ChildRunCompleted', { sequence: 2, output: 'c' }],
+      ...applied,
+      satisfied(1, 1),
+      condition(3),
+      ...signal(2, 'go'),
+      satisfied(3, 2),
+      ['SideEffectRecorded', { sequence: 4, result: 'noted' }],
+      ['SignalWaitOpened', { sequence: 5, signal_name: 'go', signal_wait_id: 'wait-5' }],
+      condition(6),
+    ]);
+    const replayed = await replay(definition, history);
+    assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
+  });
+
+  test('a race that a signal decided before it was sent, and a condition that was true at once', async () => {
+    const definition = defineWorkflow(
+      'test.race',
+      async (ctx) => {
+        let count = 0;
+        ctx.setSignalHandler(more, () => {
+          count++;
+        });
+        await ctx.activity(work, 'first');
+        const race = ctx.race({ child: ctx.child('test.child'), two: ctx.condition('two', () => count >= 2) });
+        await ctx.condition('one', () => count >= 1, { timeout: 5 });
+        return [(await race).key, await ctx.activity(work, 'last')];
+      },
+      { signals: [more] },
+    );
+    const activity = (sequence: number): [string, Record<string, unknown>] => ['ActivityScheduled', { sequence, activity_type: 'test.work' }];
+    const history = events([activity(1), ...signal(1, 'more'), ['ActivityCompleted', { sequence: 1, activity_type: 'test.work', result: 'r1' }], ...signal(2, 'more'), activity(2)]);
+    const waiting = await replay(definition, history);
+    assert.equal(waiting.outcome, 'open', JSON.stringify(waiting));
+    assert.deepEqual(waiting.steps, []);
+    const ended = await replay(definition, [...history, { sequence: history.length + 1, event_type: 'ActivityCompleted', payload: { sequence: 2, activity_type: 'test.work', result: 'r2' } }]);
+    assert.deepEqual(ended.outcome === 'completed' ? ended.result : ended, ['two', 'r2']);
   });
 });

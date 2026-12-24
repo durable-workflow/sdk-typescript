@@ -3,8 +3,9 @@
 ## Unreleased
 
 This version needs Durable Workflow Server 3.77.0 or later. **Stop the workers, update
-the Server, then start the workers with this version.** A worker checks the Server's version once when it starts and stops with a
-sentence that names both versions if the Server is older.
+the Server, then start the workers with this version.** A worker checks the Server's
+version once when it starts and stops with a sentence that names both versions if the
+Server is older.
 
 **Names that are gone.** Most of them only matter to code that calls `replay()` or
 `WorkflowRun` itself:
@@ -66,6 +67,12 @@ sentence that names both versions if the Server is older.
   `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
   cancellation. The Server closed the run at the deadline, without its cleanup. The
   workflow now gets the `CancelledError` there too.
+- **A cancelled run cleans up even if steps started earlier are still open.** This is about
+  steps that are started first and awaited later, such as
+  `const later = ctx.activity(ship); await ctx.all([…]); await later;`. If the run was
+  cancelled in between, a replay could report nondeterminism, and the run stood still
+  without its cleanup. The same happened to a child workflow that ran beside a cancellation
+  scope, and to a race that was already decided when the workflow awaited it.
 - **A local activity that ends after its run was cancelled keeps its outcome.** The worker
   threw it away, and nothing in the history said that the activity had run. Now the
   workflow gets the outcome, and the cancellation goes to its next call.
@@ -104,7 +111,24 @@ sentence that names both versions if the Server is older.
   signal's handler changed the returned object in the same task, a replay reported a
   different result.
 - **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
-  0.6.2 go on.
+  0.6.2 go on, with one exception that the SDK has never supported: several `async`
+  branches that run at once under `Promise.all()` instead of `ctx.all()`. 0.6.2 normally
+  refuses them (`ungrouped_concurrent_await`), but let them pass when none of them had to
+  wait. Such a run stops after the upgrade if one branch went on from a condition that was
+  already true, a later branch went on from a signal that had already arrived, and the run
+  is still open:
+
+  ```ts
+  await Promise.all([
+    (async () => { await ctx.condition('ready', () => true); await ctx.activity(ship); })(),
+    (async () => { await ctx.waitForSignal(approve); await ctx.sideEffect(() => 'noted'); })(),
+  ]);
+  ```
+
+  The worker logs `workflow task failed` with the type `NondeterminismError` and the text
+  "the workflow recorded a side effect where history records ActivityScheduled". The run
+  stays open, and `dw workflow:describe` shows the same text under `task_attention`. Let
+  such runs finish on 0.6.2, or terminate them, and put the steps into `ctx.all()`.
 - **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
   Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.
 

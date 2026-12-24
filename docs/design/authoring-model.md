@@ -635,8 +635,18 @@ recorded. `test/workflow/upgrade.test.ts` has runs from a real upgrade.
   first opening. `resolve_condition_wait` names the sequence of the last one.
 - A condition or a race that was already decided left nothing in history. SDK
   0.6.2 recorded an empty side effect before the next one, to tell them apart.
+- Such a condition let the workflow go on before any other new step of its task
+  was recorded. So it passes before the steps that stand before it, unless
+  history has fewer steps than those. How many a step has is read from history:
+  a race that a signal decided before it was sent has none.
 - A signal was recorded when its task completed, and so after an outcome that
   came while the task ran, and after a scope that the task opened.
+- A signal wait right behind a condition that opened again was sent, although
+  its signal had just been applied. The next task gave it the signal.
+
+Branches that run at once under `Promise.all()` aren't followed. SDK 0.6.2
+refused them unless none had to wait, and then recorded their steps in an order
+that this SDK doesn't reproduce for a true condition before an arrived signal.
 
 ## Waits as combinator members
 

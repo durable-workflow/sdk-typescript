@@ -1250,9 +1250,16 @@ function writtenByTask(event: HistoryEvent): boolean {
   return isRecordEvent(event) || TASK_OUTCOME_EVENTS.has(event.event_type) || isLocalRecord(event.payload ?? {});
 }
 
+/** What history has of a slot that isn't always recorded as a step. */
+const SOMETIMES_RECORDED: Partial<Record<Slot['type'], readonly string[]>> = {
+  'cancel-selection': ['SelectionOperationCancelled'],
+  'request-cancel': ['ScopeCancellationRequested'],
+  'condition-check': [],
+  update: [],
+};
+
 /** What the marker of a released wait begins with; its sequence follows. */
 const RELEASED_WAIT = 'durable-workflow:signal-wait:';
-
 
 /** Whether a recorded `ActivityScheduled` is a local activity's. */
 function isLocalRecord(payload: Record<string, unknown>): boolean {
@@ -1545,6 +1552,8 @@ class RunCore {
   /** The run's logical turns for the task being processed, when Native tracks them. */
   #turns: WorkflowTurns | undefined;
   readonly #turnCursor = new TurnCursor();
+  /** The signals, by event, that a wait of the workflow took. */
+  readonly #givenToWait = new Set<number>();
   /** The messages applied before the history cursor reached them. */
   readonly #appliedAhead = new Set<number>();
   /** Local activities that this task called and hasn't run yet. */
@@ -1932,7 +1941,7 @@ class RunCore {
       return;
     }
     const recorded = this.#history.findLastIndex((event) => this.#recordedByTask(event));
-    const wentOn = (event: HistoryEvent): boolean => (this.#arrivals.has(event.sequence) ? typeof event.payload['sequence'] === 'number' && event.event_type === 'SignalApplied' : isOutsideOutcome(event));
+    const wentOn = (event: HistoryEvent): boolean => (this.#arrivals.has(event.sequence) ? this.#givenToWait.has(event.sequence) : isOutsideOutcome(event));
     if (!this.#history.slice(recorded + 1).some(wentOn)) {
       return;
     }
@@ -2169,6 +2178,9 @@ class RunCore {
       return !this.#poisoned() && (this.#dueLocals.length > 0 || this.#releaseStuckWait() || this.#nameTrueConditions()) ? 'settle' : 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
+    if (this.#releasedBefore(event)) {
+      return 'settle';
+    }
     if (this.#isRecord(event)) {
       if (this.#replayRelease(event) || (this.#unsentSteps().length === 0 && this.#rejectConditions(this.#throwingConditions()))) {
         return 'settle';
@@ -2299,7 +2311,9 @@ class RunCore {
         this.#horizon = index + 1;
       }
       if (event.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] === 'number') {
-        const seen = event.payload['history_sequence'];
+        // Its task had delivered a cancellation, or released a wait, before it looked at the conditions.
+        const before = this.#history.findLast(({ event_type: type, payload }) => DELIVERY_EVENTS.has(type) || String(payload['change_id'] ?? '').startsWith(RELEASED_WAIT));
+        const seen = Math.max(event.payload['history_sequence'], before?.sequence ?? 0);
         this.#foundTrue.set(seen, [...(this.#foundTrue.get(seen) ?? []), event]);
       }
       if (event.event_type === 'UpdateCompleted') {
@@ -3298,13 +3312,16 @@ class RunCore {
       if (op.combinator !== null) {
         op.combinator.resolving = true;
       }
+      this.#givenToWait.add(event.sequence);
       this.#receive(op, args);
       return;
     }
     const handler = this.#signalHandlers.get(name);
     if (handler !== undefined) {
       this.#invokeSignalHandler(handler, args);
-    } else if (!this.#giveToWait(name, args)) {
+    } else if (this.#giveToWait(name, args)) {
+      this.#givenToWait.add(event.sequence);
+    } else {
       this.#signalBuffer.set(name, [...(this.#signalBuffer.get(name) ?? []), args]);
     }
   }
@@ -3319,7 +3336,7 @@ class RunCore {
     if (wait === undefined) {
       return false;
     }
-    if (wait.combinator !== null && wait.seq !== null) {
+    if (wait.combinator !== null && wait.seq !== null && !this.#withdrawRace(wait.combinator)) {
       wait.combinator.decidedUnsent = true;
     }
     this.#receive(wait, args);
@@ -3701,7 +3718,9 @@ class RunCore {
       }
       if (this.#deliveredAhead(event) && !this.#namesNextStep(event)) {
         // It stands for the step that it was delivered at, if that was never sent.
-        if (this.#outbox.some((entry) => !isSent(entry) && entry.auto !== true && entry.sequence === event.payload['sequence']) && (event.payload['sequence_span'] ?? 1) === 1) {
+        const { sequence, sequence_span: span } = event.payload;
+        const sent = this.#history.slice(this.#cursor, index).some((record) => this.#isRecord(record) && record.payload['sequence'] === sequence);
+        if (!sent && (span ?? 1) === 1 && this.#outbox.some((entry) => !isSent(entry) && entry.auto !== true && entry.sequence === sequence)) {
           pending--;
         }
         continue;
@@ -3866,14 +3885,24 @@ class RunCore {
       return this.#reopenedThrough() === 0;
     }
     if (DELIVERY_EVENTS.has(recorded.event_type) && op.combinator?.type === 'group' && recorded.payload['call_kind'] === 'parallel') {
-      // The delivery took the place of the whole group, and counts its members.
-      return (recorded.payload['sequence_span'] ?? 1) === op.combinator.members.filter((member) => !member.held && !member.settled).length;
+      return this.#replacesGroup(recorded, op.combinator);
     }
     // A cancellation that comes next was delivered at an earlier step, or at the one behind this condition.
     const next = DELIVERY_EVENTS.has(recorded.event_type) ? this.#peekSequence() : (recorded.payload['sequence'] as number);
     const at = next + offset;
     const opening = this.#lookahead('ConditionWaitOpened', ({ sequence }) => sequence === at);
     return opening !== undefined && conditionWaitMismatch(op, opening.payload) === null && this.#openedAndNamed(opening);
+  }
+
+  /** Whether `event` is a cancellation that took the place of the whole `group`, and so counts its members. */
+  #replacesGroup(event: HistoryEvent | undefined, group: CombinatorState): boolean {
+    return (
+      event !== undefined &&
+      DELIVERY_EVENTS.has(event.event_type) &&
+      group.type === 'group' &&
+      event.payload['call_kind'] === 'parallel' &&
+      (event.payload['sequence_span'] ?? 1) === group.members.filter((member) => !member.held && !member.settled).length
+    );
   }
 
   /** Whether one task opened the wait and named it as true. */
@@ -3920,16 +3949,18 @@ class RunCore {
     if (this.#slots.length < 2 || DELIVERY_EVENTS.has(this.#nextRecord()?.event_type ?? '')) {
       return false;
     }
-    let records = this.#history.slice(this.#cursor).filter((event) => this.#isRecord(event)).length - this.#outbox.filter(({ auto }) => auto !== true).length;
+    const records = this.#history.slice(this.#cursor).filter((event) => this.#isRecord(event));
+    let next = this.#outbox.filter(({ auto }) => auto !== true).length;
     const first: Array<Extract<Slot, { type: 'op' | 'combinator' }>> = [];
     const rest: Slot[] = [];
     for (const slot of this.#slots) {
       const promise = slot.type === 'op' ? slot.op.promise : slot.type === 'combinator' ? slot.combinator.handle : null;
-      if (records > 0 && promise !== null && this.#passesUnrecorded(promise)) {
+      const replaced = slot.type === 'combinator' && this.#replacesGroup(records[next], slot.combinator);
+      if (next < records.length && promise !== null && !replaced && this.#passesUnrecorded(promise)) {
         first.push(slot as Extract<Slot, { type: 'op' | 'combinator' }>);
       } else {
         rest.push(slot);
-        records -= slot.type === 'combinator' ? slot.combinator.members.length : 1;
+        next += this.#recordsOf(slot, records.slice(next));
       }
     }
     if (first.length === 0 || rest.length === 0) {
@@ -3939,6 +3970,28 @@ class RunCore {
     this.#resettle = true;
     first.every((slot) => this.#commitSlot(slot));
     return true;
+  }
+
+  /** How many of `records` the steps of `slot` have. One that a message ended before it was sent has none. */
+  #recordsOf(slot: Slot, records: readonly HistoryEvent[]): number {
+    const events = slot.type === 'op' && slot.op.kind === 'signal' ? ['SignalWaitOpened', 'SideEffectRecorded'] : SOMETIMES_RECORDED[slot.type];
+    if (events !== undefined && records.length > 0) {
+      return events.includes(records[0]?.event_type ?? '') ? 1 : 0;
+    }
+    if (slot.type !== 'combinator') {
+      return 1;
+    }
+    const { type, members } = slot.combinator;
+    const steps = members.reduce((count, { group }) => count + (group?.members.length ?? 1), 0);
+    const [first] = records;
+    if (type === 'group' || first === undefined) {
+      return this.#endsAtOnce(slot) ? 1 : steps;
+    }
+    if (first.payload['parallel_group_mode'] === 'select') {
+      return steps;
+    }
+    // A race that a condition decided has only the condition's own wait.
+    return first.event_type === 'ConditionWaitOpened' && members.some(({ op }) => op?.condition != null && conditionWaitMismatch(op, first.payload) === null) ? 1 : 0;
   }
 
   /** The workflow goes on from a condition that was true at once and left nothing in history. */
@@ -4111,11 +4164,18 @@ class RunCore {
 
   /**
    * Gives the unsent wait `op` a signal whose application follows the outcome
-   * that brought the workflow to the wait. SDK 0.6.2 sent nothing for it then.
+   * that brought the workflow to the wait. SDK 0.6.2 sent nothing for it then,
+   * unless a condition had opened again in between: it sent the wait, and its
+   * next task gave it the signal ({@link #releaseStuckWait}).
    */
   #takeSignalAhead(op: OpState): boolean {
+    let reopened = false;
     for (let index = this.#cursor; index < this.#history.length && !this.#isRecord(this.#history[index] as HistoryEvent); index++) {
       const event = this.#history[index] as HistoryEvent;
+      reopened ||= this.#reopenings.has(event.sequence);
+      if (reopened && event.event_type === 'SignalApplied' && closesCondition(this.#history[index + 1])) {
+        return false;
+      }
       const { sequence } = event.payload;
       const bound = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
       const passes = typeof sequence !== 'number' || (bound !== undefined && this.#passesSignalOn(bound));
@@ -4254,14 +4314,20 @@ class RunCore {
     if (race.type !== 'selection' || race.winner !== null || base === null || before === null) {
       return false;
     }
-    const sent = this.#outbox.slice(-span);
     const leaves = race.members.flatMap(({ op, group }) => (group === null ? [op] : group.members.map((leaf) => leaf.op)));
-    if (sent.length !== span || sent.some((entry, index) => entry.sequence !== leaves[index]?.seq || entry.activation !== this.#activation)) {
+    const at = this.#outbox.findIndex(({ sequence }) => sequence === base);
+    const sent = this.#outbox.slice(at, at + span);
+    if (at < 0 || sent.length !== span || sent.some((entry, index) => entry.sequence !== leaves[index]?.seq || entry.activation !== this.#activation)) {
       return false;
     }
-    this.#outbox.splice(-span);
-    this.#authored = before.authored;
-    this.#live = before.live;
+    if (this.#outbox.slice(at + span).some(({ sequence }) => sequence !== null)) {
+      // A later step has its number already. The answer to an update has none.
+      return false;
+    }
+    this.#outbox.splice(at, span);
+    // A condition that opened again in between keeps its number.
+    this.#authored = [...this.#reopenings].reduce((last, at) => (at > this.#cursor ? last : Math.max(last, (this.#history[at - 1] as HistoryEvent).payload['sequence'] as number)), before.authored);
+    this.#live = before.live === null ? null : Math.max(before.live, this.#authored);
     this.#selections.delete(race.id as string);
     race.base = null;
     race.id = null;
@@ -4314,9 +4380,29 @@ class RunCore {
 
   /** Replays what {@link #releaseStuckWait} recorded. Returns whether `event` is such a record. */
   #replayRelease(event: HistoryEvent): boolean {
-    const id = event.event_type === 'VersionMarkerRecorded' ? String(event.payload['change_id']) : '';
-    const op = id.startsWith(RELEASED_WAIT) ? this.#ops.get(Number(id.slice(RELEASED_WAIT.length))) : undefined;
+    const op = this.#releasedWait(event);
     return op !== undefined && op.kind === 'signal' && this.#giveBuffered(op);
+  }
+
+  /** The wait that `event` releases, if it records that. */
+  #releasedWait(event: HistoryEvent | undefined): OpState | undefined {
+    const id = event?.event_type === 'VersionMarkerRecorded' ? String(event.payload['change_id']) : '';
+    return id.startsWith(RELEASED_WAIT) ? this.#ops.get(Number(id.slice(RELEASED_WAIT.length))) : undefined;
+  }
+
+  /**
+   * Whether the task that released a wait couldn't see `event`: it was recorded
+   * while that task ran, and would have decided the race of the wait.
+   */
+  #releasedBefore(event: HistoryEvent): boolean {
+    const { sequence } = event.payload;
+    if (!isOutsideOutcome(event)) {
+      return false;
+    }
+    const release = this.#history.slice(this.#cursor + 1).find((later) => this.#recordedByTask(later));
+    const wait = this.#releasedWait(release);
+    const members = wait?.combinator?.type === 'selection' ? wait.combinator.members : [];
+    return members.some(({ op, group }) => op?.seq === sequence || group?.members.some((leaf) => leaf.op?.seq === sequence)) && this.#replayRelease(release as HistoryEvent);
   }
 
   /** Gives the recorded wait `op` the oldest buffered signal of its name, and records it. */
@@ -6278,7 +6364,8 @@ class RunCore {
         }
       }
       for (const combinator of current.combinators) {
-        const boundary = combinatorBoundary(combinator);
+        // A race that began with a true condition has ended with it.
+        const boundary = combinator.alone?.condition?.done === true ? null : combinatorBoundary(combinator);
         if (boundary !== null) {
           consider(combinator.base as number, boundary);
         }
@@ -6538,16 +6625,19 @@ class RunCore {
    * workflow may have read one member of a group that was still open.
    */
   #deliveryBefore(event: HistoryEvent | undefined): HistoryEvent | null {
-    if (event === undefined || this.#unsentSteps().length > 0 || !this.#endsWait(event)) {
+    if (event === undefined || !this.#endsWait(event)) {
       return null;
     }
+    // The run's delivery stands before the steps that its task sent, but behind a scope that the task opened.
+    let unsent = this.#unsentSteps().length;
+    const runOnly = unsent > 0;
     for (let index = this.#cursor + 1; index < this.#history.length; index++) {
       const later = this.#history[index] as HistoryEvent;
       if (DELIVERY_EVENTS.has(later.event_type)) {
-        const boundary = this.#awaitedDelivery(later);
+        const boundary = runOnly && later.event_type !== 'CooperativeCancellationDelivered' ? null : this.#awaitedDelivery(later);
         return boundary !== null && this.#ends(boundary, event) ? later : null;
       }
-      if (this.#isRecord(later)) {
+      if (this.#isRecord(later) && unsent-- <= 0) {
         return null;
       }
     }
@@ -7490,6 +7580,11 @@ function childMismatch(op: OpState, payload: Record<string, unknown>): string | 
   return authored === undefined || recorded === undefined || recorded === authored
     ? null
     : `the workflow started ${op.label} with the workflow ID ${String(authored)}, where history records ${String(recorded)}`;
+}
+
+/** Until 3.78.0: whether `event` is the end that Server 3.76.0 gave an open condition with each message. */
+function closesCondition(event: HistoryEvent | undefined): boolean {
+  return event?.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] !== 'number';
 }
 
 /** Until 3.78.0: the waits of SDK 0.6.2 whose message moves `ctx.now()` on. */

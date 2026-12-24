@@ -539,7 +539,12 @@ describe('a signal applied after the activity that leads to the wait', () => {
       const applied: Row = ['SignalApplied', { signal_id: 's1', signal_name: 'go', signal_wait_id: 'wait-2', sequence: 2, value: toEnvelope('ada') }];
       const marker: Row = ['VersionMarkerRecorded', { sequence: 5, change_id: 'durable-workflow:signal-wait:4', version: 1, min_supported: 1, max_supported: 1 }];
       assert.deepEqual((await play(again, [...rows, applied, marker, scheduled(6, 'ship'), completed(6, 'ship')])).result, ['work', 'go', 'ship']);
+      // The child ended while that task ran, so the task didn't know.
+      const ended: Row[] = [
+        ['ChildRunCompleted', { sequence: 3, output: toEnvelope('ok') }],
+        ['SelectionResolved', { selection_group_id: 'select-calls:3:2', member_key: 'work', member_index: 0, outcome: 'completed' }],
+      ];
+      assert.deepEqual((await play(again, [...rows, applied, ...ended, marker, scheduled(6, 'ship'), completed(6, 'ship')])).result, ['work', 'go', 'ship']);
     });
-
   });
 });

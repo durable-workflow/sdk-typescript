@@ -12,7 +12,9 @@ import { before, describe, type TestContext, test } from 'node:test';
 
 import {
   ApplicationFailure,
+  defineActivity,
   defineQuery,
+  defineServiceOperation,
   defineSignal,
   defineUpdate,
   defineWorkflow,
@@ -22,6 +24,7 @@ import {
   replay,
   segment,
   UnsupportedWorkflowPatchError,
+  type WorkflowContext,
   type WorkerOptions,
   type WorkflowDefinition,
   type WorkflowHandle,
@@ -296,6 +299,87 @@ describe('staged patches against a real Native Server', { skip }, () => {
           assert.equal(await handle.result({ signal: AbortSignal.timeout(30_000) }), expected);
         }
         assert.deepEqual(markers(await events(before)), []);
+      });
+    });
+  }
+
+  // A run whose patch is active takes the new branch, whatever its last step was.
+  const CHANGE = 'orders.fraud-check';
+  const work = defineActivity<[seconds: number], string>('it.staged.work');
+  const kid = defineWorkflow('it.staged.kid', async () => 'x');
+  const total = defineServiceOperation<[number], string>('staged', 'orders', 'total');
+  const group = (ctx: WorkflowContext, ...seconds: number[]) => ctx.all(seconds.map((each) => ctx.activity(work, each)));
+  const shapes: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
+    'an activity': async (ctx) => await ctx.activity(work, 0),
+    'a group': async (ctx) => await group(ctx, 0, 2),
+    'two groups, one after the other': async (ctx) => [await group(ctx, 0, 1), await group(ctx, 1, 0)],
+    'two groups at once': async (ctx) => {
+      const [first, second] = [group(ctx, 0, 1), group(ctx, 3, 4)];
+      return [await first, await second];
+    },
+    'a child': async (ctx) => await ctx.child(kid),
+    'a group of children': async (ctx) => await ctx.all([ctx.child(kid), ctx.child(kid)]),
+    'a group of an activity and a timer': async (ctx) => (await ctx.all([ctx.activity(work, 0), ctx.sleep(1)]))[0],
+    'a group of an activity and a child': async (ctx) => await ctx.all([ctx.activity(work, 0), ctx.child(kid)]),
+    'a signal to another workflow': async (ctx) => (await ctx.signalExternalWorkflow('it-staged-nobody', poke)).delivered,
+    'a service operation': async (ctx) => await ctx.serviceOperation(total, { namespace: 'default', args: [0] }),
+    'a race that an activity won': async (ctx) => (await ctx.race({ work: ctx.activity(work, 0), late: ctx.sleep(600) })).key,
+    'a race that a child won': async (ctx) => (await ctx.race({ kid: ctx.child(kid), late: ctx.sleep(600) })).key,
+  };
+  const gives: Record<string, unknown> = {
+    'a group': ['x', 'x'],
+    'two groups, one after the other': [['x', 'x'], ['x', 'x']],
+    'two groups at once': [['x', 'x'], ['x', 'x']],
+    'a group of children': ['x', 'x'],
+    'a group of an activity and a child': ['x', 'x'],
+    'a signal to another workflow': false,
+    'a race that an activity won': 'work',
+    'a race that a child won': 'kid',
+  };
+
+  for (const stickyCacheSize of [0, 100]) {
+    test(`an active patch after every kind of step (${stickyCacheSize === 0 ? 'every task cold' : 'warm'})`, { timeout: 90_000 }, async (t) => {
+      if (unserved(t)) {
+        return;
+      }
+      const taskQueue = unique('ts-it-staged-steps');
+      const flows = Object.entries(shapes).map(([name, run], index) => ({
+        name,
+        flow: defineWorkflow(`it.staged.step-${index}`, async (ctx) => {
+          const before = await run(ctx);
+          return (await ctx.patched(CHANGE)) ? [before, await ctx.activity(work, 0)] : 'the old branch';
+        }),
+      }));
+      const post = (path: string, body: Record<string, unknown>) => control().request('register a service', `/service-endpoints${path}`, { plane: 'control', body }).catch(() => undefined);
+      await post('', { endpoint_name: 'staged' });
+      await post('/staged/services', { service_name: 'orders' });
+      const operations = `ts-it-staged-operations-${process.pid}`;
+      await post('/staged/services/orders/operations', { operation_name: 'total', operation_mode: 'sync', handler_binding_kind: 'activity_execution', handler_target_reference: work.name, handler_binding: { activity_type: work.name, queue: operations } });
+      const works = implementActivity(work, async (_ctx, seconds) => {
+        await new Promise((resolve) => setTimeout(resolve, seconds * 1_000));
+        return 'x';
+      });
+      const decodePayload = (payload: unknown): unknown => fromEnvelope(payload);
+      await withWorker({ taskQueue: operations, activities: [works] }, async () => {
+        await withWorker({ taskQueue, workflows: [kid, ...flows.map(({ flow }) => flow)], activities: [works], stickyCacheSize, supportedPatchIds: [CHANGE] }, async () => {
+          await change(taskQueue, CHANGE, 'stage');
+          await patchState(taskQueue, CHANGE, 'inactive');
+          await change(taskQueue, CHANGE, 'activate');
+          await patchState(taskQueue, CHANGE, 'active');
+          const problems = await Promise.all(
+            flows.map(async ({ name, flow }) => {
+              const handle = await client().start(flow, { workflowId: unique('staged-step'), taskQueue, args: [] });
+              const result = await handle.result({ signal: AbortSignal.timeout(45_000) }).catch((error: unknown) => String(error));
+              const history = await events(handle as unknown as WorkflowHandle<unknown>);
+              const replayed = await replay(flow as unknown as AnyDefinition, history, { decodePayload, stagedPatchIds: [CHANGE] });
+              const seen = JSON.stringify([result, markers(history), replayed.outcome === 'completed' ? replayed.result : replayed]);
+              const expected = [gives[name] ?? 'x', 'x'];
+              const wanted = JSON.stringify([expected, [[CHANGE, 1, -1, 1, true]], expected]);
+              return seen === wanted ? [] : [`${name}: ${seen} ${history.map((event) => event.event_type).join(' ')}`];
+            }),
+          );
+          assert.deepEqual(problems.flat(), []);
+        });
       });
     });
   }
