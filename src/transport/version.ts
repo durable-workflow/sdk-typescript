@@ -3,8 +3,11 @@
 /** The oldest Server release that this SDK works with. */
 export const MINIMUM_SERVER_VERSION = '3.77.0';
 
-/** Whether the version that a Server reports is this SDK's minimum or later. A pre-release of the minimum is older. A Server built from source calls itself 0.0.0. */
-export function serverVersionFits(version: string): boolean {
+/** The first Server release that cancels every step a workflow awaits at once, also without a group. */
+export const AWAITED_STEPS_SERVER_VERSION = '3.79.0';
+
+/** Whether the version that a Server reports is `needed`, by default this SDK's minimum, or later. A pre-release of `needed` is older. A Server built from source calls itself 0.0.0. */
+export function serverVersionFits(version: string, needed = MINIMUM_SERVER_VERSION): boolean {
   const parts = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[^+]*)?(?:\+.*)?$/.exec(version);
   if (parts === null) {
     return false;
@@ -13,7 +16,7 @@ export function serverVersionFits(version: string): boolean {
   if (found.every((part) => part === 0)) {
     return true;
   }
-  const minimum = MINIMUM_SERVER_VERSION.split('.').map(Number);
+  const minimum = needed.split('.').map(Number);
   const differs = found.findIndex((part, index) => part !== minimum[index]);
   return differs === -1 ? parts[4] === undefined : (found[differs] as number) > (minimum[differs] as number);
 }

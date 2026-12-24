@@ -34,6 +34,7 @@ import { promiseHints } from '../codec/hints.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf, utf8Length } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
+import { AWAITED_STEPS_SERVER_VERSION } from '../transport/version.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onText, passedSince, settle, watch } from './durable-promise.ts';
@@ -656,6 +657,9 @@ export type UpdateValidation =
 export type SearchAttributeType = 'string' | 'keyword' | 'keyword_list' | 'int' | 'float' | 'bool' | 'datetime';
 
 const SEARCH_ATTRIBUTE_TYPES: ReadonlySet<string> = new Set(['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime']);
+
+/** The steps that a workflow can await beside others without `ctx.all()`. */
+const PLAIN_KINDS: ReadonlySet<OpKind> = new Set(['activity', 'timer', 'child', 'signal']);
 
 const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/i;
 
@@ -2613,6 +2617,11 @@ class RunCore {
 
   // ------------------------------------------------------------------ intents
 
+  /** Whether the workflow returned or failed, so that a step of another branch of it no longer counts. */
+  get ended(): boolean {
+    return this.#completion !== null && this.#completion.kind !== 'continued';
+  }
+
   #assertCanSchedule(): void {
     if (this.#disposed) {
       throw new Error('the workflow run was disposed');
@@ -4350,24 +4359,49 @@ class RunCore {
   // ------------------------------------------------------------- commit
 
   #checkWaits(): void {
-    const waiting: string[] = [];
+    const waiting: Waitable[] = [];
     for (const waitable of this.#waitables) {
       if (inspect(waitable.promise).settled) {
         this.#waitables.delete(waitable);
       } else if (consumed(waitable.promise) && !this.#endsNow(waitable)) {
-        waiting.push(waitable.label);
+        waiting.push(waitable);
       }
     }
-    if (waiting.length > 1) {
-      throw this.#poison(
-        new WorkflowShapeError(
-          'ungrouped_concurrent_await',
-          `workflow code is waiting on ${waiting.join(' and ')} at once outside an SDK combinator; native Promise.all, race, any and allSettled cannot record an all-group or selection. ${
-            waiting.some((label) => label.startsWith('service operation ')) ? 'Await each service operation on its own: ctx.all and the other combinators take none' : 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any'
-          }`,
-        ),
-      );
+    if (waiting.length < 2) {
+      return;
     }
+    const scopes = new Set(waiting.map((waitable) => this.#scopeOfWait(waitable)));
+    const alone = waiting.map((waitable) => this.#waitsAlone(waitable)).find((advice) => advice !== null) ?? (scopes.size > 1 ? 'Wait in one cancellation scope at a time, or start a child workflow for each' : null);
+    if (alone === null && !this.#lacks('awaited_steps')) {
+      return;
+    }
+    const names = waiting.map(({ label }) => label).join(' and ');
+    throw this.#poison(
+      alone === null
+        ? new WorkflowShapeError('unsupported_capability', `workflow code is waiting on ${names} at once, for example with Promise.all. That needs Server ${AWAITED_STEPS_SERVER_VERSION} or later. Use ctx.all, ctx.allSettled, ctx.race or ctx.any, which this Server takes`, 'awaited_steps')
+        : new WorkflowShapeError('ungrouped_concurrent_await', `workflow code is waiting on ${names} at once outside an SDK combinator. ${alone}`),
+    );
+  }
+
+  /** The cancellation scope that a wait belongs to, or null for one without. */
+  #scopeOfWait({ promise, waitsFor }: Waitable): ScopeState | null {
+    return waitsFor?.scope ?? this.#opsByPromise.get(promise)?.scope ?? null;
+  }
+
+  /**
+   * What to write instead when `waitable` can't be awaited beside another
+   * wait, or null for one that can: an activity, a timer, a child workflow, a
+   * signal, or a group or race of them.
+   */
+  #waitsAlone({ promise, label, waitsFor }: Waitable): string | null {
+    const kinds = new Set<OpKind | undefined>(waitsFor === undefined ? [this.#opsByPromise.get(promise)?.kind] : combinatorOps(waitsFor).map(({ kind }) => kind));
+    if (kinds.has('condition')) {
+      return 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any for a condition, and read message streams one after the other';
+    }
+    if (label.startsWith('service operation ')) {
+      return 'Await each service operation on its own: ctx.all and the other combinators take none';
+    }
+    return [...kinds].every((kind) => kind !== undefined && PLAIN_KINDS.has(kind)) ? null : `Await ${label} on its own, before or after the other steps`;
   }
 
   /**
@@ -5752,33 +5786,24 @@ class RunCore {
   // ----------------------------------------------------- scope delivery
 
   /**
-   * Where a cancellation interrupts the workflow: the call or combinator it
-   * is waiting on in `scope` (and, with `descend`, its unshielded
-   * descendants). Workflow code waits on at most one durable thing at a time
-   * outside combinators, so there is at most one candidate; the lowest
-   * sequence wins if a side-effect `.then` adds another.
+   * Where a cancellation interrupts the workflow: every call or combinator
+   * that it is waiting on in `scope` (and, with `descend`, its unshielded
+   * descendants), in the order of their sequences.
    */
-  #boundary(scope: ScopeState, descend: boolean): Boundary | null {
-    let best: Boundary | null = null;
-    let order = Number.POSITIVE_INFINITY;
-    const consider = (at: number, boundary: Boundary): void => {
-      if (at < order) {
-        order = at;
-        best = boundary;
-      }
-    };
+  #boundaries(scope: ScopeState, descend: boolean): Boundary[] {
+    const found: Array<{ at: number; boundary: Boundary }> = [];
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
         const boundary = op.condition?.done === true ? null : opBoundary(op);
         if (boundary !== null) {
-          consider(op.seq as number, boundary);
+          found.push({ at: op.seq as number, boundary });
         }
       }
       for (const combinator of current.combinators) {
         // A race that began with a true condition has ended with it.
         const boundary = combinator.alone?.condition?.done === true ? null : combinatorBoundary(combinator);
         if (boundary !== null) {
-          consider(combinator.base as number, boundary);
+          found.push({ at: combinator.base as number, boundary });
         }
       }
       if (descend) {
@@ -5790,7 +5815,12 @@ class RunCore {
       }
     };
     visit(scope);
-    return best;
+    return found.sort((left, right) => left.at - right.at).map(({ boundary }) => boundary);
+  }
+
+  /** The first of the {@link #boundaries}, which a delivery names. */
+  #boundary(scope: ScopeState, descend: boolean): Boundary | null {
+    return this.#boundaries(scope, descend)[0] ?? null;
   }
 
   /** The sequence a new authored step would take, without taking it. */
@@ -5845,7 +5875,12 @@ class RunCore {
       }
       const within = (start: unknown, span: unknown): boolean =>
         typeof start === 'number' && sequence >= start && sequence < start + (typeof span === 'number' ? span : 1);
-      return within(next.payload['sequence'], next.payload['sequence_span']) || within(next.payload['operation_sequence'], next.payload['operation_sequence_span']);
+      const { awaited } = next.payload;
+      return (
+        within(next.payload['sequence'], next.payload['sequence_span']) ||
+        within(next.payload['operation_sequence'], next.payload['operation_sequence_span']) ||
+        (Array.isArray(awaited) && awaited.includes(sequence))
+      );
     }
     return false;
   }
@@ -6120,8 +6155,9 @@ class RunCore {
    * sees the cancellation at that wait, not the outcome that follows.
    */
   #heldRunBoundary(): Boundary | null {
-    const boundary = this.#runCancellationWaits() ? this.#boundary(this.rootScope, false) : null;
-    const held = boundary !== null && boundaryOps(boundary).some((op) => op.fields['cancellation_policy'] === 'wait_cancellation_completed' && this.#askedToStop(op));
+    const boundaries = this.#runCancellationWaits() ? this.#boundaries(this.rootScope, false) : [];
+    const [boundary = null] = boundaries;
+    const held = boundaries.flatMap(boundaryOps).some((op) => op.fields['cancellation_policy'] === 'wait_cancellation_completed' && this.#askedToStop(op));
     return held ? boundary : null;
   }
 
@@ -6361,12 +6397,16 @@ class RunCore {
       );
       return 'none';
     }
+    let awaited: readonly number[] = [];
     if (recorded === null) {
       const routes = this.#routes;
       if (routes?.deliverRunCancellation === undefined) {
         throw new Error("delivering the run's cancellation needs workflow-task routes");
       }
-      const uncertain = unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator);
+      const others = this.#otherWaits(boundary).filter((other) => boundaryOps(other).every((op) => !this.#isUnsent(op)));
+      awaited = others.length === 0 ? [] : [...(unsent ? [] : [boundary]), ...others].flatMap(boundaryOps).flatMap(({ seq }) => seq ?? []).sort((left, right) => left - right);
+      // The outcome of another wait may be recorded before the delivery, and this task doesn't know it yet.
+      const uncertain = [...(unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator)), ...others.flatMap((other) => other.combinator?.handle ?? (other.op as OpState).promise)];
       const answer = await routes.deliverRunCancellation({
         request_id: request.requestId,
         sequence,
@@ -6374,6 +6414,7 @@ class RunCore {
         sequence_span: boundary.sequence_span,
         operation_sequence: boundary.operation_sequence,
         operation_sequence_span: boundary.operation_sequence_span,
+        ...(awaited.length === 0 ? {} : { awaited }),
       });
       if (!answer.delivered) {
         return 'released';
@@ -6394,7 +6435,7 @@ class RunCore {
     // Behind what the Server already has from this task, such as a scope's delivery.
     const following = this.#outbox.splice(this.#outbox.findLastIndex(isSent) + 1);
     this.#push(
-      { kind: 'route', route: 'deliver-cancellation', ...this.#boundaryFields(boundary, sequence) },
+      { kind: 'route', route: 'deliver-cancellation', ...this.#boundaryFields(boundary, sequence), ...(awaited.length === 0 ? {} : { awaited }) },
       sequence,
       (event) =>
         event.event_type === 'CooperativeCancellationDelivered' && this.#boundaryMatches(event.payload, boundary, sequence)
@@ -6414,6 +6455,7 @@ class RunCore {
       this.#timeoutInterruption = reason;
     }
     this.#cancelAtBoundary(boundary, reason, unsent);
+    this.#cancelOtherWaits(boundary, reason);
     this.rootScope.controller.abort(reason);
     this.#passSignalsOn();
     return 'delivered';
@@ -6499,6 +6541,39 @@ class RunCore {
     if (this.#unsentSteps().every(isSent)) {
       this.#authored = last;
       this.#live = null;
+    }
+  }
+
+  /** What else the workflow awaits beside `boundary`, for example in another branch of a `Promise.all`. */
+  #otherWaits(boundary: Boundary): Boundary[] {
+    return this.#boundaries(this.rootScope, false).filter(({ op, combinator }) => (combinator === null ? op !== boundary.op : combinator !== boundary.combinator));
+  }
+
+  /** Whether this task still has the step of `op` in its outbox. */
+  #isUnsent(op: OpState): boolean {
+    return this.#outbox.some((entry) => entry.sequence === op.seq && !isSent(entry) && entry.auto !== true);
+  }
+
+  /**
+   * Every branch that waits sees the run's cancellation. Their steps that
+   * weren't sent yet would only be started to be cancelled, so they aren't
+   * sent, unless another step follows them, whose number would change.
+   */
+  #cancelOtherWaits(boundary: Boundary, reason: CancelledError): void {
+    const others = this.#otherWaits(boundary);
+    for (const other of [...others].reverse()) {
+      const sequences = boundaryOps(other).flatMap(({ seq }) => seq ?? []);
+      const steps = this.#unsentSteps().filter((entry) => !isSent(entry) && entry.sequence !== null);
+      const last = steps.slice(-sequences.length).map(({ sequence }) => sequence);
+      if (sequences.length > 0 && last.length === sequences.length && last.every((sequence) => sequences.includes(sequence as number))) {
+        const [first] = sequences;
+        this.#withdraw(other, (first as number) - 1);
+        this.#authored = (first as number) - 1;
+        this.#live = this.#live === null ? null : this.#authored;
+      }
+    }
+    for (const other of others) {
+      this.#cancelAtBoundary(other, reason, true);
     }
   }
 
@@ -6694,6 +6769,10 @@ function externalTarget(target: unknown): { workflowId: string; runId: string | 
 
 function guarded<T>(run: RunCore, call: () => T, inert: () => T): T {
   if (run.halted) {
+    return inert();
+  }
+  if (run.ended) {
+    run.log('warn', 'the workflow has ended, so a step that another branch of it called does not start. If it should, await every branch, for example with Promise.allSettled', undefined);
     return inert();
   }
   try {
@@ -6914,10 +6993,14 @@ function combinatorBoundary(combinator: CombinatorState): Boundary | null {
     : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: combinator.base, operation_sequence_span: span, op: null, combinator };
 }
 
-/** The calls that `boundary` waits for, those of nested groups included. */
+/** The calls of a group or race, those of nested groups included. */
+function combinatorOps(combinator: CombinatorState): OpState[] {
+  return combinator.members.flatMap((member) => (member.group !== null ? combinatorOps(member.group) : member.op !== null ? [member.op] : []));
+}
+
+/** The calls that `boundary` waits for. */
 function boundaryOps(boundary: Boundary): OpState[] {
-  const of = (combinator: CombinatorState): OpState[] => combinator.members.flatMap((member) => (member.group !== null ? of(member.group) : member.op !== null ? [member.op] : []));
-  return boundary.combinator === null ? (boundary.op === null ? [] : [boundary.op]) : of(boundary.combinator);
+  return boundary.combinator === null ? (boundary.op === null ? [] : [boundary.op]) : combinatorOps(boundary.combinator);
 }
 
 /**

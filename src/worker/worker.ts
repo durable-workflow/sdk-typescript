@@ -29,7 +29,7 @@ import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
 import { CAUSE_LIMITS, type CauseLimits, causeLimits, classifyFailure, failureCauses, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
-import { checkServerVersion } from '../transport/version.ts';
+import { AWAITED_STEPS_SERVER_VERSION, checkServerVersion, serverVersionFits } from '../transport/version.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { provedStart } from '../workflow/clock.ts';
@@ -1164,7 +1164,9 @@ export class Worker {
   readonly #workflows = new Map<string, WorkflowDefinition<readonly unknown[], unknown>>();
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
   readonly #logger: WorkerLogger;
-  readonly #cache: RunCache;
+/** Whether the Server cancels every step that a workflow awaits at once. */
+  #awaitsSteps = false;
+    readonly #cache: RunCache;
   readonly #sticky = new StickyState({
     onEvict: (runId) => {
       this.#cache.evict(runId);
@@ -1527,11 +1529,12 @@ export class Worker {
       refusal = error;
     }
     checkServerVersion(info['version'], this.#transport.endpoint, refusal);
+    this.#awaitsSteps = serverVersionFits(String(info['version']), AWAITED_STEPS_SERVER_VERSION);
   }
 
   /** What workflow code can't use on this worker. */
   #missing(): readonly HostFeature[] {
-    return this.#workerSessionsConfig === null ? ['worker_sessions'] : [];
+    return [...(this.#workerSessionsConfig === null ? (['worker_sessions'] as const) : []), ...(this.#awaitsSteps ? [] : (['awaited_steps'] as const))];
   }
 
   /**

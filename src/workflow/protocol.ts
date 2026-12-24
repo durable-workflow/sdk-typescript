@@ -123,6 +123,8 @@ export interface DeliverRunCancellationStep {
   operation_sequence?: number;
   /** A `selection_handle` boundary's operation count. Omitted when 1. */
   operation_sequence_span?: number;
+  /** The sequences of every recorded step that the workflow awaits, if it awaits more than what the other fields name. */
+  awaited?: readonly number[];
 }
 
 /** One durable action a worker sends, in order. */
@@ -132,7 +134,7 @@ export type Step = CommandStep | OpenScopeStep | DeliverScopeStep | CheckpointSt
  * Something that not every host of a run has: `worker_sessions` needs the
  * worker option `workerSessions`, and the test environment has none of them.
  */
-export type HostFeature = 'worker_sessions' | 'timeout_cleanup' | 'workflow_streams' | 'target_build';
+export type HostFeature = 'awaited_steps' | 'worker_sessions' | 'timeout_cleanup' | 'workflow_streams' | 'target_build';
 
 /**
  * The history budget figures a workflow task carries, as Native sends them.
@@ -312,6 +314,8 @@ export interface WorkflowTaskRoutes {
     sequence_span: number;
     operation_sequence: number | null;
     operation_sequence_span: number;
+    /** As in {@link DeliverRunCancellationStep}. */
+    awaited?: readonly number[];
   }): Promise<DeliveryAnswer> | DeliveryAnswer;
   /**
    * The events recorded after the first `known` ones, while this task held
