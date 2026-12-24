@@ -2,8 +2,7 @@
 # Checks, on a real Native Server, that a running activity is never started
 # again by its own worker: across the worker's heartbeats, and across a
 # Server outage longer than the Server's 30-second worker staleness window.
-# Also checks that two live workers on one worker id don't replace each other
-# in a loop.
+# Also checks that of two live workers on one worker id the older one stops.
 #
 #   bash scripts/conformance/running_activity/run.sh TARBALL|npm:VERSION
 #

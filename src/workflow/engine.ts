@@ -5337,8 +5337,9 @@ class RunCore {
     if (error !== null && error === this.#timeoutInterruption) {
       return 'timeout_cleanup';
     }
-    // A run that is cancelled inside a scope may end with the scope's error.
-    const cancelled = this.#runRequest?.delivered === true && this.#timeoutInterruption === null;
+    // A workflow that waits inside a scope gets the run's cancellation there. It
+    // may end with the scope's error, before the run's own delivery.
+    const cancelled = this.#runRequest !== null && !this.#runRequest.rootTimeout;
     return cancelled && error instanceof CancelledError && error.cause === undefined ? 'cancellation' : null;
   }
 

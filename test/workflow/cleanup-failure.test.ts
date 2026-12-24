@@ -41,6 +41,11 @@ const scoped: typeof clean = {
   'a scope in a scope': async (ctx) => ctx.cancellationScope(async (outer) => outer.cancellationScope(async (inner) => inner.sleep(3600))),
 };
 
+/** The same with an error of the cleanup. */
+const scopedFailing: typeof clean = {
+  'another error after a scope': async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(3600)).then(null, () => Promise.reject(new Error('refund failed'))),
+};
+
 /** Workflows whose cleanup has an error of its own. */
 const failing: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
   'another error': async (ctx) => later(ctx).then(null, () => Promise.reject(new Error('refund failed'))),
@@ -139,8 +144,8 @@ describe('The test environment', () => {
     throw new Error('card declined');
   });
 
-  for (const [name, run] of Object.entries({ ...clean, ...scoped, ...failing })) {
-    const reason = name in failing ? 'cleanup_failed' : 'cancelled';
+  for (const [name, run] of Object.entries({ ...clean, ...scoped, ...failing, ...scopedFailing })) {
+    const reason = name in failing || name in scopedFailing ? 'cleanup_failed' : 'cancelled';
     test(`${name}: closes as ${reason}`, async () => {
       const flow = defineWorkflow('cf.env', run);
       const env = new WorkflowTestEnvironment({ workflows: [flow] });

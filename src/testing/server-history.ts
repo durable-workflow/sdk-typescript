@@ -100,6 +100,8 @@ export class ServerHistory {
   /** The last event of the history that the current task has, and when it was handed out. */
   #claimed: { through: number; at: number } | null = null;
   #scopeRequests = new Map<string, string>();
+  /** The scopes that the run's own cancellation reached. Its delivery there counts as the run's. */
+  readonly #runScopes = new Set<string>();
   /** The run's cooperative cancellation request id, once requested. */
   runCancellation: string | null = null;
   /**
@@ -165,6 +167,9 @@ export class ServerHistory {
   propagateScopeRequest(scopeId: string, parent: string): this {
     const requestId = `scope-request-${this.#scopeRequests.size + 1}`;
     this.#scopeRequests.set(scopeId, requestId);
+    if (parent === 'root' || this.#runScopes.has(parent)) {
+      this.#runScopes.add(scopeId);
+    }
     return this.add('CancellationScopeRequested', { scope_id: scopeId, parent_scope_id: parent, request_id: requestId });
   }
 
@@ -218,7 +223,7 @@ export class ServerHistory {
   /** Closes the run with its own end, or as cancelled once its cancellation was requested. */
   #end(type: 'WorkflowCompleted' | 'WorkflowFailed' | 'WorkflowContinuedAsNew', payload: Record<string, unknown>): void {
     if (this.#whole && this.runCancellation !== null) {
-      if (type === 'WorkflowFailed' && payload['interruption'] !== 'cancellation' && this.events.some((event) => event.event_type === 'CooperativeCancellationDelivered')) {
+      if (type === 'WorkflowFailed' && payload['interruption'] !== 'cancellation' && this.#runDelivered()) {
         this.#cleanupFailed({ type: payload['exception_type'] ?? null, message: String(payload['message']) });
         return;
       }
@@ -227,6 +232,13 @@ export class ServerHistory {
     }
     this.#closeOpen();
     this.add(type, payload);
+  }
+
+  /** Whether the workflow got the run's cancellation, itself or in a scope. */
+  #runDelivered(): boolean {
+    return this.events.some(
+      ({ event_type: type, payload }) => type === 'CooperativeCancellationDelivered' || (type === 'CancellationScopeDelivered' && this.#runScopes.has(String(payload['scope_id']))),
+    );
   }
 
   /** Closes a cancelled run whose cleanup threw an error. */

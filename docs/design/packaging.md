@@ -185,8 +185,8 @@ immutable:
    the tests, and packs the package with `test/consumers/pack.sh`. On a real
    Server, `scripts/conformance/running_activity/run.sh` checks that the
    tarball's worker never starts a running activity again, at its own
-   heartbeats or after a Server outage, and that two workers on one id don't
-   replace each other in a loop. The workflow then runs the
+   heartbeats or after a Server outage, and that of two workers on one id
+   the older one stops. The workflow then runs the
    release comparison on that tarball with
    `scripts/conformance/release_replay/run.sh --candidate`. The predecessor
    is the newest npm release below the candidate's version (the

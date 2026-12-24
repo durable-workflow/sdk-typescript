@@ -420,6 +420,13 @@ describe('how a cancelled run closed', { skip }, () => {
     'in a race': { run: async (ctx) => ctx.race({ never: ctx.condition('never', () => false), late: wait(ctx) }) },
     'in a scope': { run: async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(600)) },
     'in a scope inside a scope': { run: async (ctx) => ctx.cancellationScope(async (outer) => outer.cancellationScope(async (inner) => inner.sleep(600))) },
+    'an error after a scope': {
+      run: async (ctx) =>
+        ctx.cancellationScope(async (scope) => scope.sleep(600)).catch(() => {
+          throw new TypeError('no order');
+        }),
+      failure: { type: 'TypeError', message: /^no order$/ },
+    },
     'in a local activity': { run: async (ctx) => ctx.localActivity(stopped) },
     'a saga compensates': { run: saga((ctx) => ctx.activity(quick, 'refund')) },
     'an activity of the cleanup fails': { run: then((ctx) => ctx.activity(refuse) as Promise<unknown>), failure: { type: 'ActivityFailure', message: /^card declined$/ } },
