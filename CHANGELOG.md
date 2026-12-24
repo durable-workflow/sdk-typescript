@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-24
 
-This version needs Durable Workflow Server 3.77.0 or later. **Stop the workers, update
+This version needs Durable Workflow Server 3.77.1 or later. **Stop the workers, update
 the Server, then start the workers with this version.** A worker checks the Server's
 version once when it starts and stops with a sentence that names both versions if the
 Server is older.
@@ -63,6 +63,8 @@ Server is older.
   `handle.terminate()` to close a run at once.
   - It takes `cleanupTimeoutSeconds` (default 600) and returns a receipt. `closed` in it
     says that the run closed at once because no worker had begun it.
+  - A run with more than 10,000 history events closes at once as well, without a cleanup.
+    `closed` is true then, too. Let long workflows continue as new before that.
   - The meaning changes when you upgrade the Server, also for clients with an older version
     of this SDK. Their `requestCancellation()` gets a 404 until you upgrade them.
 - **The cleanup of a cancelled run can use every step.** `ctx.all()`, `ctx.race()`, a child
@@ -215,13 +217,21 @@ Server is older.
   await ctx.waitForSignal(approve);
   ```
 
-  Such a run goes on, unless the signal had arrived before the scope gave up and the worker
-  with 0.6.2 didn't have the run in memory just then, for example with `stickyCacheSize: 0`
-  or after a restart. 0.6.2 lost that signal, and 0.7.0 finds it: the task fails with
-  `NondeterminismError`. If the second wait stands in a race, the run goes on, but the
-  workflow can read another signal value than its recorded steps used. The worker compares
-  the arguments of the recorded steps only with `changedArguments: 'warn'` or `'block'`;
-  `replay()` always does.
+  Such a run goes on, unless the signal had arrived before the scope gave up and 0.6.2
+  replayed the run from its start before the second wait got a signal. That happens without a
+  sticky cache and after a restart, and also with default settings, if an activity ends while
+  the task with the signal is running. 0.6.2 lost the signal then, and 0.7.0 finds it:
+
+  - If the second wait had already got a later signal from 0.6.2, the task fails with
+    `NondeterminismError`, for example "the workflow scheduled activity ship at sequence 6,
+    where history records SignalWaitOpened", and the run stays open.
+  - If the second wait was still open at the upgrade, the run goes on, but reads the lost signal
+    late: the open wait gets the next signal, and the wait after it gets the lost one.
+  - If the second wait stands in a race, the run can stop, or go on with another signal value
+    than its recorded steps used. The worker compares the arguments of the recorded steps only
+    with `changedArguments: 'warn'` or `'block'`; `replay()` always does.
+
+  Let such runs finish before the upgrade, or terminate them and start them again.
 - **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
   Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.
 

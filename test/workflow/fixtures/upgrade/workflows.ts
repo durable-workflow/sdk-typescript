@@ -1,5 +1,5 @@
 // Workflows whose runs began with SDK 0.6.2 on Server 3.76.0 and went on with
-// this SDK on Server 3.77.0. runs.json has what the Servers recorded.
+// this SDK on a build of Server 3.77.1. runs.json has what the Servers recorded.
 // Both go when runs from 0.6.2 no longer matter.
 
 import { CancelledError, defineActivity, defineSignal, defineWorkflow, type WorkflowContext, type WorkflowDefinition } from '../../../../src/index.ts';

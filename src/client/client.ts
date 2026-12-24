@@ -412,7 +412,10 @@ export interface CancellationRequestReceipt {
   requestId: string | null;
   /** True when the run was cancelled before. The first request and its time limit stay. */
   duplicate: boolean;
-  /** True when the run closed at once, because it had nothing to clean up: no worker had begun it. */
+  /**
+   * True when the run closed at once, without a cleanup: no worker had begun
+   * it, or it had more than 10,000 history events.
+   */
   closed: boolean;
   /** When the cancellation was first requested (ISO 8601). */
   requestedAt: string | null;
@@ -1363,7 +1366,8 @@ export class WorkflowHandle<Result = unknown> {
    * Cancels the run. The workflow gets a `CancelledError` at the call that it
    * waits in, can clean up, and then closes as cancelled. If the cleanup takes
    * longer than `cleanupTimeoutSeconds`, the Server closes the run. Use
-   * {@link terminate} to close it at once.
+   * {@link terminate} to close it at once. A run with more than 10,000 history
+   * events closes at once here too, without a cleanup.
    */
   async cancel(reason?: string, options: CancellationRequestOptions = {}): Promise<CancellationRequestReceipt> {
     const body: Record<string, unknown> = {};

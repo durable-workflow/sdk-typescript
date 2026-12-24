@@ -11,10 +11,12 @@ import {
   codecCode,
   emptyReport,
   evaluate,
+  eventKeys,
   type FaultView,
   notSupported,
   prefixThrough,
   tamper,
+  throughHandOut,
 } from '../../scripts/conformance/decode_recovery/report.ts';
 
 function fault(count: number, overrides: Partial<FaultView> = {}): FaultView {
@@ -120,4 +122,35 @@ test('tamper substitutes one character of the same class and keeps the length', 
   assert.match(String.fromCharCode(altered[changed[0] as number] as number), /[A-Za-z0-9]/);
   assert.equal(original[changed[0] as number], 'wwHioz3/VYAiNw4EAjAKCHplcm8CMQoGb25lAA=='.charCodeAt(changed[0] as number));
   assert.deepEqual(tamper(new Uint8Array([0x41, 0x41, 0x41])), new Uint8Array([0x41, 0x42, 0x41]));
+});
+
+test('throughHandOut takes the two rows of the hand-out, and a third row still counts as a change', () => {
+  const rows = (...later: Array<[string, Record<string, unknown>]>) =>
+    ([
+      ['WorkflowStarted', {}],
+      ['SignalWaitOpened', { sequence: 1 }],
+      ['SignalReceived', { signal_id: 'signal-1', command: { message_sequence: 4 } }],
+      ...later,
+    ] as Array<[string, Record<string, unknown>]>).map(([event_type, payload], index) => ({ sequence: index + 1, event_type, payload }));
+  const applied: [string, Record<string, unknown>] = ['SignalApplied', { signal_id: 'signal-1' }];
+  const cursor: [string, Record<string, unknown>] = ['MessageCursorAdvanced', { stream_key: 'instance:run', new_position: 4 }];
+  const handedOut = eventKeys(rows(applied, cursor));
+  assert.deepEqual(throughHandOut(rows(applied, cursor), 3), handedOut);
+  for (const third of [cursor, ['TimerScheduled', { sequence: 2 }], ['SignalApplied', { signal_id: 'signal-2' }]] as Array<[string, Record<string, unknown>]>) {
+    const events = rows(applied, cursor, third);
+    assert.deepEqual(throughHandOut(events, 3), handedOut);
+    assert.notDeepEqual(eventKeys(events), throughHandOut(events, 3), `${third[0]} after the hand-out is a change`);
+  }
+  const others: Array<Array<[string, Record<string, unknown>]>> = [
+    [],
+    [applied],
+    [cursor, applied],
+    [['SignalApplied', { signal_id: 'signal-2' }], cursor],
+    [applied, ['MessageCursorAdvanced', { stream_key: 'instance:run', new_position: 5 }]],
+    [applied, ['MessageCursorAdvanced', { stream_key: 'orders', new_position: 4 }]],
+    [applied, ['TimerScheduled', { sequence: 2 }], cursor],
+  ];
+  for (const later of others) {
+    assert.deepEqual(throughHandOut(rows(...later), 3), eventKeys(rows()), JSON.stringify(later));
+  }
 });
