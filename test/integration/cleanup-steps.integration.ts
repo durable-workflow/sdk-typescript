@@ -165,18 +165,60 @@ const open: Record<string, { run: (ctx: WorkflowContext) => PromiseLike<unknown>
   race: { run: (ctx) => ctx.race({ work: ctx.activity(slow, 'b'), late: ctx.sleep(600) }), shows: [['ActivityStarted', 1], ['TimerScheduled', 2]] },
   child: { run: (ctx) => ctx.child(longChild), shows: [['ChildRunStarted', 1]] },
   condition: { run: (ctx) => ctx.condition('never', () => false), shows: [['ConditionWaitOpened', 1]] },
+  timer: { run: (ctx) => ctx.sleep(3600), shows: [['TimerScheduled', 2]] },
   'signal wait': { run: (ctx) => ctx.waitForSignal(go), shows: [['SignalWaitOpened', 1]] },
   scope: { run: (ctx) => ctx.cancellationScope((scope) => scope.all([scope.activity(quick, 'a'), scope.activity(slow, 'b')])), shows: [['CancellationScopeOpened', 1], ['ActivityScheduled', 2]] },
 };
 const openFlow = defineWorkflow('it.cleanup.open', async (ctx, kind: string) => {
+  let now = 'running';
+  ctx.setQueryHandler(state, () => now);
   try {
     await ctx.sleep(600);
   } catch (error) {
+    now = 'cleaning';
     await (open[kind] as (typeof open)[string]).run(ctx);
     await ctx.activity(quick, 'after');
     throw error;
   }
-}, { signals: [go] });
+}, { signals: [go], queries: [state] });
+
+/** Where a run waits that nobody cleans up. */
+const waits: Record<string, { run: (ctx: WorkflowContext) => PromiseLike<unknown>; shows: string }> = {
+  'a timer': { run: (ctx) => ctx.sleep(600), shows: 'TimerScheduled' },
+  'a timer in a scope': { run: (ctx) => ctx.cancellationScope((scope) => scope.sleep(600)), shows: 'TimerScheduled' },
+  'a group': { run: (ctx) => ctx.all([ctx.sleep(600), ctx.child(longChild)]), shows: 'ChildRunStarted' },
+  'a race': { run: (ctx) => ctx.race({ late: ctx.sleep(600), never: ctx.condition('never', () => false) }), shows: 'ConditionWaitOpened' },
+  'a signal': { run: (ctx) => ctx.waitForSignal(go), shows: 'SignalWaitOpened' },
+};
+const waitingFlow = defineWorkflow('it.cleanup.waiting', async (ctx, kind: string) => {
+  let now = 'running';
+  ctx.setQueryHandler(state, () => now);
+  try {
+    await (waits[kind] as (typeof waits)[string]).run(ctx);
+  } finally {
+    now = 'over';
+  }
+}, { signals: [go], queries: [state] });
+
+describe('a run that no worker cleans up', { skip }, () => {
+  for (const [kind, { shows }] of Object.entries(waits)) {
+    test(`${kind}: its queries and its replay work after the Server closed it`, { timeout: 60_000 }, async () => {
+      const taskQueue = unique('cleanup-nobody');
+      const options = { taskQueue, workflows: [waitingFlow, longChild] };
+      const handle = await client().start(waitingFlow, { workflowId: taskQueue, taskQueue, args: [kind] });
+      const events = () => history(taskQueue, String(handle.runId));
+      await withWorker(options, () => eventually(async () => (opened(await events(), shows) ? true : undefined)));
+      await handle.cancel('stop', { cleanupTimeoutSeconds: 2 });
+      await eventually(async () => ((await handle.describe()).isTerminal ? true : undefined), 30_000);
+      assert.equal((await handle.describe()).raw['closed_reason'], 'cleanup_timed_out');
+      const replayed = await replay(waitingFlow, (await events()) as unknown as HistoryEvent[], { decodePayload: (payload) => fromEnvelope(payload) });
+      assert.deepEqual([replayed.outcome, replayed.steps], ['open', []], JSON.stringify(replayed));
+      await withWorker(options, async () => {
+        assert.equal(await handle.query(state), 'running');
+      });
+    });
+  }
+});
 
 describe('a cleanup that is still going on', { skip }, () => {
   /** Cancels a run and calls `then` once the cleanup's step is open. */
@@ -208,6 +250,7 @@ describe('a cleanup that is still going on', { skip }, () => {
         assert.equal(recorded.some(({ event_type, payload }) => event_type === 'ActivityScheduled' && payload['activity_type'] === 'it.cleanup.quick' && Number(payload['sequence']) > 3), false);
         assert.equal((await handle.describe()).raw['closed_reason'], 'cleanup_timed_out');
         await replays(openFlow, handle, 'open');
+        assert.equal(await handle.query(state), 'cleaning');
       });
     });
     test(`${kind}: the run is terminated`, { timeout: 60_000 }, async () => {
@@ -215,6 +258,7 @@ describe('a cleanup that is still going on', { skip }, () => {
         await handle.terminate('now');
         await eventually(async () => ((await handle.describe()).isTerminal ? true : undefined), 5000);
         assert.equal((await events()).at(-1)?.event_type, 'WorkflowTerminated');
+        assert.equal(await handle.query(state), 'cleaning');
       });
     });
   }
