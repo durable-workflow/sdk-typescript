@@ -134,6 +134,15 @@ Server is older.
   without end. The message is now `Error was thrown without a message.`, with the error's
   own type. An activity's error gets the same sentence; until now its message was only the
   type.
+- **Spaces in search attributes are sent as you write them.** Server 3.77 no longer trims a
+  text or turns an empty one into a removal. Where it would refuse what worked before,
+  `ctx.upsertSearchAttributes()` changes the value itself:
+  - A date is sent without the spaces around it.
+  - A text or a list entry that is over its limit only because of the spaces at its ends is
+    sent without them.
+  - An empty text clears the attribute if you declare its type as a number, a boolean, a
+    date or a list. Without the declaration, the Server refuses it, and the task repeats
+    until you correct the code. Use `null` instead.
 - **A worker stops when another process registers its `workerId`.** Until now both processes
   registered again and again and took the ID from each other. Now the one that registered
   first takes no new tasks, lets its running activities finish within the shutdown grace

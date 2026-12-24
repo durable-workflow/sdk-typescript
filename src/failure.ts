@@ -169,7 +169,7 @@ export function causeLimits(descriptor: unknown): CauseLimits | null {
   return named['version'] === 1 ? limits : null;
 }
 
-const utf8Length = (value: string): number => new TextEncoder().encode(value).length;
+export const utf8Length = (value: string): number => new TextEncoder().encode(value).length;
 
 /** Whether the Server takes `value`: some text without NUL or half a surrogate pair, and not too long. It is never cut or trimmed. */
 function sendable(value: unknown, limit: number): boolean {

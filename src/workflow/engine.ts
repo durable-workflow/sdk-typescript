@@ -31,7 +31,7 @@ import {
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { promiseHints } from '../codec/hints.ts';
-import { type ActivityFailureCause, ApplicationFailure, classifyFailure, messageOf } from '../failure.ts';
+import { type ActivityFailureCause, ApplicationFailure, classifyFailure, messageOf, utf8Length } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
@@ -663,6 +663,30 @@ export type UpdateValidation =
 export type SearchAttributeType = 'string' | 'keyword' | 'keyword_list' | 'int' | 'float' | 'bool' | 'datetime';
 
 const SEARCH_ATTRIBUTE_TYPES: ReadonlySet<string> = new Set(['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime']);
+
+const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/i;
+
+/**
+ * A search attribute as Server 3.77 takes it, where Server 3.76 dropped the
+ * spaces itself: a date without spaces around it, a text without those that
+ * put it over its limit, and null, which clears the attribute, for an empty
+ * text that the declared type doesn't allow. Everything else stays as written.
+ */
+function sendableAttribute(value: unknown, type: string | undefined): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => sendableAttribute(item, 'keyword'));
+  }
+  if (typeof value !== 'string') {
+    return value;
+  }
+  const trimmed = phpTrim(value);
+  if (trimmed === '' && type !== undefined && type !== 'string' && type !== 'keyword') {
+    return null;
+  }
+  const limits = type === 'string' ? [2048] : type === 'keyword' ? [255] : [255, 2048];
+  const date = type === 'datetime' || (type === undefined && RFC3339.test(trimmed));
+  return date || limits.some((limit) => utf8Length(value) > limit && utf8Length(trimmed) <= limit) ? trimmed : value;
+}
 
 const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
 
@@ -8510,6 +8534,9 @@ export class WorkflowContext {
         }
       }
       command['attribute_types'] = declared;
+    }
+    for (const [name, value] of Object.entries(checked)) {
+      checked[name] = sendableAttribute(value, types?.[name]);
     }
     const run = core(this);
     guarded(run, () => run.upsert('search attributes', command), () => undefined);
