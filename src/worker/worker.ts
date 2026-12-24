@@ -785,7 +785,8 @@ function verdictFailure(verdict: ReturnType<WorkflowRun['validateUpdate']>, name
   const error = verdict.rejection;
   const classified = classifyFailure(error);
   const reported = classified === null ? error : classified.failure;
-  const message = (reported instanceof Error ? reported.message : String(reported)) || `the validator rejected update ${name}`;
+  const said = reported instanceof Error ? reported.message : String(reported);
+  const message = said.trim() === '' ? `the validator rejected update ${name}` : said;
   let type: string | undefined;
   if (classified !== null) {
     type = classified.failure.type;
