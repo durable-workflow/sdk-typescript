@@ -144,6 +144,22 @@ export class ActivityOutcomesLostError extends Error {
 }
 
 /**
+ * Another process registered the worker ID of this worker, so this one stopped.
+ * `worker.run()` rejects with it. Give each worker process an ID of its own, or
+ * leave `workerId` out.
+ */
+export class WorkerIdInUseError extends Error {
+  /** The ID that both processes use. */
+  readonly workerId: string;
+
+  constructor(workerId: string, options?: ErrorOptions) {
+    super(`another process has registered the worker ID ${JSON.stringify(workerId)}, so this worker stops: give each worker process a workerId of its own`, options);
+    this.name = 'WorkerIdInUseError';
+    this.workerId = workerId;
+  }
+}
+
+/**
  * Thrown by {@link ActivityContext.lastHeartbeatCheckpoint} when the attempt
  * carries no checkpoint information at all: the Server does not advertise
  * `activity_heartbeat_resume`, the claim does not carry it, or the attempt is

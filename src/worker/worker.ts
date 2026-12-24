@@ -82,6 +82,7 @@ import {
   type HeartbeatOptions,
   type LostActivityOutcome,
   NoWorkerSessionError,
+  WorkerIdInUseError,
 } from './activity.ts';
 import {
   type HeldWorkerSession,
@@ -105,16 +106,15 @@ export interface WorkerOptions extends TransportOptions {
   /** The task queue this worker polls. */
   taskQueue: string;
   /**
-   * The worker's id on the Server; a random one by default. An id belongs to
-   * one live process: a second one that registers with it replaces the first,
-   * and the Server gives the first one's running tasks out again. In a
-   * rolling deploy, where the new process starts before the old one stops,
-   * leave it out or use an id that is unique per process.
+   * The worker's id on the Server; a random one by default. Leave it out, or
+   * use an id that is unique per process: when another process registers the
+   * same one, this worker stops as after `shutdown()`, and `run()` rejects
+   * with a {@link WorkerIdInUseError}.
    *
-   * A worker that loses its registration, to another process or after an
-   * outage of more than 30 seconds, registers again under the same id. It
-   * first lets its running activities finish and takes no new work meanwhile,
-   * so a long activity delays that.
+   * A worker that loses its registration after an outage of more than 30
+   * seconds registers again under the same id. It first lets its running
+   * activities finish and takes no new work meanwhile, so a long activity
+   * delays that.
    */
   workerId?: string;
   /** A build id sent as `build_id` on registration and polls. */
@@ -1174,6 +1174,8 @@ export class Worker {
   #pollRefused = false;
   /** The Server's refusal of a new registration, which ends the worker as it does at its start. */
   #registrationRefusal: unknown = null;
+  /** Set once another process has registered this worker's id, which ends the worker. */
+  #idInUse: WorkerIdInUseError | null = null;
   /** The heartbeat that checks a registration a poll called stale. */
   #confirming: Promise<void> | null = null;
   /** Stale answers since a poll was last held or given a task. */
@@ -1277,7 +1279,9 @@ export class Worker {
    * workflow tasks finish, running activities get the grace period and then
    * an aborted signal, and the worker deregisters. Resolves when it is done.
    * Rejects with an {@link ActivityOutcomesLostError} when the Server didn't
-   * take the outcome of a finished activity before the worker had to stop.
+   * take the outcome of a finished activity before the worker had to stop,
+   * and with a {@link WorkerIdInUseError} when another process registered this
+   * worker's id.
    */
   async run(options: WorkerRunOptions = {}): Promise<void> {
     if (this.#running) {
@@ -1285,6 +1289,7 @@ export class Worker {
     }
     this.#running = true;
     this.#localStopping = false;
+    this.#idInUse = null;
     const stop = new AbortController();
     this.#stop = stop;
     this.#lost = [];
@@ -1388,8 +1393,9 @@ export class Worker {
       );
       drained.abort();
       await renewals;
-      if (refused !== null || failures.length > 0) {
-        throw refused ?? failures[0];
+      const ended = this.#endedByOther() ?? refused ?? failures[0];
+      if (ended !== undefined) {
+        throw ended;
       }
       if (this.#lost.length > 0) {
         throw new ActivityOutcomesLostError(this.#lost.map(({ outcome }) => outcome), { cause: this.#lost.at(-1)?.error });
@@ -1399,8 +1405,14 @@ export class Worker {
       external?.removeEventListener('abort', onAbort);
       this.#cache.clear();
       this.#sticky.clear();
-      await this.#closeAllHeldSessions();
-      await this.#deregister();
+      if (this.#endedByOther() === null) {
+        await this.#closeAllHeldSessions();
+        await this.#deregister();
+      } else {
+        // The registration belongs to the other process now.
+        this.#sessions?.clear();
+        this.#registration = null;
+      }
       rejections?.close();
       this.#rejections = null;
       this.#running = false;
@@ -1686,6 +1698,32 @@ export class Worker {
     await this.#reregister(signal, token);
   }
 
+  /** The error that ends this worker because another process has its id, if one does. */
+  #endedByOther(): WorkerIdInUseError | null {
+    return this.#idInUse;
+  }
+
+  /**
+   * Stops the worker when the Server refuses the heartbeat of its current
+   * registration because another process has registered the same id. If both
+   * registered again, they would take the id and the workflow tasks from each
+   * other without end. The running activities get the usual grace period, and
+   * the Server still takes their outcomes. A random id is this worker's alone:
+   * only a registration of its own whose answer was lost can have replaced
+   * this one, so it registers again.
+   */
+  #checkIdInUse(error: unknown, token: string): void {
+    if (this.#options.workerId === undefined || this.#idInUse !== null || this.#registration?.registrationToken !== token) {
+      return;
+    }
+    if (!(error instanceof ServerError) || error.reason !== 'lease_credential_mismatch') {
+      return;
+    }
+    this.#idInUse = new WorkerIdInUseError(this.workerId, { cause: error });
+    this.#logger.error?.(this.#idInUse.message, { workerId: this.workerId, runningActivities: this.#activeActivityTasks });
+    this.#stop?.abort();
+  }
+
   /** Registers again in place of the registration `stale`, unless that already happened. */
   async #reregister(signal: AbortSignal, stale: string): Promise<void> {
     if (this.#registration?.registrationToken !== stale) {
@@ -1703,10 +1741,7 @@ export class Worker {
    * first, and the poll loops take no new work meanwhile. The Server still
    * accepts those reports when it only superseded the registration, as it
    * does after an outage in which another worker recovered a workflow task
-   * of this one. It refuses them when another process registered the id.
-   *
-   * That other process loses its registration to this one and registers again
-   * in turn, so recoveries in a row are spaced further apart each time. A
+   * of this one. Recoveries in a row are spaced further apart each time. A
    * shutdown ends the wait and always wins.
    */
   async #recoverRegistration(signal: AbortSignal, lost: string): Promise<void> {
@@ -1716,7 +1751,7 @@ export class Worker {
     this.#logger.warn?.(
       attempt === 1
         ? 'worker registration was lost; taking no new work until running activities have finished and the worker has registered again'
-        : 'worker registration was lost again; taking no new work until the worker has registered again. Another live process may use this worker id',
+        : 'worker registration was lost again; taking no new work until the worker has registered again',
       { workerId: this.workerId, attempt, delayMs, runningActivities: this.#activeActivityTasks },
     );
     await Promise.all([sleep(delayMs, signal), this.#stopUnknownActivities(signal).then(() => this.#activitiesFinished(signal))]);
@@ -1839,7 +1874,12 @@ export class Worker {
     if (this.#sessions !== null) {
       body['available_worker_session_slots'] = this.#sessions.availableSlots();
     }
-    await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
+    try {
+      await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
+    } catch (error) {
+      this.#checkIdInUse(error, token);
+      throw error;
+    }
     const registration = this.#registration;
     if (!this.#pollRefused && registration?.registrationToken === token && performance.now() - this.#recoveredAt >= registration.heartbeatIntervalSeconds * 1000) {
       this.#recoveries = 0;

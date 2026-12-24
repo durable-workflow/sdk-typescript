@@ -18,6 +18,7 @@ import {
   SDK_VERSION,
   toEnvelope,
   Worker,
+  WorkerIdInUseError,
   type WorkerOptions,
 } from '../../src/index.ts';
 import { ServerError } from '../../src/transport/http.ts';
@@ -204,7 +205,6 @@ describe('Worker registration and lifecycle', () => {
   });
 
   for (const [status, reason] of [
-    [409, 'lease_credential_mismatch'],
     [409, 'worker_registration_superseded'],
     [404, 'worker_not_registered'],
   ] as const) {
@@ -259,7 +259,7 @@ describe('Worker registration and lifecycle', () => {
       return undefined;
     });
     server.handlers.set('/worker/heartbeat', () =>
-      registeredAt.length >= last || accepts(registeredAt.length) ? undefined : { status: 409, body: { reason: 'lease_credential_mismatch' } },
+      registeredAt.length >= last || accepts(registeredAt.length) ? undefined : { status: 409, body: { reason: 'worker_registration_superseded' } },
     );
     server.handlers.set('/worker/activity-tasks/poll', () =>
       registeredAt.length >= last ? undefined : { status: 200, body: { task: null, poll_status: 'stale_worker_registration' } },
@@ -297,7 +297,6 @@ describe('Worker registration and lifecycle', () => {
       assert.ok(second >= 800 && second <= 1000, `second ${second}`);
       assert.ok(lasting ? third === 0 : third >= 1600 && third <= 2000, `third ${third}`);
       assert.ok((registeredAt[2] as number) - (registeredAt[1] as number) >= second - 5);
-      assert.match(lost[1]?.message ?? '', /another live process may use this worker id/i);
 
       const [replaced] = warnings.filter(({ message }) => message === 'worker replaced its lost registration');
       const label = (token: string): string => createHash('sha256').update(token).digest('hex').slice(0, 12);
@@ -354,7 +353,6 @@ describe('Worker registration and lifecycle', () => {
 
   for (const [status, body] of [
     [409, { reason: 'worker_registration_superseded' }],
-    [409, { reason: 'lease_credential_mismatch' }],
     [404, { reason: 'worker_not_registered' }],
     [404, { message: 'no such page' }],
   ] as const) {
@@ -394,7 +392,7 @@ describe('Worker registration and lifecycle', () => {
     test(`says so when the Server refuses the result of an activity whose registration was replaced${stopping ? ', also while it shuts down' : ''}`, async () => {
       const server = new FakeServer();
       const { activity, finish } = heldActivity(() => {
-        loseRegistration(server, 409, { reason: 'lease_credential_mismatch' });
+        loseRegistration(server, 409, { reason: 'worker_registration_superseded' });
       });
       server.handlers.set('/at-held/complete', () => ({ status: 409, body: { reason: 'stale_attempt' } }));
       server.activityTasks.push(held());
@@ -416,7 +414,7 @@ describe('Worker registration and lifecycle', () => {
   test('does not wait for an activity whose lease the Server already took away', async () => {
     const server = new FakeServer();
     const { activity, finish, context } = heldActivity(() => {
-      loseRegistration(server, 409, { reason: 'lease_credential_mismatch' });
+      loseRegistration(server, 409, { reason: 'worker_registration_superseded' });
     });
     server.handlers.set('/at-held/heartbeat', () => ({ status: 409, body: { reason: 'lease_credential_mismatch' } }));
     server.activityTasks.push(held());
@@ -430,6 +428,70 @@ describe('Worker registration and lifecycle', () => {
     });
     const reason: unknown = context().signal.reason;
     assert.ok(reason instanceof ActivityStopped && reason.reason === 'lease_lost');
+  });
+
+  test('stops when another process registers its worker id, and reports the activities that finish', async () => {
+    const server = new FakeServer();
+    const old = server.token;
+    const { activity, finish, context } = heldActivity(() => {
+      loseRegistration(server, 409, { reason: 'lease_credential_mismatch' });
+    });
+    server.activityTasks.push(held());
+    const errors: string[] = [];
+    const message = 'another process has registered the worker ID "orders-1", so this worker stops: give each worker process a workerId of its own';
+    const subject = worker(server, { activities: [activity], workerId: 'orders-1', logger: { error: (text: string) => void errors.push(text) } });
+    const ended = assert.rejects(subject.run(), (error: unknown) => error instanceof WorkerIdInUseError && error.workerId === 'orders-1' && error.message === message);
+    await server.until('/worker/heartbeat', 1, 5000);
+    await settle();
+    const polls = server.calls('/poll').length;
+    server.activityTasks.push(activityTask({ id: 'new', type: 'test.greet', arguments: encodeArguments(['ada']) }));
+    server.wake();
+    await settle();
+    assert.equal(server.calls('/poll').length, polls, 'it takes no new work');
+    assert.equal(context().signal.aborted, false);
+    finish();
+    await ended;
+    assert.deepEqual(errors, [message]);
+    const [complete] = server.calls('/at-held/complete');
+    assert.equal(fromEnvelope(complete?.body['result']), 'finished');
+    assert.equal(complete?.body['registration_token'], old);
+    // The registration belongs to the other process.
+    assert.deepEqual([server.calls('/worker/register').length, server.calls('/deregister').length], [1, 0]);
+  });
+
+  test('stops an activity at the end of the grace period after that', async () => {
+    const server = new FakeServer();
+    const { activity, finish, context } = heldActivity(() => {
+      loseRegistration(server, 409, { reason: 'lease_credential_mismatch' });
+    });
+    server.activityTasks.push(held());
+    const ended = assert.rejects(worker(server, { activities: [activity], workerId: 'orders-1', activityShutdownGraceMs: 200 }).run(), WorkerIdInUseError);
+    await server.until('/worker/heartbeat', 1, 5000);
+    while (!context().signal.aborted) {
+      await settle();
+    }
+    finish();
+    await ended;
+    const reason: unknown = context().signal.reason;
+    assert.ok(reason instanceof ActivityStopped && reason.reason === 'worker_shutdown');
+  });
+
+  test('registers again when its random id is refused so: only a late registration of its own can have replaced it', async () => {
+    const server = new FakeServer();
+    stalePolls(server, 1);
+    let refused = false;
+    server.handlers.set('/worker/heartbeat', () => {
+      if (refused) {
+        return undefined;
+      }
+      refused = true;
+      return { status: 409, body: { reason: 'lease_credential_mismatch' } };
+    });
+    const subject = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch: server.fetch, activities: [implementActivity(greet, async () => 'hello')] });
+    await running(subject, async () => {
+      await server.until('/worker/register', 2);
+    });
+    assert.equal(server.calls('/worker/register').length, 2);
   });
 
   test('a shutdown while an activity finishes under the old registration does not register again', async () => {

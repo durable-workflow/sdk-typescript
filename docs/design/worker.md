@@ -202,11 +202,9 @@ carries the returned `registration_token`. The fleet heartbeat runs every
 poll to that identity. Without one it compares the registration's heartbeat
 time instead, so the worker's own heartbeat ends the poll as stale.
 
-A registration puts the worker's leased activities back in the queue, so a
-worker that registers again while activities run has them started twice. It
-registers again only when a heartbeat is refused as
-`worker_registration_superseded`, `lease_credential_mismatch`,
-`stale_worker_registration` or `worker_not_registered`. Another 404, such as
+A worker registers again only when a heartbeat is refused as
+`worker_registration_superseded`, `stale_worker_registration` or
+`worker_not_registered`. Another 404, such as
 a proxy's, doesn't count. A poll that answers
 `poll_status: stale_worker_registration` may only mean missed heartbeats,
 after an outage or while the process was blocked. The worker then sends a
@@ -220,9 +218,12 @@ activities finish, heartbeat and report under the old registration:
   recover a workflow task this one held, and the Server then marks this
   registration superseded. Its token stays valid for activities, so their
   heartbeats still renew the lease and their results are accepted.
-- **Replaced.** When another process has registered the same worker id, the
-  token is no longer valid and the Server refuses the result. The worker logs
-  that the outcome is lost and that the activity may run again.
+- **Replaced.** `lease_credential_mismatch` means that another process has
+  registered the same worker id. All SDKs share the rule: the worker stops as
+  after `shutdown()`, so its running activities still report, and `run()`
+  rejects with a `WorkerIdInUseError`. It neither registers again nor
+  deregisters. Only a worker with a random id registers again, because no
+  other process has that id: a late registration of its own replaced it.
 
 The worker doesn't wait for an attempt that already stopped with `lease_lost`
 or `session_lost`. Nothing else limits the wait: a long activity keeps the
@@ -253,9 +254,9 @@ Registration retries transient failures with jittered backoff.
 ## Lost requests and answers
 
 A request about a claimed task is sent again after a transient failure: a
-lost connection, a 429 or 5xx answer that says `retryable: true`, or a 500,
-502, 503 or 504 that names no other reason than an outage. `retryable: false`
-is final. The wait is random, up to 250 ms, doubling to 4 seconds, and at
+lost connection, a 429 or 5xx answer that says `retryable: true`, any other
+503, or a 500, 502 or 504 that names no other reason than an outage.
+`retryable: false` is final. The wait is random, up to 250 ms, doubling to 4 seconds, and at
 least the answer's `retry_after`, up to 60 seconds. The PHP, Python and Rust
 SDKs share these rules.
 

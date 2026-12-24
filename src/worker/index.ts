@@ -23,6 +23,7 @@ export {
   type HeartbeatOptions,
   implementActivity,
   NoWorkerSessionError,
+  WorkerIdInUseError,
 } from './activity.ts';
 export { type WorkerSessionsOptions } from './sessions.ts';
 export { toWireCommand } from './wire.ts';

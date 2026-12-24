@@ -113,6 +113,11 @@ Server is older.
   The worker now repeats these requests until the task's lease is over, as it already did
   for the result of a task. A running local activity also goes on until the lease is
   over when its renewals fail. Until now it stopped 15 seconds earlier.
+- **A worker stops when another process registers its `workerId`.** Until now both processes
+  registered again and again and took the ID from each other. Now the one that registered
+  first takes no new tasks, lets its running activities finish within the shutdown grace
+  period, and `run()` rejects with the new `WorkerIdInUseError`. Leave `workerId` out, or
+  give each worker process its own.
 - **A local activity that blocks the event loop no longer runs without end.** While it
   computes for longer than the workflow task's lease, about a minute, the worker can't renew
   that lease. The Server then offered the task again, and the activity started over each
