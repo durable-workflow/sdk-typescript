@@ -169,6 +169,9 @@ export interface CancellationRequest {
  *   throw error;
  * }
  * ```
+ *
+ * If the workflow ends with any other error, the run closes as cancelled with
+ * the closed reason `cleanup_failed`, and its caller sees that error.
  */
 export class CancelledError extends Error {
   /** The id of the cancellation scope that was cancelled, when a scope caused it. */
@@ -266,7 +269,10 @@ export class ChildWorkflowFailure extends Error {
   readonly failureType: string | null;
   /** Whether the child's failure was recorded as non-retryable. */
   readonly nonRetryable: boolean;
-  /** `failed`, `cancelled` or `terminated`. */
+  /**
+   * `failed`, `cancelled` or `terminated`. For a child that was cancelled, also
+   * `cleanup_failed` or `cleanup_timed_out`: its cleanup threw an error, or took too long.
+   */
   readonly closedReason: string;
   /** The child's workflow id, when history recorded it. */
   readonly childWorkflowId: string | null;

@@ -63,6 +63,15 @@ Server is older.
   - A scope that the cleanup opens isn't cancelled with the run. The workflow can cancel it.
   - `ctx.continueAsNew()` ends the cleanup. The run closes as cancelled and starts no other.
   - An update that arrives during the cleanup isn't handled. Wait for a signal instead.
+- **A cleanup that fails is visible.** If a cancelled workflow ends with another error than
+  the cancellation, for example because the refund was refused, the run closes as cancelled
+  with the closed reason `cleanup_failed`. `handle.result()` throws a `WorkflowClosedError`
+  whose message names the error, and `cleanupFailure` has its type and message. Until now
+  the run looked as if its cleanup had gone well.
+  - Throw the `CancelledError` again when the cleanup is done, or return. An error that has
+    the cancellation as its `cause` counts as a failed cleanup.
+  - A parent sees it in `closedReason` of the `ChildWorkflowFailure`: `cancelled`,
+    `cleanup_failed` or `cleanup_timed_out`. It was always `cancelled`.
 - **Cancelling a run reaches every wait.** A workflow that waited in `ctx.race()`,
   `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
   cancellation. The Server closed the run at the deadline, without its cleanup. The
@@ -127,7 +136,7 @@ Server is older.
 
   The worker logs `workflow task failed` with the type `NondeterminismError` and the text
   "the workflow recorded a side effect where history records ActivityScheduled". The run
-  stays open, and `dw workflow:describe` shows the same text under `task_attention`. Let
+  stays open, and `dw workflow:describe ID --json` shows the text under `task_attention`. Let
   such runs finish on 0.6.2, or terminate them, and put the steps into `ctx.all()`.
 - **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
   Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.

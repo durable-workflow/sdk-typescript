@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, DEFAULT_VERSION, defineActivity, defineServiceOperation, defineSignal, defineUpdate, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, ServiceOperationFailure, type WorkflowContext, type WorkflowHandle } from '../../src/index.ts';
+import { CancelledError, ChildWorkflowFailure, DEFAULT_VERSION, defineActivity, defineServiceOperation, defineSignal, defineUpdate, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, ServiceOperationFailure, WorkflowClosedError, type WorkflowContext, type WorkflowHandle } from '../../src/index.ts';
 import { client, eventually, history, type RecordedEvent, skip, unique, withWorker } from './support.ts';
 
 const quick = defineActivity<[string], string>('it.cleanup.quick');
@@ -388,5 +388,96 @@ describe('a worker is replaced in the middle of a cleanup', { skip }, () => {
         await replays(replaced, handle, 'failed');
       });
     });
+  }
+});
+
+describe('how a cancelled run closed', { skip }, () => {
+  const refuse = defineActivity<[], void>('it.cleanup.refuse', { retryPolicy: { maxAttempts: 1 } });
+  const stopped = defineActivity<[], void>('it.cleanup.stopped');
+  const broken = defineWorkflow('it.cleanup.broken', async () => {
+    throw new Error('no refund');
+  });
+  const wait = (ctx: WorkflowContext) => ctx.sleep(600);
+  const then = (cleanUp: (ctx: WorkflowContext, cancelled: unknown) => Promise<unknown>) => async (ctx: WorkflowContext) => {
+    try {
+      return await wait(ctx);
+    } catch (error) {
+      await cleanUp(ctx, error);
+      throw error;
+    }
+  };
+  const saga = (undo: (ctx: WorkflowContext) => PromiseLike<unknown>) => async (ctx: WorkflowContext) =>
+    ctx.saga().run(async (steps) => {
+      steps.addCompensation('refund', () => undo(ctx));
+      await wait(ctx);
+    });
+  /** Each workflow, and the error of its cleanup, if it has one. */
+  const flows: Record<string, { run: (ctx: WorkflowContext) => Promise<unknown>; failure?: { type: string; message: RegExp } }> = {
+    'nothing catches it': { run: async (ctx) => wait(ctx) },
+    'caught and thrown again': { run: then((ctx) => ctx.activity(quick, 'refund') as Promise<unknown>) },
+    'caught, and the workflow returns': { run: async (ctx) => wait(ctx).catch(() => 'done') },
+    'in a group': { run: async (ctx) => ctx.all([wait(ctx), ctx.activity(quick, 'a')]) },
+    'in a race': { run: async (ctx) => ctx.race({ never: ctx.condition('never', () => false), late: wait(ctx) }) },
+    'in a scope': { run: async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(600)) },
+    'in a scope inside a scope': { run: async (ctx) => ctx.cancellationScope(async (outer) => outer.cancellationScope(async (inner) => inner.sleep(600))) },
+    'in a local activity': { run: async (ctx) => ctx.localActivity(stopped) },
+    'a saga compensates': { run: saga((ctx) => ctx.activity(quick, 'refund')) },
+    'an activity of the cleanup fails': { run: then((ctx) => ctx.activity(refuse) as Promise<unknown>), failure: { type: 'ActivityFailure', message: /^card declined$/ } },
+    'a child of the cleanup fails': { run: then((ctx) => ctx.child(broken) as Promise<unknown>), failure: { type: 'ChildWorkflowFailure', message: /no refund/ } },
+    'a compensation fails': { run: saga((ctx) => ctx.activity(refuse)), failure: { type: 'SagaCompensationFailed', message: /card declined/ } },
+    'the workflow throws another error': {
+      run: then(async (_ctx, cause) => {
+        throw new TypeError('no order', { cause });
+      }),
+      failure: { type: 'TypeError', message: /^no order$/ },
+    },
+  };
+  const activities = [
+    implementActivity(quick, async (_ctx, label) => label),
+    implementActivity(refuse, async () => {
+      throw new Error('card declined');
+    }),
+    implementActivity(stopped, async (ctx) => {
+      await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+      throw ctx.signal.reason;
+    }),
+  ];
+  const defined = Object.entries(flows).map(([name, { run, failure }], index) => ({ name, failure, flow: defineWorkflow(`it.cleanup.closed-${index}`, run) }));
+  const parent = defineWorkflow('it.cleanup.parent', async (ctx, type: string, workflowId: string) => {
+    try {
+      return await ctx.child(type, { workflowId, args: [] });
+    } catch (error) {
+      return error instanceof ChildWorkflowFailure ? error.closedReason : String(error);
+    }
+  });
+
+  for (const cache of [true, false]) {
+    for (const reason of ['sold out', undefined]) {
+      for (const { name, flow, failure } of defined) {
+        test(`${name}, ${reason === undefined ? 'without a reason' : 'with a reason'}${cache ? '' : ', replayed in every task'}`, { timeout: 60_000 }, async () => {
+          const taskQueue = unique('cleanup-closed');
+          await withWorker({ taskQueue, workflows: [...defined.map((entry) => entry.flow), parent, broken], activities, ...(cache ? {} : { stickyCacheSize: 0 }) }, async () => {
+            const over = await client().start(parent, { workflowId: `${taskQueue}-parent`, taskQueue, args: [flow.name, taskQueue] });
+            const handle = client().handle(taskQueue);
+            const events = async () => history(taskQueue, String((await handle.describe()).runId));
+            const started = name === 'in a local activity' ? 'WorkflowStarted' : 'TimerScheduled';
+            await eventually(async () => (await events().catch(() => [])).some(({ event_type }) => event_type === started) || undefined);
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            await handle.cancel(reason);
+            const error = await handle.result().catch((thrown: unknown) => thrown);
+            assert.ok(error instanceof WorkflowClosedError, String(error));
+            const close = (await events()).at(-1);
+            const seen = JSON.stringify([error.message, close?.payload]);
+            assert.equal(error.closedReason, failure === undefined ? 'cancelled' : 'cleanup_failed', seen);
+            assert.equal(error.cleanupFailure?.type, failure?.type, seen);
+            assert.match(error.cleanupFailure?.message ?? '', failure?.message ?? /^$/, seen);
+            assert.equal((await handle.describe()).raw['stop_reason'] ?? undefined, reason, seen);
+            assert.equal(await over.result(), error.closedReason);
+            const replayed = await replay(flow, (await events()) as unknown as HistoryEvent[], { decodePayload: (payload) => fromEnvelope(payload) });
+            assert.deepEqual([replayed.outcome === 'nondeterminism' || replayed.outcome === 'refused', replayed.steps], [false, []], JSON.stringify(replayed));
+          });
+        });
+      }
+    }
   }
 });

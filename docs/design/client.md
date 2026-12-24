@@ -87,7 +87,10 @@ workflow, or upserted memo or search attributes before it failed
   `status` and `closedReason`. Native reports a timed-out run as `failed`
   with `closed_reason: timed_out` and the timeout kind as `failure.reason`;
   the client throws `WorkflowClosedError` for it, not `WorkflowFailedError`,
-  with `timeoutKind` set to `execution_timeout` or `run_timeout`.
+  with `timeoutKind` set to `execution_timeout` or `run_timeout`. A cancelled
+  run whose cleanup failed has `closedReason` `cleanup_failed`, and
+  `cleanupFailure` with the type and message of the error. A `closedReason`
+  that the SDK doesn't know is passed on as it is.
 - A query with no handler (`rejected_unknown_query`) or a throwing handler
   (`query_rejected`): `WorkflowQueryFailedError`.
 - An update whose handler failed, or that the Server rejected (for example

@@ -1,7 +1,7 @@
 // Runs workflows in this process, without a Server or a worker: the engine a
 // worker uses, a history recorded in memory, and a clock that skips waits.
 
-import { WorkflowClosedError, WorkflowFailedError, WorkflowQueryFailedError, WorkflowUpdateFailedError } from '../client/client.ts';
+import { type CleanupFailure, closedMessage, WorkflowClosedError, WorkflowFailedError, WorkflowQueryFailedError, WorkflowUpdateFailedError } from '../client/client.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
 import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, NoWorkerSessionError } from '../worker/activity.ts';
 import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
@@ -108,7 +108,7 @@ interface ChildCall {
 type Outcome =
   | { status: 'completed'; result: unknown }
   | { status: 'failed'; message: string; type: string | null; nonRetryable: boolean; exception: unknown }
-  | { status: 'cancelled' | 'terminated'; message: string };
+  | { status: 'cancelled' | 'terminated'; message: string; closedReason: string; cleanupFailure: CleanupFailure | null };
 
 /** One run of a workflow and what is open in it. */
 class TestRun {
@@ -372,7 +372,15 @@ export class WorkflowTestEnvironment {
       case 'failed':
         throw new WorkflowFailedError(last.workflowId, last.runId, outcome.message, { message: outcome.message, exception_type: outcome.type, non_retryable: outcome.nonRetryable, exception: outcome.exception });
       default:
-        throw new WorkflowClosedError(last.workflowId, last.runId, outcome.status, outcome.status, `workflow ${last.workflowId} closed as ${outcome.status} (${outcome.status})`);
+        throw new WorkflowClosedError(
+          last.workflowId,
+          last.runId,
+          outcome.status,
+          outcome.closedReason,
+          closedMessage(last.workflowId, outcome.status, outcome.closedReason, outcome.cleanupFailure),
+          null,
+          outcome.cleanupFailure,
+        );
     }
   }
 
@@ -835,7 +843,12 @@ export class WorkflowTestEnvironment {
         break;
       case 'WorkflowCancelled':
       case 'WorkflowTerminated':
-        this.#close(run, { status: event.event_type === 'WorkflowCancelled' ? 'cancelled' : 'terminated', message: String(payload['message']) });
+        this.#close(run, {
+          status: event.event_type === 'WorkflowCancelled' ? 'cancelled' : 'terminated',
+          message: String(payload['message']),
+          closedReason: String(payload['closed_reason']),
+          cleanupFailure: ((payload['cancellation_cleanup'] as Record<string, unknown> | undefined)?.['failure'] as CleanupFailure | undefined) ?? null,
+        });
         break;
       default:
         break;
@@ -1222,7 +1235,7 @@ export class WorkflowTestEnvironment {
         history.add('ChildRunFailed', { sequence, ...ids, message: outcome.message, exception_type: outcome.type, non_retryable: outcome.nonRetryable, exception: outcome.exception });
         break;
       default:
-        history.add(outcome.status === 'cancelled' ? 'ChildRunCancelled' : 'ChildRunTerminated', { sequence, ...ids, message: outcome.message });
+        history.add(outcome.status === 'cancelled' ? 'ChildRunCancelled' : 'ChildRunTerminated', { sequence, ...ids, closed_reason: outcome.closedReason, message: outcome.message });
         break;
     }
     if (child.requested) {

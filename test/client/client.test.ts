@@ -279,6 +279,22 @@ describe('Client', () => {
     await assert.rejects(client.handle('w').result(), (error: unknown) => error instanceof WorkflowClosedError && error.status === 'cancelled' && error.closedReason === 'cleanup_timed_out');
   });
 
+  test('the error for a cancelled run names what went wrong in its cleanup', async () => {
+    const run = { workflow_id: 'w', run_id: 'r', workflow_type: 't', status: 'cancelled', is_terminal: true, run_number: 1 };
+    const closed = async (more: Record<string, unknown>) => {
+      const error = await server({ 'GET /workflows/w': () => ({ body: { ...run, ...more } }) }).client.handle('w').result().catch((thrown: unknown) => thrown);
+      assert.ok(error instanceof WorkflowClosedError);
+      return [error.message, error.closedReason, error.cleanupFailure];
+    };
+    assert.deepEqual(await closed({ closed_reason: 'cleanup_failed', stop_reason: 'sold out', cleanup_failure: { type: 'ActivityFailure', message: 'card declined', activity_type: 'refund', sequence: 2 } }), [
+      'workflow w closed as cancelled (cleanup_failed): its cleanup failed: ActivityFailure: card declined',
+      'cleanup_failed',
+      { type: 'ActivityFailure', message: 'card declined' },
+    ]);
+    assert.deepEqual((await closed({ closed_reason: 'cleanup_failed', cleanup_failure: { type: null, message: 'no' } }))[0], 'workflow w closed as cancelled (cleanup_failed): its cleanup failed: no');
+    assert.deepEqual(await closed({ closed_reason: 'invented', cleanup_failure: null }), ['workflow w closed as cancelled (invented)', 'invented', null]);
+  });
+
   test('a refused query is a WorkflowQueryFailedError', async () => {
     const { client } = server({
       'POST /workflows/w/query/missing': () => ({ status: 404, body: { reason: 'rejected_unknown_query', message: 'no handler for missing' } }),

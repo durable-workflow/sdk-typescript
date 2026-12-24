@@ -731,9 +731,9 @@
   "end": {
    "error": {
     "name": "WorkflowClosedError",
-    "message": "workflow ID closed as cancelled (cancelled)",
+    "message": "workflow ID closed as cancelled (cleanup_failed): its cleanup failed: SagaCompensationFailed: saga compensation env.reject (registration 2) failed: cannot undo; initiating failure: the workflow run was cancelled",
     "status": "cancelled",
-    "closedReason": "cancelled"
+    "closedReason": "cleanup_failed"
    }
   },
   "seen": null,

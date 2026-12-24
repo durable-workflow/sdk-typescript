@@ -246,6 +246,9 @@ export class WorkflowFailedError extends Error {
  * A workflow closed without a result: cancelled, terminated or timed out.
  * Native reports a timed-out run with status `failed` and closed reason
  * `timed_out`; `timeoutKind` then names the deadline that expired.
+ *
+ * A cancelled run whose cleanup threw an error has the closed reason
+ * `cleanup_failed`, and `cleanupFailure` says what went wrong.
  */
 export class WorkflowClosedError extends Error {
   /** The workflow id. */
@@ -258,8 +261,18 @@ export class WorkflowClosedError extends Error {
   readonly closedReason: string | null;
   /** For a timed-out run, the deadline that expired (`execution_timeout` or `run_timeout`), when the Server reported it. */
   readonly timeoutKind: string | null;
+  /** The error that ended the cleanup of a cancelled run, or null. */
+  readonly cleanupFailure: CleanupFailure | null;
 
-  constructor(workflowId: string, runId: string, status: string, closedReason: string | null, message: string, timeoutKind: string | null = null) {
+  constructor(
+    workflowId: string,
+    runId: string,
+    status: string,
+    closedReason: string | null,
+    message: string,
+    timeoutKind: string | null = null,
+    cleanupFailure: CleanupFailure | null = null,
+  ) {
     super(message);
     this.name = 'WorkflowClosedError';
     this.workflowId = workflowId;
@@ -267,7 +280,31 @@ export class WorkflowClosedError extends Error {
     this.status = status;
     this.closedReason = closedReason;
     this.timeoutKind = timeoutKind;
+    this.cleanupFailure = cleanupFailure;
   }
+}
+
+/** The error that the cleanup of a cancelled run threw. */
+export interface CleanupFailure {
+  /** The error's type, for example `ActivityFailure`, when the Server knows it. */
+  readonly type: string | null;
+  /** The error's message. */
+  readonly message: string;
+}
+
+/** What the Server says about a failed cleanup; null if there was none. */
+function cleanupFailureOf(value: unknown): CleanupFailure | null {
+  if (value === null || typeof value !== 'object') {
+    return null;
+  }
+  const { type, message } = value as Record<string, unknown>;
+  return { type: text(type), message: text(message) ?? '' };
+}
+
+/** @internal The sentence for a run that closed without a result. */
+export function closedMessage(workflowId: string, status: string, closedReason: string | null, cleanup: CleanupFailure | null): string {
+  const closed = `workflow ${workflowId} closed as ${status}${closedReason === null ? '' : ` (${closedReason})`}`;
+  return cleanup === null ? closed : `${closed}: its cleanup failed: ${cleanup.type === null ? '' : `${cleanup.type}: `}${cleanup.message}`;
 }
 
 /**
@@ -1132,13 +1169,9 @@ export class WorkflowHandle<Result = unknown> {
       const message = text(record?.['message']) ?? text(answer['error']) ?? `workflow ${this.workflowId} failed`;
       return new WorkflowFailedError(this.workflowId, description.runId, message, record);
     }
-    return new WorkflowClosedError(
-      this.workflowId,
-      description.runId,
-      description.status,
-      description.closedReason,
-      `workflow ${this.workflowId} closed as ${description.status}${description.closedReason === null ? '' : ` (${description.closedReason})`}`,
-    );
+    const { status, closedReason, runId } = description;
+    const cleanup = cleanupFailureOf(answer['cleanup_failure']);
+    return new WorkflowClosedError(this.workflowId, runId, status, closedReason, closedMessage(this.workflowId, status, closedReason, cleanup), null, cleanup);
   }
 
   /**

@@ -50,6 +50,7 @@ import {
 } from './errors.ts';
 import {
   admitsPair,
+  cleanupOutcome,
   type Command,
   type DeliverScopeStep,
   FRAME_FIELDS,
@@ -1019,13 +1020,12 @@ function recordedChildFailure(eventType: string, payload: Record<string, unknown
   const workflowType = String(op.fields['workflow_type']);
   const exception = payload['exception'];
   const source = exception !== null && typeof exception === 'object' && !Array.isArray(exception) ? (exception as Record<string, unknown>) : {};
-  const closedReason = eventType === 'ChildRunCancelled' ? 'cancelled' : eventType === 'ChildRunTerminated' ? 'terminated' : 'failed';
-  const message =
-    text(payload['message']) ?? text(source['message']) ?? `child workflow ${workflowType} ${closedReason === 'failed' ? 'failed' : `was ${closedReason}`}`;
+  const ended = eventType === 'ChildRunCancelled' ? 'cancelled' : eventType === 'ChildRunTerminated' ? 'terminated' : 'failed';
+  const message = text(payload['message']) ?? text(source['message']) ?? `child workflow ${workflowType} ${ended === 'failed' ? 'failed' : `was ${ended}`}`;
   return new ChildWorkflowFailure(message, workflowType, {
     failureType: text(payload['exception_type']) ?? text(source['type']) ?? null,
     nonRetryable: payload['non_retryable'] === true || source['non_retryable'] === true,
-    closedReason,
+    closedReason: (ended === 'cancelled' ? text(payload['closed_reason']) : null) ?? ended,
     childWorkflowId: op.identity ?? text(payload['child_workflow_instance_id']),
     childRunId: text(payload['child_workflow_run_id']),
   });
@@ -5307,7 +5307,7 @@ class RunCore {
       null,
       (event) =>
         (event.event_type === 'WorkflowCompleted' && deepEqual(this.#recordedValue(event.payload['output'], event), result)) ||
-        this.#cancelledClose(event)
+        (this.#cancelledClose(event) && cleanupOutcome(event) !== 'failed')
           ? null
           : `the workflow completed with a different result than history records`,
       () => {
@@ -5320,13 +5320,26 @@ class RunCore {
   #commitFail(error: unknown): void {
     this.#refuseMisread(error);
     this.#push(
-      { kind: 'command', sequence: null, command: failWorkflowCommand(error, error !== null && error === this.#timeoutInterruption) },
+      { kind: 'command', sequence: null, command: failWorkflowCommand(error, this.#interruption(error)) },
       null,
       (event) => (event.event_type === 'WorkflowFailed' || this.#cancelledClose(event) ? null : 'the workflow failed where history records otherwise'),
       () => {
         this.#closed = true;
       },
     );
+  }
+
+  /**
+   * Which interruption ended the workflow, if `error` is one and hides no
+   * other error. Native records any other failure as a failed cleanup.
+   */
+  #interruption(error: unknown): 'cancellation' | 'timeout_cleanup' | null {
+    if (error !== null && error === this.#timeoutInterruption) {
+      return 'timeout_cleanup';
+    }
+    // A run that is cancelled inside a scope may end with the scope's error.
+    const cancelled = this.#runRequest?.delivered === true && this.#timeoutInterruption === null;
+    return cancelled && error instanceof CancelledError && error.cause === undefined ? 'cancellation' : null;
   }
 
   /**
@@ -7704,10 +7717,10 @@ function readHistoryBudget(record: unknown): HistoryBudget | undefined {
 
 /**
  * The `fail_workflow` command for workflow code that threw `error`.
- * `interrupted` marks the run's own timeout-cleanup interruption escaping
- * unchanged, which Native records as completed cleanup.
+ * `interruption` says that the run's own cancellation or timeout cleanup ended
+ * the workflow, which Native records as completed cleanup.
  */
-function failWorkflowCommand(error: unknown, interrupted = false): Command {
+function failWorkflowCommand(error: unknown, interruption: 'cancellation' | 'timeout_cleanup' | null = null): Command {
   const classified = classifyFailure(error);
   const message = errorMessage(classified === null ? error : classified.failure);
   const type = error instanceof Error ? error.name : 'Error';
@@ -7724,8 +7737,8 @@ function failWorkflowCommand(error: unknown, interrupted = false): Command {
     command['failed_step_sequence'] = boundary.sequence;
     command['failed_activity_execution_id'] = boundary.executionId;
   }
-  if (interrupted) {
-    command['failure'] = { interruption: 'timeout_cleanup' };
+  if (interruption !== null) {
+    command['failure'] = { interruption };
   }
   return command;
 }

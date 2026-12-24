@@ -325,7 +325,7 @@ describe('timeout cleanup', () => {
     assert.equal(replayed.outcome, 'completed');
   });
 
-  test('a cancellation request is cause cancellation, and its escape carries no marker', async () => {
+  test('a cancellation request is cause cancellation, and its escape carries its own marker', async () => {
     const cancelled = defineWorkflow('test.cleanup-cancelled', async (ctx) => {
       try {
         await ctx.sleep(3600);
@@ -338,7 +338,7 @@ describe('timeout cleanup', () => {
     const { results } = await drive(cancelled as Definition, [(h) => h.requestRunCancellation('operator')]);
     const closing = commands(results[1]).at(-1);
     assert.equal(closing?.type, 'fail_workflow');
-    assert.equal(closing?.['failure'], undefined);
+    assert.deepEqual(closing?.['failure'], { interruption: 'cancellation' });
   });
 
   test('the error says who cancelled the run, why, and how long the cleanup may take', async () => {

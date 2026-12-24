@@ -379,11 +379,10 @@ export function isRecordEvent(event: HistoryEvent): boolean {
     return false;
   }
   if (event.event_type === 'WorkflowCancelled') {
-    // After a delivered cooperative cancellation Native closes the run as
-    // cancelled for the workflow's own terminal command, unless the cleanup
-    // deadline passed first.
-    const cleanup = event.payload['cancellation_cleanup'];
-    return cleanup !== null && typeof cleanup === 'object' && (cleanup as Record<string, unknown>)['outcome'] !== 'deadline_expired';
+    // Native closes a run whose cancellation was requested as cancelled for
+    // the workflow's own terminal command. Any other outcome, such as a
+    // cleanup deadline that passed, is a close by the Server.
+    return WORKFLOW_ENDED.has(cleanupOutcome(event));
   }
   if (event.event_type === 'WorkflowTimedOut') {
     // During timeout cleanup Native closes the run as timed out for the
@@ -404,6 +403,15 @@ export function resumesAtAdmission(event: HistoryEvent): boolean {
   }
   const lower = (field: string): string => String(event.payload[field] ?? '').toLowerCase();
   return lower('wait_for') === 'accepted' || lower('operation_mode') === 'async';
+}
+
+/** What `cancellation_cleanup` says when the workflow ended the run itself: before the delivery, or with or without an error after it. */
+const WORKFLOW_ENDED: ReadonlySet<unknown> = new Set(['completed', 'failed', 'not_delivered']);
+
+/** The outcome of a cancelled run's cleanup that a `WorkflowCancelled` records, if any. */
+export function cleanupOutcome(event: HistoryEvent): unknown {
+  const cleanup = event.payload['cancellation_cleanup'];
+  return cleanup !== null && typeof cleanup === 'object' ? (cleanup as Record<string, unknown>)['outcome'] : undefined;
 }
 
 /**

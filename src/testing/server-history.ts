@@ -126,10 +126,14 @@ export class ServerHistory {
   /** A client requests the run's cooperative cancellation. */
   requestRunCancellation(reason: string | null = null, cancellation?: Record<string, unknown>): this {
     this.runCancellation = 'run-request-1';
+    this.#cancelReason = reason;
     this.add('CooperativeCancellationRequested', { workflow_command_id: this.runCancellation, reason, ...(cancellation === undefined ? {} : { cancellation }) });
     this.#propagate('root');
     return this;
   }
+
+  /** The reason that the caller gave for the cancellation. */
+  #cancelReason: string | null = null;
 
   /** Whether the run is in timeout cleanup, so Native closes it as timed out. */
   timeoutCleanup = false;
@@ -214,11 +218,28 @@ export class ServerHistory {
   /** Closes the run with its own end, or as cancelled once its cancellation was requested. */
   #end(type: 'WorkflowCompleted' | 'WorkflowFailed' | 'WorkflowContinuedAsNew', payload: Record<string, unknown>): void {
     if (this.#whole && this.runCancellation !== null) {
+      if (type === 'WorkflowFailed' && payload['interruption'] !== 'cancellation' && this.events.some((event) => event.event_type === 'CooperativeCancellationDelivered')) {
+        this.#cleanupFailed({ type: payload['exception_type'] ?? null, message: String(payload['message']) });
+        return;
+      }
       this.close('WorkflowCancelled', 'Cooperative cancellation completed.');
       return;
     }
     this.#closeOpen();
     this.add(type, payload);
+  }
+
+  /** Closes a cancelled run whose cleanup threw an error. */
+  #cleanupFailed(failure: { type: unknown; message: string }): void {
+    this.#closeOpen();
+    const reason = this.#cancelReason;
+    const failed = `The cleanup failed: ${failure.type === null ? '' : `${String(failure.type)}: `}${failure.message.slice(0, 1000)}`;
+    this.add('WorkflowCancelled', {
+      closed_reason: 'cleanup_failed',
+      ...(reason === null ? {} : { reason }),
+      message: `Workflow cancelled: ${reason === null ? failed : `${reason} (${failed})`}`,
+      cancellation_cleanup: { request_id: this.runCancellation, outcome: 'failed', failure },
+    });
   }
 
   add(event_type: string, payload: Record<string, unknown>): this {
@@ -682,7 +703,13 @@ export class ServerHistory {
             const marker = (command['failure'] as Record<string, unknown> | undefined)?.['interruption'];
             this.add('WorkflowTimedOut', { timeout_cleanup: { outcome: marker === 'timeout_cleanup' ? 'completed' : 'failed', timeout_kind: 'execution' } });
           } else {
-            this.#end('WorkflowFailed', { message: command['message'], exception_type: command['exception_type'], non_retryable: command['non_retryable'] === true, exception: command['exception'] });
+            this.#end('WorkflowFailed', {
+              message: command['message'],
+              exception_type: command['exception_type'],
+              non_retryable: command['non_retryable'] === true,
+              exception: command['exception'],
+              ...(command['failure'] as Record<string, unknown> | undefined),
+            });
           }
           break;
         default:
