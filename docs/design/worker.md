@@ -296,6 +296,22 @@ is gone stops it at once.
   silent can't hold the worker. A worker without `pollTimeoutSeconds` can't
   learn the Server's `DW_WORKER_POLL_TIMEOUT`, so it allows 75 seconds and then
   repeats the poll without a warning, in case an operator set a longer wait.
+- **Lease renewals.** From the claim until the outcome is reported, the worker
+  renews an activity's lease with `renew-lease`, whether or not its function
+  sends heartbeats: when a third of the time left is over, and every 30 seconds
+  at the latest, as the Python SDK does. The first lease of a step in a cancelled
+  run is 10 seconds. An ordinary renewal gives 300, but a heartbeat gives 10
+  again, so each answer plans the next renewal.
+  - A renewal records nothing and moves no deadline. An activity with a
+    `heartbeatTimeout` that sends no heartbeats still times out.
+  - A refusal aborts the activity's signal: with `cancelled` if it says
+    `cancel_requested`, otherwise with `lease_lost` or `session_lost`. If the
+    function returns a value all the same, the worker still sends it, and the
+    Server alone decides: it refuses the outcome of an attempt that isn't current.
+  - Without an answer, the renewal is repeated until the lease is over. Then the
+    signal aborts with `lease_lost`.
+  - The renewals end when the signal aborts, so also at the end of the shutdown
+    grace period. No timer is left that could keep the process alive.
 - **Activity heartbeats** aren't repeated. `context.heartbeat()` rejects, and
   the activity decides what to do, as in the Go and Python SDKs.
 - **Local activities** go on while the Server gives no answer to a lease
@@ -623,9 +639,8 @@ implementation. The function receives an `ActivityContext`:
   `cancelled` (Native answers so once the run, or the activity's
   cancellation scope, is cancelled); `can_continue: false` or a 409 aborts it
   with `session_lost` (when the refusal reason indicates session loss) or
-  `lease_lost`. An activity sees a cancellation only at a heartbeat, so a
-  `wait_cancellation_completed` activity should heartbeat. If it doesn't, the
-  workflow sees the cancellation when the function has ended by itself.
+  `lease_lost`. Without heartbeats, an activity sees a cancellation when its
+  lease is renewed next, so after 30 seconds at the latest;
 - `lastHeartbeatCheckpoint()`: the last heartbeat details an earlier
   attempt recorded, for a retry to resume from; see
   [Heartbeat resume](#heartbeat-resume).

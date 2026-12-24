@@ -185,17 +185,27 @@ export class NoWorkerSessionError extends Error {
   }
 }
 
-/** The context an activity implementation receives as its first argument. */
+/**
+ * The context an activity implementation receives as its first argument.
+ *
+ * An activity may run for as long as its timeouts allow: the worker renews
+ * its lease by itself, every 30 seconds at the latest. It can't do that while
+ * the activity blocks the event loop, and the Server may then start the
+ * activity again on another worker, so move long computations to a worker
+ * thread.
+ */
 export interface ActivityContext {
   /** What the worker knows about this attempt. */
   readonly info: ActivityInfo;
   /**
    * Aborts when the attempt should stop: cancellation, worker shutdown or a
-   * lost lease. `signal.reason` is an {@link ActivityStopped}.
+   * lost lease. The worker hears of a cancellation when it renews the lease or
+   * the activity sends a heartbeat. `signal.reason` is an {@link ActivityStopped}.
    */
   readonly signal: AbortSignal;
   /**
-   * Records a heartbeat. The Server's answer tells the worker whether the
+   * Records a heartbeat, which an activity with a `heartbeatTimeout` must send
+   * in time. The Server's answer tells the worker whether the
    * attempt was cancelled, which aborts `signal`. When the Server doesn't
    * answer within 10 seconds or is unavailable, this heartbeat is lost and the
    * worker logs a warning: the activity goes on until its lease ends, which

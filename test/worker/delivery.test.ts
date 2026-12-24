@@ -1007,3 +1007,124 @@ describe('a worker that stops while an activity runs', () => {
     });
   }
 });
+
+describe('The lease of a running activity', () => {
+  /** What the Server answers to a renewal or a heartbeat that leaves `ms` of lease. */
+  const held = (ms: number): Answer => ({ status: 200, body: { can_continue: true, cancel_requested: false, lease_renewed: true, server_time: inMs(0), lease_expires_at: inMs(ms) } });
+  const claim = (ms: number, extra: Record<string, unknown> = {}): Record<string, unknown> => task({ lease_expires_at: inMs(ms), ...extra });
+  /** Runs for `ms` or until its signal aborts, and never sends a heartbeat. */
+  const silent = (ms: number, seen: { reason?: unknown } = {}): ActivityImplementation<[], string> =>
+    implementActivity(charge, async (ctx) => {
+      for (const over = Date.now() + ms; Date.now() < over && !ctx.signal.aborted; ) {
+        await settle(5);
+      }
+      seen.reason = ctx.signal.reason;
+      return 'charged';
+    });
+
+  test('is renewed without a heartbeat for as long as the activity runs, and no longer', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', ...Array.from({ length: 100 }, () => () => held(150)));
+    server.activityTasks.push(claim(150));
+    const { subject } = worker(server, { activities: [silent(500)] });
+    await running(subject, async () => {
+      await server.until('/at-x/complete');
+      const renewed = server.calls('/at-x/renew-lease');
+      assert.ok(renewed.length >= 4, String(renewed.length));
+      assert.deepEqual(Object.keys(renewed[0]?.body ?? {}).sort(), ['activity_attempt_id', 'lease_owner', 'registration_token']);
+      await settle();
+      assert.equal(server.calls('/at-x/renew-lease').length, renewed.length);
+    });
+    assert.equal(server.calls('/at-x/heartbeat').length, 0);
+  });
+
+  test('is renewed in time after a heartbeat made it shorter', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', () => held(150));
+    script(server, '/at-x/renew-lease', () => held(60_000));
+    server.activityTasks.push(claim(60_000));
+    const beatsOnce = implementActivity(charge, async (ctx) => {
+      await ctx.heartbeat();
+      await settle(300);
+      return 'charged';
+    });
+    await running(worker(server, { activities: [beatsOnce] }).subject, async () => {
+      await server.until('/at-x/complete');
+    });
+    assert.equal(server.calls('/at-x/renew-lease').length, 1);
+  });
+
+  for (const [title, refusal, reason] of [
+    ['a cancellation', { reason: 'activity_cancelled', cancel_requested: true, can_continue: false }, 'cancelled'],
+    ['an attempt that another worker has', { reason: 'stale_attempt', cancel_requested: false, can_continue: false }, 'lease_lost'],
+    ['a heartbeat timeout', { reason: 'heartbeat_timeout', cancel_requested: false, can_continue: false }, 'lease_lost'],
+  ] as const) {
+    test(`${title} in the answer to a renewal stops the activity`, async () => {
+      const server = new FakeServer();
+      script(server, '/at-x/renew-lease', () => ({ status: 409, body: refusal }));
+      server.activityTasks.push(claim(150));
+      const seen: { reason?: unknown } = {};
+      const { subject } = worker(server, { activities: [silent(2_000, seen)] });
+      await running(subject, async () => {
+        while (seen.reason === undefined) {
+          await settle(5);
+        }
+      });
+      assert.ok(seen.reason instanceof ActivityStopped && seen.reason.reason === reason, String(seen.reason));
+      assert.equal(server.calls('/at-x/renew-lease').length, 1);
+    });
+  }
+
+  test('is asked for again while the Server gives no answer', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', lost, () => outage(), () => held(60_000));
+    server.activityTasks.push(claim(3_000));
+    const { subject, lines } = worker(server, { activities: [silent(2_500)] });
+    await running(subject, async () => {
+      await server.until('/at-x/complete', 1, 5_000);
+    });
+    assert.equal(server.calls('/at-x/renew-lease').length, 3);
+    assert.equal(lines.filter((line) => line.message.startsWith('an activity lease renewal got no answer')).length, 1);
+  });
+
+  test('ends the activity when it is over and the Server never answered', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', ...Array.from({ length: 1_000 }, () => lost));
+    server.activityTasks.push(claim(300));
+    const seen: { reason?: unknown } = {};
+    const began = Date.now();
+    await running(worker(server, { activities: [silent(2_500, seen)] }).subject, async () => {
+      while (seen.reason === undefined) {
+        await settle(5);
+      }
+    });
+    assert.ok(seen.reason instanceof ActivityStopped && seen.reason.reason === 'lease_lost', String(seen.reason));
+    assert.ok(Date.now() - began >= 250);
+  });
+
+  test('is renewed during the shutdown grace period, and not after it', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', ...Array.from({ length: 100 }, () => () => held(90)));
+    server.activityTasks.push(claim(90));
+    let started = false;
+    const deaf = implementActivity(charge, async () => {
+      started = true;
+      await settle(900);
+      return 'charged';
+    });
+    const { subject } = worker(server, { activities: [deaf], activityShutdownGraceMs: 300 });
+    const stop = new AbortController();
+    const ended = subject.run({ signal: stop.signal });
+    while (!started) {
+      await settle(5);
+    }
+    const before = server.calls('/at-x/renew-lease').length;
+    stop.abort();
+    await settle(450);
+    const after = server.calls('/at-x/renew-lease').length;
+    assert.ok(after >= before + 3, `${before}, ${after}`);
+    await settle(200);
+    assert.equal(server.calls('/at-x/renew-lease').length, after);
+    await ended;
+  });
+});

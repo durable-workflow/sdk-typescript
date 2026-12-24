@@ -517,6 +517,13 @@ function retryable(error: unknown): boolean {
 
 /** How long a request that only needs a short answer may take: a worker heartbeat, or a lease renewal. */
 const HEARTBEAT_TIMEOUT_MS = 10_000;
+/**
+ * How often a running activity's lease is renewed at least. A shorter lease is
+ * renewed when a third of it is over. The Python SDK has the same times.
+ */
+const LEASE_RENEWAL_MS = 30_000;
+/** The least time a lease renewal waits for its answer, however little of the lease is left. */
+const MIN_RENEWAL_TIMEOUT_MS = 1_000;
 /** How long any other request may take, except a poll. */
 const REQUEST_TIMEOUT_MS = 30_000;
 /**
@@ -619,6 +626,15 @@ const undecided = (error: unknown): boolean => transient(error) || tokenRefused(
  */
 function unanswered(error: unknown): boolean {
   return transient(error) || tokenRefused(error) || (error instanceof ServerError && (error.status >= 500 || error.status === 429 || error.status === 408));
+}
+
+/** The lease of a running activity, which the worker renews. */
+interface LeaseRenewal {
+  readonly controller: AbortController;
+  readonly heldSession: HeldWorkerSession | null;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** How many renewals in a row got no answer. */
+  failures: number;
 }
 
 /** What a run waits for when it cancelled an activity: the request to confirm, and until when, on this process's monotonic clock. */
@@ -1207,7 +1223,9 @@ export class Worker {
   #activeActivityTasks = 0;
   /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
   readonly #leases = new WeakMap<object, number>();
-  /** Activities whose last heartbeat got no answer. */
+  /** Running activities whose lease the worker renews. */
+  readonly #renewals = new Map<ActivityTask, LeaseRenewal>();
+  /** Activities whose last heartbeat or lease renewal got no answer. */
   readonly #missedHeartbeats = new WeakSet<ActivityTask>();
 
   constructor(options: WorkerOptions) {
@@ -3579,6 +3597,7 @@ export class Worker {
     try {
       await this.#runActivity(task, controller);
     } finally {
+      this.#endRenewal(task);
       this.#activityControllers.delete(controller);
       this.#activeActivityTasks--;
     }
@@ -3608,9 +3627,12 @@ export class Worker {
       }
       sessionEnded = true;
       if (this.#sessions.end(heldSession)) {
+        // The Server refuses to renew an activity whose session is closed.
+        this.#endRenewal(task);
         await this.#closeHeldSession(heldSession, heldSession.closeReason ?? 'closed_by_activity');
       }
     };
+    this.#keepLease(task, controller, heldSession);
     const implementation = this.#activities.get(task.activity_type);
     if (implementation === undefined) {
       await finishSession();
@@ -3863,9 +3885,14 @@ export class Worker {
       if (!unanswered(error)) {
         throw error;
       }
-      this.#missedHeartbeat(task, controller, error);
+      this.#missedHeartbeat(task, controller, 'heartbeat', error);
       return;
     }
+    this.#heldAttempt(task, controller, heldSession, answer, sentAt, startedAt);
+  }
+
+  /** Takes the Server's answer to a heartbeat or a lease renewal: the attempt goes on with a new lease, or stops. */
+  #heldAttempt(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null, answer: Record<string, unknown>, sentAt: number, startedAt: number): void {
     if (this.#missedHeartbeats.delete(task)) {
       this.#logger.info?.('activity heartbeats reach the Server again', { taskId: task.task_id, activityType: task.activity_type });
     }
@@ -3880,8 +3907,73 @@ export class Worker {
     }
     this.#holdLease(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time'] ?? answer['last_heartbeat_at']));
     if (heldSession !== null) {
-      // Activity heartbeats also renew the session lease on the Server.
+      // Both also renew the session lease on the Server.
       heldSession.renewedAtMs = startedAt;
+    }
+    this.#renewLater(task);
+  }
+
+  /**
+   * Renews the lease of an activity from its claim until its outcome is
+   * reported or its signal aborts. A renewal is no heartbeat: the Server
+   * records nothing, and the activity's timeouts go on.
+   */
+  #keepLease(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null): void {
+    this.#renewals.set(task, { controller, heldSession, timer: undefined, failures: 0 });
+    controller.signal.addEventListener('abort', () => this.#endRenewal(task), { once: true });
+    this.#renewLater(task);
+  }
+
+  #endRenewal(task: ActivityTask): void {
+    clearTimeout(this.#renewals.get(task)?.timer);
+    this.#renewals.delete(task);
+  }
+
+  /** Plans the next renewal. A heartbeat plans it anew, because its lease can be shorter than the one before. */
+  #renewLater(task: ActivityTask, delayMs = Math.min((this.#claimEnds(task) - performance.now()) / 3, LEASE_RENEWAL_MS)): void {
+    const renewal = this.#renewals.get(task);
+    if (renewal !== undefined) {
+      clearTimeout(renewal.timer);
+      renewal.timer = setTimeout(() => void this.#renewLease(task, renewal), Math.max(delayMs, 0));
+    }
+  }
+
+  async #renewLease(task: ActivityTask, renewal: LeaseRenewal): Promise<void> {
+    const { controller, heldSession } = renewal;
+    const lease = this.#leases.get(task);
+    const startedAt = Date.now();
+    const sentAt = performance.now();
+    const left = this.#claimEnds(task) - sentAt;
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.#transport.request<Record<string, unknown>>('renew activity lease', `/worker/activity-tasks/${segment(task.task_id)}/renew-lease`, {
+        plane: 'worker',
+        body: this.#activityFence(task),
+        // Half of what is left, so that there is time for another attempt.
+        timeoutMs: Math.round(Math.max(Math.min(left / 2, HEARTBEAT_TIMEOUT_MS), MIN_RENEWAL_TIMEOUT_MS)),
+      });
+    } catch (error) {
+      if (this.#renewals.get(task) !== renewal) {
+        return;
+      }
+      if (error instanceof ServerError && !unanswered(error)) {
+        if (error.body?.['cancel_requested'] === true) {
+          this.#stopActivity(controller, 'cancelled', 'the activity was cancelled');
+        } else {
+          this.#stopActivityForReason(controller, heldSession, error.reason, `the Server refused to renew the lease (${error.reason})`);
+        }
+        return;
+      }
+      this.#missedHeartbeat(task, controller, 'lease renewal', error);
+      renewal.failures++;
+      const wanted = tokenRefused(error) ? backoff(renewal.failures) : repeatDelay(renewal.failures, error);
+      this.#renewLater(task, Math.min(wanted, this.#claimEnds(task) - performance.now()));
+      return;
+    }
+    renewal.failures = 0;
+    // A heartbeat was answered in the meantime: its lease may be the later one, and it planned the next renewal.
+    if (this.#renewals.get(task) === renewal && this.#leases.get(task) === lease) {
+      this.#heldAttempt(task, controller, heldSession, answer, sentAt, startedAt);
     }
   }
 
@@ -3920,17 +4012,17 @@ export class Worker {
   }
 
   /**
-   * A heartbeat got no answer. That says nothing about the claim, so the
+   * A heartbeat or a lease renewal got no answer. That says nothing about the claim, so the
    * activity goes on until the lease ends that the Server last confirmed.
    */
-  #missedHeartbeat(task: ActivityTask, controller: AbortController, error: unknown): void {
+  #missedHeartbeat(task: ActivityTask, controller: AbortController, request: 'heartbeat' | 'lease renewal', error: unknown): void {
     if (performance.now() >= this.#claimEnds(task)) {
-      this.#stopActivity(controller, 'lease_lost', `the Server answered no heartbeat until the lease ended (${String(error)})`);
+      this.#stopActivity(controller, 'lease_lost', `the Server answered no ${request} until the lease ended (${String(error)})`);
       return;
     }
     if (!this.#missedHeartbeats.has(task)) {
       this.#missedHeartbeats.add(task);
-      this.#logger.warn?.('an activity heartbeat got no answer; the activity goes on while its lease lasts', {
+      this.#logger.warn?.(`an activity ${request} got no answer; the activity goes on while its lease lasts`, {
         taskId: task.task_id,
         activityType: task.activity_type,
         error: String(error),
@@ -3997,6 +4089,7 @@ export class Worker {
    */
   async #reportActivity(task: ActivityTask, action: 'complete' | 'fail', fields: Record<string, unknown>, withoutCauses?: Record<string, unknown>): Promise<void> {
     this.#reported.add(task);
+    this.#endRenewal(task);
     const operation = `${action} activity task`;
     const named = { taskId: task.task_id, activityType: task.activity_type };
     let body = { ...this.#activityFence(task), ...fields };

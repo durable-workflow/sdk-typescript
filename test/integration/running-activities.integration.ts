@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineWorkflow, implementActivity, Worker, WorkerIdInUseError, type WorkerOptions } from '../../src/index.ts';
+import { ActivityFailure, ActivityStopped, defineActivity, defineWorkflow, implementActivity, Worker, WorkerIdInUseError, type WorkerOptions } from '../../src/index.ts';
 import { client, closed, registered, serverToken, serverUrl, skip, stagedPatches, start, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[number, number], number>('running.work');
@@ -159,6 +159,73 @@ async function supersededDuringOutage(seconds: number): Promise<void> {
   assert.deepEqual(registrations, { first: 2, second: 1 });
 }
 
+const cancelled = defineWorkflow('running.cancelled', async (ctx, seconds: number): Promise<void> => {
+  try {
+    await ctx.activity(work, 0, 300);
+  } finally {
+    await ctx.cancellationShield(() => ctx.activity(work, 1, seconds));
+  }
+});
+
+/**
+ * Cancels a run while its activity runs, which sends no heartbeats and
+ * must notice anyway. The cleanup takes much longer than the 10 seconds for
+ * which the Server first leases it.
+ */
+async function cleansUpOnce(seconds: number): Promise<void> {
+  const queue = unique('cleanup');
+  const starts = [0, 0];
+  let stopped: unknown;
+  let running = (): void => undefined;
+  const started = new Promise<void>((resolve) => {
+    running = resolve;
+  });
+  const activity = implementActivity(work, async (context, index, duration) => {
+    starts[index] = (starts[index] as number) + 1;
+    running();
+    for (const end = Date.now() + duration * 1000; Date.now() < end && !context.signal.aborted; ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    stopped ??= context.signal.reason;
+    return index;
+  });
+  await withWorker({ taskQueue: queue, workflows: [cancelled], activities: [activity] }, async () => {
+    await registered(queue);
+    await start(queue, cancelled.name, queue, [seconds]);
+    await started;
+    await client().handle(queue).cancel('no longer wanted');
+    const description = await closed(queue, (seconds + 60) * 1000);
+    assert.deepEqual([description['status'], description['closed_reason']], ['cancelled', 'cancelled']);
+  });
+  assert.deepEqual(starts, [1, 1]);
+  assert.ok(stopped instanceof ActivityStopped && stopped.reason === 'cancelled', String(stopped));
+}
+
+/** An activity that has to send heartbeats and sends none: the worker's own renewals don't count. */
+async function timesOutWithoutHeartbeats(): Promise<void> {
+  const queue = unique('silent');
+  const silent = defineActivity<[], void>('running.silent', { heartbeatTimeout: 5, retryPolicy: { maxAttempts: 1 } });
+  const waits = defineWorkflow('running.waits', async (ctx) => {
+    try {
+      await ctx.activity(silent);
+      return 'done';
+    } catch (error) {
+      return error instanceof ActivityFailure ? error.timeoutKind : String(error);
+    }
+  });
+  const activity = implementActivity(silent, async (context) => {
+    for (const end = Date.now() + 60_000; Date.now() < end && !context.signal.aborted; ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  });
+  await withWorker({ taskQueue: queue, workflows: [waits], activities: [activity] }, async () => {
+    await registered(queue);
+    await start(queue, waits.name, queue, []);
+    assert.equal((await closed(queue, 50_000))['status'], 'completed');
+    assert.equal(await client().handle(queue).result(), 'heartbeat');
+  });
+}
+
 describe('Running activities', { skip, concurrency: true }, () => {
   test('an activity that spans several worker heartbeats runs once', async () => {
     await eachRunsOnce(1, 35);
@@ -183,6 +250,14 @@ describe('Running activities', { skip, concurrency: true }, () => {
 
   test('an activity runs once when another worker supersedes its worker during an outage', async () => {
     await supersededDuringOutage(75);
+  });
+
+  test('a cleanup that takes longer than its first lease runs once', async () => {
+    await cleansUpOnce(35);
+  });
+
+  test('an activity that sends no heartbeats still exceeds its heartbeat timeout', async () => {
+    await timesOutWithoutHeartbeats();
   });
 
   test('a worker whose id another one takes finishes its activity and stops', async () => {

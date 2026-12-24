@@ -38,6 +38,15 @@ Server is older.
   - `WorkflowTestEnvironment` retries in the same way. If an activity without a limit has
     failed 100 times in a row and the run waits for nothing else, the test fails and shows
     the activity's last error.
+- **A long activity no longer starts again while it still runs.** The worker now renews the
+  lease of every running activity by itself. Until now, only `ctx.heartbeat()` did. An
+  activity without heartbeats started again after 5 minutes, and one that cleans up after a
+  cancellation after 10 seconds.
+  - `heartbeatTimeout` works as before: an activity that has one must send heartbeats.
+  - An activity without heartbeats now notices a cancellation too: `ctx.signal` aborts
+    within 30 seconds.
+  - The worker can't renew a lease while code blocks the event loop, so move long
+    computations to a worker thread.
 - **A condition opens once and waits until it's true.** Until now, each signal closed it, and
   the SDK opened it again if it was still false. History has one `ConditionWaitOpened` now,
   however many signals arrive, and a time limit keeps running.
