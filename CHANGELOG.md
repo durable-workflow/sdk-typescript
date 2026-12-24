@@ -16,6 +16,11 @@
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
+- **An update no longer stops a run whose task ended early.** If a workflow task got an update
+  and delivered the cancellation of a scope, and then ended before the Server had its
+  result, the next attempt left out the update's answer. The Server refused each attempt
+  with `update_not_answered`. That could happen if the run was cancelled in between, or if
+  the worker stopped.
 - **`nonRetryableErrorTypes` of a local activity ignores spaces at the ends of a type,** as it
   does for other activities.
 
