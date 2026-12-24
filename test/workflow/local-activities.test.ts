@@ -381,6 +381,36 @@ describe('local activity replay', () => {
   });
 });
 
+for (const cancelled of ['run', 'scope'] as const) {
+  test(`in a cleanup that another worker takes over, a local activity runs after the signals of that task: the ${cancelled} was cancelled`, async () => {
+    const definition = defineWorkflow('test.local.cleanup', async (ctx) => {
+      try {
+        await (cancelled === 'run'
+          ? ctx.sleep(600)
+          : ctx.cancellationScope(async (scope) => {
+              ctx.setSignalHandler('stop', () => scope.cancel('stop'));
+              await scope.sleep(600);
+            }));
+      } catch {
+        const charged = await ctx.localActivity(charge, 1);
+        return [charged, await ctx.waitForSignal(note, { timeout: 5 })];
+      }
+      return 'not cancelled';
+    }) as Definition;
+    // The first worker delivers the cancellation, and is lost before the activity ends.
+    const { history } = await drive(definition, cancelled === 'run' ? [(h) => h.requestRunCancellation('stop')] : [(h) => void h.signal('stop'), () => undefined], runOptions(localRoutes(() => null)));
+    history.events.length = history.events.findIndex(({ event_type }) => event_type === (cancelled === 'run' ? 'CooperativeCancellationDelivered' : 'CancellationScopeDelivered')) + 1;
+    assert.notEqual(history.events.length, 0);
+    history.signal('note', ['now']);
+    history.handOut();
+    const run = new WorkflowRun(definition, runOptions(localRoutes(() => completed(2))));
+    const result = await run.activate(history.events);
+    run.dispose();
+    assert.deepEqual(result.outcome === 'completed' ? result.result : result, [2, ['now']]);
+    assert.deepEqual(commands(result).map(({ type }) => type), ['record_local_activity', 'complete_workflow']);
+  });
+}
+
 describe('refused local activity shapes', () => {
   const cases: Array<[string, (ctx: Parameters<Parameters<typeof defineWorkflow>[1]>[0]) => Promise<unknown>, string, RegExp]> = [
     ['in a cancellation scope', (ctx) => ctx.cancellationScope((scope) => scope.localActivity(charge, 1)), 'unsupported_operation', /cancellation scope/],
