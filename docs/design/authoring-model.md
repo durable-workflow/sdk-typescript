@@ -535,8 +535,6 @@ The outcome counts, and the next step sees the cancellation, in these cases:
 
 - The outcome came before the request.
 - History has a later step, so an earlier task went on from the outcome.
-- History has the delivery at a later step. Server 3.76.0 refused it at a group
-  or race that holds a child or a condition.
 - The step started after a scope had seen its cancellation, so it's a cleanup.
 
 **A cancellation that arrives before the next step.** The request can be
@@ -625,30 +623,6 @@ in the Server). A task then runs in this order:
   between the two, and replay goes on from the condition first, as the task did.
 - If a cancellation of the run is requested, a true condition is still recorded,
   by itself. The next task delivers the cancellation in place of the next step.
-
-### Runs that began on Server 3.76.0
-
-Until Server 3.78.0, replay also follows what SDK 0.6.2 and Server 3.76.0
-recorded. `test/workflow/upgrade.test.ts` has runs from a real upgrade.
-
-- Each signal closed the newest open condition, and SDK 0.6.2 opened it again
-  if it was still false, with the same `condition_wait_occurrence_id`. Such a
-  reopening is the same wait. In a race or a group it keeps the place of its
-  first opening. `resolve_condition_wait` names the sequence of the last one.
-- A condition or a race that was already decided left nothing in history. SDK
-  0.6.2 recorded an empty side effect before the next one, to tell them apart.
-- Such a condition let the workflow go on before any other new step of its task
-  was recorded. So it passes before the steps that stand before it, unless
-  history has fewer steps than those. How many a step has is read from history:
-  a race that a signal decided before it was sent has none.
-- A signal was recorded when its task completed, and so after an outcome that
-  came while the task ran, and after a scope that the task opened.
-- A signal wait right behind a condition that opened again was sent, although
-  its signal had just been applied. The next task gave it the signal.
-
-Branches that run at once under `Promise.all()` aren't followed. SDK 0.6.2
-refused them unless none had to wait, and then recorded their steps in an order
-that this SDK doesn't reproduce for a true condition before an arrived signal.
 
 ## Waits as combinator members
 
