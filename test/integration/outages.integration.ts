@@ -55,8 +55,9 @@ const nested = defineWorkflow(
 );
 
 const work = defineActivity<[number], string>('outage.work');
+const once = defineActivity<[number], string>('outage.work', { retryPolicy: { maxAttempts: 1 } });
 const single = defineWorkflow('outage.single', async (ctx, ms: number): Promise<string> => ctx.activity(work, ms));
-const failing = defineWorkflow('outage.failing', async (ctx): Promise<string> => ctx.activity(work, -1).catch((error: unknown) => (error as Error).name));
+const failing = defineWorkflow('outage.failing', async (ctx): Promise<string> => ctx.activity(once, -1).catch((error: unknown) => (error as Error).name));
 
 /** Runs one workflow on a worker whose requests go through `fetchFor`, and returns what happened. */
 async function run(
@@ -288,7 +289,7 @@ describe('outages against a real Native Server', { skip }, () => {
       // The Server leases the tasks of a run that is being cancelled for 10 seconds. The poll waits longer.
       await new Promise((resolve) => setTimeout(resolve, 12_000));
       lose = true;
-      await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 60 });
+      await handle.cancel('stop', { cleanupTimeoutSeconds: 60 });
       await assert.rejects(handle.result());
       assert.ok((sent[1] as number) - (sent[0] as number) < 5_000, `sent again after ${(sent[1] as number) - (sent[0] as number)} ms`);
     });

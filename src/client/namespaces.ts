@@ -19,7 +19,7 @@ export interface NamespaceTimeouts {
   /**
    * The maximum workflow execution timeout, 1 to 3,153,600,000 seconds. A new
    * start that omits the timeout gets it, and a larger request is lowered to
-   * it. `null` sets no maximum. Native 3.51.0 and later.
+   * it. `null` sets no maximum.
    */
   maxWorkflowExecutionTimeoutSeconds?: number | null;
   /** The same for the workflow run timeout. */

@@ -172,10 +172,10 @@ describe('the replay-aware logger', () => {
     run.dispose();
     // The signal arrived while the first task ran, so Native recorded it
     // before the task's condition wait.
-    const claim = history.signal(go.name, ['carol']);
+    history.signal(go.name, ['carol']);
     history.record(first.steps);
     run = new WorkflowRun(handled, options({ logger: logs }));
-    const second = await run.activate(history.events, claim);
+    const second = await run.activate(history.events, history.handOut());
     run.dispose();
     assert.equal(second.outcome, 'completed', JSON.stringify(second));
     assert.deepEqual(logs.messages(), ['waiting', 'signal', 'done']);

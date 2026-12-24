@@ -102,7 +102,7 @@ export class ActivityHeartbeatCheckpoint {
 
   /**
    * The heartbeat's `details`, as the Server recorded them: a fresh copy on
-   * every call. Native 3.71.0 records a flat object of string, number,
+   * every call. The Server records a flat object of string, number,
    * boolean and null values, with keys of 1 to 64 characters from
    * `A-Z a-z 0-9 _ . : -` that are not integers, and strings cut to 191
    * characters; it drops other entries, so the checkpoint holds only what
@@ -144,6 +144,22 @@ export class ActivityOutcomesLostError extends Error {
 }
 
 /**
+ * Another process registered the worker ID of this worker, so this one stopped.
+ * `worker.run()` rejects with it. Give each worker process an ID of its own, or
+ * leave `workerId` out.
+ */
+export class WorkerIdInUseError extends Error {
+  /** The ID that both processes use. */
+  readonly workerId: string;
+
+  constructor(workerId: string, options?: ErrorOptions) {
+    super(`another process has registered the worker ID ${JSON.stringify(workerId)}, so this worker stops: give each worker process a workerId of its own`, options);
+    this.name = 'WorkerIdInUseError';
+    this.workerId = workerId;
+  }
+}
+
+/**
  * Thrown by {@link ActivityContext.lastHeartbeatCheckpoint} when the attempt
  * carries no checkpoint information at all: the Server does not advertise
  * `activity_heartbeat_resume`, the claim does not carry it, or the attempt is
@@ -169,17 +185,27 @@ export class NoWorkerSessionError extends Error {
   }
 }
 
-/** The context an activity implementation receives as its first argument. */
+/**
+ * The context an activity implementation receives as its first argument.
+ *
+ * An activity may run for as long as its timeouts allow: the worker renews
+ * its lease by itself, every 30 seconds at the latest. It can't do that while
+ * the activity blocks the event loop, and the Server may then start the
+ * activity again on another worker, so move long computations to a worker
+ * thread.
+ */
 export interface ActivityContext {
   /** What the worker knows about this attempt. */
   readonly info: ActivityInfo;
   /**
    * Aborts when the attempt should stop: cancellation, worker shutdown or a
-   * lost lease. `signal.reason` is an {@link ActivityStopped}.
+   * lost lease. The worker hears of a cancellation when it renews the lease or
+   * the activity sends a heartbeat. `signal.reason` is an {@link ActivityStopped}.
    */
   readonly signal: AbortSignal;
   /**
-   * Records a heartbeat. The Server's answer tells the worker whether the
+   * Records a heartbeat, which an activity with a `heartbeatTimeout` must send
+   * in time. The Server's answer tells the worker whether the
    * attempt was cancelled, which aborts `signal`. When the Server doesn't
    * answer within 10 seconds or is unavailable, this heartbeat is lost and the
    * worker logs a warning: the activity goes on until its lease ends, which
@@ -192,10 +218,7 @@ export interface ActivityContext {
   /**
    * The last heartbeat with details that an earlier attempt of this activity
    * recorded, so a retry can resume from it, or `null` on a first attempt
-   * and on a retry whose earlier attempts recorded no details. The worker
-   * declares `activity_heartbeat_resume` when the Server advertises it
-   * (Native 3.71.0 and later), and the Server then carries the checkpoint in
-   * the claim of every retry. Throws {@link ActivityHeartbeatResumeUnavailable}
+   * and on a retry whose earlier attempts recorded no details. Throws {@link ActivityHeartbeatResumeUnavailable}
    * when the claim carries no checkpoint information, which is always the
    * case for a local activity, as in the Go and Rust SDKs.
    *

@@ -3,6 +3,7 @@
 
 import { CodecError } from '../codec/errors.ts';
 import type { ActivityFailureCause } from '../failure.ts';
+import type { HostFeature } from './protocol.ts';
 
 /**
  * Why the SDK refused an authored shape. Every refusal happens before a
@@ -30,8 +31,7 @@ export type RefusalKind =
   /** A durable call was made after the workflow completed or failed. */
   | 'operation_after_completion'
   /** A scope cancellation reached an await this SDK cannot deliver at. */
-  | 'unsupported_delivery_boundary'
-  /** The Server does not advertise a capability the shape needs. */
+  /** The worker lacks an option that the shape needs, or the test environment doesn't have it. */
   | 'unsupported_capability'
   /** An operation this SDK does not implement. */
   | 'unsupported_operation'
@@ -56,18 +56,18 @@ export interface Refusal {
   message: string;
   /** Always `true`: the refusal happened before any step was sent. */
   before_steps: true;
-  /** For `unsupported_capability`, the Server capability the shape needs. */
-  capability?: string;
+  /** For `unsupported_capability`, what the shape needs. */
+  capability?: HostFeature;
 }
 
 /** A typed authoring error: the workflow's shape cannot be expressed on the wire. */
 export class WorkflowShapeError extends Error {
   /** Why the shape was refused. */
   readonly kind: RefusalKind;
-  /** The Server capability the shape needs, when that is the reason. */
-  readonly capability: string | undefined;
+  /** What the shape needs and the run's host lacks, when that is the reason. */
+  readonly capability: HostFeature | undefined;
 
-  constructor(kind: RefusalKind, message: string, capability?: string) {
+  constructor(kind: RefusalKind, message: string, capability?: HostFeature) {
     super(message);
     this.name = 'WorkflowShapeError';
     this.kind = kind;
@@ -118,6 +118,41 @@ export class UnsupportedWorkflowPatchError extends Error {
   }
 }
 
+/** Who cancelled a run, and why, as the Server recorded it with the request. */
+export interface CancellationRequest {
+  /** The ID that the Server gave the request. */
+  readonly requestId: string;
+  /** The reason that the caller named, or null. */
+  readonly reason: string | null;
+  /** The caller. Its fields depend on how the caller signed in; `type` is `system` for the Server's own requests. */
+  readonly requester: {
+    /** How the caller signed in, for example `auth:token`. */
+    readonly type?: string;
+    /** The caller's ID. */
+    readonly id?: string;
+    /** The caller's name for people. */
+    readonly label?: string;
+  };
+  /** Where the request came from, for example `control_plane` for a client, or `system`. */
+  readonly source: string;
+  /** When the Server took the request. */
+  readonly requestedAt: Date;
+  /** When the Server closes the run, whether its cleanup is done or not. */
+  readonly cleanupDeadlineAt: Date;
+  /**
+   * The first request and those that followed from it, ending with this run's own. There
+   * is more than one entry if a cancelled parent workflow passed its cancellation on.
+   */
+  readonly lineage: readonly {
+    /** The request's ID. */
+    readonly requestId: string;
+    /** The workflow that the request cancelled. */
+    readonly workflowId: string;
+    /** The run that the request cancelled. */
+    readonly runId: string;
+  }[];
+}
+
 /**
  * A durable operation was cancelled: a selection loser, a group sibling, or a scope member.
  *
@@ -134,6 +169,9 @@ export class UnsupportedWorkflowPatchError extends Error {
  *   throw error;
  * }
  * ```
+ *
+ * If the workflow ends with any other error, the run closes as cancelled with
+ * the closed reason `cleanup_failed`, and its caller sees that error.
  */
 export class CancelledError extends Error {
   /** The id of the cancellation scope that was cancelled, when a scope caused it. */
@@ -147,13 +185,22 @@ export class CancelledError extends Error {
    * cancellation scope's cancellation.
    */
   readonly cancellationCause: 'cancellation' | 'timeout' | null;
+  /** Who cancelled the run, and how long its cleanup may take. `null` where `cancellationCause` is. */
+  readonly request: CancellationRequest | null;
 
-  constructor(message: string, scopeId: string | null = null, reason: string | null = null, cancellationCause: 'cancellation' | 'timeout' | null = null) {
+  constructor(
+    message: string,
+    scopeId: string | null = null,
+    reason: string | null = null,
+    cancellationCause: 'cancellation' | 'timeout' | null = null,
+    request: CancellationRequest | null = null,
+  ) {
     super(message);
     this.name = 'CancelledError';
     this.scopeId = scopeId;
     this.reason = reason;
     this.cancellationCause = cancellationCause;
+    this.request = request;
   }
 }
 
@@ -222,7 +269,10 @@ export class ChildWorkflowFailure extends Error {
   readonly failureType: string | null;
   /** Whether the child's failure was recorded as non-retryable. */
   readonly nonRetryable: boolean;
-  /** `failed`, `cancelled` or `terminated`. */
+  /**
+   * `failed`, `cancelled` or `terminated`. For a child that was cancelled, also
+   * `cleanup_failed` or `cleanup_timed_out`: its cleanup threw an error, or took too long.
+   */
   readonly closedReason: string;
   /** The child's workflow id, when history recorded it. */
   readonly childWorkflowId: string | null;

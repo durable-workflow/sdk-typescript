@@ -2,8 +2,6 @@
 // `fetch`. Tests queue workflow and activity tasks; polls take them in order
 // and otherwise wait briefly (or until aborted) and answer with no task.
 
-import { createHash } from 'node:crypto';
-
 export interface Received {
   method: string;
   path: string;
@@ -24,22 +22,14 @@ export class FakeServer {
   readonly queryTasks: Record<string, unknown>[] = [];
   readonly handlers = new Map<string, Handler>();
   token = 'a'.repeat(32);
-  capabilities: Record<string, unknown> = {
-    selection_member_pairs: [
-      ['activity', 'timer'],
-      ['signal', 'signal'],
-    ],
-  };
-  /**
-   * Answer as a Server that supports the capabilities digest: every answer
-   * carries the capabilities, replaced by their digest when the request sent
-   * it, or tagged with a `digest` member when it sent another value.
-   */
-  digests = false;
+  /** The `server_capabilities` of a registration answer. */
+  capabilities: Record<string, unknown> = {};
+  /** What `GET /api/cluster/info` says, unless a handler's answer has a version of its own. */
+  version: unknown = '3.77.0';
+  /** The capabilities digest that worker answers name, or null for none. */
+  digest: string | null = null;
   /** Extra fields of the registration answer, such as a negotiated `protocol_version`. */
   registrationAnswer: Record<string, unknown> = {};
-  /** Capabilities only the registration answer carries, such as `continue_as_new_target_build`. */
-  registrationCapabilities: Record<string, unknown> = {};
   #waiters: Array<() => void> = [];
 
   readonly fetch = async (url: string, init: RequestInit): Promise<Response> => {
@@ -52,38 +42,27 @@ export class FakeServer {
     const custom = [...this.handlers.entries()].find(([pattern]) => path.endsWith(pattern));
     const answer = custom?.[1](body, path);
     if (answer !== undefined) {
-      return new Response(JSON.stringify(this.#elide(answer.body, digest)), { status: answer.status });
+      const body = path === '/cluster/info' && answer.status === 200 ? { version: this.version, ...(answer.body as Record<string, unknown>) } : answer.body;
+      return new Response(JSON.stringify(body), { status: answer.status });
+    }
+    if (path === '/cluster/info') {
+      return this.#json({ version: this.version });
     }
     if (/^\/worker\/workflow-tasks\/[^/]+\/heartbeat$/.test(path)) {
       return this.#json({ renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString(), task_status: 'leased' });
     }
     if (path === '/worker/register') {
       return this.#json(
-        { worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: { ...this.capabilities, ...this.registrationCapabilities }, ...this.registrationAnswer },
-        digest,
+        { worker_id: body['worker_id'], registration_token: this.token, heartbeat_interval_seconds: 1, server_capabilities: this.capabilities, ...this.registrationAnswer },
       );
     }
     if (path === '/worker/workflow-tasks/poll' || path === '/worker/activity-tasks/poll' || path === '/worker/update-validation-tasks/poll' || path === '/worker/query-tasks/poll') {
       const queue = path.includes('workflow') ? this.workflowTasks : path.includes('activity') ? this.activityTasks : path.includes('query') ? this.queryTasks : this.validationTasks;
       const task = queue.shift() ?? (await this.#wait(init.signal, queue));
-      return this.#json({ task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased', server_capabilities: this.capabilities }, digest);
+      return this.#json({ task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased' });
     }
-    return this.#json(this.digests ? { outcome: 'ok', recorded: true, server_capabilities: this.capabilities } : { outcome: 'ok', recorded: true }, digest);
+    return this.#json({ outcome: 'ok', recorded: true });
   };
-
-  /** The digest of the current capabilities: `sha256:` and the hex SHA-256 of their compact JSON. */
-  get digest(): string {
-    return `sha256:${createHash('sha256').update(JSON.stringify(this.capabilities)).digest('hex')}`;
-  }
-
-  /** The answer as an opted-in request receives it, when {@link digests} is on. */
-  #elide(body: unknown, sent: string | undefined): unknown {
-    if (!this.digests || sent === undefined || body === null || typeof body !== 'object' || !('server_capabilities' in body)) {
-      return body;
-    }
-    const current = this.digest;
-    return { ...body, server_capabilities: sent === current ? current : { ...this.capabilities, digest: current } };
-  }
 
   /** Requests whose path ends with `suffix`. */
   calls(suffix: string): Received[] {
@@ -141,8 +120,9 @@ export class FakeServer {
     });
   }
 
-  #json(body: unknown, digest?: string): Response {
-    return new Response(JSON.stringify(this.#elide(body, digest)), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  #json(body: unknown): Response {
+    const digest = this.digest === null ? {} : { 'X-Durable-Workflow-Server-Capabilities-Digest': this.digest };
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json', ...digest } });
   }
 }
 

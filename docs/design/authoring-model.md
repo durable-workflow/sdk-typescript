@@ -81,26 +81,26 @@ export const fulfil = defineWorkflow('orders.fulfil', async (ctx, order: Order) 
 
 | API | Protocol form |
 | --- | --- |
-| `ctx.waitForSignal(ref, { timeout })` | `open_signal_wait` with `signal_name`, resolved by the `SignalApplied` that carries its sequence. Resolves with the signal's argument list. A signal Native applied earlier with no wait open and no handler set is taken without a command. With `timeout` (whole seconds) the command carries `timeout_seconds`; Native schedules a `signal_timeout` timer, and its `TimerFired` resolves the wait with `null`. Several signal and condition waits may be open at once; Native binds a signal to the newest open wait of its name. |
+| `ctx.waitForSignal(ref, { timeout })` | `open_signal_wait` with `signal_name`, resolved by the `SignalApplied` that carries its sequence. Resolves with the signal's argument list, which is in its `SignalReceived`. A signal Native applied earlier with no wait open and no handler set is taken without a command. With `timeout` (whole seconds) the command carries `timeout_seconds`; Native schedules a `signal_timeout` timer, and its `TimerFired` resolves the wait with `null`. Several signal and condition waits may be open at once; Native binds a signal to the newest open wait of its name. |
 | `ctx.setSignalHandler(ref, handler)` | No command. Runs for each signal Native applies outside a signal wait (`SignalApplied` without a sequence). Signals delivered before the handler was set are passed to it when it is set. A throwing handler fails the workflow. |
-| `ctx.condition(key, predicate, { timeout, revision })` | Nothing if the predicate already holds. Otherwise `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`), `condition_wait_occurrence_id` (`ts:condition:v1:<ordinal>`) and `timeout_seconds`. Checked again with every signal that Native applies, bound to a wait or not. Native then closes only the open condition wait with the highest sequence, also one that lost its race, and with it the other conditions of its `ctx.all()`. If one of these is still false, the same logical wait opens again with the remaining timeout; the others are still open. See [Conditions next to other steps](#conditions-next-to-other-steps). Resolves `true`, or `false` on timeout. |
-| `ctx.setUpdateHandler(ref, handler, { validator })` | `complete_update` with the handler's result, or `fail_update` with its failure. When an update makes an open condition's predicate hold, `resolve_condition_wait` in the condition-input task. A `validator` for an update listed in `defineWorkflow(..., { updateValidators })` runs in an update validation task before Native accepts the update; see [worker.md](worker.md#update-validation-tasks). |
+| `ctx.condition(key, predicate, { timeout, revision })` | `open_condition_wait` with `condition_key`, `condition_definition_fingerprint` (`revision:v1:<revision>`, default revision `1`) and `timeout_seconds`, once, also if the predicate already holds. `resolve_condition_wait` with the wait's sequence as soon as the predicate holds. See [Conditions](#conditions). Resolves `true`, or `false` on timeout. |
+| `ctx.setUpdateHandler(ref, handler, { validator })` | `complete_update` with the handler's result, or `fail_update` with its failure. The answers go first in the completion, in the order of the updates. A `validator` for an update listed in `defineWorkflow(..., { updateValidators })` runs in an update validation task before Native accepts the update; see [worker.md](worker.md#update-validation-tasks). |
 | `ctx.setQueryHandler(ref, handler)` | No command. A query task replays the history and calls the handler. |
 | `ctx.child(workflow, { args, workflowId, taskQueue, parentClosePolicy, ... })` | `start_child_workflow`. Settles on `ChildRunCompleted`, or rejects with a `ChildWorkflowFailure` on `ChildRunFailed`, `ChildRunCancelled` or `ChildRunTerminated`. A member context's `m.child()` makes a child an all-group member (`parallel_group_kind: child`). See [Child retries](#child-retries) for `retryPolicy`. |
-| `ctx.upsertMemo(entries)` | `upsert_memo` with `entries`, an Avro payload envelope of the map (`null` deletes a key). Native records `MemoUpserted` at the command's sequence. Keys match `^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$`. Needs `server_capabilities.workflow_memo_updates`; refused with `unsupported_capability` otherwise. |
-| `ctx.upsertSearchAttributes(attributes, types)` | `upsert_search_attributes` with plain JSON `attributes` (`null` clears one) and optional `attribute_types` (`string`, `keyword`, `keyword_list`, `int`, `float`, `bool`, `datetime`). Native records `SearchAttributesUpserted`. Each name must be registered in the namespace. Needs `server_capabilities.typed_search_attributes`. |
+| `ctx.upsertMemo(entries)` | `upsert_memo` with `entries`, an Avro payload envelope of the map (`null` deletes a key). Native records `MemoUpserted` at the command's sequence. Keys match `^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$`. |
+| `ctx.upsertSearchAttributes(attributes, types)` | `upsert_search_attributes` with plain JSON `attributes` (`null` clears one) and optional `attribute_types` (`string`, `keyword`, `keyword_list`, `int`, `float`, `bool`, `datetime`). Native records `SearchAttributesUpserted`. Each name must be registered in the namespace. |
 | `ctx.sideEffect(fn)` | `record_side_effect` with `fn()`'s value. Replay returns the recorded value and does not call `fn`. |
-| `ctx.now()` | No command. The replay-safe clock of `conformance/replay-clock`, in milliseconds: the task's `replay_clock` at entry, then the latest `recorded_at` (`reused_recorded_at` after a redrive) of a settled activity, timer, child, service call or wait timeout. A group moves it to its latest member and a selection to its `SelectionResolved`; the loser's outcome doesn't count. A signal wait moves it to the signal's `SignalReceived`, never back. Satisfied conditions, signal handlers, side effects, local activities and cancellations leave it. Without a proved start, a read before the first result fails the task with `replay_clock_unavailable`. This SDK doesn't ask for `condition_wait_resolution_clock`, so a condition that became true doesn't move the clock. |
-| `ctx.appendWorkflowStream(name, items, { maxPendingItems })`, `ctx.closeWorkflowStream(name, { retentionSeconds })`, `ctx.failWorkflowStream(name, reason, { retentionSeconds })` | `record_side_effect` with the result `null` and a `workflow_stream` directive: `operation` `append`, `close` or `error`, `stream_name`, 1 to 100 inline `items`, and `command_ordinal`, which counts the run's directives. The worker adds `command_identity` (the task's `workflow_command_id` or `task_id`) and each item's `idempotency_key` `dw-stream:<identity>:<ordinal>:<index>`, as the other SDKs do, so a repeated completion writes an item once. Native applies it with the completion. Replay takes the `SideEffectRecorded`. A new directive needs `capabilities.workflow_stream_directives` of the cluster info and is refused with `unsupported_capability` otherwise. A stream that has ended or is full makes Native refuse the completion (`stream_closed`, `stream_errored`, `stream_full`), and the task fails. |
+| `ctx.now()` | No command. The replay-safe clock of `conformance/replay-clock`, in milliseconds: the task's `replay_clock` at entry, then the latest `recorded_at` (`reused_recorded_at` after a redrive) of a settled activity, timer, child, service call or wait timeout. A group moves it to its latest member and a selection to its `SelectionResolved`; the loser's outcome doesn't count. A signal wait moves it to the signal's `SignalReceived`, never back. A condition that became true moves it to the `resolved_at` of its `ConditionWaitSatisfied`, or to the task's start before that is recorded. Signal handlers, side effects, local activities and cancellations leave it. Without a proved start, a read before the first result fails the task with `replay_clock_unavailable`. |
+| `ctx.appendWorkflowStream(name, items, { maxPendingItems })`, `ctx.closeWorkflowStream(name, { retentionSeconds })`, `ctx.failWorkflowStream(name, reason, { retentionSeconds })` | `record_side_effect` with the result `null` and a `workflow_stream` directive: `operation` `append`, `close` or `error`, `stream_name`, 1 to 100 inline `items`, and `command_ordinal`, which counts the run's directives. The worker adds `command_identity` (the task's `workflow_command_id` or `task_id`) and each item's `idempotency_key` `dw-stream:<identity>:<ordinal>:<index>`, as the other SDKs do, so a repeated completion writes an item once. Native applies it with the completion. Replay takes the `SideEffectRecorded`. The test environment has no streams and refuses a directive with `unsupported_capability`. A stream that has ended or is full makes Native refuse the completion (`stream_closed`, `stream_errored`, `stream_full`), and the task fails. |
 | `ctx.serviceOperation(ref, { namespace, args, ... })`, `ctx.startServiceOperation(ref, ...)` | `start_service_operation` with `endpoint_name`, `service_name`, `operation_name`, the Avro `request_payload` (the argument list), `mode_override` and `wait_for` (`sync` and `completed`, or `async` and `accepted`). Without `idempotencyKey`, Native derives one from the run and the sequence. Native records `ServiceCallStarted` at the sequence and later `ServiceCallCompleted`, `ServiceCallFailed` or `ServiceCallCancelled`; a call that ends with its admission records only that event. A call that waits for its admission settles at `ServiceCallStarted`. Replay compares the names, the namespace and what the call waits for, and not the arguments. The run's cancellation is delivered at `call_kind: service_operation`, for which the worker registers `nexus_cooperative_cancellation`; Native releases the task until the target has closed. The call is refused in a scope, during cancellation cleanup and as a combinator member, because Native refuses it there. Needs the command in `supported_workflow_task_commands`. |
 | `ctx.localActivity(ref, ...args)` | `record_local_activity`, sent after the worker ran the activity's attempts in its own process during the task. Settles with the result, or rejects with an `ActivityFailure`, before workflow code continues. Replay settles it from the recorded `ActivityScheduled` (`execution_mode: local`) and terminal event, and does not run it. See [Local activities](#local-activities). |
 | `ctx.getVersion(changeId, min, max)`, `ctx.patched(changeId)` | `record_version_marker` with `max` at the frontier. Replay uses a recorded marker, and returns `DEFAULT_VERSION` (-1) without a marker when history recorded another step there. `patched(id)` is `getVersion(id, -1, 1) === 1`, except for an id the worker lists in `supportedPatchIds`: see [Staged patches](worker.md#staged-patches). |
 | `ctx.deprecatePatch(changeId)` | `getVersion(changeId, -1, 1)` with the result discarded, as in the Go, Python and Rust SDKs. It replaces `patched(changeId)` at the same place once no open run took the legacy branch: a new run records the same marker (version 1), and runs that recorded it still find a matching call. |
 | `ctx.historyBudget()` | `record_side_effect` with `{ type: "durable-workflow.history-budget", event_count, size_bytes, fan_out, continue_as_new_recommended, pressure, pressure_dimensions }`, the value the Go, PHP, Python and Rust SDKs record, read from the workflow task's `total_history_events` (or `last_history_sequence`, or the history the run received), `history_size_bytes`, `history_fan_out`, `continue_as_new_recommended`, `history_budget_pressure` and `history_budget_pressure_dimensions`. Resolves with a frozen `HistoryBudget` (`eventCount`, `sizeBytes`, `fanOut`, `continueAsNewRecommended`, `pressure`, `pressureDimensions`); a missing figure is `null`. Replay returns the recorded reading. A recorded side effect at that position that does not have exactly these fields, with the tag, is nondeterminism. |
 | `ctx.scheduleOrigin()` | No command. The run's first `ScheduleTriggered` event (recorded before `WorkflowStarted`) as `{ scheduleId, occurrenceTime, triggerNumber }`, or `null` when no schedule started the run. `occurrenceTime` is the time the scheduler evaluated, and `null` for a fire recorded without one, such as a manual trigger. |
-| `ctx.signalExternalWorkflow(target, signal, ...args)` | `signal_external_workflow` with `workflow_id`, `run_id` (from `{ workflowId, runId }`, or `null`), `signal_name` and the Avro `arguments`; it takes the next authored sequence. Native delivers the signal in the completion, keyed on the target as `workflow-signal:<run id>:<sequence>`, and records `ExternalSignalRequested` and then `ExternalSignalDelivered` or `ExternalSignalFailed` at that sequence. The promise settles on the next task with an `ExternalSignalResult`: `delivered`, `outcome` (`delivered`, `target_not_found`, `target_closed`, `rejected`), `reason`, `message`, the target ids, `requestId` and `retained`. A failed outcome is a result, not a rejection. Replay settles it from the recorded outcome and sends nothing; a different target, run or signal name at the recorded sequence is nondeterminism. A new signal needs the `signal_external_workflow` capability (`unsupported_capability`). A signal in a cancellation scope, or after the run's cancellation was delivered, is `unsupported_operation`, and as a combinator member `unsupported_group_member`. |
-| `ctx.messageStream(name).receive(maxItems)`, `.receiveOne()` | No command of its own. Native delivers each appended message as the reserved signal `__durable_workflow_message_stream` (`schema: durable-workflow.v2.message-stream.message`, `stream_name`, `message_id`, `position`, `payload_envelope`); the run holds messages by stream in position order, dropping one at or below the stream's cursor or with a held position or message id. A receive with no held message opens `open_condition_wait` with `condition_key: message-stream:<name>:<cursor>`, which the next message satisfies. It resolves with up to `maxItems` (1 to 100) held messages, frozen `{ streamName, messageId, position, args }`, and moves the cursor to the last. Each completion sends `message_stream_cursors` (`{ stream_name, through_position }` per stream the run consumed) and `message_stream_waits` (`{ stream_name, after_position }` per stream a receive waits on); Native records `MessageCursorAdvanced`. A continued run receives a cursor checkpoint (`schema: durable-workflow.v2.message-stream.cursor`, `through_position`) and the unconsumed messages; checkpoints count from the run's history before the first task. Native records no `SignalApplied` for the reserved signal, so replay applies each one where the instance cursor (`MessageCursorAdvanced` with an `instance:` key) passed its `message_sequence`, or where a `ConditionWaitSatisfied` names it. A receive is awaited on its own (not a combinator member), as in the PHP, Python and Rust SDKs. Stream names are 1 to 128 of `[A-Za-z0-9._:-]`. |
-| `ctx.continueAsNew(args, { workflowType, taskQueue, targetBuild })` | `continue_as_new`, a terminal command. The returned promise never settles. `targetBuild` (`inherited` or `promoted`) is sent as `target_build` and needs the `continue_as_new_target_build` capability the worker negotiates at registration (protocol 1.21); a new continuation without it is refused with `unsupported_capability`, and a recorded one replays anywhere. |
+| `ctx.signalExternalWorkflow(target, signal, ...args)` | `signal_external_workflow` with `workflow_id`, `run_id` (from `{ workflowId, runId }`, or `null`), `signal_name` and the Avro `arguments`; it takes the next authored sequence. Native delivers the signal in the completion, keyed on the target as `workflow-signal:<run id>:<sequence>`, and records `ExternalSignalRequested` and then `ExternalSignalDelivered` or `ExternalSignalFailed` at that sequence. The promise settles on the next task with an `ExternalSignalResult`: `delivered`, `outcome` (`delivered`, `target_not_found`, `target_closed`, `rejected`), `reason`, `message`, the target ids, `requestId` and `retained`. A failed outcome is a result, not a rejection. Replay settles it from the recorded outcome and sends nothing; a different target, run or signal name at the recorded sequence is nondeterminism. A signal in a cancellation scope is `unsupported_operation`, and as a combinator member `unsupported_group_member`. |
+| `ctx.messageStream(name).receive(maxItems)`, `.receiveOne()` | No command of its own. Native delivers each appended message as the reserved signal `__durable_workflow_message_stream` (`schema: durable-workflow.v2.message-stream.message`, `stream_name`, `message_id`, `position`, `payload_envelope`); the run holds messages by stream in position order, dropping one at or below the stream's cursor or with a held position or message id. A receive with no held message opens `open_condition_wait` with `condition_key: message-stream:<name>:<cursor>`, which a message satisfies. It resolves with up to `maxItems` (1 to 100) held messages, frozen `{ streamName, messageId, position, args }`, and moves the cursor to the last. Each completion sends `message_stream_cursors` (`{ stream_name, through_position }` per stream the run consumed) and `message_stream_waits` (`{ stream_name, after_position }` per stream a receive waits on); Native records `MessageCursorAdvanced`. A continued run receives a cursor checkpoint (`schema: durable-workflow.v2.message-stream.cursor`, `through_position`) and the unconsumed messages; checkpoints count from the run's history before the first task. Replay delivers each one at its `SignalApplied`. A receive is awaited on its own (not a combinator member), as in the PHP, Python and Rust SDKs. Stream names are 1 to 128 of `[A-Za-z0-9._:-]`. |
+| `ctx.continueAsNew(args, { workflowType, taskQueue, targetBuild })` | `continue_as_new`, a terminal command. The returned promise never settles. `targetBuild` (`inherited` or `promoted`) is sent as `target_build` at protocol 1.21. |
 
 Workflow code also reads its run's identity and logs without repeating
 itself on replay:
@@ -140,28 +140,19 @@ is explicit, as in Go.
 | `ctx.all(members)` | All-group, `parallel_group_policy: propagate`. Rejects with the first recorded failure. |
 | `ctx.all(members, { onFailure: 'cancel_remaining' })` | All-group, `cancel_remaining`. Native records the open siblings' cancellations with the failure, so the SDK sends no cancellation commands. A member whose `cancellationPolicy` is `wait_cancellation_completed` is refused with `unsupported_group_member` before anything is sent, because Native does not admit it. |
 | `ctx.allSettled(members)` | All-group, `settle`. Resolves to `PromiseSettledResult`s in member order. |
-| `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:<size>`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. Members may be activities, timers, children, signal waits, conditions, or a `ctx.all()` of children; the pair must be one the Server lists in `selection_member_pairs` (on Native 3.68.0: activity+timer, child+signal, child+condition, group+signal, group+condition, signal+signal, child+timer, group+timer, timer+condition), and any other pair is refused with `unsupported_selection_shape` before anything is sent. See [Waits as combinator members](#waits-as-combinator-members). |
+| `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:<size>`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. Members may be activities, timers, children, signal waits, conditions, or a `ctx.all()` of children; the pair must be one the Server admits (activity+timer, child+signal, child+condition, group+signal, group+condition, signal+signal, child+timer, group+timer, timer+condition), and any other pair is refused with `unsupported_selection_shape` before anything is sent. See [Waits as combinator members](#waits-as-combinator-members). |
 | `ctx.any({ a, b })` | Selection that settles on the first success. When every member fails it rejects with an `AggregateError` in member order. |
 | `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition and a losing signal wait need no cancellation; an open losing child or child group throws a `TypeError`, because Native cancels only activity and timer losers. |
-| `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason)` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
+| `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason, { cleanupTimeoutSeconds })` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
 | `ctx.cancellationShield(body)` | Nothing. It holds back `deliver-cancellation`; see [Sagas](#sagas). |
-| `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). |
+| `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). A retry policy sends only what it names, and the Server fills in the rest: no limit on attempts, and waits of 1, 2, 4 and so on up to 100 seconds. |
 | `ctx.child(workflow, { cancellationPolicy })` | `cancellation_policy` on `start_child_workflow`: what a scope cancellation does to the child. |
 
-A condition that already holds settles as soon as it is attached and sends
-nothing. Its group still waits for every other member, wherever the condition
-stands, and the group's size, its frames and the span a cancellation is
-delivered at count only the members that were sent. SDK 0.4.2 and earlier
-finished the group at once, with one value, when that condition was the first
-member. A run that recorded a step on that path stops as nondeterministic
-under a later SDK, because the group is still waiting where history has the
-step.
+A condition of an all-group that already holds is opened with the other members
+and named true in the same completion.
 
 Group ids, kinds (`activity`, `timer` or `mixed`), indexes, `parallel_group_path`
 and the `selection_member_*` fields are derived exactly as in the corpus.
-Selections are admitted only for pairs in `server_capabilities.selection_member_pairs`
-(unordered). If the list is missing, the six original pairs are admitted, as
-in Go. Scopes need `server_capabilities.cancellation_scopes`.
 
 A member is either a durable promise created in the same scope that hasn't
 been sent yet, or a **member branch** `(m) => ...` that makes exactly one
@@ -190,9 +181,7 @@ offers it. The protocol has no sound place for the second call:
 
 - **A group's leaves are admitted together.** Native admits every leaf of a
   new all-group in one completion, each at its own sequence, and refuses a
-  completion that names only some of a group's leaves; the one exception is
-  a re-opened condition occurrence of a group already admitted
-  (`docs/contracts/parallel-all-groups.md` and `validate_batch` in
+  completion that names only some of a group's leaves (`docs/contracts/parallel-all-groups.md` and `validate_batch` in
   `src/runtime/all_groups.rs` in the Server). The second call depends on the
   first call's result, so it cannot be in that completion, and a later
   completion cannot add it to the group.
@@ -226,8 +215,8 @@ The refusal kinds are:
 - `step_never_awaited`
 - `operation_outside_activation`
 - `operation_after_completion`
-- `unsupported_delivery_boundary`
-- `unsupported_capability`
+- `unsupported_capability`: a session activity on a worker without
+  `workerSessions`, or something the test environment doesn't have
 - `unsupported_operation`
 - `unsupported_history_event`
 
@@ -381,6 +370,16 @@ again. An activity failure that escapes the workflow, as is or through
 makes the run redrivable; `test/workflow/redrive.test.ts` and the recorded
 fixture `fixtures/replay/redrive.json` cover both.
 
+**What has to match.** The type and the order of the steps, and what identifies
+each one: an activity's type, a child's type and its `workflowId`, a signal's
+name, a condition's key and version, the scope around the step, the members of a
+group or race, and whether a group waits for all its members. The option
+`changedArguments` decides about arguments. No other option is compared, and the
+recorded one counts: a recorded `shield_parent` decides which cancellation
+reaches the scope, and a recorded `cancellation_policy` whether the delivery
+waits for the activity. All five SDKs follow this rule
+(`conformance/continued-runs` in https://github.com/durable-workflow/.github).
+
 ## Corpus conformance
 
 `fixtures/async-ordering/scenarios-v1.json` is pinned to a `.github` commit in
@@ -411,11 +410,7 @@ fixed, with a structural guard, in durable-workflow/.github#813.
 ## Cancellation
 
 Cancellation is cooperative and follows Native's `cancellation_scopes` v1
-contract, as sdk-go 1.17 and sdk-rust 6.6 implement it. The worker passes
-the Server's `cancellation_scopes` block to the engine only when the Server
-declares `cooperative_cancellation`, version 1 and all four routes (`open`,
-`checkpoint`, `prepare`, `deliver`); otherwise `ctx.cancellationScope` is
-refused with `unsupported_capability`.
+contract, as the other SDKs do.
 
 **Opening.** A scope takes the next authored sequence through
 `cancellation-scopes/open`. If the task already authored commands before the
@@ -423,7 +418,7 @@ scope, Native requires them committed first
 (`cancellation_scope_sequence_mismatch` otherwise), so the engine sends them
 through `cancellation-scopes/checkpoint` (`checkpoint_id`
 `ts:scope-prefix:<first sequence>`) and leaves them out of the completion. A
-scope that would open after a signal or condition wait, a local activity or a
+scope that would open after a signal or condition wait or a
 terminal command in the same task cannot be checkpointed and is refused with
 `unsupported_operation`.
 
@@ -433,7 +428,9 @@ child's `cancellation_policy` against `activity_cancellation_policies` and
 `child_cancellation_policies`, and refuses a child inside a group in a
 scope, which Native does not admit.
 
-**Delivery.** `scope.cancel(reason)` records `request_scope_cancellation`.
+**Delivery.** `scope.cancel(reason, { cleanupTimeoutSeconds })` records
+`request_scope_cancellation`. The Server allows 30 seconds without the option.
+Replay doesn't compare it: the recorded time applies.
 Native then wakes the run with `CancellationScopeRequested`, and the engine
 delivers the cancellation at the boundary the workflow awaits, once the task
 has nothing else to send:
@@ -456,8 +453,8 @@ only while the run has no other open one, so the task that brings the outcome
 may be the last (#130). Once history records a later step, a task has already
 gone on from the outcome, and the delivery waits for the next awaited call.
 
-When the run itself is being cancelled, Native refuses most new steps in a scope
-as well. A scope's delivery then takes the place of a wait that was never sent,
+When the run itself is being cancelled, a scope starts no new step either. A
+scope's delivery then takes the place of a wait that was never sent,
 as the run's delivery does (see "A cancellation that arrives before the next
 step"). A group or selection is one `parallel` boundary here too, but Native
 counts every member: the next step comes after the whole span.
@@ -482,10 +479,8 @@ and runs on, but the workflow sees the cancellation at the call it waited on.
 The run's own delivery is held in the same way. What Native records meanwhile
 (`ActivityCancelled`, `ChildCancellationRequested`, the child's close) doesn't end
 the wait: when the work has stopped, the engine asks again and the workflow sees
-the cancellation at that wait. SDK 0.4.8 and earlier took the outcome for the end
-of the wait, so the cancellation interrupted the next step instead
-(https://github.com/durable-workflow/sdk-typescript/issues/140). A run that went on
-that way has a later step or the delivery in its history, and keeps that order.
+the cancellation at that wait
+(https://github.com/durable-workflow/sdk-typescript/issues/140).
 
 **An outcome recorded before the delivery.** Native refuses a delivery only at a
 wait that closed before the request. An activity, a timer or a child can
@@ -511,10 +506,9 @@ can matter:
 If no code looks, the run compares the history that comes with its next task,
 and replays cold if a member finished first. If the read fails, the task fails
 and the next attempt replays from the recorded delivery; no command was sent
-before. SDK 0.4.5 and earlier didn't do any of this
-(https://github.com/durable-workflow/sdk-typescript/issues/120).
+before (https://github.com/durable-workflow/sdk-typescript/issues/120).
 
-**The run's own cancellation.** `handle.requestCancellation()` records
+**The run's own cancellation.** `handle.cancel()` records
 `CooperativeCancellationRequested`. The engine delivers it at the root
 scope's awaited boundary through `deliver-cancellation`, which Native records
 as `CooperativeCancellationDelivered` after fencing that boundary only. The
@@ -523,28 +517,32 @@ awaited call rejects with `CancelledError` (`scopeId` `root`) and
 workflow closes with is recorded as `WorkflowCancelled` with
 `cancellation_cleanup`. If Native releases the task instead (`delivered:
 false`), the result is `outcome: 'released'` and the worker reports nothing.
-`handle.cancel()` is unchanged: Native closes the run at once. The error's
-`cancellationCause` is `cancellation`.
+`handle.terminate()` closes the run at once. The error's
+`cancellationCause` is `cancellation`, and its `request` holds what Native
+recorded with the request: who asked, why, when, until when cleanup may run,
+and the parents' requests that led to this one. The workflow sees it only at
+the delivery, so a replay sees it at the same place. For timeout cleanup it is
+the Server's own request. A scope's cancellation has none.
 
 **Work that ends between the request and the delivery.** No worker may be free
 when the run is cancelled, and the activity, timer, child or signal that the
 workflow waits for can arrive before one is. History then lists the outcome after
 the request, and the engine still delivers at that wait, as Python and Rust do
 and as a scope does. The workflow might have no later step where it could see the
-cancellation: SDK 0.4.9 and earlier took the outcome, and such a run closed
-without its cleanup (https://github.com/durable-workflow/sdk-typescript/issues/145).
+cancellation, and would close without its cleanup
+(https://github.com/durable-workflow/sdk-typescript/issues/145).
 The outcome counts, and the next step sees the cancellation, in these cases:
 
 - The outcome came before the request.
 - History has a later step, so an earlier task went on from the outcome.
-- The wait is a group or selection that holds a child or a condition. Native
-  refuses the delivery there (https://github.com/durable-workflow/server/issues/2049).
+- History has the delivery at a later step. Server 3.76.0 refused it at a group
+  or race that holds a child or a condition.
 - The step started after a scope had seen its cancellation, so it's a cleanup.
 
 **A cancellation that arrives before the next step.** The request can be
 recorded before the run's first task, or between two steps. The step the
-workflow then waits on isn't sent, because Native refuses most steps until the
-workflow has observed the cancellation. The delivery takes the step's place:
+workflow then waits on isn't sent, because it would only be started to be
+cancelled. The delivery takes the step's place:
 
 - A single call is delivered at the call's own kind and sequence.
 - A group, a race or an `any` that was never sent is delivered as one
@@ -555,20 +553,16 @@ workflow has observed the cancellation. The delivery takes the step's place:
   awaited, are sent first, by themselves. Native then offers another task for
   the delivery.
 
-Native 3.73.0 refuses a version marker, a memo or search attribute upsert, a
-signal to another workflow and the opening of a cancellation scope in such a
-task (https://github.com/durable-workflow/server/issues/2056). A run that needs
-one of them before its next wait ends at its cleanup deadline, and its cleanup
-code doesn't run.
+After the delivery, the cleanup can use every step
+(https://github.com/durable-workflow/server/issues/2073). The deadline is its only
+limit. `ctx.continueAsNew()` closes the run as cancelled and starts no other.
 
 **A run cancelled while the workflow waits in a scope.** Native sends the request
 on to every unshielded scope, so there are two deliveries: the scope's, and the
 run's at the next root step. Both happen in one task, because Native may not
 offer another. The workflow sees two `CancelledError`s, first with the scope's
 `scopeId` and then with `root`, as in the other SDKs. A cancellation shield and
-saga compensations hold the run's delivery back, so they see only the first. In SDK 0.4.5 to 0.4.7
-the second delivery never came, and in all versions up to 0.4.7 the first never
-came if the scope's wait was refused
+saga compensations hold the run's delivery back, so they see only the first
 (https://github.com/durable-workflow/sdk-typescript/issues/136).
 
 A query replays without delivering anything. It sees the workflow as it was
@@ -588,30 +582,73 @@ as completed; any other failure, including an error that wraps it or a new
 cleanup. Native closes the run with `WorkflowTimedOut` and
 `timeout_cleanup.outcome` whatever the workflow sends; replay matches that
 event to the workflow's own terminal command. A `WorkflowTimedOut` without a
-cleanup outcome is the Server's own close, as for a termination, a
-cancellation with `handle.cancel()` or a passed cleanup deadline. Native first
+cleanup outcome is the Server's own close, as for a termination or a
+passed cleanup deadline. Native first
 records `ActivityCancelled` and `TimerCancelled` for what is still open. No
 workflow code observes any of that, so replay ends before it, and a query finds
 the workflow where it was. A child's `timeoutCleanupSeconds` is sent as
-`timeout_cleanup_seconds` and needs the Server's `timeout_cleanup`
-capability, version 1 (`unsupported_capability` otherwise).
+`timeout_cleanup_seconds`.
 
-## Conditions next to other steps
+## Messages and conditions of a task
 
-A workflow can leave a condition open and go on with other steps. Where such a
-condition opens again follows from history alone:
+The Server applies every signal and update that has arrived when it hands out a
+workflow task, and records that before the task's own steps
+(`docs/contracts/workflow-messages.md` and `docs/contracts/condition-waits.md`
+in the Server). A task then runs in this order:
 
-- An activity can end while the task of a signal runs. History then has the end
-  before the signal, so replay reaches the workflow's next step first. If the
-  next record is a `ConditionWaitOpened` for a condition that is still open, the
-  condition takes that sequence before the step.
-- Native ignores an `open_condition_wait` for an occurrence that is still open
-  and gives it no sequence. The SDK sends none.
-- While signals wait to be applied, Native drops `complete_workflow` and applies
-  the signals first. The conditions don't open again after the workflow's end.
-  SDK 0.5.7 and earlier opened them, and replay follows such a record.
-- The task that evaluates conditions after an update names only the open wait
-  with the highest sequence, so an update can't settle another one.
+1. Replay. A handler runs where history has the application, before the
+   workflow goes on from the step it waits for. So a read shows what was applied
+   before the next recorded step, live and in replay. In a run's first task, the
+   workflow first runs up to its first step.
+2. Answer each update that has no answer yet, in order.
+3. The workflow goes on.
+4. Evaluate the open conditions. One that holds is named, and the workflow goes
+   on from it in the same task. This repeats until none holds.
+5. Send everything in one completion, the answers first. With nothing to send,
+   the task fails with `WorkflowTaskWaitingForHistory`.
+
+### Conditions
+
+- A condition opens once and takes one sequence. A signal or an update that
+  leaves it false records nothing.
+- One that already holds when the workflow reaches it is opened and named in the
+  same completion, with `resolve_condition_wait` right behind its opening. So it
+  is recorded like any other, and time and order don't depend on when it became
+  true. An all-group opens its members first and names the true ones after them.
+- Outside of races, all open conditions that hold are named. In a race it's the
+  first one in the order of the members.
+- A wait ends with the first of these in history: `ConditionWaitSatisfied`, the
+  `TimerFired` of its time limit, the `SelectionResolved` of a race it lost, or
+  a cancellation.
+- `ConditionWaitSatisfied.history_sequence` is the last event that the task knew
+  when it named the condition. An outcome recorded while the task ran stands
+  between the two, and replay goes on from the condition first, as the task did.
+- If a cancellation of the run is requested, a true condition is still recorded,
+  by itself. The next task delivers the cancellation in place of the next step.
+
+### Runs that began on Server 3.76.0
+
+Until Server 3.78.0, replay also follows what SDK 0.6.2 and Server 3.76.0
+recorded. `test/workflow/upgrade.test.ts` has runs from a real upgrade.
+
+- Each signal closed the newest open condition, and SDK 0.6.2 opened it again
+  if it was still false, with the same `condition_wait_occurrence_id`. Such a
+  reopening is the same wait. In a race or a group it keeps the place of its
+  first opening. `resolve_condition_wait` names the sequence of the last one.
+- A condition or a race that was already decided left nothing in history. SDK
+  0.6.2 recorded an empty side effect before the next one, to tell them apart.
+- Such a condition let the workflow go on before any other new step of its task
+  was recorded. So it passes before the steps that stand before it, unless
+  history has fewer steps than those. How many a step has is read from history:
+  a race that a signal decided before it was sent has none.
+- A signal was recorded when its task completed, and so after an outcome that
+  came while the task ran, and after a scope that the task opened.
+- A signal wait right behind a condition that opened again was sent, although
+  its signal had just been applied. The next task gave it the signal.
+
+Branches that run at once under `Promise.all()` aren't followed. SDK 0.6.2
+refused them unless none had to wait, and then recorded their steps in an order
+that this SDK doesn't reproduce for a true condition before an arrived signal.
 
 ## Waits as combinator members
 
@@ -626,21 +663,14 @@ recorded shapes:
   open; otherwise Native binds it to the loser, and the SDK passes it on like
   an unbound signal: to the next `waitForSignal` of that name, or to the
   handler.
-- **Condition member.** A false wake reopens the condition with the member's
-  original frame (same group id, index and member base) at a new sequence.
-  When the predicate holds, or the timeout fires, Native records
+- **Condition member.** When the predicate holds, or the timeout fires, Native records
   `SelectionResolved` (`operation_kind: condition`). A losing condition is
   not evaluated again.
 - **Already decided member.** A signal that has arrived, or a condition whose
-  predicate holds, wins at once when the race is made, and nothing for that
-  race is sent. If both are decided, the first in the list wins, and the
-  signal of the other goes to the next wait. In an all-group such a condition
-  is a member that has already settled, and only the other members are sent.
-- **Received signal.** A signal can be in history before the Server applies it,
-  for example after a signal-with-start. If a member of the race could use it,
-  the task ends without the race. The signal's own task follows at once, and
-  the race begins there. The SDK sends the race all the same if an update is
-  waiting too, because the Server delivers that first.
+  predicate holds, wins at once when the race is made, and nothing else of the
+  race starts. A signal sends nothing. A condition is opened alone, without the
+  race's frame, and named in the same completion. If both are decided, the first
+  in the list wins, and the signal of the other goes to the next wait.
 - **Awaited loser.** Awaiting a member that never started starts it, once, as
   a call of its own. An activity, a timer, a child or a group that did start
   settles with its own outcome. A signal or condition wait that lost gets a new
@@ -659,14 +689,12 @@ recorded shapes:
   (`unsupported_group_member`); race an untimed wait against a timer instead.
 
 The winner of a race between waits is the member that settles first in the
-task that receives the signal or wakes the condition; replay checks it
-against the recorded `SelectionResolved` and reports nondeterminism if they
-differ.
+task that sees the signal or the condition. Replay checks it against the recorded
+`SelectionResolved` and reports nondeterminism if they differ.
 
-## A signal that is applied after the outcome
+## A signal that no wait took
 
-Native records `SignalApplied` when the signal's own workflow task ends. An
-activity that ends while that task runs is recorded before it:
+A signal can be applied before the workflow reaches the wait for it:
 
 ```
 SignalReceived       go
@@ -675,36 +703,13 @@ ActivityCompleted    1    <- the workflow goes on here, to waitForSignal(go)
 SignalApplied        go   <- no sequence: no wait was open
 ```
 
-If the signal's task is leased after the outcome, `SignalApplied` isn't there
-yet and the task's claim names the signal. Native never hands an applied
-signal to a wait that opens later, so a wait that is sent in either case
-stays open for good. That happened up to SDK 0.5.6.
-
-Before the engine sends a wait, it therefore looks for the first unbound
-`SignalApplied` of that name before the next recorded step, and then at the
-claim. It takes that signal and sends nothing. A race is taken back before it
-is sent, once a signal is applied that decides it: one that a member waits for,
-or one that makes a condition true. Signals that are applied after the race
-began decide it in the order in which they are applied, not in the order of the
-members, because each one's task saw only its own.
-
-Nothing records that a wait took a signal ahead, so two rules keep it apart
-from a wait that was sent:
-
-- **A recorded opening counts.** If the next recorded step is a
-  `SignalWaitOpened`, an earlier release sent this wait. It goes on as
-  recorded: a second signal or a timeout that closed it stays its outcome, and
-  the first signal goes to the next wait of that name. A race that was sent
-  begins with a step whose group ID names its own sequence
-  (`select-calls:<sequence>:<size>`) and goes on as recorded too.
-- **A later wait doesn't look like it.** If the workflow comes to another wait
-  or race and nothing was recorded since, the engine records an empty side
-  effect first.
+Native never hands an applied signal to a wait that opens later. So the engine
+keeps it, and the next wait or race for that name takes it and sends nothing.
 
 A recorded wait that is still open although the buffer holds a signal of its
-name would stay open for good. Either an earlier release opened it although
-the signal was there, or the signal arrived while the task that opens the wait
-was running, and Native gave it to an earlier wait that had lost its race. The
+name would stay open for good. That happens when the signal arrives while the
+task that opens the wait runs, and Native gives it to an earlier wait that had
+lost its race. The
 run's next workflow task gives the wait the signal and records the version
 marker `durable-workflow:signal-wait:<sequence>`, so a replay does it at the
 same place. An open race gets its winner in the same way. Native doesn't know
@@ -761,15 +766,15 @@ called for it. Without the route (a query task, update validation, offline
   gap between heartbeats. The worker enforces them. With none of the three
   set, each attempt gets a 3,600-second start-to-close timeout, the default
   in Go and Rust.
-- `retryPolicy` allows at most 100 attempts, at most `maxAttempts - 1`
+- Without a `retryPolicy` a local activity has one attempt, because each retry
+  keeps the workflow task waiting. The policy allows at most 100 attempts, at most `maxAttempts - 1`
   backoff entries of at most 86,400 seconds each, and no repeated
   non-retryable type.
 - `cancellationPolicy` `try_cancel` and `wait_cancellation_completed` are
   accepted and change nothing, as in Go, because a local activity runs only
   in the root scope.
 
-These are refused with `unsupported_operation` (capability
-`local_activities`) before the activity runs, because Native would refuse
+These are refused with `unsupported_operation` before the activity runs, because Native would refuse
 the report only after the activity had run:
 
 - a `taskQueue` and a `scheduleToStartTimeout`, which the contract's
@@ -810,22 +815,16 @@ through the prepared routes. History like that is refused with
   as it happens. A plain `record_local_activity` cannot join a scope, which
   the Server also states where it fences cancellation cleanup. This SDK does
   not use the prepared routes, so it refuses a scoped local activity, as Go
-  does without them. A scope or run cancellation is therefore never
-  delivered at a local activity: the call settles inside the task that runs
-  it, so it is never the await a delivery reaches. The run's cooperative
-  cancellation is delivered at the next await after it.
+  does without them. A scope's cancellation is therefore never delivered at a
+  local activity. The run's cancellation is, if it was requested before the
+  activity started: the delivery (`call_kind` `local_activity`) takes the
+  place of the step, and the activity does not run. [worker.md](worker.md)
+  has what happens when the request arrives while the activity runs.
 - **As a combinator member** (`unsupported_group_member`). A group or a
   selection needs leaves that Native admits together and settles later; a
   local activity settles inside the task that runs it. The Server's
   `prepared_local_activity_groups` admits local leaves only through the
   prepared routes, which is also the only way Go offers it.
-- **Without the Server's `local_activities` capability**
-  (`unsupported_capability`).
-- **A scope opened after a local activity in the same task**
-  (`unsupported_operation`), because a scope-prefix checkpoint cannot carry
-  `record_local_activity`, and Native creates no next task in which the scope
-  could open
-  ([server#2101](https://github.com/durable-workflow/server/issues/2101)).
 
 **Where this differs from Go and Rust:**
 
@@ -834,20 +833,15 @@ through the prepared routes. History like that is refused with
   `ActivityNotRegistered` failure instead.
 - The worker declares local activities whenever it runs a workflow type. Go
   and Rust need a worker option to turn them on.
-- Replay compares the recorded activity type. Go also compares the
-  arguments and the retry policy.
 
 ## Child retries
 
 `ctx.child(workflow, { retryPolicy })` sends `retry_policy` on
 `start_child_workflow`, with the activity retry policy's shape and checks:
-`max_attempts` (`maxAttempts`, default 1), `backoff_seconds` and
-`non_retryable_error_types`. A bad policy throws a `TypeError` before
-anything is sent. It needs the top-level `capabilities.child_workflow_retry_policy`
-of `GET /api/cluster/info`, which the worker reads before it registers (see
-[worker.md](worker.md#registration-and-liveness)); without it a new child
-with a policy is refused with `unsupported_capability` before anything is
-sent. A child without a policy needs nothing.
+`max_attempts` (`maxAttempts`), `backoff_seconds` and
+`non_retryable_error_types`. Unlike an activity, a child has one attempt unless
+the policy names more. A bad policy throws a `TypeError` before
+anything is sent.
 
 Native retries the child itself: after a failed child run it starts the
 next run after the backoff, without a parent workflow task. History records
@@ -857,9 +851,7 @@ retries), and one `ChildRunCompleted` or `ChildRunFailed` for the last run.
 The child's promise settles on that event, so it settles once, with the
 last run's result or failure; a run that fails with a type in
 `non_retryable_error_types`, or a non-retryable failure, ends the retries.
-Replay reads the extra `ChildRunStarted` events as information and needs no
-capability, so a history recorded with retries replays on any worker. The
-policy is not compared on replay, as an activity's options are not.
+Replay reads the extra `ChildRunStarted` events as information. The policy is not compared on replay, as no option is.
 
 `timeout_cleanup_seconds` and `await: started` are not sent from
 `ctx.child()`.
@@ -909,22 +901,19 @@ Native does not pass a request of the run or of the parent scope on to it.
 Its own request is delivered as always. That holds only if the shield began
 after the parent scope opened: a scope nested in a scope that is itself inside
 the shield is opened without `shield_parent`, so that it is still cancelled
-with its parent. SDK 0.5.0 opened such a scope without
-`shield_parent`; replay follows what history records. Every scope opened
+with its parent. Every scope opened
 during that time counts, also one that concurrent code outside the body opens.
 The cancellation of a scope around the shield is not held back
 ([#148](https://github.com/durable-workflow/sdk-typescript/issues/148)).
 The shield itself is local to the engine, as in the PHP, Python and Rust SDKs:
-no Server scope is opened for it, so it needs no `cancellation_scopes`
-capability, records nothing and replays the same way. Adding or removing a shield can
+no Server scope is opened for it, so it records nothing and replays the same way. Adding or removing a shield can
 still change where a cancellation is delivered, so it changes the replay of
 runs whose cancellation was already delivered at that point.
 
 **A shield in a scope that is already cancelled.** Native admits no step there,
 and a call without a shield ends at once with the scope's cancellation. A call
 in a shield that began in the cancelled scope goes to the nearest scope around
-it that isn't cancelled, or to the run. SDK 0.5.2 and earlier ended the call with
-the cancellation and sent nothing.
+it that isn't cancelled, or to the run.
 
 A loop that catches the cancellation and goes on in the scope would never give
 the task back. After 2,000 calls in a row that ended at once, the engine refuses
@@ -954,7 +943,8 @@ attempts, fires timers and closes children.
   hangs runs into its own timeout. `env.sleep()` goes there at once.
 - **Errors that a Server would answer with endless retries end the test:** a
   divergence, a refused call, a missing implementation. Nothing in a test would deploy
-  a fixed version.
+  a fixed version. An activity without a limit that failed 100 times in a row ends it
+  too, unless the run waits for something else as well.
 - **The Server is the reference.** `test/testing/cases.ts` has workflows that run in
   the environment and on a Server. The integration test compares their ends and event
   types directly. `test/testing/server-results.json` keeps what the Server did, for the

@@ -24,7 +24,7 @@ import { implementActivity, Worker } from '@durable-workflow/sdk/worker';
 import { defineActivity, defineSignal, defineUpdate, defineWorkflow, withActivityOptions } from '@durable-workflow/sdk/workflow';
 
 import { systemCommand } from '../support.ts';
-import { type CaseReport, emptyReport, evaluate, eventKeys, type FaultView, isTerminal, notSupported, prefixThrough, tamper, codecCode } from './report.ts';
+import { type CaseReport, emptyReport, evaluate, eventKeys, type FaultView, isTerminal, notSupported, prefixThrough, tamper, throughHandOut, codecCode } from './report.ts';
 
 const endpoint = required('DW_ENDPOINT');
 const token = required('DW_AUTH_TOKEN');
@@ -125,6 +125,7 @@ interface RawFault {
   task_id: string;
   body: Record<string, unknown>;
   status: number;
+  /** When the request was sent. The Server counts the pause from a moment after it. */
   at: number;
 }
 
@@ -143,6 +144,7 @@ class FaultRecorder {
   }
 
   readonly fetch: FetchFunction = async (input, init) => {
+    const sent = Date.now() - this.#started;
     const response = await fetch(input, init);
     const path = new URL(input).pathname;
     if (path.endsWith('/worker/workflow-tasks/poll') && response.ok) {
@@ -162,7 +164,7 @@ class FaultRecorder {
       const failure = (body['failure'] ?? {}) as Record<string, unknown>;
       // A task that only waits for history is not a fault.
       if (failure['type'] !== 'WorkflowTaskWaitingForHistory') {
-        this.faults.push({ task_id: decodeURIComponent(fail[1] as string), body, status: response.status, at: Date.now() - this.#started });
+        this.faults.push({ task_id: decodeURIComponent(fail[1] as string), body, status: response.status, at: sent });
         this.#wake?.();
       }
     }
@@ -551,9 +553,10 @@ async function runCase(spec: CaseSpec): Promise<CaseReport> {
         await waitForEvent(workflowId, runIdOf(handle), ['SignalWaitOpened', 'ConditionWaitOpened'], 10_000).catch(() => undefined);
         await handle.signal(value, LONG_MAX);
       }
-      const events = await waitForEvent(workflowId, runIdOf(handle), [spec.faultEvent]);
+      const signal = spec.kind === 'signal';
+      const events = await waitForEvent(workflowId, runIdOf(handle), [signal ? 'MessageCursorAdvanced' : spec.faultEvent]);
       report.fault_sequence = sequenceOf(events, spec.faultEvent);
-      committed = prefixThrough(events, report.fault_sequence as number);
+      committed = (signal ? throughHandOut : prefixThrough)(events, report.fault_sequence as number);
     }
     const runId = runIdOf(handle);
     let original: Uint8Array | null = null;
@@ -591,7 +594,7 @@ async function runCase(spec: CaseSpec): Promise<CaseReport> {
     report.result_matches = isDeepStrictEqual(result, expected);
     report.final_status = runStatus(await api('GET', runPath(workflowId, runId)));
     const final = await history(workflowId, runId);
-    const through = spec.kind === 'update' ? (committed.length > 0 ? Number(committed.at(-1)?.split(':')[0]) : 0) : (report.fault_sequence as number);
+    const through = Number(committed.at(-1)?.split(':')[0] ?? 0);
     report.prefix_preserved = isDeepStrictEqual(prefixThrough(final, through), committed) && report.faults.every((fault) => fault.history_unchanged);
     switch (spec.kind) {
       case 'activity':

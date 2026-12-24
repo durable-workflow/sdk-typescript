@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, WorkflowRun } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -121,7 +121,7 @@ describe('A step that finishes between the request and the delivery of its scope
       },
     ]);
     const started = results.at(-1)?.steps.map((entry) => (entry.kind === 'command' ? entry.command.type : entry.route));
-    assert.deepEqual(started, ['schedule_activity', 'request_scope_cancellation'], JSON.stringify(results.at(-1)));
+    assert.deepEqual(started, ['request_scope_cancellation', 'schedule_activity'], JSON.stringify(results.at(-1)));
   });
 });
 
@@ -138,7 +138,7 @@ describe('A refused task that has opened a scope', () => {
     const opened: unknown[] = [];
     const attempt = async (history: History['events']) => {
       const routes = stubRoutes();
-      const run = new WorkflowRun(refused, options({ capabilities: { ...capabilities(), signal_external_workflow: true }, routes: { ...routes, openScope: (request) => (opened.push(request.sequence), routes.openScope(request)) } }));
+      const run = new WorkflowRun(refused, options({ routes: { ...routes, openScope: (request) => (opened.push(request.sequence), routes.openScope(request)) } }));
       try {
         return await run.activate(history);
       } finally {

@@ -20,7 +20,7 @@ const result = await handle.result();
 | Method | Route | Notes |
 | --- | --- | --- |
 | `client.start(workflow, options)` | `POST /workflows` | `workflow_id`, `workflow_type`, `task_queue`, Avro `input`, optional timeouts, `duplicate_policy` (Native's default is `fail`, which refuses a second start of an open workflow id with `409 instance_already_started`; `use-existing` returns the open run), `business_key`, `memo` and `search_attributes` (plain JSON objects; each search attribute must be registered in the namespace), and `timeout_cleanup_seconds` (1 to 86,400, shorter than each timeout that is set, and needing one of them; checked before sending). The handle is bound to the returned `run_id`; `startOutcome` reports `started_new` or `returned_existing_active`. Native refuses a cleanup allowance when no live worker on the task queue advertises timeout cleanup (`422 timeout_cleanup_not_supported`), which is a `TimeoutCleanupNotSupportedError` (a `ServerError`) naming the `taskQueue`; nothing was started. |
-| `client.signalWithStart(workflow, signal, options)` | `POST /workflows/{id}/signal-with-start/{name}` | The start fields plus `signal_input`, `request_id` (random unless given) and `closed_run_policy`. Starts the workflow or reuses its open run and admits the signal in one transaction. Returns the handle and a receipt with `startOutcome`, `commandId`, `requestId`, `retained` and `closedRunId`. Needs `capabilities.signal_with_start`. |
+| `client.signalWithStart(workflow, signal, options)` | `POST /workflows/{id}/signal-with-start/{name}` | The start fields plus `signal_input`, `request_id` (random unless given) and `closed_run_policy`. Starts the workflow or reuses its open run and admits the signal in one transaction. Returns the handle and a receipt with `startOutcome`, `commandId`, `requestId`, `retained` and `closedRunId`. |
 | `client.createSchedule(options)` | `POST /schedules` | `spec` (`cron_expressions`, `intervals` as `PT<n>S`, `timezone`), `action` (`workflow_type`, `task_queue`, Avro `input`, timeouts), `overlap_policy`, `jitter_seconds`, `max_runs`, `memo`, `search_attributes`, `note`, `paused`. Returns a `ScheduleHandle`. |
 | `client.listWorkflows(options)`, `client.workflows(options)` | `GET /workflows` | Filters `query` (a visibility query over run fields and registered search attributes, or a plain term matched against workflow ids and business keys), `workflow_type` and `status` (`running`, `completed`, `failed`, `cancelled`, `terminated`); paging with `page_size` (1 to 200, Native's default 50) and `next_page_token`. Returns `{ workflows, nextPageToken }`, one `WorkflowSummary` per run (workflow and run id, type, business key, task queue, status and bucket, terminal flag, build id, start and close times, search attributes, and the whole entry in `raw`). `workflows()` is an async iterator that reads the next page when the loop reaches it. Options are checked before sending; an answer whose entries, `workflow_count` or token don't hold together is a `ServerError` with reason `invalid_workflow_list`, as in the Go client. |
 | `client.scheduleHandle(id)`, `client.listSchedules(options)` | `GET /schedules` | Filters `status`, `workflow_type`, `query`; paging with `page_size` and `next_page_token`. |
@@ -39,9 +39,8 @@ const result = await handle.result();
 | `handle.signal(ref, ...args)`, `handle.signalWithOptions(ref, args, { requestId, signal })` | `POST …/signal/{name}` | Avro `input` of the argument list and a `request_id`: random (`sdk-typescript-<uuid>`) unless given. Resending the same key with the same signal, arguments and run target admits the signal once, even after the run continued as new; the receipt has `commandId`, `runId`, `requestId`, `retained` and `intentVerified`. The same key with another signal is a `ServerError` (409, `request_id_conflict`). A key is checked before sending: non-blank, at most 255 characters, and not starting with `workflow-signal:` or `dw-bridge:`, which Native reserves. Signal-with-start and update keys are checked the same way (update keys may start with `workflow-signal:`). |
 | `handle.query(ref, ...args)` | `POST …/query/{name}` | Blocks until a worker answers; decodes `result_envelope`. |
 | `handle.update(ref, args, options)` | `POST …/update/{name}` with `wait_for: completed`, then `GET /workflows/{id}/updates/{updateId}?wait_for=completed` | A random `request_id` unless one is given; resending the same key returns the original outcome. |
-| `handle.cancel(reason)` | `POST …/cancel` | Native closes the run as cancelled and cancels its open activities and timers. |
-| `handle.requestCancellation(reason, { cleanupTimeoutSeconds })` | `POST …/request-cancellation` | Cooperative: the workflow observes a `CancelledError` at its current await, may clean up, and then closes as cancelled. Returns the `requestId` and whether it joined an earlier request (`duplicate`). |
-| `handle.terminate(reason)` | `POST …/terminate` | |
+| `handle.cancel(reason, { cleanupTimeoutSeconds })` | `POST …/cancel` | The workflow observes a `CancelledError` at its current await, may clean up, and then closes as cancelled. Returns the `requestId`, whether it joined an earlier request (`duplicate`), and whether the run closed at once because no worker had begun it (`closed`; `cancellation_request` is `null` then). |
+| `handle.terminate(reason)` | `POST …/terminate` | Native closes the run at once. |
 | `handle.history()` | `GET /workflows/{id}/runs/{runId}/history` | Follows `next_page_token`. |
 | `handle.redrive({ requestId, signal })` | `POST /workflows/{id}/runs/{runId}/redrive` | Needs a handle with a run id. Optional `request_id` (non-blank, at most 191 characters, checked before sending). Continues the failed run in a new run that reuses its completed steps and runs the failed activity again. Returns a `RedriveReceipt` with `sourceRunId`, `runId`, `resumeStepSequence`, `taskId` and a `handle` on the new run. A run already redriven answers with its new run and `taskId: null`. Refusals are `ServerError` with Native's reason, for example `run_not_failed`, `workflow_definition_unavailable_or_changed`, `unrecorded_failure_boundary`, `service_redrive_history_not_qualified` or `request_id_already_used` (409), and `run_not_found` (404). An accepted answer that doesn't name a new run of the requested run is a `TransportError` (`invalid_response`). See [Redrive](#redrive). |
 | `handle.repair({ signal })` | `POST /workflows/{id}[/runs/{runId}]/repair` | An empty body. Returns a `RepairReceipt` with `runId`, `commandId`, `commandSequence`, `outcome` (`repair_dispatched` or `repair_not_needed`) and Native's `definitionRouting`. A closed run is refused with `run_not_active` (409; Native records the refused command), a run that is no longer current with `historical_run_command_rejected` (409), and an unknown workflow with `instance_not_found` (404). |
@@ -64,10 +63,10 @@ A workflow without a revision registers none, and Native refuses to redrive
 its runs (`workflow_definition_unavailable_or_changed`), as it refuses a run
 whose workers now register another revision.
 
-The failed step must be an activity failure the workflow let escape, as is
+The failed step must be the failure or timeout of an activity that the workflow let escape, as is
 or wrapped through `Error.cause`: the worker names its `failed_step_sequence`
 and `failed_activity_execution_id` on `fail_workflow`, and Native records
-them on `WorkflowFailed` when that `ActivityFailed` is the run's last event.
+them on `WorkflowFailed` when that activity's end is the run's last event.
 A failure in workflow code records no boundary (`unrecorded_failure_boundary`).
 Native also refuses a run that applied a signal or update, completed a child
 workflow, or upserted memo or search attributes before it failed
@@ -88,7 +87,10 @@ workflow, or upserted memo or search attributes before it failed
   `status` and `closedReason`. Native reports a timed-out run as `failed`
   with `closed_reason: timed_out` and the timeout kind as `failure.reason`;
   the client throws `WorkflowClosedError` for it, not `WorkflowFailedError`,
-  with `timeoutKind` set to `execution_timeout` or `run_timeout`.
+  with `timeoutKind` set to `execution_timeout` or `run_timeout`. A cancelled
+  run whose cleanup failed has `closedReason` `cleanup_failed`, and
+  `cleanupFailure` with the type and message of the error. A `closedReason`
+  that the SDK doesn't know is passed on as it is.
 - A query with no handler (`rejected_unknown_query`) or a throwing handler
   (`query_rejected`): `WorkflowQueryFailedError`.
 - An update whose handler failed, or that the Server rejected (for example

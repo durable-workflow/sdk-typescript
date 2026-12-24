@@ -132,7 +132,7 @@ imported module namespaces and:
 | | `vite` | Node.js 24, Vite 8 | An SSR build with the SDK inlined (`ssr.noExternal`) and minified, run on Node.js through the smoke test with no open handles; and a minified browser build of the client and workflow entries that fails on any Node.js built-in Vite would have to stub, and must load and work afterwards. |
 | `Consumer Vitest and Jest` | `vitest` | Node.js 24, Vitest 5 | A TypeScript test, with the SDK inlined through Vite's transform, ending with no open handles. |
 | | `jest` | Node.js 24, Jest 30 | An ES module test and a CommonJS test that `require()`s the package, both under `--detectOpenHandles --runInBand`. A handle left open keeps Jest running, which the runner turns into a failure. |
-| `Consumer Cloudflare Workers` | `workerd` | workerd through `wrangler dev` (wrangler 4.170.0), Node.js 24, Native Server 3.68.0 | A Worker whose `fetch` handler imports `/client` and `/workflow` (resolved through the `workerd` condition by wrangler's bundler) starts a workflow on a real Native Server, queries it, signals it, reads its result and queries it again. A Node.js worker from the same tarball serves the workflow. `wrangler.jsonc` sets no `compatibility_flags`, and its compatibility date (2026-06-01) is before workerd started defining Node.js globals by default, so the Worker checks that `process` and `Buffer` are undefined and that `navigator.userAgent` is `Cloudflare-Workers`. A second pass repeats the run at a current compatibility date. |
+| `Consumer Cloudflare Workers` | `workerd` | workerd through `wrangler dev` (wrangler 4.170.0), Node.js 24, Native Server 3.77.1 | A Worker whose `fetch` handler imports `/client` and `/workflow` (resolved through the `workerd` condition by wrangler's bundler) starts a workflow on a real Native Server, queries it, signals it, reads its result and queries it again. A Node.js worker from the same tarball serves the workflow. `wrangler.jsonc` sets no `compatibility_flags`, and its compatibility date (2026-06-01) is before workerd started defining Node.js globals by default, so the Worker checks that `process` and `Buffer` are undefined and that `navigator.userAgent` is `Cloudflare-Workers`. A second pass repeats the run at a current compatibility date. |
 | `Consumer Bun` | `bun` | `oven/bun:1.5.0` | `bun install` of the tarball, ESM, `require()`, and a TypeScript `bun test`, each exiting on its own. |
 | `Consumer Deno` | `deno` | `denoland/deno:2.9.9` | The package from `node_modules`, run from TypeScript with network access limited to `127.0.0.1`, and `deno check` against the shipped declarations. |
 
@@ -185,16 +185,17 @@ immutable:
    the tests, and packs the package with `test/consumers/pack.sh`. On a real
    Server, `scripts/conformance/running_activity/run.sh` checks that the
    tarball's worker never starts a running activity again, at its own
-   heartbeats or after a Server outage, and that two workers on one id don't
-   replace each other in a loop. The workflow then runs the
+   heartbeats or after a Server outage, and that of two workers on one id
+   the older one stops. The workflow then runs the
    release comparison on that tarball with
    `scripts/conformance/release_replay/run.sh --candidate`. The predecessor
    is the newest npm release below the candidate's version (the
    `predecessor` input overrides it), and its retained set is read from
    `.github` at the `corpus_revision` pinned in `run.sh`. Offline and live,
-   in both directions, the candidate must replay and resume the
-   predecessor's runs to the same decisions and results, and the reverse;
-   see [the release comparison](../../scripts/conformance/release_replay/README.md#release-comparison).
+   the candidate must replay and resume the predecessor's runs to the same
+   decisions and results, across the update of the Server if the candidate
+   needs a newer one. If both need the same Server, the reverse must hold
+   too; see [the release comparison](../../scripts/conformance/release_replay/README.md#release-comparison).
    A passing run uploads the `release-candidate-<version>` artifact: the
    tarball and the candidate receipt,
    `conformance/receipts/<version>/release-replay/candidate/` with
@@ -269,8 +270,7 @@ downloaded tarball without them. It lists every problem and exits 1 unless:
   commit itself, because a receipt can't be part of the commit it describes;
 - `comparison.json` has the digest in `evidence.json` and is a passing
   comparison of this tarball, commit and predecessor, with every case offline
-  and live in both directions (`release replay: live, rollback: signal-wait
-  did not run`);
+  and live (`release replay: live, upgrade: signal-wait did not run`);
 - the tarball's SHA-256 and SHA-512 integrity equal the candidate's
   (`the tarball differs from the candidate tarball the evidence was
   recorded for`). The receipt files are not in the tarball, and `npm pack`

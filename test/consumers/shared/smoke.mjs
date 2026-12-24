@@ -32,7 +32,6 @@ function startStandIn(sdk) {
   const activityTasks = [];
   const waiting = new Set();
   const token = 'a'.repeat(32);
-  const capabilities = { selection_member_pairs: [['activity', 'timer']] };
   const output = sdk.root.toEnvelope({ greeting: 'hello ada' });
 
   const server = http.createServer((request, response) => {
@@ -52,13 +51,17 @@ function startStandIn(sdk) {
           response.end(JSON.stringify(answer));
         }
       };
+      if (path === '/cluster/info') {
+        json(200, { version: '3.77.0' });
+        return;
+      }
       if (path === '/worker/register') {
-        json(200, { worker_id: body.worker_id, registration_token: token, heartbeat_interval_seconds: 1, server_capabilities: capabilities });
+        json(200, { worker_id: body.worker_id, registration_token: token, heartbeat_interval_seconds: 1 });
         return;
       }
       const queue = path === '/worker/workflow-tasks/poll' ? workflowTasks : path === '/worker/activity-tasks/poll' ? activityTasks : path === '/worker/query-tasks/poll' ? [] : undefined;
       if (queue !== undefined) {
-        const answer = (task) => json(200, { task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased', server_capabilities: capabilities });
+        const answer = (task) => json(200, { task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased' });
         const task = queue.shift();
         if (task !== undefined) {
           answer(task);

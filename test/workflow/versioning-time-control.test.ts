@@ -231,20 +231,19 @@ describe('continue-as-new target build', () => {
     return ctx.continueAsNew([round + 1], { targetBuild: 'promoted' });
   });
 
-  test('sends target_build when the registration negotiated it, and replays without it', async () => {
-    const negotiated = options({ input: [1], capabilities: { ...options().capabilities, continue_as_new_target_build: true } });
+  test('sends target_build, and replays where it is missing', async () => {
+    const negotiated = options({ input: [1] });
     const { results, history } = await drive(promoted as Definition, [(h) => h.fire(1)], negotiated);
     assert.deepEqual(commands(results[1]), [{ type: 'continue_as_new', arguments: [2], target_build: 'promoted' }]);
-    // A recorded continuation replays on a worker that did not negotiate it.
     const replayed = await replaysClean(promoted as Definition, history, [1]);
     assert.equal(replayed.outcome, 'continued');
   });
 
-  test('a new continuation with a target build is refused without the capability', async () => {
-    const { results } = await drive(promoted as Definition, [(h) => h.fire(1)], options({ input: [1] }));
+  test('a new continuation with a target build is refused where it is missing', async () => {
+    const { results } = await drive(promoted as Definition, [(h) => h.fire(1)], options({ input: [1], missing: ['target_build'] }));
     const refused = results[1] as ActivationResult;
     assert.equal(refused.outcome, 'refused');
-    assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'continue_as_new_target_build');
+    assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'target_build');
   });
 
   test("an unknown target build is a TypeError in workflow code", async () => {
@@ -326,7 +325,7 @@ describe('timeout cleanup', () => {
     assert.equal(replayed.outcome, 'completed');
   });
 
-  test('a cancellation request is cause cancellation, and its escape carries no marker', async () => {
+  test('a cancellation request is cause cancellation, and its escape carries its own marker', async () => {
     const cancelled = defineWorkflow('test.cleanup-cancelled', async (ctx) => {
       try {
         await ctx.sleep(3600);
@@ -339,7 +338,59 @@ describe('timeout cleanup', () => {
     const { results } = await drive(cancelled as Definition, [(h) => h.requestRunCancellation('operator')]);
     const closing = commands(results[1]).at(-1);
     assert.equal(closing?.type, 'fail_workflow');
-    assert.equal(closing?.['failure'], undefined);
+    assert.deepEqual(closing?.['failure'], { interruption: 'cancellation' });
+  });
+
+  test('the error says who cancelled the run, why, and how long the cleanup may take', async () => {
+    const seen: unknown[] = [];
+    const cancelled = defineWorkflow('test.cancelled-by', async (ctx) => {
+      try {
+        await ctx.sleep(3600);
+      } catch (error) {
+        seen.push((error as CancelledError).request);
+        throw error;
+      }
+    });
+    const entry = (request: string, workflow: string) => ({ request_id: request, workflow_instance_id: workflow, workflow_run_id: `${workflow}-run` });
+    const context = {
+      schema: 'durable-workflow.cancellation-context/v1',
+      request_id: 'run-request-1',
+      root_request_id: 'request-0',
+      root_workflow_instance_id: 'parent',
+      root_workflow_run_id: 'parent-run',
+      parent_request_id: 'request-0',
+      reason: 'order withdrawn',
+      requester: { type: 'auth:token', id: 'shop', label: 'Shop' },
+      source: 'control_plane',
+      requested_at: '2026-12-23T10:00:00.250000Z',
+      cleanup_deadline_at: '2026-12-23T10:10:00.250000Z',
+      lineage: [entry('request-0', 'parent'), entry('run-request-1', 'child')],
+    };
+    const cancel = (cancellation: unknown) => (h: Parameters<NonNullable<Parameters<typeof drive>[1]>[number]>[0]) => {
+      h.requestRunCancellation('order withdrawn');
+      (h.events.findLast((event) => event.event_type === 'CooperativeCancellationRequested') as HistoryEvent).payload['cancellation'] = cancellation;
+    };
+    const { history } = await drive(cancelled as Definition, [cancel(context)]);
+    await replaysClean(cancelled as Definition, history);
+    const expected = {
+      requestId: 'run-request-1',
+      reason: 'order withdrawn',
+      requester: { type: 'auth:token', id: 'shop', label: 'Shop' },
+      source: 'control_plane',
+      requestedAt: new Date('2026-12-23T10:00:00.250Z'),
+      cleanupDeadlineAt: new Date('2026-12-23T10:10:00.250Z'),
+      lineage: [
+        { requestId: 'request-0', workflowId: 'parent', runId: 'parent-run' },
+        { requestId: 'run-request-1', workflowId: 'child', runId: 'child-run' },
+      ],
+    };
+    assert.ok(seen.length >= 2);
+    for (const request of seen) {
+      assert.deepEqual(request, expected);
+    }
+    seen.length = 0;
+    await drive(cancelled as Definition, [cancel({ schema: 'durable-workflow.cancellation-context/v1' })]);
+    assert.deepEqual(new Set(seen), new Set([null]));
   });
 
   test('a timed-out close without a cleanup outcome is not a record of the workflow\'s command', async () => {
@@ -358,15 +409,15 @@ describe('timeout cleanup', () => {
 describe("a child's timeout cleanup allowance", () => {
   const child = defineWorkflow('test.cleanup-child', async () => 'child');
 
-  test('is sent as timeout_cleanup_seconds when the Server advertises timeout cleanup', async () => {
+  test('is sent as timeout_cleanup_seconds', async () => {
     const parent = defineWorkflow('test.cleanup-parent', async (ctx) => ctx.child(child, { executionTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }));
-    const { results } = await drive(parent as Definition, [], options({ capabilities: { ...options().capabilities, timeout_cleanup: true } }));
+    const { results } = await drive(parent as Definition, [], options());
     assert.equal(commands(results[0])[0]?.['timeout_cleanup_seconds'], 10);
   });
 
-  test('a new child that reserves it is refused when the Server does not advertise it', async () => {
+  test('a new child that reserves it is refused where it is missing', async () => {
     const parent = defineWorkflow('test.cleanup-parent-refused', async (ctx) => ctx.child(child, { runTimeoutSeconds: 60, timeoutCleanupSeconds: 10 }));
-    const { results } = await drive(parent as Definition, []);
+    const { results } = await drive(parent as Definition, [], options({ missing: ['timeout_cleanup'] }));
     const refused = results[0] as ActivationResult;
     assert.equal(refused.outcome, 'refused');
     assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'timeout_cleanup');
@@ -380,7 +431,7 @@ describe("a child's timeout cleanup allowance", () => {
       [{ executionTimeoutSeconds: 60, runTimeoutSeconds: 10, timeoutCleanupSeconds: 10 }, /each longer/],
     ] as const) {
       const parent = defineWorkflow('test.cleanup-parent-bad', async (ctx) => ctx.child(child, options_));
-      const result = await replay(parent as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], options({ capabilities: { timeout_cleanup: true } }));
+      const result = await replay(parent as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], options());
       assert.equal(result.outcome, 'failed', JSON.stringify(options_));
       assert.match(result.outcome === 'failed' ? result.failure.message : '', pattern);
     }

@@ -1,10 +1,9 @@
 // A step without `await` (https://github.com/durable-workflow/sdk-typescript/issues/187).
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 import { inspect } from 'node:util';
 
-import { type HistoryEvent, replay, WorkflowTestEnvironment } from '../../src/testing/index.ts';
+import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { ApplicationFailure, defineActivity, defineWorkflow, type WorkflowContext } from '../../src/index.ts';
 import type { WorkflowLogSink } from '../../src/workflow/engine.ts';
 import { drive, options } from './support.ts';
@@ -26,7 +25,7 @@ describe('a step without await', () => {
       const end = results.at(-1);
       const refused = end?.outcome === 'refused' ? end.refusal : undefined;
       assert.equal(refused?.kind, 'step_never_awaited');
-      assert.match(String(refused?.message), /without awaiting activity step.*forgotten-await\.test\.ts:17:7/);
+      assert.match(String(refused?.message), /without awaiting activity step.*forgotten-await\.test\.ts:16:7/);
       assert.deepEqual(results.at(-1)?.steps, []);
     });
 
@@ -166,18 +165,4 @@ describe('a step without await', () => {
     }
   });
 
-  test('runs that SDK 0.5.8 completed still replay', async () => {
-    const recorded = JSON.parse(readFileSync(new URL('fixtures/forgotten-await/sdk-0.5.8.json', import.meta.url), 'utf8')) as Record<string, HistoryEvent[]>;
-    const only = defineWorkflow('only', async (ctx) => {
-      ctx.activity(step, 'only');
-      return 'done';
-    });
-    for (const [definition, history] of [
-      [only, recorded['only']],
-      [last, recorded['last']],
-    ] as const) {
-      const result = await replay(definition as Definition, history as HistoryEvent[]);
-      assert.equal(result.outcome, 'completed', JSON.stringify(result));
-    }
-  });
 });

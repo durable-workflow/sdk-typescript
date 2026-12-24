@@ -10,14 +10,13 @@
 // a heartbeat is sent. `outage` creates RUNNING_FILE once its activity runs;
 // the caller then stops the Server and starts it again.
 //
-// `shared-worker-id` starts two worker processes with one id and stops the
-// older one 20 seconds later, as a rolling deploy with a fixed id does. The
-// two may register at most 14 times, and the workflow must complete.
+// `shared-worker-id` starts two worker processes with one id. Each may
+// register once, the older one must end by itself with a WorkerIdInUseError,
+// and the workflow must complete.
 //
 // In the other cases every activity must start once, no report may be
 // refused, and every workflow must complete. Prints one JSON line per case and exits with 1
-// when one fails. Only a real Server shows this: it puts a worker's running
-// activities back in the queue when the worker registers again.
+// when one fails.
 
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -94,7 +93,7 @@ async function runCase(name: string, count: number, seconds: number, limitSecond
   return passed;
 }
 
-/** One of the processes of `shared-worker-id`: prints a line per registration until SIGTERM. */
+/** One of the processes of `shared-worker-id`: prints a line per registration, and the error that ends it before SIGTERM does. */
 async function runSharedWorker(id: string): Promise<void> {
   const worker = new Worker({
     ...connection,
@@ -112,37 +111,39 @@ async function runSharedWorker(id: string): Promise<void> {
   process.once('SIGTERM', () => {
     worker.shutdown();
   });
-  await worker.run();
+  await worker.run().catch((error: unknown) => {
+    console.log(`stopped by ${(error as Error).name}`);
+  });
 }
 
 async function sharedWorkerId(): Promise<boolean> {
   const id = `shared-worker-id-${randomUUID()}`;
-  let registrations = 0;
+  const lines: string[] = [];
+  const count = (line: string): number => lines.filter((seen) => seen === line).length;
   const startWorker = async (): Promise<ChildProcess> => {
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', id], { stdio: ['ignore', 'pipe', 'inherit'] });
     child.stdout.on('data', (chunk: Buffer) => {
-      registrations += chunk.toString().split('\n').length - 1;
+      lines.push(...chunk.toString().trimEnd().split('\n'));
     });
     await once(child.stdout, 'data');
     return child;
   };
-  const stop = async (child: ChildProcess): Promise<void> => {
-    const exited = once(child, 'exit');
-    child.kill('SIGTERM');
-    await exited;
-  };
   const older = await startWorker();
+  const ended = once(older, 'exit').then(() => true);
   const newer = await startWorker();
   const handle = await new Client(connection).start(sequence, { workflowId: id, taskQueue: id, args: [1, 6] });
-  await sleep(20_000);
-  await stop(older);
+  const stopped = await Promise.race([ended, sleep(45_000).then(() => false)]);
+  older.kill('SIGKILL');
   let description = await handle.describe();
   for (const deadline = Date.now() + 60_000; !description.isTerminal && Date.now() < deadline; description = await handle.describe()) {
     await sleep(500);
   }
-  await stop(newer);
-  const passed = description.status === 'completed' && registrations <= 14;
-  console.log(JSON.stringify({ case: 'shared-worker-id', result: passed ? 'pass' : 'fail', sdk: installedIdentity().version, status: description.status, registrations }));
+  const exited = once(newer, 'exit');
+  newer.kill('SIGTERM');
+  await exited;
+  const registrations = count('worker registered');
+  const passed = description.status === 'completed' && stopped && registrations === 2 && count('stopped by WorkerIdInUseError') === 1;
+  console.log(JSON.stringify({ case: 'shared-worker-id', result: passed ? 'pass' : 'fail', sdk: installedIdentity().version, status: description.status, stopped, lines }));
   return passed;
 }
 

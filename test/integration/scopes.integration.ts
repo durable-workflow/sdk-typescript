@@ -18,7 +18,6 @@ import {
   implementActivity,
   replay,
   type ScopeContext,
-  type ServerCapabilities,
   type WorkflowDefinition,
   withActivityOptions,
 } from '../../src/index.ts';
@@ -123,24 +122,15 @@ const runCancellation = defineWorkflow('it.scopes.run', async (ctx) => {
     await ctx.sleep(600);
     return 'slept';
   } catch (error) {
-    const cleanup = await ctx.activity(quick, `cleanup-${String(aborted)}`);
+    const request = error instanceof CancelledError ? error.request : null;
+    const minutes = request === null ? 0 : (request.cleanupDeadlineAt.getTime() - request.requestedAt.getTime()) / 60_000;
+    const cleanup = await ctx.activity(quick, `cleanup-${String(aborted)}-${request?.reason}-${request?.source}-${minutes}`);
     return { caught: outcome(error), cleanup };
   }
 });
 
-let serverCapabilities: ServerCapabilities | undefined;
-
-async function capabilities(): Promise<ServerCapabilities> {
-  if (serverCapabilities === undefined) {
-    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    const protocol = info['worker_protocol'] as Record<string, unknown>;
-    serverCapabilities = protocol['server_capabilities'] as ServerCapabilities;
-  }
-  return serverCapabilities;
-}
-
 async function replayRecorded(definition: WorkflowDefinition<readonly unknown[], unknown>, events: readonly HistoryEvent[]): Promise<string> {
-  const result = await replay(definition, events, { capabilities: await capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
+  const result = await replay(definition, events, { decodePayload: (payload) => fromEnvelope(payload) });
   assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
   assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
   assert.deepEqual(result.steps, [], 'replaying the recorded history sends nothing new');
@@ -185,6 +175,32 @@ describe('cancellation scopes against a real Native Server', { skip }, () => {
         assert.ok(types.includes(type), `history records ${type}`);
       }
       assert.equal(await replayRecorded(atActivity as never, events), 'completed');
+    });
+  });
+
+  test('a scope opens right after a local activity, whether it succeeds or fails', async () => {
+    const taskQueue = unique('ts-it-scopes');
+    const local = defineActivity<[string], string>('it.scopes.local');
+    const afterLocal = defineWorkflow('it.scopes.after-local', async (ctx) => {
+      const first = await ctx.localActivity(local, 'a');
+      const second = await ctx.cancellationScope((scope) => scope.sleep(1).then(() => 'slept'));
+      const third = await ctx.localActivity(local, 'no').catch((error: unknown) => (error as Error).message);
+      const fourth = await ctx.cancellationScope((scope) => scope.sleep(1).then(() => 'slept'));
+      return [first, second, third, fourth];
+    });
+    let calls = 0;
+    const run = (_ctx: unknown, value: string): string => {
+      calls++;
+      if (value === 'no') {
+        throw new Error('refused');
+      }
+      return value;
+    };
+    await withWorker({ taskQueue, workflows: [afterLocal], activities: [implementActivity(local, run)] }, async () => {
+      const handle = await client().start(afterLocal, { workflowId: unique('after-local'), taskQueue });
+      assert.deepEqual(await handle.result({ timeoutMs: 60_000 }), ['a', 'slept', 'refused', 'slept']);
+      assert.equal(calls, 2);
+      assert.equal(await replayRecorded(afterLocal as never, (await handle.history()) as unknown as HistoryEvent[]), 'completed');
     });
   });
 
@@ -251,7 +267,7 @@ describe('cancellation scopes against a real Native Server', { skip }, () => {
       const workflowId = unique('run-cancel');
       const handle = await client().start(runCancellation, { workflowId, taskQueue });
       await eventually(async () => ((await eventTypes(workflowId)).includes('TimerScheduled') ? true : undefined));
-      const request = await handle.requestCancellation('operator asked');
+      const request = await handle.cancel('operator asked');
       assert.ok(request.requestId !== null);
       const description = await eventually(async () => {
         const current = await handle.describe();
@@ -264,7 +280,7 @@ describe('cancellation scopes against a real Native Server', { skip }, () => {
         assert.ok(types.includes(type), `history records ${type}`);
       }
       const cleanup = events.find((event) => event.event_type === 'ActivityCompleted');
-      assert.equal(fromEnvelope(cleanup?.payload['result']), 'cleanup-true:done');
+      assert.equal(fromEnvelope(cleanup?.payload['result']), 'cleanup-true-operator asked-control_plane-10:done');
       assert.equal(await replayRecorded(runCancellation as never, events), 'completed');
     });
   });

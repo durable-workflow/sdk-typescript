@@ -100,7 +100,7 @@ describe('ctx.now() against a real Native Server', { skip }, () => {
   }
 
   for (const stickyCacheSize of [0, 100]) {
-    test(`a signal moves the time to when it arrived (sticky cache ${stickyCacheSize})`, async () => {
+    test(`a signal moves the time to when it arrived, and a race to when it was decided (sticky cache ${stickyCacheSize})`, async () => {
       const taskQueue = unique('ts-it-clock-signal');
       const replays: string[][] = [];
       const seen = (): string[] => longest(replays);
@@ -159,7 +159,7 @@ describe('ctx.now() against a real Native Server', { skip }, () => {
           results[0],
           signals[0],
           latest(String(signals[1]), String(results[1])),
-          signals[2],
+          at('SelectionResolved')[0],
           results[2],
           results[2],
           results[2],

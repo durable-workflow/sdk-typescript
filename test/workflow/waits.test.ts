@@ -16,7 +16,6 @@ import {
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive, type History } from './support.ts';
 
 const a = defineActivity<[], string>('test.a');
@@ -46,7 +45,7 @@ function refusal(result: ActivationResult | undefined): string {
 }
 
 async function replaysClean(definition: WorkflowDefinition<readonly unknown[], unknown>, history: History): Promise<void> {
-  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  const replayed = await replay(definition, history.events);
   assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
   assert.notEqual(replayed.outcome, 'refused', JSON.stringify(replayed));
   assert.deepEqual(replayed.steps, []);
@@ -65,7 +64,7 @@ async function both(
 }
 
 describe('several waits at once', () => {
-  test('two signal waits and a condition are open together; every applied signal wakes the condition', async () => {
+  test('two signal waits and a condition are open together; the condition opens once', async () => {
     const definition = workflow(async (ctx) => {
       let pokes = 0;
       ctx.setSignalHandler(poke, () => {
@@ -87,9 +86,7 @@ describe('several waits at once', () => {
           commands(results[0]).map((command) => command['type']),
           ['open_signal_wait', 'open_signal_wait', 'open_condition_wait'],
         );
-        // Each bound signal closed the condition, so it reopened after each.
-        assert.deepEqual(commands(results[1]).map((command) => command['type']), ['open_condition_wait']);
-        assert.deepEqual(commands(results[2]).map((command) => command['type']), ['open_condition_wait']);
+        assert.deepEqual([commands(results[1]), commands(results[2])], [[], []]);
         assert.deepEqual(value(results[3]), { x: 'A', b: 'B', pokes: 1 });
       },
     );
@@ -195,7 +192,7 @@ describe('waits as selection members', () => {
     });
   });
 
-  test("a condition member's false wake reopens it with the member's original frame", async () => {
+  test("a condition member that a signal leaves false stays open", async () => {
     const definition = workflow(async (ctx) => {
       let count = 0;
       ctx.setSignalHandler(poke, () => {
@@ -205,12 +202,8 @@ describe('waits as selection members', () => {
       return won.key;
     });
     await both(definition, [(h) => h.signal('test.poke'), (h) => h.signal('test.poke'), (h) => h.resolve(2)], (results) => {
-      const original = commands(results[0])[1] as Record<string, unknown>;
-      const reopened = commands(results[1])[0] as Record<string, unknown>;
-      assert.equal(reopened['type'], 'open_condition_wait');
-      for (const field of ['parallel_group_id', 'parallel_group_index', 'selection_member_base_sequence', 'selection_member_kind', 'parallel_group_path']) {
-        assert.deepEqual(reopened[field], original[field], field);
-      }
+      assert.deepEqual(commands(results[1]), []);
+      assert.deepEqual(commands(results[2])[0], { type: 'resolve_condition_wait', sequence: 2 });
       assert.equal(value(results[2]), 'ok');
     });
   });
@@ -232,7 +225,7 @@ describe('waits as selection members', () => {
     });
   });
 
-  test('a condition that already holds wins at once and nothing is sent', async () => {
+  test('a condition that already holds wins at once and nothing else starts', async () => {
     const { results } = await drive(
       workflow(async (ctx) => {
         const won = await ctx.race({ late: ctx.sleep(600), ok: ctx.condition('always', () => true) });
@@ -240,7 +233,11 @@ describe('waits as selection members', () => {
       }),
       [],
     );
-    assert.deepEqual(commands(results[0]), [{ type: 'complete_workflow', result: 'ok' }]);
+    assert.deepEqual(commands(results[0]), [
+      { type: 'open_condition_wait', condition_key: 'always', condition_definition_fingerprint: 'revision:v1:1' },
+      { type: 'resolve_condition_wait', sequence: 1 },
+      { type: 'complete_workflow', result: 'ok' },
+    ]);
   });
 });
 

@@ -36,7 +36,7 @@ const order = (changed: { charge?: unknown; price?: unknown; paid?: unknown; amo
     return receipt;
   });
 
-const recorded = (): HistoryEvent[] => JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'argument-comparison', 'sdk-0.6.0.json'), 'utf8')) as HistoryEvent[];
+const recorded = (): HistoryEvent[] => JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'argument-comparison', 'native-3.75.0.json'), 'utf8')) as HistoryEvent[];
 
 describe('the shared cases', () => {
   for (const { name, recorded_blob, current_blob, differences } of conformanceFixture<{ cases: SharedCase[] }>('argument-comparison/cases-v1.json').cases) {

@@ -1,13 +1,12 @@
-// A worker must never start an activity again that it is still running. On a
-// real Server a registration puts the worker's running activities back in the
-// queue, so each case counts the starts. The Server asks for a heartbeat
+// A worker must never start an activity again that it is still running, so each
+// case counts the starts. The Server asks for a heartbeat
 // every 10 seconds and calls a worker stale after 30.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineWorkflow, implementActivity, type WorkerOptions } from '../../src/index.ts';
-import { client, closed, registered, skip, start, unique, withWorker } from './support.ts';
+import { ActivityFailure, ActivityStopped, defineActivity, defineWorkflow, implementActivity, Worker, WorkerIdInUseError, type WorkerOptions } from '../../src/index.ts';
+import { client, closed, registered, serverToken, serverUrl, skip, stagedPatches, start, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[number, number], number>('running.work');
 const sequence = defineWorkflow('running.sequence', async (ctx, count: number, seconds: number): Promise<number> => {
@@ -51,49 +50,44 @@ async function eachRunsOnce(count: number, seconds: number, options: Partial<Wor
 }
 
 /**
- * Starts a 6-second activity on one worker, then a second worker with the
- * same id. The older worker stops `overlapMs` later.
+ * Starts a 6-second activity on one worker, then a second worker with the same
+ * id. The older one stops by itself, once its activity has ended.
  */
-async function sharedWorkerId(overlapMs: number): Promise<void> {
+async function sharedWorkerId(): Promise<void> {
   const queue = unique('shared');
   let registrations = 0;
-  const warnings: string[] = [];
-  const logger = {
-    info: (message: string): void => void (registrations += message === 'worker registered' ? 1 : 0),
-    warn: (message: string): void => void warnings.push(message),
-  };
+  const logger = { info: (message: string): void => void (registrations += message === 'worker registered' ? 1 : 0) };
   let starts = 0;
-  const activity = implementActivity(work, async (_context, index, duration) => {
-    starts++;
-    await new Promise((resolve) => setTimeout(resolve, duration * 1000));
-    return index;
-  });
   let running = (): void => undefined;
   const started = new Promise<void>((resolve) => {
     running = resolve;
   });
-  const first = implementActivity(work, (context, index, duration) => {
+  const activity = implementActivity(work, async (_context, index, duration) => {
+    starts++;
     running();
-    return activity.run(context, index, duration);
+    await new Promise((resolve) => setTimeout(resolve, duration * 1000));
+    return index;
   });
   const options = { taskQueue: queue, workerId: queue, workflows: [sequence], activities: [activity], pollTimeoutSeconds: 30, logger };
-  await withWorker({ ...options, activities: [first] }, async (older) => {
-    await registered(queue);
-    await start(queue, sequence.name, queue, [1, 6]);
-    await started;
-    await withWorker(options, async () => {
-      await new Promise((resolve) => setTimeout(resolve, overlapMs));
-      older.shutdown();
-      const description = await closed(queue, 90_000);
-      assert.equal(description['status'], 'completed');
-      assert.equal(await client().handle(queue).result(), 1);
-    });
+  const older = new Worker({ endpoint: serverUrl as string, token: serverToken, ...(stagedPatches ? { supportedPatchIds: [] } : {}), ...options });
+  const ended = older.run().then(
+    () => null,
+    (error: unknown) => error,
+  );
+  await registered(queue);
+  await start(queue, sequence.name, queue, [1, 6]);
+  await started;
+  await withWorker(options, async () => {
+    const error = await ended;
+    assert.ok(error instanceof WorkerIdInUseError, String(error));
+    assert.equal(error.workerId, queue);
+    assert.equal((await closed(queue, 30_000))['status'], 'completed');
+    assert.equal(await client().handle(queue).result(), 1);
+    // The newer worker kept its registration.
+    await start(`${queue}-next`, sequence.name, queue, [1, 0]);
+    assert.equal((await closed(`${queue}-next`, 10_000))['status'], 'completed');
   });
-  assert.ok(registrations <= 14, `${registrations} registrations`);
-  // Server 3.75.0 and later take the replaced worker's result. Before, the
-  // Server refused it, the worker says so, and the activity starts again.
-  const refused = warnings.some((message) => message.startsWith("activity complete was refused: this worker's registration was replaced"));
-  assert.ok(refused ? starts > 1 : starts === 1, `${starts} starts, ${warnings.join('; ')}`);
+  assert.deepEqual([starts, registrations], [2, 2]);
 }
 
 /**
@@ -165,6 +159,73 @@ async function supersededDuringOutage(seconds: number): Promise<void> {
   assert.deepEqual(registrations, { first: 2, second: 1 });
 }
 
+const cancelled = defineWorkflow('running.cancelled', async (ctx, seconds: number): Promise<void> => {
+  try {
+    await ctx.activity(work, 0, 300);
+  } finally {
+    await ctx.cancellationShield(() => ctx.activity(work, 1, seconds));
+  }
+});
+
+/**
+ * Cancels a run while its activity runs, which sends no heartbeats and
+ * must notice anyway. The cleanup takes much longer than the 10 seconds for
+ * which the Server first leases it.
+ */
+async function cleansUpOnce(seconds: number): Promise<void> {
+  const queue = unique('cleanup');
+  const starts = [0, 0];
+  let stopped: unknown;
+  let running = (): void => undefined;
+  const started = new Promise<void>((resolve) => {
+    running = resolve;
+  });
+  const activity = implementActivity(work, async (context, index, duration) => {
+    starts[index] = (starts[index] as number) + 1;
+    running();
+    for (const end = Date.now() + duration * 1000; Date.now() < end && !context.signal.aborted; ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    stopped ??= context.signal.reason;
+    return index;
+  });
+  await withWorker({ taskQueue: queue, workflows: [cancelled], activities: [activity] }, async () => {
+    await registered(queue);
+    await start(queue, cancelled.name, queue, [seconds]);
+    await started;
+    await client().handle(queue).cancel('no longer wanted');
+    const description = await closed(queue, (seconds + 60) * 1000);
+    assert.deepEqual([description['status'], description['closed_reason']], ['cancelled', 'cancelled']);
+  });
+  assert.deepEqual(starts, [1, 1]);
+  assert.ok(stopped instanceof ActivityStopped && stopped.reason === 'cancelled', String(stopped));
+}
+
+/** An activity that has to send heartbeats and sends none: the worker's own renewals don't count. */
+async function timesOutWithoutHeartbeats(): Promise<void> {
+  const queue = unique('silent');
+  const silent = defineActivity<[], void>('running.silent', { heartbeatTimeout: 5, retryPolicy: { maxAttempts: 1 } });
+  const waits = defineWorkflow('running.waits', async (ctx) => {
+    try {
+      await ctx.activity(silent);
+      return 'done';
+    } catch (error) {
+      return error instanceof ActivityFailure ? error.timeoutKind : String(error);
+    }
+  });
+  const activity = implementActivity(silent, async (context) => {
+    for (const end = Date.now() + 60_000; Date.now() < end && !context.signal.aborted; ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  });
+  await withWorker({ taskQueue: queue, workflows: [waits], activities: [activity] }, async () => {
+    await registered(queue);
+    await start(queue, waits.name, queue, []);
+    assert.equal((await closed(queue, 50_000))['status'], 'completed');
+    assert.equal(await client().handle(queue).result(), 'heartbeat');
+  });
+}
+
 describe('Running activities', { skip, concurrency: true }, () => {
   test('an activity that spans several worker heartbeats runs once', async () => {
     await eachRunsOnce(1, 35);
@@ -191,11 +252,15 @@ describe('Running activities', { skip, concurrency: true }, () => {
     await supersededDuringOutage(75);
   });
 
-  test('two live workers on one worker id wait longer each time they replace each other', async () => {
-    await sharedWorkerId(40_000);
+  test('a cleanup that takes longer than its first lease runs once', async () => {
+    await cleansUpOnce(35);
   });
 
-  test('a run completes when a new worker takes the id of one that stops a little later', async () => {
-    await sharedWorkerId(5_000);
+  test('an activity that sends no heartbeats still exceeds its heartbeat timeout', async () => {
+    await timesOutWithoutHeartbeats();
+  });
+
+  test('a worker whose id another one takes finishes its activity and stops', async () => {
+    await sharedWorkerId();
   });
 });

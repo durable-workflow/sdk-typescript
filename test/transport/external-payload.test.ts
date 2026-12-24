@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { encodePayload, ExternalPayloadError, fromEnvelope, HttpTransport, isExternalEnvelope, parseExternalPayloadReference, toEnvelope } from '../../src/index.ts';
-import { ExternalPayloads, payloadPolicy, serverAtLeast } from '../../src/transport/external-payload.ts';
+import { ExternalPayloads, payloadPolicy } from '../../src/transport/external-payload.ts';
 import { ExternalStorage, json, REFERENCE_SCHEMA, sha256 } from './external-storage.ts';
 
 function setup(options: ConstructorParameters<typeof ExternalPayloads>[1] = {}, storage = new ExternalStorage()) {
@@ -54,16 +54,6 @@ describe('external payload references', () => {
     assert.equal(isExternalEnvelope({ codec: 'avro', blob: 'x' }), false);
     assert.equal(isExternalEnvelope({ codec: 'avro', external_payload: valid, blob: 'x' }), false);
     assert.throws(() => fromEnvelope({ codec: 'avro', external_payload: valid }), /resolve it before decoding/);
-  });
-
-  test('server versions compare by release, and a pre-release is older', () => {
-    assert.equal(serverAtLeast('3.68.0', [3, 58, 0]), true);
-    assert.equal(serverAtLeast('3.58.0', [3, 58, 0]), true);
-    assert.equal(serverAtLeast('3.58.0-rc.1', [3, 58, 0]), false);
-    assert.equal(serverAtLeast('3.57.9+build', [3, 58, 0]), false);
-    assert.equal(serverAtLeast('4.0.0', [3, 58, 0]), true);
-    assert.equal(serverAtLeast('', [3, 58, 0]), false);
-    assert.equal(serverAtLeast('3.058.0', [3, 58, 0]), false);
   });
 
   test('the policy reads the namespace storage, limits and transport routes', () => {

@@ -14,6 +14,7 @@ import {
   defineSignal,
   defineWorkflow,
   replay,
+  type ScopeCancelOptions,
   type ScopeContext,
   type Step,
   type WorkflowContext,
@@ -21,7 +22,7 @@ import {
   type WorkflowTaskRoutes,
   withActivityOptions,
 } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const a = defineActivity<[], string>('test.a');
@@ -48,7 +49,7 @@ function outcome(error: unknown): string {
 
 /** Replays the recorded history cold and checks it sends nothing new. */
 async function replaysClean(definition: WorkflowDefinition<readonly unknown[], unknown>, history: History): Promise<void> {
-  const replayed = await replay(definition, history.events, { capabilities: capabilities() });
+  const replayed = await replay(definition, history.events);
   assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
   assert.notEqual(replayed.outcome, 'refused', JSON.stringify(replayed));
   assert.deepEqual(replayed.steps, []);
@@ -69,6 +70,50 @@ function cancelledBySignal(body: (scope: ScopeContext) => PromiseLike<unknown>) 
 }
 
 describe('cancellation scopes', () => {
+  test('cancel() sends the time for the cleanup, and replay takes the recorded one', async () => {
+    const cancelling = (cancel: ScopeCancelOptions | undefined) =>
+      workflow(async (ctx) => {
+        const tick = ctx.sleep(5);
+        return await ctx.cancellationScope(async (scope) => {
+          const work = scope.activity(a);
+          await tick;
+          scope.cancel('tick', cancel);
+          return work.then(() => 'finished', outcome);
+        });
+      });
+    const variants = [undefined, {}, { cleanupTimeoutSeconds: 300 }, { cleanupTimeoutSeconds: 3_600 }];
+    for (const recorded of variants) {
+      const { results, history } = await drive(cancelling(recorded), [(h) => h.fire(1), () => undefined], options({ routes: stubRoutes() }));
+      const request = results.flatMap((task) => task.steps).find((step) => step.kind === 'command' && step.command.type === 'request_scope_cancellation');
+      assert.deepEqual(request?.kind === 'command' ? { ...request.command, scope_id: 'x' } : null, {
+        type: 'request_scope_cancellation',
+        scope_id: 'x',
+        reason: 'tick',
+        ...(recorded?.cleanupTimeoutSeconds === undefined ? {} : { cleanup_timeout_seconds: recorded.cleanupTimeoutSeconds }),
+      });
+      for (const changed of variants) {
+        await replaysClean(cancelling(changed), history);
+      }
+    }
+  });
+
+  test('cancel() refuses a time for the cleanup that the Server would refuse', async () => {
+    for (const cleanupTimeoutSeconds of [0, -1, 1.5, 3_601, Number.NaN, '300' as unknown as number]) {
+      const definition = workflow((ctx) =>
+        ctx.cancellationScope(async (scope) => {
+          try {
+            scope.cancel('tick', { cleanupTimeoutSeconds });
+          } catch (error) {
+            return String(error);
+          }
+          return 'accepted';
+        }),
+      );
+      const { results } = await drive(definition, [], options({ routes: stubRoutes() }));
+      assert.match(String(result(results.at(-1))), /TypeError: cleanupTimeoutSeconds is a whole number of seconds from 1 to 3600/);
+    }
+  });
+
   test('a scope opened after other commands in the same task checkpoints them first', async () => {
     const routes = stubRoutes();
     const definition = workflow(async (ctx) => {
@@ -142,7 +187,6 @@ describe('cancellation scopes', () => {
     assert.equal(first.outcome, 'refused');
     if (first.outcome === 'refused') {
       assert.equal(first.refusal.kind, 'unsupported_operation');
-      assert.equal(first.refusal.capability, 'cancellation_scopes');
     }
   });
 
@@ -211,23 +255,6 @@ describe('cancellation scopes', () => {
       cancellation_policy: 'abandon',
       cancellation_scope_id: 'scope-1',
     });
-  });
-
-  test('a scoped member the Server does not admit is refused before anything is sent', async () => {
-    const base = capabilities();
-    const limited = {
-      ...base,
-      cancellation_scopes: { ...(base.cancellation_scopes as NonNullable<typeof base.cancellation_scopes>), activity_cancellation_policies: ['try_cancel'] },
-    };
-    const abandoned = withActivityOptions(a, { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 30 });
-    const { results } = await drive(
-      workflow(async (ctx) => ctx.cancellationScope(async (scope) => scope.activity(abandoned))),
-      [],
-      options({ capabilities: limited }),
-    );
-    const first = results[0] as ActivationResult;
-    assert.equal(first.outcome, 'refused', JSON.stringify(first));
-    assert.deepEqual(first.steps, []);
   });
 
   test('a child in a group inside a scope is refused', async () => {

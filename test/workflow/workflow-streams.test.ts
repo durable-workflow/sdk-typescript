@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { type ActivationResult, defineWorkflow, fromEnvelope, replay, type Step, toWireCommand, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive } from './support.ts';
 
 type Directive = { operation: string; stream_name: string; command_ordinal: number; items?: Record<string, unknown>[] };
@@ -15,7 +14,6 @@ function commands(result: ActivationResult | undefined): Extract<Step, { kind: '
 }
 
 const directive = (command: Record<string, unknown> | undefined): Directive => command?.['workflow_stream'] as Directive;
-const granted = { ...capabilities(), workflow_stream_directives: true };
 
 const reporting = defineWorkflow('test.reporting', async (ctx) => {
   const step = { done: 1 };
@@ -30,7 +28,7 @@ const reporting = defineWorkflow('test.reporting', async (ctx) => {
 describe('workflow streams in workflow code', () => {
   test('are recorded in order, numbered through the run, and replay cleanly', async () => {
     for (const mode of ['warm', 'cold'] as const) {
-      const { results, history } = await drive(reporting, [(h) => h.fire(2)], { capabilities: granted }, mode);
+      const { results, history } = await drive(reporting, [(h) => h.fire(2)], {}, mode);
       const [append, timer] = commands(results[0]);
       assert.equal(timer?.type, 'start_timer');
       assert.deepEqual([append?.type, append?.['result']], ['record_side_effect', null]);
@@ -41,7 +39,7 @@ describe('workflow streams in workflow code', () => {
         { operation: 'close', stream_name: 'progress', retention_seconds: 60, command_ordinal: 1 },
         { operation: 'error', stream_name: 'log', error_reason: 'disk full', command_ordinal: 2 },
       ]);
-      const replayed = await replay(reporting, history.events, { capabilities: capabilities() });
+      const replayed = await replay(reporting, history.events);
       assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
       assert.deepEqual(replayed.steps, []);
     }
@@ -52,7 +50,7 @@ describe('workflow streams in workflow code', () => {
       ctx.appendWorkflowStream('progress', []);
       ctx.appendWorkflowStream('progress', Array.from({ length: 250 }, (_, index) => ({ payload: index })));
     });
-    const { results, history } = await drive(flow, [], { capabilities: granted });
+    const { results, history } = await drive(flow, []);
     const appended = commands(results[0]).map(directive).filter((each) => each !== undefined);
     assert.deepEqual(appended.map((each) => [each.command_ordinal, each.items?.length]), [[0, 100], [1, 100], [2, 50]]);
     assert.equal(fromEnvelope(appended[2]?.items?.[49]?.['payload']), 249);
@@ -66,12 +64,12 @@ describe('workflow streams in workflow code', () => {
       ctx.appendWorkflowStream('progress', [{ payload: 'halfway' }]);
       await long;
     });
-    const { results } = await drive(flow, [(h) => h.fire(2)], { capabilities: granted });
+    const { results } = await drive(flow, [(h) => h.fire(2)]);
     assert.deepEqual(commands(results[1]).map((command) => directive(command)?.operation), ['append']);
   });
 
   test('get keys from the task, so that a repeated completion has the same ones', async () => {
-    const { results } = await drive(reporting, [], { capabilities: granted });
+    const { results } = await drive(reporting, []);
     const wire = toWireCommand(commands(results[0])[0] as never, 'task-7');
     const sent = wire['workflow_stream'] as Directive & { command_identity: string };
     assert.equal(sent.command_identity, 'task-7');
@@ -79,18 +77,18 @@ describe('workflow streams in workflow code', () => {
   });
 
   test('code that drops an append on replay is nondeterministic', async () => {
-    const { history } = await drive(reporting, [(h) => h.fire(2)], { capabilities: granted });
+    const { history } = await drive(reporting, [(h) => h.fire(2)]);
     const changed = defineWorkflow('test.reporting', async (ctx) => {
       await ctx.sleep(5);
       return 'done';
     });
-    assert.equal((await replay(changed, history.events, { capabilities: granted })).outcome, 'nondeterminism');
+    assert.equal((await replay(changed, history.events)).outcome, 'nondeterminism');
   });
 
-  test('are refused on a Server that would drop them', async () => {
-    const run = new WorkflowRun(reporting, { capabilities: {} });
+  test('are refused where the host has none', async () => {
+    const run = new WorkflowRun(reporting, { missing: ['workflow_streams'] });
     const result = await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
-    assert.equal(result.outcome === 'refused' ? result.refusal.capability : result.outcome, 'workflow_stream_directives');
+    assert.equal(result.outcome === 'refused' ? result.refusal.capability : result.outcome, 'workflow_streams');
     run.dispose();
   });
 
@@ -110,7 +108,7 @@ describe('workflow streams in workflow code', () => {
       }
       return 'checked';
     });
-    const { results } = await drive(checked, [], { capabilities: granted });
+    const { results } = await drive(checked, []);
     assert.deepEqual(commands(results[0]), [{ type: 'complete_workflow', result: 'checked' }]);
   });
 });

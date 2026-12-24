@@ -100,7 +100,7 @@ jobs:
           printf 'rehearsal=%s\n' "$rehearsal" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/candidate.txt"
           printf 'rehearsal=%s\n' "$rehearsal"
-      - name: Compare the candidate with its predecessor offline and live, in both directions
+      - name: Compare the candidate with its predecessor offline and live
         env:
           VERSION: ${{ steps.candidate.outputs.version }}
           PREDECESSOR: ${{ steps.candidate.outputs.predecessor }}

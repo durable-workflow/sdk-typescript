@@ -893,7 +893,7 @@ async function cancellationCell(): Promise<Record<string, unknown>> {
         throw new Error('timed out waiting for the activity callback');
       }),
     ]);
-    await handle.requestCancellation('worker lifecycle cancellation latency', { cleanupTimeoutSeconds: 30 });
+    await handle.cancel('worker lifecycle cancellation latency', { cleanupTimeoutSeconds: 30 });
     mark('request_accepted');
     let returned = false;
     try {

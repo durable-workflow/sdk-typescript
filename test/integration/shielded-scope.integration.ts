@@ -103,8 +103,8 @@ describe('a scope inside a cancellation shield', { skip }, () => {
     });
   }
 
-  for (const kind of [...Object.keys(waits), 'stopped']) {
-    test(kind === 'stopped' ? 'can be cancelled by itself' : `is not cancelled with the run: ${kind}`, { timeout: 60_000 }, async () => {
+  for (const [kind, cancelled] of [...Object.keys(waits).map((wait) => [wait, true] as const), ['stopped', false], ['stopped', true]] as const) {
+    test(kind === 'stopped' ? `can be cancelled by itself${cancelled ? ' in a run that is being cancelled' : ''}` : `is not cancelled with the run: ${kind}`, { timeout: 60_000 }, async () => {
       const taskQueue = unique('shielded');
       const ran: string[] = [];
       const activities = [
@@ -120,19 +120,18 @@ describe('a scope inside a cancellation shield', { skip }, () => {
         const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind] });
         const events = () => history(taskQueue, String(handle.runId));
         await eventually(async () => ((await events()).some(({ event_type }) => /^(ActivityScheduled|TimerScheduled|ChildWorkflowScheduled|ConditionWaitOpened)$/.test(event_type)) ? true : undefined));
-        if (kind !== 'stopped') {
-          // Native refuses `scope.cancel()` in a run that is being cancelled (server#2073).
-          await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 40 });
+        if (cancelled) {
+          await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
         }
         if (kind === 'condition' || kind === 'stopped') {
           await handle.signal(kind === 'stopped' ? stop : go);
         }
-        await (kind === 'stopped' ? handle.result() : assert.rejects(handle.result()));
+        await (cancelled ? assert.rejects(handle.result()) : handle.result());
         const recorded = await events();
-        assert.equal(recorded.at(-1)?.event_type, kind === 'stopped' ? 'WorkflowCompleted' : 'WorkflowCancelled');
+        assert.equal(recorded.at(-1)?.event_type, cancelled ? 'WorkflowCancelled' : 'WorkflowCompleted');
         assert.deepEqual(
           ran.filter((label) => label !== 'slow'),
-          kind === 'stopped' ? ['in the shield', 'after'] : ['in the scope', 'in the shield', 'cleanup after root'],
+          [...(kind === 'stopped' ? [] : ['in the scope']), 'in the shield', cancelled ? 'cleanup after root' : 'after'],
         );
         assert.equal(recorded.find(({ event_type }) => event_type === 'CancellationScopeOpened')?.payload['shield_parent'], true);
         assert.equal(recorded.filter(({ event_type }) => event_type === 'CancellationScopeRequested').length, kind === 'stopped' ? 1 : 0);

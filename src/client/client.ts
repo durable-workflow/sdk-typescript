@@ -246,6 +246,9 @@ export class WorkflowFailedError extends Error {
  * A workflow closed without a result: cancelled, terminated or timed out.
  * Native reports a timed-out run with status `failed` and closed reason
  * `timed_out`; `timeoutKind` then names the deadline that expired.
+ *
+ * A cancelled run whose cleanup threw an error has the closed reason
+ * `cleanup_failed`, and `cleanupFailure` says what went wrong.
  */
 export class WorkflowClosedError extends Error {
   /** The workflow id. */
@@ -258,8 +261,18 @@ export class WorkflowClosedError extends Error {
   readonly closedReason: string | null;
   /** For a timed-out run, the deadline that expired (`execution_timeout` or `run_timeout`), when the Server reported it. */
   readonly timeoutKind: string | null;
+  /** The error that ended the cleanup of a cancelled run, or null. */
+  readonly cleanupFailure: CleanupFailure | null;
 
-  constructor(workflowId: string, runId: string, status: string, closedReason: string | null, message: string, timeoutKind: string | null = null) {
+  constructor(
+    workflowId: string,
+    runId: string,
+    status: string,
+    closedReason: string | null,
+    message: string,
+    timeoutKind: string | null = null,
+    cleanupFailure: CleanupFailure | null = null,
+  ) {
     super(message);
     this.name = 'WorkflowClosedError';
     this.workflowId = workflowId;
@@ -267,7 +280,31 @@ export class WorkflowClosedError extends Error {
     this.status = status;
     this.closedReason = closedReason;
     this.timeoutKind = timeoutKind;
+    this.cleanupFailure = cleanupFailure;
   }
+}
+
+/** The error that the cleanup of a cancelled run threw. */
+export interface CleanupFailure {
+  /** The error's type, for example `ActivityFailure`, when the Server knows it. */
+  readonly type: string | null;
+  /** The error's message. */
+  readonly message: string;
+}
+
+/** What the Server says about a failed cleanup; null if there was none. */
+function cleanupFailureOf(value: unknown): CleanupFailure | null {
+  if (value === null || typeof value !== 'object') {
+    return null;
+  }
+  const { type, message } = value as Record<string, unknown>;
+  return { type: text(type), message: text(message) ?? '' };
+}
+
+/** @internal The sentence for a run that closed without a result. */
+export function closedMessage(workflowId: string, status: string, closedReason: string | null, cleanup: CleanupFailure | null): string {
+  const closed = `workflow ${workflowId} closed as ${status}${closedReason === null ? '' : ` (${closedReason})`}`;
+  return cleanup === null ? closed : `${closed}: its cleanup failed: ${cleanup.type === null ? '' : `${cleanup.type}: `}${cleanup.message}`;
 }
 
 /**
@@ -363,18 +400,23 @@ export interface ResultOptions {
   followContinueAsNew?: boolean;
 }
 
-/** Options for {@link WorkflowHandle.requestCancellation}. */
+/** Options for {@link WorkflowHandle.cancel}. */
 export interface CancellationRequestOptions {
-  /** Whole seconds, from the request on, that the run has to receive the cancellation and clean up; then the Server closes it as cancelled. The Server's default when omitted: 600. */
+  /** How many seconds the run has for its cleanup, from the request on: 1 to 3,600 (default 600). Then the Server closes it as cancelled. */
   cleanupTimeoutSeconds?: number;
 }
 
-/** The Server's receipt for a cooperative cancellation request. */
+/** The Server's receipt for a cancellation. */
 export interface CancellationRequestReceipt {
-  /** The request's id, which the run's history records. */
+  /** The request's id, which the run's history records. Null if the run closed at once. */
   requestId: string | null;
-  /** True when the run already had a cancellation request; this one joined it. */
+  /** True when the run was cancelled before. The first request and its time limit stay. */
   duplicate: boolean;
+  /**
+   * True when the run closed at once, without a cleanup: no worker had begun
+   * it, or it had more than 10,000 history events.
+   */
+  closed: boolean;
   /** When the cancellation was first requested (ISO 8601). */
   requestedAt: string | null;
   /** When the run's cleanup time is over (ISO 8601): the Server then closes the run. */
@@ -686,8 +728,7 @@ export class Client {
   /**
    * Starts the workflow, or reuses its open run, and admits one signal on
    * that run in one transaction, so the signal cannot be lost to a run that
-   * closes between a start and a signal. Needs the Server's
-   * `signal_with_start` capability.
+   * closes between a start and a signal.
    */
   async signalWithStart<Args extends readonly unknown[], Result, SignalArgs extends readonly unknown[]>(
     workflow: WorkflowDefinition<Args, Result> | string,
@@ -1131,13 +1172,9 @@ export class WorkflowHandle<Result = unknown> {
       const message = text(record?.['message']) ?? text(answer['error']) ?? `workflow ${this.workflowId} failed`;
       return new WorkflowFailedError(this.workflowId, description.runId, message, record);
     }
-    return new WorkflowClosedError(
-      this.workflowId,
-      description.runId,
-      description.status,
-      description.closedReason,
-      `workflow ${this.workflowId} closed as ${description.status}${description.closedReason === null ? '' : ` (${description.closedReason})`}`,
-    );
+    const { status, closedReason, runId } = description;
+    const cleanup = cleanupFailureOf(answer['cleanup_failure']);
+    return new WorkflowClosedError(this.workflowId, runId, status, closedReason, closedMessage(this.workflowId, status, closedReason, cleanup), null, cleanup);
   }
 
   /**
@@ -1325,18 +1362,14 @@ export class WorkflowHandle<Result = unknown> {
     return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason, { runId: text(answer['run_id']) ?? this.runId, cause });
   }
 
-  /** Cancels the run. Native closes it as cancelled and cancels its open activities and timers. */
-  async cancel(reason?: string): Promise<void> {
-    await this.#request('cancel workflow', this.#path('/cancel'), reason === undefined ? {} : { reason });
-  }
-
   /**
-   * Requests the run's cooperative cancellation. The workflow observes a
-   * `CancelledError` at its current await (and `ctx.signal` aborts), may run
-   * cleanup within the cleanup budget, and the run then closes as cancelled.
-   * Needs a worker that declares cooperative cancellation.
+   * Cancels the run. The workflow gets a `CancelledError` at the call that it
+   * waits in, can clean up, and then closes as cancelled. If the cleanup takes
+   * longer than `cleanupTimeoutSeconds`, the Server closes the run. Use
+   * {@link terminate} to close it at once. A run with more than 10,000 history
+   * events closes at once here too, without a cleanup.
    */
-  async requestCancellation(reason?: string, options: CancellationRequestOptions = {}): Promise<CancellationRequestReceipt> {
+  async cancel(reason?: string, options: CancellationRequestOptions = {}): Promise<CancellationRequestReceipt> {
     const body: Record<string, unknown> = {};
     if (reason !== undefined) {
       body['reason'] = reason;
@@ -1347,18 +1380,19 @@ export class WorkflowHandle<Result = unknown> {
       }
       body['cleanup_timeout_seconds'] = options.cleanupTimeoutSeconds;
     }
-    const answer = await this.#request('request workflow cancellation', this.#path('/request-cancellation'), body);
+    const answer = await this.#request('cancel workflow', this.#path('/cancel'), body);
     const recorded = answer['cancellation_request'];
     const request = recorded !== null && typeof recorded === 'object' ? (recorded as Record<string, unknown>) : {};
     return {
       requestId: text(request['request_id']),
       duplicate: answer['duplicate'] === true,
+      closed: answer['outcome'] === 'cancelled',
       requestedAt: text(request['requested_at']),
       cleanupDeadlineAt: text(request['cleanup_deadline_at']),
     };
   }
 
-  /** Terminates the run immediately. */
+  /** Closes the run at once, without running workflow code. */
   async terminate(reason?: string): Promise<void> {
     await this.#request('terminate workflow', this.#path('/terminate'), reason === undefined ? {} : { reason });
   }
@@ -1425,10 +1459,11 @@ export class WorkflowHandle<Result = unknown> {
   }
 
   /**
-   * Asks Native to repair the run. Repair recovers an open run whose
-   * progress depends on a task that is missing, overdue, held by an expired
-   * lease, or blocked after a replay failure (for example a worker's
-   * nondeterminism report): Native returns that task to ready, or creates the
+   * Asks Native to repair the run. A run that is blocked after a replay
+   * failure goes on by itself once the code is right, and repair makes the
+   * Server try at once. It also recovers an open run whose
+   * progress depends on a task that is missing, overdue or held by an expired
+   * lease: Native returns that task to ready, or creates the
    * missing one, dispatches it, and records `RepairRequested` in the run's
    * history. A run that already has the task it needs is left alone, and the
    * receipt's outcome is `repair_not_needed`.

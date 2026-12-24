@@ -27,8 +27,9 @@ import {
 import { openRejectionScope, RejectionOwner, type RejectionScope } from './rejections.ts';
 import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
 import { CAUSE_LIMITS, type CauseLimits, causeLimits, classifyFailure, failureCauses, type FailureReport, failureReport } from '../failure.ts';
-import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot, serverAtLeast } from '../transport/external-payload.ts';
+import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
+import { checkServerVersion } from '../transport/version.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { provedStart } from '../workflow/clock.ts';
@@ -59,15 +60,13 @@ import {
   validStickyIdentity,
 } from '../workflow/sticky.ts';
 import type {
-  Command,
   HistoryEvent,
+  HostFeature,
   LocalActivityAttemptReport,
   LocalActivityHeartbeatReport,
   LocalActivityReport,
   LocalActivityRequest,
-  ServerCapabilities,
   Step,
-  TaskClaim,
   WorkflowTaskRoutes,
 } from '../workflow/protocol.ts';
 import { definitionFingerprint, type WorkflowDefinition } from '../workflow/references.ts';
@@ -83,6 +82,7 @@ import {
   type HeartbeatOptions,
   type LostActivityOutcome,
   NoWorkerSessionError,
+  WorkerIdInUseError,
 } from './activity.ts';
 import {
   type HeldWorkerSession,
@@ -106,16 +106,15 @@ export interface WorkerOptions extends TransportOptions {
   /** The task queue this worker polls. */
   taskQueue: string;
   /**
-   * The worker's id on the Server; a random one by default. An id belongs to
-   * one live process: a second one that registers with it replaces the first,
-   * and the Server gives the first one's running tasks out again. In a
-   * rolling deploy, where the new process starts before the old one stops,
-   * leave it out or use an id that is unique per process.
+   * The worker's id on the Server; a random one by default. Leave it out, or
+   * use an id that is unique per process: when another process registers the
+   * same one, this worker stops as after `shutdown()`, and `run()` rejects
+   * with a {@link WorkerIdInUseError}.
    *
-   * A worker that loses its registration, to another process or after an
-   * outage of more than 30 seconds, registers again under the same id. It
-   * first lets its running activities finish and takes no new work meanwhile,
-   * so a long activity delays that.
+   * A worker that loses its registration after an outage of more than 30
+   * seconds registers again under the same id. It first lets its running
+   * activities finish and takes no new work meanwhile, so a long activity
+   * delays that.
    */
   workerId?: string;
   /** A build id sent as `build_id` on registration and polls. */
@@ -164,8 +163,8 @@ export interface WorkerOptions extends TransportOptions {
    *
    * - `'off'` (default): nothing.
    * - `'warn'`: logs the step and the places that differ, once per run and step.
-   * - `'block'`: fails the workflow task. The Server holds the run until you
-   *   deploy code that passes the recorded arguments and repair the run.
+   * - `'block'`: fails the workflow task. The run goes on once you deploy code
+   *   that passes the recorded arguments.
    *
    * Logs and failures name no values. `replay()` always compares, so a replay
    * test finds such a change before you deploy it.
@@ -265,8 +264,6 @@ export interface Registration {
   readonly registrationToken: string;
   /** How often the worker sends its fleet heartbeat, in seconds (10 when the Server sent no usable value). */
   readonly heartbeatIntervalSeconds: number;
-  /** The Server's `server_capabilities` answer, or an empty object. */
-  readonly serverCapabilities: Record<string, unknown>;
 }
 
 interface WorkflowTask {
@@ -282,12 +279,8 @@ interface WorkflowTask {
   arguments?: unknown;
   history_events: HistoryEvent[];
   next_history_page_token?: string | null;
-  resume_source_kind?: string | null;
-  resume_source_id?: string | null;
-  workflow_signal_id?: string | null;
-  workflow_update_id?: string | null;
-  condition_wait_id?: string | null;
-  open_wait_id?: string | null;
+  /** When the Server handed out the task: the time after a condition that the task finds true. */
+  started_at?: string | null;
   lease_expires_at?: string | null;
   cancellation_request?: unknown;
   total_history_events?: unknown;
@@ -351,31 +344,6 @@ const VALIDATION_FENCED = new Set([
   'update_validator_worker_lost',
 ]);
 
-/** The signal, update or condition input a workflow task was leased for. */
-export function taskClaim(task: {
-  resume_source_kind?: string | null;
-  resume_source_id?: string | null;
-  workflow_signal_id?: string | null;
-  workflow_update_id?: string | null;
-  condition_wait_id?: string | null;
-  open_wait_id?: string | null;
-}): TaskClaim | undefined {
-  switch (task.resume_source_kind) {
-    case 'workflow_signal':
-      return typeof task.workflow_signal_id === 'string' ? { kind: 'signal', signalId: task.workflow_signal_id } : undefined;
-    case 'workflow_update':
-      return typeof task.workflow_update_id === 'string' ? { kind: 'update', updateId: task.workflow_update_id } : undefined;
-    case 'condition_input': {
-      const conditionWaitId = task.condition_wait_id ?? task.open_wait_id;
-      return typeof conditionWaitId === 'string' && typeof task.resume_source_id === 'string'
-        ? { kind: 'condition_input', conditionWaitId, resumeSourceId: task.resume_source_id }
-        : undefined;
-    }
-    default:
-      return undefined;
-  }
-}
-
 interface ActivityTask {
   task_id: string;
   workflow_id?: string | null;
@@ -408,26 +376,27 @@ const CAUSES_REFUSED: ReadonlySet<string> = new Set(['activity_failure_causes_re
 function afterLoss(task: ActivityTask): string {
   const attempts = task.retry_policy?.max_attempts;
   if (typeof attempts !== 'number') {
-    return 'the Server runs the activity again if its retry policy allows another attempt';
+    return `the Server runs the activity again, as attempt ${task.attempt_number + 1}`;
   }
   return task.attempt_number < attempts ? `the Server runs the activity again, as attempt ${task.attempt_number + 1} of ${attempts}` : `the activity fails: this was its last attempt of ${attempts}`;
 }
 
 /** What follows a failed attempt under the activity's retry policy, in words, or null when the claim carries none. */
 function afterFailure(task: ActivityTask, failure: FailureReport): string | null {
-  const attempts = task.retry_policy?.max_attempts;
-  if (typeof attempts !== 'number') {
+  if (task.retry_policy === undefined || task.retry_policy === null) {
     return null;
   }
-  if (failure.non_retryable || task.retry_policy?.non_retryable_error_types?.includes(failure.type) === true) {
+  // No number means no limit.
+  const attempts = task.retry_policy.max_attempts ?? Number.POSITIVE_INFINITY;
+  if (failure.non_retryable || task.retry_policy.non_retryable_error_types?.includes(failure.type) === true) {
     return 'no retry: the failure is non-retryable';
   }
   if (task.attempt_number >= attempts) {
-    return attempts === 1 ? "no retry: the activity has one attempt; set its retryPolicy to allow more" : `no retry: it was the last of ${attempts} attempts`;
+    return attempts === 1 ? 'no retry: its retryPolicy allows one attempt' : `no retry: it was the last of ${attempts} attempts`;
   }
-  const backoff = task.retry_policy?.backoff_seconds ?? [];
+  const backoff = task.retry_policy.backoff_seconds ?? [];
   const wait = backoff[Math.min(task.attempt_number, backoff.length) - 1] ?? 0;
-  return `attempt ${task.attempt_number + 1} of ${attempts} follows${wait === 0 ? '' : ` in ${wait} s`}`;
+  return `attempt ${task.attempt_number + 1}${attempts === Number.POSITIVE_INFINITY ? '' : ` of ${attempts}`} follows${wait === 0 ? '' : ` in ${wait} s`}`;
 }
 
 /** What an activity claim says about heartbeat resume: nothing, a checkpoint or none, or a claim that does not hold together. */
@@ -474,12 +443,8 @@ function heartbeatResume(task: ActivityTask, namespace: string, taskQueue: strin
   }
 }
 
-/** Whether a capability descriptor is exactly `{ supported: true, version }`. */
-function advertisedVersion(descriptor: unknown, version: number): boolean {
-  const block = objectBlock(descriptor);
-  return block !== null && block['supported'] === true && block['version'] === version;
-}
-
+/** The commands that take no workflow sequence. */
+const REPLIES: ReadonlySet<string> = new Set(['complete_update', 'fail_update', 'resolve_condition_wait']);
 const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
 
 /** TypeScript handlers take any arguments: one variadic, optional parameter. */
@@ -552,6 +517,13 @@ function retryable(error: unknown): boolean {
 
 /** How long a request that only needs a short answer may take: a worker heartbeat, or a lease renewal. */
 const HEARTBEAT_TIMEOUT_MS = 10_000;
+/**
+ * How often a running activity's lease is renewed at least. A shorter lease is
+ * renewed when a third of it is over. The Python SDK has the same times.
+ */
+const LEASE_RENEWAL_MS = 30_000;
+/** The least time a lease renewal waits for its answer, however little of the lease is left. */
+const MIN_RENEWAL_TIMEOUT_MS = 1_000;
 /** How long any other request may take, except a poll. */
 const REQUEST_TIMEOUT_MS = 30_000;
 /**
@@ -591,6 +563,8 @@ const GOODBYE_AFTER_LOSS_MS = 2_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
 /** For how many steps the worker remembers that it warned about their arguments. */
 const MAX_WARNED_ARGUMENTS = 10_000;
+/** For how many runs the worker keeps outcomes of local activities that no completion has recorded yet. */
+const MAX_KEPT_LOCAL_RUNS = 100;
 /** What is reported for an activity that the end of the shutdown time interrupted. */
 const WORKER_LOST: FailureReport = {
   type: 'worker_lost',
@@ -602,10 +576,11 @@ const WORKER_LOST: FailureReport = {
 const OUTAGE_REASONS: ReadonlySet<string> = new Set(['request_refused', 'server_error', 'storage_unavailable', 'backend_unavailable']);
 
 /**
- * Whether the same request can be sent again after this failure, as the PHP,
- * Python and Rust SDKs decide it: the network lost it, or the Server or a
- * proxy before it was briefly unavailable. A refusal that names its own
- * reason is final unless it says `retryable`.
+ * Whether the same request can be sent again after this failure: the network
+ * lost it, or the Server or a proxy before it was briefly unavailable. A 503
+ * decides nothing about the request, whatever reason it names, unless it says
+ * that it isn't `retryable`. Any other refusal that names its own reason is
+ * final unless it says `retryable`.
  */
 function transient(error: unknown): boolean {
   if (error instanceof TransportError) {
@@ -619,7 +594,7 @@ function transient(error: unknown): boolean {
     return false;
   }
   const said = error.body?.['retryable'];
-  return typeof said === 'boolean' ? said : OUTAGE_REASONS.has(error.reason);
+  return typeof said === 'boolean' ? said : error.status === 503 || OUTAGE_REASONS.has(error.reason);
 }
 
 /** The wait before the nth repeat: random, up to 250 ms doubling to 4 seconds, and at least what the Server asked for. The other SDKs share it. */
@@ -651,6 +626,15 @@ const undecided = (error: unknown): boolean => transient(error) || tokenRefused(
  */
 function unanswered(error: unknown): boolean {
   return transient(error) || tokenRefused(error) || (error instanceof ServerError && (error.status >= 500 || error.status === 429 || error.status === 408));
+}
+
+/** The lease of a running activity, which the worker renews. */
+interface LeaseRenewal {
+  readonly controller: AbortController;
+  readonly heldSession: HeldWorkerSession | null;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** How many renewals in a row got no answer. */
+  failures: number;
 }
 
 /** What a run waits for when it cancelled an activity: the request to confirm, and until when, on this process's monotonic clock. */
@@ -724,62 +708,6 @@ function streamIdentity(task: WorkflowTask): string {
 }
 
 /**
- * The capabilities the engine may use. The worker masks the ones whose
- * worker-side contract it does not implement yet, so the engine refuses those
- * shapes with a typed refusal instead of sending them.
- */
-function engineCapabilities(server: Record<string, unknown>, cluster: Record<string, unknown>): ServerCapabilities {
-  const capabilities: ServerCapabilities = {};
-  // These two are top-level capabilities of the cluster info, read at registration.
-  if (cluster['child_workflow_retry_policy'] === true) {
-    capabilities.child_workflow_retry_policy = true;
-  }
-  if (cluster['workflow_stream_directives'] === true) {
-    capabilities.workflow_stream_directives = true;
-  }
-  if (objectBlock(server['workflow_memo_updates'])?.['supported'] === true) {
-    capabilities.memo_upserts = true;
-  }
-  if (objectBlock(server['typed_search_attributes'])?.['supported'] === true) {
-    capabilities.search_attribute_upserts = true;
-  }
-  const pairs = server['selection_member_pairs'];
-  if (Array.isArray(pairs)) {
-    capabilities.selection_member_pairs = pairs as ReadonlyArray<readonly [string, string]>;
-  }
-  const scopes = scopeCapability(server);
-  if (scopes !== undefined) {
-    capabilities.cancellation_scopes = scopes;
-  }
-  // Local activities need the version 1 contract and its command.
-  const local = objectBlock(server['local_activities']);
-  if (local !== null && local['supported'] === true && local['version'] === 1 && local['command_type'] === 'record_local_activity') {
-    capabilities.local_activities = { supported: true };
-  }
-  // Signals from workflow code: Native advertises `true`, and lists the
-  // command when it sends its command list.
-  const external = server['signal_external_workflow'];
-  const commands = server['supported_workflow_task_commands'];
-  if ((external === true || objectBlock(external)?.['supported'] === true) && (!Array.isArray(commands) || commands.includes('signal_external_workflow'))) {
-    capabilities.signal_external_workflow = true;
-  }
-  if (Array.isArray(commands) && commands.includes('start_service_operation')) {
-    capabilities.service_operations = true;
-    if (server['nexus_cooperative_cancellation'] === true && server['cooperative_cancellation'] === true) {
-      capabilities.service_operation_cancellation = true;
-    }
-  }
-  const cleanup = objectBlock(server['timeout_cleanup']);
-  if (cleanup !== null && cleanup['supported'] === true && cleanup['version'] === 1) {
-    capabilities.timeout_cleanup = true;
-  }
-  if (server['condition_wait_occurrence_deadline'] === true) {
-    capabilities.condition_wait_occurrence_deadline = true;
-  }
-  return capabilities;
-}
-
-/**
  * The run identity a query or validation task names, for `ctx.workflowId`
  * and `ctx.runId`. These tasks replay the run without a logger, so
  * `ctx.logger` writes nothing for them.
@@ -794,44 +722,6 @@ function replayIdentity(task: { workflow_id?: unknown; run_id?: unknown }): { wo
 /** A capability block of the cluster info, or null when it is not an object. */
 function objectBlock(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : null;
-}
-
-/** The string entries of a capability block's list field, or undefined when it is not a list. */
-function stringList(block: Record<string, unknown>, field: string): readonly string[] | undefined {
-  const value = block[field];
-  return Array.isArray(value) ? (value as unknown[]).filter((entry): entry is string => typeof entry === 'string') : undefined;
-}
-
-/**
- * The cancellation scope capability: scopes need cooperative cancellation on
- * this worker's claims, the version 1 contract and its four routes.
- */
-function scopeCapability(server: Record<string, unknown>): ServerCapabilities['cancellation_scopes'] {
-  const block = objectBlock(server['cancellation_scopes']);
-  if (server['cooperative_cancellation'] !== true || block === null) {
-    return undefined;
-  }
-  const routes = Array.isArray(block['routes']) ? (block['routes'] as unknown[]) : [];
-  if (
-    block['supported'] !== true ||
-    block['version'] !== 1 ||
-    block['worker_capability'] !== 'cooperative_cancellation' ||
-    !['open', 'checkpoint', 'prepare', 'deliver'].every((route) => routes.includes(route))
-  ) {
-    return undefined;
-  }
-  const capability: NonNullable<ServerCapabilities['cancellation_scopes']> = { supported: true };
-  const memberKinds = stringList(block, 'member_kinds');
-  const deliveryKinds = stringList(block, 'delivery_call_kinds');
-  const activityPolicies = stringList(block, 'activity_cancellation_policies');
-  const childPolicies = stringList(block, 'child_cancellation_policies');
-  return {
-    ...capability,
-    ...(memberKinds === undefined ? {} : { member_kinds: memberKinds }),
-    ...(deliveryKinds === undefined ? {} : { delivery_call_kinds: deliveryKinds }),
-    ...(activityPolicies === undefined ? {} : { activity_cancellation_policies: activityPolicies }),
-    ...(childPolicies === undefined ? {} : { child_cancellation_policies: childPolicies }),
-  };
 }
 
 /** Waits until fewer than `slots` tasks are in flight, or `stop` aborts. */
@@ -867,7 +757,7 @@ async function validationOutcome(
   longs: LongDecoding,
   turns: WorkflowTurns | undefined,
 ): Promise<Record<string, unknown> | null> {
-  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], undefined, undefined, turns);
+  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }, undefined, turns);
   if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
     const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
     return validationWorkerFailure(`the run could not be replayed for the validator: ${message}`);
@@ -940,7 +830,7 @@ function taskSettled(error: ServerError): boolean {
 
 /**
  * The workflow task's claim ended while a local activity ran: its lease could
- * not be renewed, the run's cancellation arrived, or the worker shut down.
+ * not be renewed, or the worker shut down.
  * Nothing is reported; the Server reclaims the task once its lease expires,
  * and the next task runs the local activity again.
  */
@@ -951,10 +841,32 @@ class LocalClaimLost extends Error {
   }
 }
 
+/** The claim of the workflow task that runs a local activity. */
+interface LocalClaim {
+  /** Renews the lease, and notes when the run was cancelled. Throws when the claim is over. */
+  readonly renew: () => Promise<void>;
+  /** The run was cancelled after this task was handed out. */
+  cancelled: boolean;
+  /** Whether that stops the activity. In a shield it doesn't. */
+  readonly stops: () => boolean;
+}
+
+/** Whether a local activity failed because its signal told it to stop. Any other outcome counts, also after the signal. */
+function stoppedBySignal(error: unknown, signal: AbortSignal): boolean {
+  let cause = error;
+  for (let depth = 0; depth < 8 && cause instanceof Error; depth++) {
+    if (cause === signal.reason || cause.name === 'AbortError') {
+      return true;
+    }
+    cause = cause.cause;
+  }
+  return false;
+}
+
 /** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
 const LOCAL_LEASE_RENEWAL_MS = 1_000;
-/** How long before its lease ends a local activity stops when the lease cannot be renewed. */
-const LOCAL_LEASE_MARGIN_MS = 15_000;
+/** How long before its lease ends a local activity stops when the Server gives no answer to a renewal. */
+const LOCAL_LEASE_MARGIN_MS = 1_000;
 /** The protocol version from which Native accepts `local_activities`. */
 const LOCAL_ACTIVITIES_PROTOCOL_VERSION = '1.18';
 
@@ -1178,12 +1090,6 @@ function unsupportedPatch(error: UnsupportedWorkflowPatchError): Record<string, 
   return { reason: UNSUPPORTED_PATCH, message: UNSUPPORTED_PATCH_MESSAGE, change_id: error.changeId, recorded_version: error.recordedVersion };
 }
 
-/** Whether a `workflow_task_turns` or `staged_workflow_patches` entry offers protocol 1.24. */
-function servesTurns(entry: unknown): boolean {
-  const block = objectBlock(entry);
-  return block?.['supported'] === true && block['minimum_protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
-}
-
 /**
  * Stale answers in a row, each after a heartbeat the Server accepted, that
  * make the worker register again after all, so it cannot stay without work.
@@ -1192,11 +1098,11 @@ const MAX_CONFIRMED_STALE_POLLS = 10;
 
 const MAX_REREGISTRATION_DELAY_MS = 60_000;
 
-/** What to do about a run that replay can't follow, which the Server holds until it is repaired. */
+/** What to do about a run that replay can't follow. The Server tries it again from time to time, and when a new worker registers. */
 const CHANGED_CODE_ADVICE =
-  'The workflow code no longer does what this run already did. Keep the old steps for such runs with ctx.patched() (https://durable-workflow.com/docs/features/versioning/), restart the worker, and then repair the run: dw workflow:repair <workflow id>';
+  'The workflow code no longer does what this run already did. Keep the old steps for such runs with ctx.patched() (https://durable-workflow.com/docs/features/versioning/) and restart the worker; the run then goes on by itself';
 /** The same if only a step's arguments differ. */
-const CHANGED_ARGUMENTS_ADVICE = 'Deploy workflow code that passes the recorded arguments, and then repair the run: dw workflow:repair <workflow id>';
+const CHANGED_ARGUMENTS_ADVICE = 'Deploy workflow code that passes the recorded arguments; the run then goes on by itself';
 
 /**
  * The wait before the nth registration in a row that replaces a lost one:
@@ -1244,6 +1150,13 @@ export class Worker {
   readonly #changedArguments: 'off' | 'warn' | 'block';
   /** The steps that `changedArguments: 'warn'` has logged, as run ID and sequence. */
   readonly #warnedArguments = new Set<string>();
+  /**
+   * How local activities ended, by run ID and then by sequence and call, until
+   * their workflow task ends. If its lease ran out first, the outcome stays for
+   * the next task of the run. An activity that blocks the event loop for longer
+   * than the lease would otherwise run again and again.
+   */
+  readonly #localOutcomes = new Map<string, Map<string, LocalActivityReport>>();
   /** Set while the worker runs with a registration. */
   #refusals: TokenRefusals | null = null;
   readonly #options: WorkerOptions;
@@ -1262,16 +1175,10 @@ export class Worker {
   readonly #sessions: WorkerSessionManager | null;
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
-  /** Whether the registration negotiated `continue_as_new_target_build` (protocol 1.21). */
-  #targetBuild = false;
   /** The staged patches this worker declares, or null when it did not opt in. */
   readonly #supportedPatches: ReadonlySet<string> | null;
   /** Whether the registration negotiated staged patches: workflow tasks then run at protocol 1.24. */
   #stagedPatches = false;
-  /** Whether the last registration opted into `sticky_history_suffix`. */
-  #stickyHistorySuffix = false;
-  /** Whether the last registration negotiated `worker_sessions`. */
-  #workerSessionsNegotiated = false;
   #registering: Promise<Registration> | null = null;
   #reregistering: Promise<void> | null = null;
   /** The token of a registration known to be lost; it stays the current one until the worker has registered again. */
@@ -1283,15 +1190,13 @@ export class Worker {
   #pollRefused = false;
   /** The Server's refusal of a new registration, which ends the worker as it does at its start. */
   #registrationRefusal: unknown = null;
+  /** Set once another process has registered this worker's id, which ends the worker. */
+  #idInUse: WorkerIdInUseError | null = null;
   /** The heartbeat that checks a registration a poll called stale. */
   #confirming: Promise<void> | null = null;
   /** Stale answers since a poll was last held or given a task. */
   #confirmedStalePolls = 0;
-  /** The top-level `capabilities` of the cluster info read at the last registration. */
-  #clusterCapabilities: Record<string, unknown> = {};
-  /** Whether the last registration declared `activity_heartbeat_resume`. */
-  #heartbeatResume = false;
-  /** The limits of the failure causes the Server takes, or null when it takes none. */
+  /** The limits of the failure causes the Server takes, or null when it is set to take none. */
   #causeLimits: CauseLimits | null = null;
   #causesWarned = false;
   /** The attempts that have an outcome. */
@@ -1318,7 +1223,9 @@ export class Worker {
   #activeActivityTasks = 0;
   /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
   readonly #leases = new WeakMap<object, number>();
-  /** Activities whose last heartbeat got no answer. */
+  /** Running activities whose lease the worker renews. */
+  readonly #renewals = new Map<ActivityTask, LeaseRenewal>();
+  /** Activities whose last heartbeat or lease renewal got no answer. */
   readonly #missedHeartbeats = new WeakSet<ActivityTask>();
 
   constructor(options: WorkerOptions) {
@@ -1390,7 +1297,9 @@ export class Worker {
    * workflow tasks finish, running activities get the grace period and then
    * an aborted signal, and the worker deregisters. Resolves when it is done.
    * Rejects with an {@link ActivityOutcomesLostError} when the Server didn't
-   * take the outcome of a finished activity before the worker had to stop.
+   * take the outcome of a finished activity before the worker had to stop,
+   * and with a {@link WorkerIdInUseError} when another process registered this
+   * worker's id.
    */
   async run(options: WorkerRunOptions = {}): Promise<void> {
     if (this.#running) {
@@ -1398,6 +1307,7 @@ export class Worker {
     }
     this.#running = true;
     this.#localStopping = false;
+    this.#idInUse = null;
     const stop = new AbortController();
     this.#stop = stop;
     this.#lost = [];
@@ -1501,8 +1411,9 @@ export class Worker {
       );
       drained.abort();
       await renewals;
-      if (refused !== null || failures.length > 0) {
-        throw refused ?? failures[0];
+      const ended = this.#endedByOther() ?? refused ?? failures[0];
+      if (ended !== undefined) {
+        throw ended;
       }
       if (this.#lost.length > 0) {
         throw new ActivityOutcomesLostError(this.#lost.map(({ outcome }) => outcome), { cause: this.#lost.at(-1)?.error });
@@ -1512,8 +1423,14 @@ export class Worker {
       external?.removeEventListener('abort', onAbort);
       this.#cache.clear();
       this.#sticky.clear();
-      await this.#closeAllHeldSessions();
-      await this.#deregister();
+      if (this.#endedByOther() === null) {
+        await this.#closeAllHeldSessions();
+        await this.#deregister();
+      } else {
+        // The registration belongs to the other process now.
+        this.#sessions?.clear();
+        this.#registration = null;
+      }
       rejections?.close();
       this.#rejections = null;
       this.#running = false;
@@ -1556,27 +1473,11 @@ export class Worker {
 
   /** One registration request; throws what the request throws. */
   async #registerOnce(signal: AbortSignal): Promise<Registration> {
-    const info = await this.#clusterInfo(signal);
-    const cluster = objectBlock(info['capabilities']) ?? {};
-    const protocol = objectBlock(info['worker_protocol']);
-    const serverCaps = objectBlock(protocol?.['server_capabilities']);
-    if (this.#workerSessionsConfig !== null && serverCaps !== null && objectBlock(serverCaps['worker_sessions'])?.['supported'] !== true) {
-      throw new ServerError('register worker', 409, 'worker_sessions_unavailable', 'the Server does not advertise worker_sessions', null, null);
+    if (this.#registration === null) {
+      await this.#checkServer(signal);
     }
-    // Retry attempts carry the last heartbeat details of earlier attempts
-    // only for a worker that declares activity_heartbeat_resume.
-    const heartbeatResume = this.#activities.size > 0 && advertisedVersion(serverCaps?.['activity_heartbeat_resume'], 1);
-    const stickyEnabled = this.#stickyEnabled();
-    const stickyHistorySuffix = stickyEnabled && advertisedVersion(serverCaps?.['sticky_history_suffix'], 1);
-    const body = this.#registrationBody(stickyHistorySuffix);
-    if (heartbeatResume) {
-      (body['capabilities'] as string[]).push('activity_heartbeat_resume');
-    }
-    if (this.#workflows.size > 0 && serverCaps?.['nexus_cooperative_cancellation'] === true && serverCaps['cooperative_cancellation'] === true) {
-      // A run's cancellation may arrive while the run waits for a service operation.
-      (body['capabilities'] as string[]).push('nexus_cooperative_cancellation');
-    }
-    const offerPatches = this.#workflows.size > 0 && this.#supportedPatches !== null && servesTurns(serverCaps?.[WORKFLOW_TURNS]) && servesTurns(serverCaps?.[STAGED_PATCHES]);
+    const body = this.#registrationBody();
+    const offerPatches = this.#workflows.size > 0 && this.#supportedPatches !== null;
     if (offerPatches) {
       const manifest = body['capability_manifest'] as Record<string, unknown>;
       manifest[WORKFLOW_TURNS] = { supported: true, minimum_protocol_version: WORKFLOW_TURNS_PROTOCOL_VERSION };
@@ -1598,72 +1499,38 @@ export class Worker {
       throw new TransportError('register worker', 'invalid_response', 'registration returned no registration_token');
     }
     const interval = answer['heartbeat_interval_seconds'];
-    const capabilities = answer['server_capabilities'];
-    const turnsAcknowledged = offerPatches && answer['protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
-    this.#stagedPatches = turnsAcknowledged && servesTurns(objectBlock(capabilities)?.[WORKFLOW_TURNS]) && servesTurns(objectBlock(capabilities)?.[STAGED_PATCHES]);
-    // Native acknowledges the target build entry with the capability in this
-    // answer only; later answers leave it out. The answer names the highest
-    // protocol it acknowledged: 1.21, or 1.24 with staged patches.
-    this.#targetBuild =
-      this.#workflows.size > 0 &&
-      (answer['protocol_version'] === TARGET_BUILD_PROTOCOL_VERSION || turnsAcknowledged) &&
-      capabilities !== null &&
-      typeof capabilities === 'object' &&
-      (capabilities as Record<string, unknown>)['continue_as_new_target_build'] === true;
-    const regServerCaps = capabilities !== null && typeof capabilities === 'object' ? (capabilities as Record<string, unknown>) : {};
+    this.#stagedPatches = offerPatches && answer['protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
     this.#registration = Object.freeze({
       workerId: this.workerId,
       registrationToken: token,
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
-      serverCapabilities: regServerCaps,
     });
-    this.#clusterCapabilities = cluster;
-    this.#causeLimits = causeLimits(regServerCaps['activity_failure_cause_chain']);
-    this.#heartbeatResume = heartbeatResume;
-    this.#stickyHistorySuffix = stickyHistorySuffix;
-    this.#workerSessionsNegotiated =
-      this.#workerSessionsConfig !== null &&
-      (objectBlock(regServerCaps['worker_sessions'])?.['supported'] === true ||
-        objectBlock(serverCaps?.['worker_sessions'])?.['supported'] === true ||
-        (serverCaps === null && regServerCaps['worker_sessions'] === undefined));
+    this.#causeLimits = causeLimits(objectBlock(answer['server_capabilities'])?.['activity_failure_cause_chain']);
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
   }
 
   /**
-   * `GET /api/cluster/info`, read before each registration for the
-   * capabilities registration does not return: the top-level ones (such as
-   * `child_workflow_retry_policy`) and those a worker must declare when it
-   * registers (such as `activity_heartbeat_resume`). A retryable failure
-   * fails the registration attempt, which is retried; a refusal registers
-   * without those capabilities.
+   * Checks the version that `GET /api/cluster/info` names, once for the whole
+   * worker, before its first registration.
    */
-  async #clusterInfo(signal: AbortSignal): Promise<Record<string, unknown>> {
+  async #checkServer(signal: AbortSignal): Promise<void> {
+    let info: Record<string, unknown> = {};
+    let refusal: unknown;
     try {
-      return await this.#transport.request<Record<string, unknown>>('discover server capabilities', '/cluster/info', { plane: 'control', signal, timeoutMs: REQUEST_TIMEOUT_MS });
+      info = await this.#transport.request<Record<string, unknown>>('read the Server version', '/cluster/info', { plane: 'control', signal, timeoutMs: REQUEST_TIMEOUT_MS });
     } catch (error) {
-      if (signal.aborted || retryable(error)) {
+      if (signal.aborted || retryable(error) || tokenRefused(error)) {
         throw error;
       }
-      // A refused token stops the registration next, with the same message.
-      this.#logger[tokenRefused(error) ? 'debug' : 'warn']?.('reading the cluster info failed; registering without the capabilities it advertises', { error: String(error) });
-      return {};
+      refusal = error;
     }
+    checkServerVersion(info['version'], this.#transport.endpoint, refusal);
   }
 
-  /**
-   * The capabilities the engine may use, from the registration's answer and
-   * the cluster info, and what this registration negotiated.
-   */
-  #engineCapabilities(): ServerCapabilities {
-    const capabilities = engineCapabilities(this.#registration?.serverCapabilities ?? {}, this.#clusterCapabilities);
-    if (this.#targetBuild) {
-      capabilities.continue_as_new_target_build = true;
-    }
-    if (this.#workerSessionsNegotiated) {
-      capabilities.worker_sessions = true;
-    }
-    return capabilities;
+  /** What workflow code can't use on this worker. */
+  #missing(): readonly HostFeature[] {
+    return this.#workerSessionsConfig === null ? ['worker_sessions'] : [];
   }
 
   /**
@@ -1690,7 +1557,7 @@ export class Worker {
     return this.#options.buildId ?? SDK_IDENTITY;
   }
 
-  #registrationBody(stickyHistorySuffix = false): Record<string, unknown> {
+  #registrationBody(): Record<string, unknown> {
     const stickyEnabled = this.#stickyEnabled();
     const body: Record<string, unknown> = {
       worker_id: this.workerId,
@@ -1705,7 +1572,6 @@ export class Worker {
         'parallel_group_policies',
         'query_tasks',
         'workflow_updates',
-        'condition_wait_update_settlement',
         'cooperative_cancellation',
         'activity_cancellation_acknowledgement',
         'memo_upserts',
@@ -1728,17 +1594,20 @@ export class Worker {
       body['max_concurrent_worker_sessions'] = this.#workerSessionsConfig.maxConcurrentSessions;
     }
     if (stickyEnabled) {
-      (body['capabilities'] as string[]).push('sticky_execution');
-      if (stickyHistorySuffix) {
-        (body['capabilities'] as string[]).push('sticky_history_suffix');
-      }
+      (body['capabilities'] as string[]).push('sticky_execution', 'sticky_history_suffix');
+    }
+    if (this.#activities.size > 0) {
+      // Retry attempts carry the last heartbeat details of earlier attempts
+      // only for a worker that declares this.
+      (body['capabilities'] as string[]).push('activity_heartbeat_resume');
     }
     if (this.#validates()) {
       (body['capabilities'] as string[]).push('update_validation_tasks');
     }
     if (this.#workflows.size > 0) {
       // Workflow code reads the causes of a failure as `ActivityFailure.causes`.
-      (body['capabilities'] as string[]).push('local_activities', 'activity_failure_cause_chain_reader');
+      // A run's cancellation may arrive while the run waits for a service operation.
+      (body['capabilities'] as string[]).push('local_activities', 'activity_failure_cause_chain_reader', 'nexus_cooperative_cancellation');
       // Timeout cleanup arrives as the run's cooperative cancellation, which
       // this worker delivers, so it takes it, as the Go, PHP, Python and Rust
       // SDKs do. Native admits a start that reserves cleanup time only when
@@ -1847,6 +1716,32 @@ export class Worker {
     await this.#reregister(signal, token);
   }
 
+  /** The error that ends this worker because another process has its id, if one does. */
+  #endedByOther(): WorkerIdInUseError | null {
+    return this.#idInUse;
+  }
+
+  /**
+   * Stops the worker when the Server refuses the heartbeat of its current
+   * registration because another process has registered the same id. If both
+   * registered again, they would take the id and the workflow tasks from each
+   * other without end. The running activities get the usual grace period, and
+   * the Server still takes their outcomes. A random id is this worker's alone:
+   * only a registration of its own whose answer was lost can have replaced
+   * this one, so it registers again.
+   */
+  #checkIdInUse(error: unknown, token: string): void {
+    if (this.#options.workerId === undefined || this.#idInUse !== null || this.#registration?.registrationToken !== token) {
+      return;
+    }
+    if (!(error instanceof ServerError) || error.reason !== 'lease_credential_mismatch') {
+      return;
+    }
+    this.#idInUse = new WorkerIdInUseError(this.workerId, { cause: error });
+    this.#logger.error?.(this.#idInUse.message, { workerId: this.workerId, runningActivities: this.#activeActivityTasks });
+    this.#stop?.abort();
+  }
+
   /** Registers again in place of the registration `stale`, unless that already happened. */
   async #reregister(signal: AbortSignal, stale: string): Promise<void> {
     if (this.#registration?.registrationToken !== stale) {
@@ -1864,10 +1759,7 @@ export class Worker {
    * first, and the poll loops take no new work meanwhile. The Server still
    * accepts those reports when it only superseded the registration, as it
    * does after an outage in which another worker recovered a workflow task
-   * of this one. It refuses them when another process registered the id.
-   *
-   * That other process loses its registration to this one and registers again
-   * in turn, so recoveries in a row are spaced further apart each time. A
+   * of this one. Recoveries in a row are spaced further apart each time. A
    * shutdown ends the wait and always wins.
    */
   async #recoverRegistration(signal: AbortSignal, lost: string): Promise<void> {
@@ -1877,7 +1769,7 @@ export class Worker {
     this.#logger.warn?.(
       attempt === 1
         ? 'worker registration was lost; taking no new work until running activities have finished and the worker has registered again'
-        : 'worker registration was lost again; taking no new work until the worker has registered again. Another live process may use this worker id',
+        : 'worker registration was lost again; taking no new work until the worker has registered again',
       { workerId: this.workerId, attempt, delayMs, runningActivities: this.#activeActivityTasks },
     );
     await Promise.all([sleep(delayMs, signal), this.#stopUnknownActivities(signal).then(() => this.#activitiesFinished(signal))]);
@@ -2000,7 +1892,12 @@ export class Worker {
     if (this.#sessions !== null) {
       body['available_worker_session_slots'] = this.#sessions.availableSlots();
     }
-    await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
+    try {
+      await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
+    } catch (error) {
+      this.#checkIdInUse(error, token);
+      throw error;
+    }
     const registration = this.#registration;
     if (!this.#pollRefused && registration?.registrationToken === token && performance.now() - this.#recoveredAt >= registration.heartbeatIntervalSeconds * 1000) {
       this.#recoveries = 0;
@@ -2360,7 +2257,6 @@ export class Worker {
       ...this.#workflowProtocol(),
     });
     const receivedAt = performance.now();
-    this.#observeCapabilities(answer);
     if (await this.#staleRegistration(answer, signal, token)) {
       return null;
     }
@@ -2420,7 +2316,7 @@ export class Worker {
       await this.#resolvePayloads(task, ['workflow_arguments', 'query_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
-        capabilities: this.#engineCapabilities(),
+        missing: this.#missing(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
         startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
@@ -2429,7 +2325,7 @@ export class Worker {
       const replaying = run;
       const workflow = { workflowType: task.workflow_type, ...replayIdentity(task) };
       const replayed = await this.#inRun(replaying, workflow, () =>
-        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], undefined, undefined, this.#readOnlyTurns(task)),
+        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }, undefined, this.#readOnlyTurns(task)),
       );
       if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
         const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
@@ -2496,7 +2392,7 @@ export class Worker {
       await this.#resolvePayloads(task, ['workflow_arguments', 'update_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
-        capabilities: this.#engineCapabilities(),
+        missing: this.#missing(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
         startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
@@ -2597,19 +2493,12 @@ export class Worker {
     }
   }
 
-  #observeCapabilities(answer: Record<string, unknown>): void {
-    const capabilities = answer['server_capabilities'];
-    if (this.#registration !== null && capabilities !== null && typeof capabilities === 'object') {
-      this.#registration = Object.freeze({ ...this.#registration, serverCapabilities: capabilities as Record<string, unknown> });
-    }
-  }
-
   // ----------------------------------------------------------- workflow tasks
 
   /** The run's turns for a query or an update validation, when the Server sent them. */
   #readOnlyTurns(task: QueryTask | UpdateValidationTask): WorkflowTurns | undefined {
     const turns = task.workflow_task_turns;
-    return this.#stagedPatches && Array.isArray(turns) && turns.length > 0 ? { turns: turns as WorkflowTaskTurn[], readOnly: true } : undefined;
+    return this.#stagedPatches && Array.isArray(turns) && turns.length > 0 ? { turns: turns as WorkflowTaskTurn[] } : undefined;
   }
 
   /**
@@ -2859,9 +2748,7 @@ export class Worker {
       ttl_seconds: this.#stickyTtlSeconds,
       metrics: this.#sticky.metrics(),
     };
-    if (this.#stickyHistorySuffix) {
-      claim.history_last_sequence = rawHistory.length;
-    }
+    claim.history_last_sequence = rawHistory.length;
     return claim;
   }
 
@@ -2869,7 +2756,7 @@ export class Worker {
     const longs = this.#options.longs ?? 'number';
     return new WorkflowRun(definition, {
       input: decodeArguments(task.arguments, { longs }),
-      capabilities: this.#engineCapabilities(),
+      missing: this.#missing(),
       decodePayload: (payload) => fromEnvelope(payload, { longs }),
       workflowId: task.workflow_id,
       runId: task.run_id,
@@ -2907,6 +2794,9 @@ export class Worker {
     try {
       await this.#processWorkflowTask(task);
     } finally {
+      if (performance.now() < this.#claimEnds(task)) {
+        this.#localOutcomes.delete(task.run_id);
+      }
       this.#activeWorkflowTasks--;
     }
   }
@@ -3005,11 +2895,10 @@ export class Worker {
     turns: WorkflowTurns | undefined,
     warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
-    const claim = taskClaim(task);
     const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
     let run: WorkflowRun | undefined = warmRun;
     const workflow = { workflowType: task.workflow_type, workflowId: task.workflow_id, runId: task.run_id };
-    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, claim, routes, turns));
+    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, { startedAt: task.started_at ?? null }, routes, turns));
     try {
       if (run !== undefined) {
         try {
@@ -3119,7 +3008,7 @@ export class Worker {
     if (streams.waits.length > 0) {
       completion['message_stream_waits'] = streams.waits;
     }
-    if (result.outcome === 'open') {
+    if (result.outcome === 'open' && !run.closed) {
       const stickyClaim = this.#stickyCompletionClaim(task, rawHistory);
       if (stickyClaim !== null) {
         completion['sticky_cache'] = stickyClaim;
@@ -3165,13 +3054,13 @@ export class Worker {
         });
         return;
       }
-      if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
+      if (error instanceof ServerError && error.body?.['task_status'] === 'ready') {
+        // A cancellation overtook the task, or a condition's wait ended while
+        // the task ran. The Server recorded nothing and offers it again.
+        this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] ?? error.reason });
         return;
       }
-      if (error instanceof ServerError && error.reason === 'task_not_leased' && error.body?.['task_status'] === 'ready') {
-        // Server 3.75.0 and later take a task back themselves when a
-        // cancellation overtook it, and offer it again with the request.
-        this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] });
+      if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
         return;
       }
       throw error;
@@ -3187,13 +3076,18 @@ export class Worker {
 
   /** The synchronous routes the engine calls while it holds this task's claim. */
   #taskRoutes(task: WorkflowTask): WorkflowTaskRoutes {
-    const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    const send = async (operation: string, path: string, body: Record<string, unknown>, signal?: AbortSignal, timeoutMs = TASK_ROUTE_TIMEOUT_MS): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
-        timeoutMs: TASK_ROUTE_TIMEOUT_MS,
+        timeoutMs,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
+        ...(signal === undefined ? {} : { signal }),
         ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
       });
+    // Native records a repeat once. Without the repeat the task would start
+    // again, and with it the local activities that it ran.
+    const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      this.#deliver(operation, this.#claimEnds(task), { runId: task.run_id }, (signal) => send(operation, path, body, signal));
     const pending = (error: unknown): boolean =>
       error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
     return {
@@ -3210,7 +3104,8 @@ export class Worker {
         const body: Record<string, unknown> = { checkpoint_id: request.checkpoint_id, start_sequence: request.start_sequence, commands };
         await this.#offloadCommands(body, commands);
         const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
-        if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + request.commands.length) {
+        const steps = request.commands.filter(({ type }) => !REPLIES.has(type)).length;
+        if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + steps) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
         }
       },
@@ -3251,17 +3146,16 @@ export class Worker {
         return { delivered: answer['delivered'] === true };
       },
       runLocalActivity: async (request) => {
-        // Renews the claim's lease. A refusal, or a run cancellation the claim
-        // did not carry, ends the claim: the cancellation reaches the run
-        // through the next task, as in Go.
+        // A refused renewal ends the claim. Without an answer, the local
+        // activity goes on while the lease lasts that was confirmed last.
         const renew = async (): Promise<void> => {
           let answer: Record<string, unknown>;
           const sentAt = performance.now();
+          const ends = this.#claimEnds(task) - LOCAL_LEASE_MARGIN_MS;
           try {
-            answer = await route('heartbeat workflow task', 'heartbeat', {});
+            answer = await send('heartbeat workflow task', 'heartbeat', {}, undefined, Math.min(TASK_ROUTE_TIMEOUT_MS, Math.max(Math.round(ends - sentAt), LOCAL_LEASE_MARGIN_MS)));
           } catch (error) {
-            // The local activity goes on while the lease it was given lasts.
-            if ((transient(error) || tokenRefused(error)) && performance.now() + LOCAL_LEASE_MARGIN_MS < (this.#leases.get(task) ?? 0)) {
+            if (unanswered(error) && performance.now() < ends) {
               return;
             }
             throw new LocalClaimLost(`the workflow task lease could not be renewed: ${error instanceof Error ? error.message : String(error)}`);
@@ -3273,10 +3167,12 @@ export class Worker {
           const requested = answer['cancellation_request'];
           const carried = task.cancellation_request;
           if (requested !== undefined && requested !== null && (carried === undefined || carried === null)) {
-            throw new LocalClaimLost("the run's cancellation was requested while a local activity ran");
+            claim.cancelled = true;
           }
         };
-        return this.#runLocalActivity(task, request, renew);
+        const claim: LocalClaim = { renew, cancelled: false, stops: () => claim.cancelled && request.shielded !== true };
+        const report = await this.#runLocalActivity(task, request, claim);
+        return report !== null && claim.cancelled ? { ...report, cancelled: true } : report;
       },
     };
   }
@@ -3291,34 +3187,26 @@ export class Worker {
   }
 
   /**
-   * Stores the command payloads the policy keeps by reference. Every Native
-   * release stores a workflow result by reference; Native 3.58.0 and later
-   * also store update and side-effect results and activity, child and
-   * continue-as-new arguments, so on older servers those stay inline.
+   * Stores the command payloads the policy keeps by reference: the results of
+   * workflows, updates and side effects, and the arguments of activities,
+   * children and continue-as-new.
    */
   async #offloadCommands(body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
     if (!this.#payloads.offloads) {
       return;
     }
-    const wide = serverAtLeast((await this.#payloads.policy()).version, [3, 58, 0]);
     const slots: PayloadSlot[] = [];
     for (const command of commands) {
       switch (command['type']) {
         case 'complete_workflow':
-          slots.push({ holder: command, key: 'result' });
-          break;
         case 'complete_update':
         case 'record_side_effect':
-          if (wide) {
-            slots.push({ holder: command, key: 'result' });
-          }
+          slots.push({ holder: command, key: 'result' });
           break;
         case 'schedule_activity':
         case 'start_child_workflow':
         case 'continue_as_new':
-          if (wide) {
-            slots.push({ holder: command, key: 'arguments' });
-          }
+          slots.push({ holder: command, key: 'arguments' });
           break;
         default:
           break;
@@ -3329,12 +3217,47 @@ export class Worker {
 
   // ---------------------------------------------------------- local activities
 
+  /** Runs a local activity, or returns how it ended in an earlier task of the run whose lease ran out before the Server had the outcome. */
+  async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
+    const call = JSON.stringify([request.sequence, request.activity_type, encodeArguments(request.arguments)]);
+    const kept = this.#localOutcomes.get(task.run_id)?.get(call);
+    const report = kept ?? (await this.#localAttempts(task, request, claim));
+    if (report === null) {
+      return null;
+    }
+    // Before the renewal: the next task of the run may already be here.
+    if (kept === undefined) {
+      this.#keepLocalOutcome(task, request, call, report);
+    }
+    await claim.renew();
+    return report;
+  }
+
+  /** Keeps how a local activity ended until its workflow task has recorded it. */
+  #keepLocalOutcome(task: WorkflowTask, request: LocalActivityRequest, call: string, report: LocalActivityReport): void {
+    const outcomes = this.#localOutcomes.get(task.run_id) ?? new Map<string, LocalActivityReport>();
+    outcomes.set(call, report);
+    this.#localOutcomes.delete(task.run_id);
+    this.#localOutcomes.set(task.run_id, outcomes);
+    const oldest = this.#localOutcomes.size > MAX_KEPT_LOCAL_RUNS ? this.#localOutcomes.keys().next().value : undefined;
+    if (oldest !== undefined) {
+      this.#localOutcomes.delete(oldest);
+    }
+    if (performance.now() >= this.#claimEnds(task)) {
+      this.#logger.warn?.(
+        "a local activity ended after its workflow task's lease; the worker keeps the outcome for the run's next task. The lease can't be renewed while an activity blocks the event loop",
+        { workflowId: task.workflow_id, runId: task.run_id, workflowType: task.workflow_type, activityType: request.activity_type },
+      );
+    }
+  }
+
   /**
    * Runs every attempt of one local activity in this process, renewing the
    * workflow task's lease, and reports how it ended. Retries wait out their
    * backoff here, within the schedule-to-close timeout, as Go and Rust do.
+   * Null when the run was cancelled before the activity had an outcome.
    */
-  async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, renew: () => Promise<void>): Promise<LocalActivityReport> {
+  async #localAttempts(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
     const implementation = this.#activities.get(request.activity_type);
     if (implementation === undefined) {
       throw new Error(
@@ -3351,13 +3274,19 @@ export class Worker {
       if (this.#localStopping) {
         throw new LocalClaimLost('the worker is shutting down');
       }
-      await renew();
+      await claim.renew();
+      if (claim.stops()) {
+        return null;
+      }
       const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
       const startedAt = Date.now();
-      const attempt: LocalAttempt =
+      const attempt: LocalAttempt | null =
         total !== null && startedAt >= total
           ? { kind: 'timed_out', timeoutKind: 'schedule_to_close', heartbeats: [] }
-          : await this.#localAttempt(task, request, implementation, encoded, number, attemptId, total, budget, renew);
+          : await this.#localAttempt(task, request, implementation, encoded, number, attemptId, total, budget, claim);
+      if (attempt === null) {
+        return null;
+      }
       budget -= attempt.heartbeats.length;
       const report: LocalActivityAttemptReport = {
         attempt_id: attemptId,
@@ -3368,7 +3297,6 @@ export class Worker {
       };
       if (attempt.kind === 'completed') {
         attempts.push(report);
-        await renew();
         return { outcome: 'completed', attempts, result: attempt.result };
       }
       const failed = localFailure(attempt, policy);
@@ -3378,16 +3306,20 @@ export class Worker {
         report.retry_reason = failed.timeoutKind === null ? 'failure' : 'timeout';
         report.backoff_seconds = backoff;
         attempts.push(report);
-        await this.#localBackoffWait(backoff * 1000, total, renew);
+        await this.#localBackoffWait(backoff * 1000, total, claim);
         continue;
       }
       attempts.push(report);
-      await renew();
       return terminalLocalReport(report.outcome, attempts, failed);
     }
   }
 
-  /** Runs one attempt until it settles, a timeout passes, or the claim ends. A timed-out attempt's signal aborts and its outcome is discarded. */
+  /**
+   * Runs one attempt until it settles, a timeout passes, or the claim ends. A
+   * timed-out attempt's signal aborts and its outcome is discarded. If the run
+   * is cancelled, the signal aborts too, and the attempt goes on until it
+   * settles: null when it stopped for that reason, otherwise its outcome.
+   */
   async #localAttempt(
     task: WorkflowTask,
     request: LocalActivityRequest,
@@ -3397,10 +3329,12 @@ export class Worker {
     attemptId: string,
     total: number | null,
     budget: number,
-    renew: () => Promise<void>,
-  ): Promise<LocalAttempt> {
+    claim: LocalClaim,
+  ): Promise<LocalAttempt | null> {
     const controller = new AbortController();
-    this.#localControllers.add(controller);
+    const shutdown = new AbortController();
+    shutdown.signal.addEventListener('abort', () => controller.abort(shutdown.signal.reason), { once: true });
+    this.#localControllers.add(shutdown);
     const started = Date.now();
     const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], overflow: false };
     const info: ActivityInfo = Object.freeze({
@@ -3434,7 +3368,7 @@ export class Worker {
     });
     const close = (): LocalActivityHeartbeatReport[] => {
       beats.active = false;
-      this.#localControllers.delete(controller);
+      this.#localControllers.delete(shutdown);
       return beats.reports;
     };
     let args: unknown[];
@@ -3452,11 +3386,14 @@ export class Worker {
     try {
       for (;;) {
         const { next, kind, wait } = nearestLocalDeadline(request, total, attemptDeadline, beats.last);
-        const outcome = await within(settled, wait, controller.signal);
+        const outcome = await within(settled, wait, shutdown.signal);
         if (outcome !== null) {
+          if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
+            return null;
+          }
           return settledLocalAttempt(outcome.value, beats.overflow, close());
         }
-        if (controller.signal.aborted) {
+        if (shutdown.signal.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');
         }
         const deadline = localDeadlineState(request, next, kind, beats.last);
@@ -3467,25 +3404,28 @@ export class Worker {
           controller.abort(new ActivityStopped('timed_out', `the local activity exceeded its ${kind.replaceAll('_', '-')} timeout`));
           return { kind: 'timed_out', timeoutKind: kind, heartbeats: close() };
         }
-        await renewOrStop(renew, controller);
+        await renewOrStop(claim.renew, controller);
+        if (claim.stops() && !controller.signal.aborted) {
+          controller.abort(new ActivityStopped('cancelled', 'the run was cancelled'));
+        }
       }
     } finally {
       close();
     }
   }
 
-  /** Waits out a retry's backoff, renewing the lease, until the schedule-to-close deadline at the latest. */
-  async #localBackoffWait(ms: number, total: number | null, renew: () => Promise<void>): Promise<void> {
+  /** Waits out a retry's backoff, renewing the lease, until the schedule-to-close deadline or the run's cancellation at the latest. */
+  async #localBackoffWait(ms: number, total: number | null, claim: LocalClaim): Promise<void> {
     const wake = Math.min(Date.now() + ms, total ?? Number.POSITIVE_INFINITY);
     const controller = new AbortController();
     this.#localControllers.add(controller);
     try {
-      while (Date.now() < wake) {
+      while (Date.now() < wake && !claim.stops()) {
         await sleep(Math.min(wake - Date.now(), LOCAL_LEASE_RENEWAL_MS), controller.signal);
         if (controller.signal.aborted) {
           throw new LocalClaimLost('the worker shut down during a local activity retry backoff');
         }
-        await renew();
+        await claim.renew();
       }
     } finally {
       this.#localControllers.delete(controller);
@@ -3657,13 +3597,14 @@ export class Worker {
     try {
       await this.#runActivity(task, controller);
     } finally {
+      this.#endRenewal(task);
       this.#activityControllers.delete(controller);
       this.#activeActivityTasks--;
     }
   }
 
   async #runActivity(task: ActivityTask, controller: AbortController): Promise<void> {
-    const resume: HeartbeatResume = this.#heartbeatResume ? heartbeatResume(task, this.#transport.namespace, this.taskQueue) : { kind: 'unavailable' };
+    const resume: HeartbeatResume = heartbeatResume(task, this.#transport.namespace, this.taskQueue);
     if (resume.kind === 'invalid') {
       // Refused before the activity runs, as in the Go, PHP, Python and Rust
       // SDKs: nothing is reported, the lease expires and the Server offers
@@ -3686,9 +3627,12 @@ export class Worker {
       }
       sessionEnded = true;
       if (this.#sessions.end(heldSession)) {
+        // The Server refuses to renew an activity whose session is closed.
+        this.#endRenewal(task);
         await this.#closeHeldSession(heldSession, heldSession.closeReason ?? 'closed_by_activity');
       }
     };
+    this.#keepLease(task, controller, heldSession);
     const implementation = this.#activities.get(task.activity_type);
     if (implementation === undefined) {
       await finishSession();
@@ -3941,9 +3885,14 @@ export class Worker {
       if (!unanswered(error)) {
         throw error;
       }
-      this.#missedHeartbeat(task, controller, error);
+      this.#missedHeartbeat(task, controller, 'heartbeat', error);
       return;
     }
+    this.#heldAttempt(task, controller, heldSession, answer, sentAt, startedAt);
+  }
+
+  /** Takes the Server's answer to a heartbeat or a lease renewal: the attempt goes on with a new lease, or stops. */
+  #heldAttempt(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null, answer: Record<string, unknown>, sentAt: number, startedAt: number): void {
     if (this.#missedHeartbeats.delete(task)) {
       this.#logger.info?.('activity heartbeats reach the Server again', { taskId: task.task_id, activityType: task.activity_type });
     }
@@ -3958,8 +3907,73 @@ export class Worker {
     }
     this.#holdLease(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time'] ?? answer['last_heartbeat_at']));
     if (heldSession !== null) {
-      // Activity heartbeats also renew the session lease on the Server.
+      // Both also renew the session lease on the Server.
       heldSession.renewedAtMs = startedAt;
+    }
+    this.#renewLater(task);
+  }
+
+  /**
+   * Renews the lease of an activity from its claim until its outcome is
+   * reported or its signal aborts. A renewal is no heartbeat: the Server
+   * records nothing, and the activity's timeouts go on.
+   */
+  #keepLease(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null): void {
+    this.#renewals.set(task, { controller, heldSession, timer: undefined, failures: 0 });
+    controller.signal.addEventListener('abort', () => this.#endRenewal(task), { once: true });
+    this.#renewLater(task);
+  }
+
+  #endRenewal(task: ActivityTask): void {
+    clearTimeout(this.#renewals.get(task)?.timer);
+    this.#renewals.delete(task);
+  }
+
+  /** Plans the next renewal. A heartbeat plans it anew, because its lease can be shorter than the one before. */
+  #renewLater(task: ActivityTask, delayMs = Math.min((this.#claimEnds(task) - performance.now()) / 3, LEASE_RENEWAL_MS)): void {
+    const renewal = this.#renewals.get(task);
+    if (renewal !== undefined) {
+      clearTimeout(renewal.timer);
+      renewal.timer = setTimeout(() => void this.#renewLease(task, renewal), Math.max(delayMs, 0));
+    }
+  }
+
+  async #renewLease(task: ActivityTask, renewal: LeaseRenewal): Promise<void> {
+    const { controller, heldSession } = renewal;
+    const lease = this.#leases.get(task);
+    const startedAt = Date.now();
+    const sentAt = performance.now();
+    const left = this.#claimEnds(task) - sentAt;
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.#transport.request<Record<string, unknown>>('renew activity lease', `/worker/activity-tasks/${segment(task.task_id)}/renew-lease`, {
+        plane: 'worker',
+        body: this.#activityFence(task),
+        // Half of what is left, so that there is time for another attempt.
+        timeoutMs: Math.round(Math.max(Math.min(left / 2, HEARTBEAT_TIMEOUT_MS), MIN_RENEWAL_TIMEOUT_MS)),
+      });
+    } catch (error) {
+      if (this.#renewals.get(task) !== renewal) {
+        return;
+      }
+      if (error instanceof ServerError && !unanswered(error)) {
+        if (error.body?.['cancel_requested'] === true) {
+          this.#stopActivity(controller, 'cancelled', 'the activity was cancelled');
+        } else {
+          this.#stopActivityForReason(controller, heldSession, error.reason, `the Server refused to renew the lease (${error.reason})`);
+        }
+        return;
+      }
+      this.#missedHeartbeat(task, controller, 'lease renewal', error);
+      renewal.failures++;
+      const wanted = tokenRefused(error) ? backoff(renewal.failures) : repeatDelay(renewal.failures, error);
+      this.#renewLater(task, Math.min(wanted, this.#claimEnds(task) - performance.now()));
+      return;
+    }
+    renewal.failures = 0;
+    // A heartbeat was answered in the meantime: its lease may be the later one, and it planned the next renewal.
+    if (this.#renewals.get(task) === renewal && this.#leases.get(task) === lease) {
+      this.#heldAttempt(task, controller, heldSession, answer, sentAt, startedAt);
     }
   }
 
@@ -3998,17 +4012,17 @@ export class Worker {
   }
 
   /**
-   * A heartbeat got no answer. That says nothing about the claim, so the
+   * A heartbeat or a lease renewal got no answer. That says nothing about the claim, so the
    * activity goes on until the lease ends that the Server last confirmed.
    */
-  #missedHeartbeat(task: ActivityTask, controller: AbortController, error: unknown): void {
+  #missedHeartbeat(task: ActivityTask, controller: AbortController, request: 'heartbeat' | 'lease renewal', error: unknown): void {
     if (performance.now() >= this.#claimEnds(task)) {
-      this.#stopActivity(controller, 'lease_lost', `the Server answered no heartbeat until the lease ended (${String(error)})`);
+      this.#stopActivity(controller, 'lease_lost', `the Server answered no ${request} until the lease ended (${String(error)})`);
       return;
     }
     if (!this.#missedHeartbeats.has(task)) {
       this.#missedHeartbeats.add(task);
-      this.#logger.warn?.('an activity heartbeat got no answer; the activity goes on while its lease lasts', {
+      this.#logger.warn?.(`an activity ${request} got no answer; the activity goes on while its lease lasts`, {
         taskId: task.task_id,
         activityType: task.activity_type,
         error: String(error),
@@ -4075,6 +4089,7 @@ export class Worker {
    */
   async #reportActivity(task: ActivityTask, action: 'complete' | 'fail', fields: Record<string, unknown>, withoutCauses?: Record<string, unknown>): Promise<void> {
     this.#reported.add(task);
+    this.#endRenewal(task);
     const operation = `${action} activity task`;
     const named = { taskId: task.task_id, activityType: task.activity_type };
     let body = { ...this.#activityFence(task), ...fields };

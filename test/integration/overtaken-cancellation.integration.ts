@@ -9,7 +9,6 @@ import { CancelledError, defineActivity, defineSignal, defineWorkflow, implement
 import { client, eventTypes, eventually, history, skip, unique, withWorker } from './support.ts';
 
 const clean = defineActivity<[at: string], string>('it.overtaken.clean');
-const next = defineActivity<[], string>('it.overtaken.next');
 const work = (taskQueue: string) => withActivityOptions(defineActivity<[], string>('it.overtaken.work'), { taskQueue });
 const arrive = defineSignal<[]>('arrive');
 const child = defineWorkflow('it.overtaken.child', async (ctx) => {
@@ -21,8 +20,6 @@ interface Wait {
   run: (ctx: WorkflowContext, elsewhere: string) => PromiseLike<unknown>;
   /** The event that ends the wait. */
   ends: string;
-  /** Native can't deliver there (durable-workflow/server#2049), so the next step sees the cancellation. */
-  later?: true;
 }
 const waits: Record<string, Wait> = {
   'an activity': { run: (ctx, elsewhere) => ctx.activity(work(elsewhere)), ends: 'ActivityCompleted' },
@@ -31,7 +28,7 @@ const waits: Record<string, Wait> = {
   'a signal': { run: (ctx) => ctx.waitForSignal(arrive), ends: 'SignalReceived' },
   'all: activity and timer': { run: (ctx, elsewhere) => ctx.all([ctx.activity(work(elsewhere)), ctx.sleep(4)]), ends: 'TimerFired' },
   'race: activity and timer': { run: (ctx, elsewhere) => ctx.race({ work: ctx.activity(work(elsewhere)), timeout: ctx.sleep(600) }), ends: 'SelectionResolved' },
-  'race: child and timer': { run: (ctx, taskQueue) => ctx.race({ work: ctx.child(child, { taskQueue }), timeout: ctx.sleep(600) }), ends: 'SelectionResolved', later: true },
+  'race: child and timer': { run: (ctx, taskQueue) => ctx.race({ work: ctx.child(child, { taskQueue }), timeout: ctx.sleep(600) }), ends: 'SelectionResolved' },
 };
 
 const flow = defineWorkflow(
@@ -42,7 +39,7 @@ const flow = defineWorkflow(
     try {
       await wait.run(ctx, elsewhere);
       at = 'the next step';
-      return wait.later ? await ctx.activity(next) : 'finished';
+      return 'finished';
     } catch (error) {
       if (error instanceof CancelledError && error.scopeId === 'root') {
         await ctx.activity(clean, at);
@@ -68,7 +65,6 @@ describe('work that ends after the run was cancelled and before the cancellation
           cleanups.push(at);
           return 'clean';
         }),
-        implementActivity(next, async () => 'next'),
       ];
       const elsewhereActivities = [
         implementActivity(work(elsewhere), async () => {
@@ -84,7 +80,7 @@ describe('work that ends after the run was cancelled and before the cancellation
           runId = String((await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind, elsewhere] })).runId);
           await eventually(async () => ((await types()).some((type) => /^(ActivityStarted|ChildRunStarted|TimerScheduled|SignalWaitOpened)$/.test(type)) ? true : undefined), 20_000);
         });
-        await handle.requestCancellation('stop', { cleanupTimeoutSeconds: 40 });
+        await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
         release();
         if (kind === 'a signal') {
           await handle.signal(arrive);
@@ -94,7 +90,7 @@ describe('work that ends after the run was cancelled and before the cancellation
           await assert.rejects(handle.result({ signal: AbortSignal.timeout(30_000) }));
           const all = await types();
           assert.equal(all.at(-1), 'WorkflowCancelled', all.join(' '));
-          assert.deepEqual(cleanups, [wait.later ? 'the next step' : 'the wait'], all.join(' '));
+          assert.deepEqual(cleanups, ['the wait'], all.join(' '));
           assert.equal(all.filter((type) => type === 'CooperativeCancellationDelivered').length, 1, all.join(' '));
         });
       });

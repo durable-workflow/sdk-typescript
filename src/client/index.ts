@@ -17,6 +17,7 @@
 export {
   type AppendMessageOptions,
   Client,
+  type CleanupFailure,
   type ClientOptions,
   type MessageAppendReceipt,
   type DuplicatePolicy,

@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { type ActivationResult, defineWorkflow, replay, type Step, WorkflowRun } from '../../src/index.ts';
-import { capabilities } from '../corpus/harness.ts';
 import { drive } from './support.ts';
 
 function commands(result: ActivationResult | undefined): Array<Record<string, unknown>> {
@@ -31,7 +30,7 @@ describe('memo and search-attribute upserts', () => {
         { type: 'start_timer', delay_seconds: 5 },
       ]);
       assert.deepEqual(commands(results[1]), [{ type: 'upsert_memo', entries: { step: 2, customer: null } }, { type: 'complete_workflow', result: 'done' }]);
-      const replayed = await replay(tagged, history.events, { capabilities: capabilities() });
+      const replayed = await replay(tagged, history.events);
       assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
       assert.deepEqual(replayed.steps, []);
     }
@@ -44,16 +43,11 @@ describe('memo and search-attribute upserts', () => {
       await ctx.sleep(5);
       return 'done';
     });
-    const replayed = await replay(changed, history.events, { capabilities: capabilities() });
+    const replayed = await replay(changed, history.events);
     assert.equal(replayed.outcome, 'nondeterminism');
   });
 
-  test('are refused without the Server capability, and bad keys are usage errors', async () => {
-    const run = new WorkflowRun(tagged, { capabilities: {} });
-    const result = await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
-    assert.equal(result.outcome, 'refused');
-    assert.equal(result.outcome === 'refused' ? result.refusal.capability : null, 'workflow_memo_updates');
-    run.dispose();
+  test('bad keys are usage errors', async () => {
     const bad = defineWorkflow('test.bad-key', async (ctx) => {
       try {
         ctx.upsertMemo({ '123': 'x' });

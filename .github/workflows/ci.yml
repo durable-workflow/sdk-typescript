@@ -74,8 +74,8 @@ jobs:
             staged: "1"
     services:
       server:
-        # Native Server 3.76.0 (SQLite), pinned by digest.
-        image: ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
+        # Native Server 3.77.1 (SQLite), pinned by digest.
+        image: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
         env:
           DW_AUTH_DRIVER: token
           DW_AUTH_TOKEN: ci-integration-token
@@ -296,8 +296,8 @@ jobs:
     timeout-minutes: 15
     services:
       server:
-        # Native Server 3.76.0 (SQLite), pinned by digest.
-        image: ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
+        # Native Server 3.77.1 (SQLite), pinned by digest.
+        image: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
         env:
           DW_AUTH_DRIVER: token
           DW_AUTH_TOKEN: ci-workerd-token
@@ -435,6 +435,26 @@ jobs:
         with:
           name: sdk-tarball
           path: test/consumers/.pack
+      # The README starts durableworkflow/server:3. That tag can still name the
+      # Server before the one this SDK is pinned to, so a mirror on this machine
+      # gives the pinned one that name.
+      - name: Offer the pinned Server under the name in the README
+        run: |
+          set -euo pipefail
+          digest=$(sed -n 's/^image_index=//p' scripts/conformance/release_replay/run.sh)
+          docker run -d --restart always --name mirror -p 127.0.0.1:5000:5000 registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
+          docker buildx imagetools create --tag 127.0.0.1:5000/durableworkflow/server:3 "ghcr.io/durable-workflow/server@$digest"
+          test ! -e /etc/docker/daemon.json || sudo cp /etc/docker/daemon.json "$RUNNER_TEMP/daemon.json"
+          test -e "$RUNNER_TEMP/daemon.json" || echo '{}' > "$RUNNER_TEMP/daemon.json"
+          jq '. + {"registry-mirrors": ["http://127.0.0.1:5000"]}' "$RUNNER_TEMP/daemon.json" | sudo tee /etc/docker/daemon.json > /dev/null
+          sudo systemctl restart docker
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
+          offered=$(docker buildx imagetools inspect 127.0.0.1:5000/durableworkflow/server:3 --format 'd {{.Manifest.Digest}}')
+          test "$offered" = "d $digest"
+          published=$(docker buildx imagetools inspect ghcr.io/durable-workflow/server:3 --format 'd {{.Manifest.Digest}}')
+          if [ "$published" = "$offered" ]; then echo "Server:3 is $digest here, as published."
+          else echo "Server:3 is $digest here. The published tag is ${published#d }."; fi
       - name: Follow the README literally on the oldest Node.js it names
         run: timeout 300 node test/consumers/quickstart/run.ts node:22.18.0-slim
       - name: Follow the README literally on Node.js 24

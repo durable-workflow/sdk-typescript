@@ -1,7 +1,237 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-24
 
+This version needs Durable Workflow Server 3.77.1 or later. **Stop the workers, update
+the Server, then start the workers with this version.** A worker checks the Server's
+version once when it starts and stops with a sentence that names both versions if the
+Server is older.
+
+**Names that are gone.** Most of them only matter to code that calls `replay()` or
+`WorkflowRun` itself:
+
+| Gone | Use instead |
+| --- | --- |
+| The option `capabilities` of `replay()` and `WorkflowRun` | Nothing. To replay as a host without a feature, name it in `missing`. |
+| The types `ServerCapabilities`, `CancellationScopeCapability` and `LocalActivitiesCapability` | Nothing |
+| `Registration.serverCapabilities` | Nothing. The worker checks the Server's version. |
+| The type `TaskClaim`, the second argument of `WorkflowRun.activate()` | `TaskStart`, with the time at which the task was handed out |
+| `WorkflowTurns.readOnly` | `TaskStart.readOnly` |
+| The refusal `unsupported_delivery_boundary` | Nothing. Such a cancellation is delivered now. |
+| `handle.requestCancellation()`, also in the test environment | `handle.cancel()` |
+| The `parentClosePolicy` `request_cancel` | `request_cancellation`, or `terminate` to close the child at once |
+
+**What changed**
+
+- **Activities are retried by default.** An activity without a `retryPolicy` is now tried
+  until it succeeds. The waits are 1, 2, 4 seconds and so on, up to 100. So a run no longer
+  fails for good because a worker was restarted or a service was down for a minute.
+  - An activity that must not run twice needs `retryPolicy: { maxAttempts: 1 }`.
+  - `ApplicationFailure.nonRetryable()`, `nonRetryableErrorTypes` and
+    `scheduleToCloseTimeout` still end the retries. Only then does workflow code see the
+    error. So a saga compensates for a declined card only if the activity reports it as
+    not retryable, or has a limit.
+  - A `retryPolicy` without `maxAttempts` has no limit either. It meant one attempt before.
+  - Local activities and child workflows still have one attempt unless the policy names
+    more.
+  - The worker's log names the attempt and says when the next one follows.
+  - `WorkflowTestEnvironment` retries in the same way. If an activity without a limit has
+    failed 100 times in a row and the run waits for nothing else, the test fails and shows
+    the activity's last error.
+- **A long activity no longer starts again while it still runs.** The worker now renews the
+  lease of every running activity by itself. Until now, only `ctx.heartbeat()` did. An
+  activity without heartbeats started again after 5 minutes, and one that cleans up after a
+  cancellation after 10 seconds.
+  - `heartbeatTimeout` works as before: an activity that has one must send heartbeats.
+  - An activity without heartbeats now notices a cancellation too: `ctx.signal` aborts
+    within 30 seconds.
+  - The worker can't renew a lease while code blocks the event loop, so move long
+    computations to a worker thread.
+- **A condition opens once and waits until it's true.** Until now, each signal closed it, and
+  the SDK opened it again if it was still false. History has one `ConditionWaitOpened` now,
+  however many signals arrive, and a time limit keeps running.
+  - A condition that is already true when the workflow reaches it is recorded too. It takes a
+    step in history, where it left none before.
+  - After a condition, `ctx.now()` is the time at which it became true. It was the time of the
+    step before.
+  - A race that begins with a condition that is already true starts nothing else.
+- **A task handles every signal and update that has arrived.** Each one had a task of its own
+  before. Their handlers have all run before the workflow goes on.
+- **`handle.cancel()` lets the workflow clean up.** It closed the run at once before, and the
+  code never got the chance to refund a payment. It now does what `requestCancellation()`
+  did: the workflow gets a `CancelledError`, cleans up and closes as cancelled. Use
+  `handle.terminate()` to close a run at once.
+  - It takes `cleanupTimeoutSeconds` (default 600) and returns a receipt. `closed` in it
+    says that the run closed at once because no worker had begun it.
+  - A run with more than 10,000 history events closes at once as well, without a cleanup.
+    `closed` is true then, too. Let long workflows continue as new before that.
+  - The meaning changes when you upgrade the Server, also for clients with an older version
+    of this SDK. Their `requestCancellation()` gets a 404 until you upgrade them.
+- **The cleanup of a cancelled run can use every step.** `ctx.all()`, `ctx.race()`, a child
+  workflow, a scope, a wait for a signal or a condition, a signal to another workflow and a
+  service operation were refused there. The run then stood still until the deadline, and the
+  rest of its cleanup was lost. The time for the cleanup is the only limit now.
+  - A scope that the cleanup opens isn't cancelled with the run. The workflow can cancel it.
+  - `ctx.continueAsNew()` ends the cleanup. The run closes as cancelled and starts no other.
+  - An update that arrives during the cleanup isn't handled. Wait for a signal instead.
+- **`scope.cancel()` takes `cleanupTimeoutSeconds`,** from 1 to 3,600. Without it, a scope
+  that the workflow cancels has 30 seconds to end. If no worker runs in that time, the
+  Server no longer delivers the cancellation, and the run stays open. With
+  `scope.cancel('stopped', { cleanupTimeoutSeconds: 300 })`, it goes on after a longer
+  break. Runs that were recorded without the option replay as before.
+- **A cleanup that fails is visible.** If a cancelled workflow ends with another error than
+  the cancellation, for example because the refund was refused, the run closes as cancelled
+  with the closed reason `cleanup_failed`. `handle.result()` throws a `WorkflowClosedError`
+  whose message names the error, and `cleanupFailure` has its type and message. Until now
+  the run looked as if its cleanup had gone well.
+  - Throw the `CancelledError` again when the cleanup is done, or return. An error that has
+    the cancellation as its `cause` counts as a failed cleanup.
+  - A parent sees it in `closedReason` of the `ChildWorkflowFailure`: `cancelled`,
+    `cleanup_failed` or `cleanup_timed_out`. It was always `cancelled`.
+- **A cleanup after a cancellation scope still needs `ctx.cancellationShield()`.** This hasn't
+  changed, but it's easy to miss. If the run is cancelled while the workflow waits in a
+  scope, the next step after the scope gets the run's cancellation too. Without the shield,
+  that is the first step of the cleanup. It never starts, and the run closes as `cancelled`
+  without a sign that something is missing:
+
+  ```ts
+  try {
+    await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
+  } catch (error) {
+    await ctx.cancellationShield(() => ctx.activity(releaseStock, orderId));
+    throw error;
+  }
+  ```
+
+  `ctx.saga()` has a shield of its own.
+- **Cancelling a run reaches every wait.** A workflow that waited in `ctx.race()`,
+  `ctx.any()` or `ctx.all()` with a condition or a child workflow didn't learn of the
+  cancellation. The Server closed the run at the deadline, without its cleanup. The
+  workflow now gets the `CancelledError` there too.
+- **A cancelled run cleans up even if steps started earlier are still open.** This is about
+  steps that are started first and awaited later, such as
+  `const later = ctx.activity(ship); await ctx.all([…]); await later;`. If the run was
+  cancelled in between, a replay could report nondeterminism, and the run stood still
+  without its cleanup. The same happened to a child workflow that ran beside a cancellation
+  scope, and to a race that was already decided when the workflow awaited it.
+- **A local activity that ends after its run was cancelled keeps its outcome.** The worker
+  threw it away, and nothing in the history said that the activity had run. Now the
+  workflow gets the outcome, and the cancellation goes to its next call.
+  - The activity's `signal` still aborts, now with the reason `cancelled`. An activity that
+    throws `signal.reason` or an `AbortError` counts as stopped, and its own call gets the
+    `CancelledError`.
+  - A local activity that the workflow calls after the cancellation doesn't start. Until
+    now it ran. A cleanup that needs it calls it in `ctx.cancellationShield()`, or after the
+    `CancelledError`.
+- **A short outage of the Server no longer makes a local activity run twice.** If the Server
+  didn't answer while a workflow task opened a cancellation scope or delivered a
+  cancellation, the worker gave the task up, and the next one ran the local activity again.
+  The worker now repeats these requests until the task's lease is over, as it already did
+  for the result of a task. A running local activity also goes on until the lease is
+  over when its renewals fail. Until now it stopped 15 seconds earlier.
+- **A worker stops when another process registers its `workerId`.** Until now both processes
+  registered again and again and took the ID from each other. Now the one that registered
+  first takes no new tasks, lets its running activities finish within the shutdown grace
+  period, and `run()` rejects with the new `WorkerIdInUseError`. Leave `workerId` out, or
+  give each worker process its own.
+- **A local activity that blocks the event loop no longer runs without end.** While it
+  computes for longer than the workflow task's lease, about a minute, the worker can't renew
+  that lease. The Server then offered the task again, and the activity started over each
+  time. The worker now logs a warning, keeps the outcome and uses it for the next task of the
+  run. Another worker process may still run the activity in the meantime, so move long
+  computations to a worker thread.
+- **An update can end a race.** If it made the condition in a race, a group or a
+  cancellation scope true, the workflow waited on.
+- **Several races can start in one task,** without a step to wait for in between. The Server
+  refused the workflow task before.
+- **You can change a step's options while runs are open.** On replay, only the type and the
+  order of the steps have to match. The recorded options apply to a step that is already in
+  history, and the new ones from the next step on. Until now, another duration for
+  `ctx.sleep()`, another time limit for a condition or another `shieldParent` was reported
+  as nondeterminism.
+- **A child workflow with another `workflowId` is reported as nondeterminism.** The workflow
+  could signal the child by that ID later, and the signal wouldn't arrive.
+- **A run that waited for a signal or a condition and then opened a cancellation scope
+  survives a restart of its worker.** Server 3.76.0 recorded the scope before the signal, and
+  the new worker reported nondeterminism. Runs that stand still for that reason go on after
+  the upgrade.
+- **A run that no longer matches its code goes on by itself** once you deploy the right
+  code. The Server tries it again, so `dw workflow:repair` is no longer needed.
+- **A cancellation scope can open right after a local activity.** The workflow task was
+  refused before.
+- **A run that failed because an activity timed out can be redriven,** as one whose
+  activity failed ([#89](https://github.com/durable-workflow/sdk-typescript/issues/89)).
+- **A cancelled workflow can read who cancelled it and why.** `CancelledError.request` has
+  the caller, the reason, the time and the deadline for the cleanup, and for a child
+  workflow the parent's request
+  ([#171](https://github.com/durable-workflow/sdk-typescript/issues/171)).
+- **A workflow's result is copied when the workflow returns it,** as arguments are. If a
+  signal's handler changed the returned object in the same task, a replay reported a
+  different result.
+- **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
+  0.6.2 go on, with three exceptions. The first one the SDK has never supported: several `async`
+  branches that run at once under `Promise.all()` instead of `ctx.all()`. 0.6.2 normally
+  refuses them (`ungrouped_concurrent_await`), but let them pass when none of them had to
+  wait. Such a run stops after the upgrade if one branch went on from a condition that was
+  already true, a later branch went on from a signal that had already arrived, and the run
+  is still open:
+
+  ```ts
+  await Promise.all([
+    (async () => { await ctx.condition('ready', () => true); await ctx.activity(ship); })(),
+    (async () => { await ctx.waitForSignal(approve); await ctx.sideEffect(() => 'noted'); })(),
+  ]);
+  ```
+
+  The worker logs `workflow task failed` with the type `NondeterminismError` and the text
+  "the workflow recorded a side effect where history records ActivityScheduled". The run
+  stays open, and `dw workflow:describe ID --json` shows the text under `task_attention`. Let
+  such runs finish on 0.6.2, or terminate them, and put the steps into `ctx.all()`.
+
+  The second one is a workflow that waits for a signal, a condition or a race, and then reads
+  a message stream whose messages had arrived before the signal:
+
+  ```ts
+  await ctx.waitForSignal(approve);
+  const orders = await ctx.messageStream('orders').receive(10); // two orders came before the approval
+  ```
+
+  Most of these runs go on. A few stop, because Server 3.76.0 recorded the messages in an
+  order that no replay can follow: 0.6.2 continues such a run only while its worker keeps it
+  in memory, and it would stop there too when the worker restarts. The same goes for a run
+  that was cancelled at the moment in which it took a signal. The worker logs
+  `NondeterminismError`, often with "history records ConditionWaitOpened" or the name
+  `message-stream:orders` in the text. Before the upgrade, let runs that have already read
+  from such a stream finish. If one has stopped, terminate it and start it again.
+
+  The third one is a workflow that gave up its wait for a signal, with the scope around it,
+  and then waits for the same signal again:
+
+  ```ts
+  try {
+    await ctx.cancellationScope(async (scope) => {
+      scope.cancel('given up');
+      await scope.waitForSignal(approve);
+    });
+  } catch { /* cancelled */ }
+  await ctx.waitForSignal(approve);
+  ```
+
+  Such a run goes on, unless the signal had arrived before the scope gave up and 0.6.2
+  replayed the run from its start before the second wait got a signal. That happens without a
+  sticky cache and after a restart, and also with default settings, if an activity ends while
+  the task with the signal is running. 0.6.2 lost the signal then, and 0.7.0 finds it:
+
+  - If the second wait had already got a later signal from 0.6.2, the task fails with
+    `NondeterminismError`, for example "the workflow scheduled activity ship at sequence 6,
+    where history records SignalWaitOpened", and the run stays open.
+  - If the second wait was still open at the upgrade, the run goes on, but reads the lost signal
+    late: the open wait gets the next signal, and the wait after it gets the lost one.
+  - If the second wait stands in a race, the run can stop, or go on with another signal value
+    than its recorded steps used. The worker compares the arguments of the recorded steps only
+    with `changedArguments: 'warn'` or `'block'`; `replay()` always does.
+
+  Let such runs finish before the upgrade, or terminate them and start them again.
 - **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
   Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.
 

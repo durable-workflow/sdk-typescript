@@ -1,8 +1,5 @@
-// Heartbeat resume and the capabilities the worker reads from the cluster
-// info before it registers: `activity_heartbeat_resume`, declared when the
-// Server advertises it, and the checkpoint each retry's claim carries; and
-// the top-level `child_workflow_retry_policy`, which the engine needs to
-// send a child's retry policy.
+// The checkpoint of an activity's earlier attempts: what the worker declares,
+// and what a claim carries.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -19,15 +16,9 @@ import {
   Worker,
   type WorkerOptions,
 } from '../../src/index.ts';
-import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
+import { activityTask, FakeServer } from './fake-server.ts';
 
 const resume = defineActivity<[], string>('test.resume');
-
-function clusterInfo(server: FakeServer, info: Record<string, unknown>): void {
-  server.handlers.set('/cluster/info', () => ({ status: 200, body: info }));
-}
-
-const advertised = { worker_protocol: { version: '1.20', server_capabilities: { activity_heartbeat_resume: { supported: true, version: 1 } } } };
 
 /** What the activity saw of its checkpoint, by task id. */
 function observing(seen: Map<string, unknown>) {
@@ -68,19 +59,16 @@ function claim(id: string, fields: Record<string, unknown>): Record<string, unkn
 }
 
 describe('activity heartbeat resume', () => {
-  test('the worker declares activity_heartbeat_resume only when the Server advertises it and the worker runs activities', async () => {
-    const cases: Array<[Record<string, unknown>, Partial<WorkerOptions>, boolean]> = [
-      [advertised, { activities: [observing(new Map())] }, true],
-      [{ worker_protocol: { server_capabilities: { activity_heartbeat_resume: { supported: true, version: 2 } } } }, { activities: [observing(new Map())] }, false],
-      [{}, { activities: [observing(new Map())] }, false],
-      [advertised, { workflows: [defineWorkflow('test.only', async () => 'ok')] }, false],
+  test('a worker with activities declares activity_heartbeat_resume', async () => {
+    const cases: Array<[Partial<WorkerOptions>, boolean]> = [
+      [{ activities: [observing(new Map())] }, true],
+      [{ workflows: [defineWorkflow('test.only', async () => 'ok')] }, false],
     ];
-    for (const [info, options, declared] of cases) {
+    for (const [options, declared] of cases) {
       const server = new FakeServer();
-      clusterInfo(server, info);
       await running(worker(server, options), async () => {
         const [registration] = await server.until('/worker/register');
-        assert.equal((registration?.body['capabilities'] as string[]).includes('activity_heartbeat_resume'), declared, JSON.stringify(info));
+        assert.equal((registration?.body['capabilities'] as string[]).includes('activity_heartbeat_resume'), declared);
       });
     }
   });
@@ -88,7 +76,6 @@ describe('activity heartbeat resume', () => {
   test("a retry reads the checkpoint its claim carries; a first attempt reads null", async () => {
     const seen = new Map<string, unknown>();
     const server = new FakeServer();
-    clusterInfo(server, advertised);
     server.activityTasks.push(
       claim('first', { attempt_number: 1, last_heartbeat_details: null, last_heartbeat_at: null }),
       claim('retry', { attempt_number: 2, last_heartbeat_details: { row: 3, cursor: 'c-3' }, last_heartbeat_at: '2026-12-20T10:00:00.123456Z' }),
@@ -107,21 +94,10 @@ describe('activity heartbeat resume', () => {
     assert.equal(seen.get('at-older'), 'unavailable');
   });
 
-  test('without the declaration the claim is not read', async () => {
-    const seen = new Map<string, unknown>();
-    const server = new FakeServer();
-    server.activityTasks.push(claim('r', { attempt_number: 2, last_heartbeat_details: { row: 1 }, last_heartbeat_at: '2026-12-20T10:00:00Z' }));
-    await running(worker(server, { activities: [observing(seen)] }), async () => {
-      await server.until('/activity-tasks/at-r/complete');
-    });
-    assert.equal(seen.get('at-r'), 'unavailable');
-  });
-
   test('an inconsistent checkpoint refuses the attempt before it runs, and reports nothing', async () => {
     const seen = new Map<string, unknown>();
     const errors: string[] = [];
     const server = new FakeServer();
-    clusterInfo(server, advertised);
     server.activityTasks.push(
       claim('first-with-details', { attempt_number: 1, last_heartbeat_details: { row: 1 }, last_heartbeat_at: '2026-12-20T10:00:00Z' }),
       claim('one-field', { attempt_number: 2, last_heartbeat_details: { row: 1 } }),
@@ -143,34 +119,5 @@ describe('activity heartbeat resume', () => {
       server.received.filter((call) => /\/activity-tasks\/at-(?!fine)/.test(call.path)).map((call) => call.path),
       [],
     );
-  });
-});
-
-describe('child_workflow_retry_policy from the cluster info', () => {
-  const child = defineWorkflow('test.retried-child', async () => 'ok');
-  const parent = defineWorkflow('test.retrying-parent', async (ctx) => ctx.child(child, { retryPolicy: { maxAttempts: 2 } }));
-
-  test('a child retry policy is sent when the cluster info advertises it', async () => {
-    const server = new FakeServer();
-    clusterInfo(server, { capabilities: { child_workflow_retry_policy: true } });
-    server.workflowTasks.push(workflowTask({ run: 'r1', type: parent.name, arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
-    await running(worker(server, { workflows: [parent, child] }), async () => {
-      const [completion] = await server.until('/complete');
-      const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
-      assert.equal(command?.['type'], 'start_child_workflow');
-      assert.deepEqual(command?.['retry_policy'], { max_attempts: 2 });
-    });
-  });
-
-  test('and refused before anything is sent when it does not, or the cluster info cannot be read', async () => {
-    for (const answer of [{ status: 200, body: { capabilities: { child_workflow_retry_policy: false } } }, { status: 404, body: { reason: 'not_found' } }]) {
-      const server = new FakeServer();
-      server.handlers.set('/cluster/info', () => answer);
-      server.workflowTasks.push(workflowTask({ run: 'r2', type: parent.name, arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
-      await running(worker(server, { workflows: [parent, child] }), async () => {
-        const [failure] = await server.until('/fail');
-        assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
-      });
-    }
   });
 });

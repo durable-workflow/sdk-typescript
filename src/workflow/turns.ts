@@ -37,11 +37,6 @@ export interface WorkflowTurns {
   turns: readonly WorkflowTaskTurn[];
   /** The open turn's frozen patch states by change id. A missing id is `unready`. */
   patchStates?: Readonly<Record<string, StagedPatchState>>;
-  /**
-   * Set for a query or an update validation: replay stops at the outcomes the
-   * committed turns applied, and decides nothing new.
-   */
-  readOnly?: boolean;
 }
 
 /** The checked staged patch ids of a worker or a replay. */
@@ -141,6 +136,12 @@ export class TurnCursor {
   /** Code runs in the first turn that opened after the event at `sequence` was recorded. */
   enterAfter(sequence: number): void {
     this.#enter(this.#turns.findIndex((turn) => turn.history_start_sequence >= sequence));
+  }
+
+  /** Whether the turn that code runs in had ended when the event at `sequence` was recorded. */
+  endedBefore(sequence: number): boolean {
+    const end = this.current?.history_end_sequence ?? null;
+    return end !== null && end < sequence;
   }
 
   /**

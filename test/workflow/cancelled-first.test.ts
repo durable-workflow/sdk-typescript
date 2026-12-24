@@ -4,13 +4,10 @@
 // the step's place.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { capabilities, stubRoutes } from '../corpus/harness.ts';
-import { cancelledFirst } from './fixtures/cancelled-first/workflows.ts';
+import { defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type WorkflowContext } from '../../src/index.ts';
+import { stubRoutes } from '../corpus/harness.ts';
 import { drive, options } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -29,13 +26,6 @@ const waits: Record<string, [Wait, Boundary]> = {
   condition: [(ctx) => ctx.condition('open', () => false), { call_kind: 'condition' }],
   'timed condition': [(ctx) => ctx.condition('open', () => false, { timeout: 600 }), { call_kind: 'condition' }],
   'signal wait': [(ctx) => ctx.waitForSignal(never), { call_kind: 'signal' }],
-  'timer after a held condition': [
-    async (ctx) => {
-      await ctx.condition('held', () => true);
-      await ctx.sleep(600);
-    },
-    { call_kind: 'timer' },
-  ],
   'group of three': [(ctx) => ctx.all([ctx.activity(step), ctx.sleep(600), ctx.sleep(700)]), { call_kind: 'parallel', sequence_span: 3 }],
   'group of children': [(ctx) => ctx.all([ctx.child(child), ctx.child(child)]), { call_kind: 'parallel', sequence_span: 2 }],
   'group with a condition': [(ctx) => ctx.all([ctx.sleep(600), ctx.condition('open', () => false)]), { call_kind: 'parallel', sequence_span: 2 }],
@@ -113,6 +103,23 @@ for (const mode of ['warm', 'cold'] as const) {
       });
     }
 
+    // The Server records a condition that is true at once, so the next wait observes the cancellation.
+    for (const [kind, [wait, boundary]] of Object.entries({ activity: waits['activity'], timer: waits['timer'], 'group of three': waits['group of three'] } as Record<string, [Wait, Boundary]>)) {
+      test(`${kind}: after a condition that is true at once`, async () => {
+        const { results } = await drive(
+          workflow(wait, (ctx) => ctx.condition('true', () => true)),
+          [() => undefined, (h) => h.complete(3, 'ok'), (h) => h.complete(4, 'ok')],
+          undefined,
+          mode,
+          (h) => h.requestRunCancellation(),
+        );
+        // Nothing starts beside the condition; the next task delivers.
+        assert.deepEqual(names(results[0]?.steps ?? []), ['open_condition_wait', 'resolve_condition_wait']);
+        assert.deepEqual(results[1]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 2, ...boundary });
+        assert.equal(results[3]?.outcome === 'failed' ? results[3].failure.type : JSON.stringify(results[3]), 'CancelledError');
+      });
+    }
+
     test('steps the workflow does not wait on are sent before the delivery', async () => {
       const { results } = await drive(
         workflow(async (ctx) => {
@@ -159,38 +166,7 @@ test('a read-only replay leaves a pending cancellation undelivered', async () =>
   const { history } = await drive(workflow((ctx) => ctx.sleep(600)), [], options({ routes: stubRoutes() }), 'cold');
   for (const events of [history.events.slice(0, 1), history.events]) {
     const pending = [...events, { sequence: events.length + 1, id: 'request', event_type: 'CooperativeCancellationRequested', payload: { workflow_command_id: 'request-1', reason: null } }];
-    const result = await replay(workflow((ctx) => ctx.sleep(600)), pending as HistoryEvent[], { capabilities: capabilities() });
+    const result = await replay(workflow((ctx) => ctx.sleep(600)), pending as HistoryEvent[]);
     assert.equal(result.outcome, 'open', JSON.stringify(result));
-  }
-});
-
-describe('runs that Server 3.73.0 recorded', () => {
-  for (const version of ['0.4.3', '0.4.5']) {
-    const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'cancelled-first', `sdk-${version}.json`), 'utf8')) as Array<{
-      workflow_type: string;
-      status: string;
-      history: HistoryEvent[];
-    }>;
-    for (const run of recorded) {
-      const stuck = run.status !== 'cancelled';
-      test(`SDK ${version}, ${run.workflow_type}: ${stuck ? 'the next task delivers the cancellation' : 'replays with nothing new'}`, async () => {
-        const definition = cancelledFirst.get(run.workflow_type);
-        assert.ok(definition !== undefined);
-        const activation = new WorkflowRun(definition, { ...options({ routes: stubRoutes() }), decodePayload: (payload) => fromEnvelope(payload) });
-        try {
-          const result = await activation.activate(run.history);
-          if (stuck) {
-            assert.equal(names(result.steps)[0], run.workflow_type.endsWith('.side-effect') ? 'record_side_effect' : 'deliver-cancellation', JSON.stringify(result));
-          } else {
-            assert.deepEqual(result.steps, []);
-            // 0.4.3 ran an activity to its end, and Native then closed the run without a delivery.
-            const undelivered = version === '0.4.3' && run.workflow_type.endsWith('.activity');
-            assert.equal(result.outcome === 'failed' ? result.failure.type : result.outcome, undelivered ? 'completed' : 'CancelledError');
-          }
-        } finally {
-          activation.dispose();
-        }
-      });
-    }
   }
 });

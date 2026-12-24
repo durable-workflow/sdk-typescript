@@ -132,24 +132,18 @@ describe('workflow features against a real Native Server', { skip }, () => {
     });
   });
 
-  test('a signal handler, a false wake that reopens the condition, and a condition timeout', async () => {
+  test('a signal handler, a condition that a signal leaves false, and a condition timeout', async () => {
     const taskQueue = unique('ts-it-counter');
     await withWorker({ taskQueue, workflows: [counter] }, async () => {
       const handle = await client().start(counter, { workflowId: unique('counter'), taskQueue, args: [5] });
-      const opened = async (count: number) =>
-        eventually(async () =>
-          (await handle.history()).filter((event) => event.event_type === 'ConditionWaitOpened').length >= count ? true : undefined,
-        );
-      await opened(1);
+      const recorded = async (type: string) => eventually(async () => ((await handle.history()).some((event) => event.event_type === type) ? true : undefined));
+      await recorded('ConditionWaitOpened');
       await handle.signal(add, 2);
-      await opened(2);
+      await recorded('SignalApplied');
       await handle.signal(add, 3);
       assert.deepEqual(await handle.result(), { total: 5, reached: true, timedOut: false });
       const events = (await handle.history()) as unknown as HistoryEvent[];
-      const reopened = events.filter((event) => event.event_type === 'ConditionWaitOpened');
-      assert.equal(reopened.length, 3, 'the first wait, its reopening and the timed wait');
-      assert.equal(reopened[1]?.payload['condition_wait_occurrence_id'], reopened[0]?.payload['condition_wait_occurrence_id']);
-      assert.ok(Number(reopened[1]?.payload['timeout_seconds']) <= 120);
+      assert.equal(events.filter((event) => event.event_type === 'ConditionWaitOpened').length, 2);
       assert.equal(await replayRecorded(counter, events, [5]), 'completed');
     });
   });

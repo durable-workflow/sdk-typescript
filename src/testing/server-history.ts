@@ -1,7 +1,7 @@
 // Records what a run's workflow tasks do as the history events Native writes
 // for them, in memory. The test environment and the SDK's own tests run on it.
 
-import type { HistoryEvent, Step, TaskClaim } from '../workflow/protocol.ts';
+import { type HistoryEvent, isRecordEvent, type Step, type TaskStart } from '../workflow/protocol.ts';
 
 const FRAME = [
   'parallel_group_id',
@@ -94,11 +94,14 @@ export class ServerHistory {
   #messageCursor = 0;
   #messageSequence = 0;
   #conditions = new Map<number, { waitId: string; timed: boolean; open: boolean }>();
-  /** The time limit of each condition's latest opening, by occurrence. */
-  #deadlines = new Map<string, { due: number; fixed: boolean; timeout: unknown }>();
-  #applications: Array<() => void> = [];
   #updates = new Map<string, { name: string; args: unknown[] }>();
+  /** What arrived since the Server handed out a task. */
+  #arrivals: Array<{ kind: 'signal' | 'update'; id: string }> = [];
+  /** The last event of the history that the current task has, and when it was handed out. */
+  #claimed: { through: number; at: number } | null = null;
   #scopeRequests = new Map<string, string>();
+  /** The scopes that the run's own cancellation reached. Its delivery there counts as the run's. */
+  readonly #runScopes = new Set<string>();
   /** The run's cooperative cancellation request id, once requested. */
   runCancellation: string | null = null;
   /**
@@ -123,12 +126,16 @@ export class ServerHistory {
   childScheduled: (sequence: number) => void = () => undefined;
 
   /** A client requests the run's cooperative cancellation. */
-  requestRunCancellation(reason: string | null = null): this {
+  requestRunCancellation(reason: string | null = null, cancellation?: Record<string, unknown>): this {
     this.runCancellation = 'run-request-1';
-    this.add('CooperativeCancellationRequested', { workflow_command_id: this.runCancellation, reason });
+    this.#cancelReason = reason;
+    this.add('CooperativeCancellationRequested', { workflow_command_id: this.runCancellation, reason, ...(cancellation === undefined ? {} : { cancellation }) });
     this.#propagate('root');
     return this;
   }
+
+  /** The reason that the caller gave for the cancellation. */
+  #cancelReason: string | null = null;
 
   /** Whether the run is in timeout cleanup, so Native closes it as timed out. */
   timeoutCleanup = false;
@@ -160,6 +167,9 @@ export class ServerHistory {
   propagateScopeRequest(scopeId: string, parent: string): this {
     const requestId = `scope-request-${this.#scopeRequests.size + 1}`;
     this.#scopeRequests.set(scopeId, requestId);
+    if (parent === 'root' || this.#runScopes.has(parent)) {
+      this.#runScopes.add(scopeId);
+    }
     return this.add('CancellationScopeRequested', { scope_id: scopeId, parent_scope_id: parent, request_id: requestId });
   }
 
@@ -211,13 +221,37 @@ export class ServerHistory {
   }
 
   /** Closes the run with its own end, or as cancelled once its cancellation was requested. */
-  #end(type: 'WorkflowCompleted' | 'WorkflowFailed', payload: Record<string, unknown>): void {
+  #end(type: 'WorkflowCompleted' | 'WorkflowFailed' | 'WorkflowContinuedAsNew', payload: Record<string, unknown>): void {
     if (this.#whole && this.runCancellation !== null) {
+      if (type === 'WorkflowFailed' && payload['interruption'] !== 'cancellation' && this.#runDelivered()) {
+        this.#cleanupFailed({ type: payload['exception_type'] ?? null, message: String(payload['message']) });
+        return;
+      }
       this.close('WorkflowCancelled', 'Cooperative cancellation completed.');
       return;
     }
     this.#closeOpen();
     this.add(type, payload);
+  }
+
+  /** Whether the workflow got the run's cancellation, itself or in a scope. */
+  #runDelivered(): boolean {
+    return this.events.some(
+      ({ event_type: type, payload }) => type === 'CooperativeCancellationDelivered' || (type === 'CancellationScopeDelivered' && this.#runScopes.has(String(payload['scope_id']))),
+    );
+  }
+
+  /** Closes a cancelled run whose cleanup threw an error. */
+  #cleanupFailed(failure: { type: unknown; message: string }): void {
+    this.#closeOpen();
+    const reason = this.#cancelReason;
+    const failed = `The cleanup failed: ${failure.type === null ? '' : `${String(failure.type)}: `}${failure.message.slice(0, 1000)}`;
+    this.add('WorkflowCancelled', {
+      closed_reason: 'cleanup_failed',
+      ...(reason === null ? {} : { reason }),
+      message: `Workflow cancelled: ${reason === null ? failed : `${reason} (${failed})`}`,
+      cancellation_cleanup: { request_id: this.runCancellation, outcome: 'failed', failure },
+    });
   }
 
   add(event_type: string, payload: Record<string, unknown>): this {
@@ -229,28 +263,6 @@ export class ServerHistory {
   advance(seconds: number): this {
     this.now += seconds * 1000;
     return this;
-  }
-
-  #openCondition(): number | undefined {
-    return [...this.#conditions].filter(([, condition]) => condition.open).at(-1)?.[0];
-  }
-
-  /** With each signal it applies, Native closes the latest open condition wait, and the others of its `ctx.all()`. */
-  #closeLatestCondition(extra: Record<string, unknown>): void {
-    const open = [...this.#conditions].filter(([, condition]) => condition.open).map(([sequence]) => sequence);
-    const latest = Math.max(...open);
-    const group = this.#allGroup(latest);
-    for (const sequence of open) {
-      if (sequence === latest || (group !== undefined && this.#allGroup(sequence) === group)) {
-        this.#closeCondition(sequence, extra);
-      }
-    }
-  }
-
-  /** The outermost `ctx.all()` around a condition wait that is in no race. */
-  #allGroup(sequence: number): unknown {
-    const path = (this.#commands.get(sequence)?.['parallel_group_path'] ?? []) as Record<string, unknown>[];
-    return path.some((group) => 'selection_member_key' in group) ? undefined : path[0]?.['parallel_group_id'];
   }
 
   #closeCondition(sequence: number, extra: Record<string, unknown>): void {
@@ -266,8 +278,8 @@ export class ServerHistory {
     }
   }
 
-  /** A signal arrives. Returns the claim of the task Native leases for it. */
-  signal(name: string, args: unknown[] = []): TaskClaim {
+  /** A signal arrives. Returns its id. */
+  signal(name: string, args: unknown[] = []): string {
     const signalId = `signal-${++this.#ids}`;
     let waitId = `signal-command:${signalId}`;
     for (const wait of this.#signalWaits.values()) {
@@ -285,14 +297,15 @@ export class ServerHistory {
       arguments: this.#encode(args),
       command: { message_sequence: messageSequence },
     });
-    return { kind: 'signal', signalId };
+    this.#arrivals.push({ kind: 'signal', id: signalId });
+    return signalId;
   }
 
   /**
    * A producer appended a message to stream `stream`: Native delivers it as
    * its reserved signal, the payload envelope holding the arguments.
    */
-  message(stream: string, messageId: string, position: number, args: unknown[] = []): TaskClaim {
+  message(stream: string, messageId: string, position: number, args: unknown[] = []): string {
     return this.signal(MESSAGE_STREAM_SIGNAL, [
       {
         schema: 'durable-workflow.v2.message-stream.message',
@@ -305,53 +318,66 @@ export class ServerHistory {
   }
 
   /** Native delivers a continued run's cursor checkpoint for `stream`. */
-  streamCheckpoint(stream: string, through: number): TaskClaim {
+  streamCheckpoint(stream: string, through: number): string {
     return this.signal(MESSAGE_STREAM_SIGNAL, [
       { schema: 'durable-workflow.v2.message-stream.cursor', stream_name: stream, through_position: through },
     ]);
   }
 
-  /** Native applies the claimed signal when the task that handles it completes. */
-  #applySignal(signalId: string): void {
-    const received = this.#received.find((entry) => entry.signalId === signalId);
-    if (received === undefined || received.claimed) {
-      return;
-    }
-    received.claimed = true;
+  /** Whether a signal arrived that no task has applied. The Server doesn't let the run end before one has. */
+  get signalWaits(): boolean {
+    return this.#arrivals.some(({ kind }) => kind === 'signal');
+  }
+
+  /** Takes the signals that no task has applied, for the run this one continues as. */
+  takeSignals(): Array<{ name: string; args: unknown[] }> {
+    const waiting = this.#received.filter((entry) => this.#arrivals.some(({ id }) => id === entry.signalId));
+    this.#arrivals = [];
+    return waiting.map(({ name, args }) => ({ name, args }));
+  }
+
+  /** Hands out a workflow task: applies the signals and updates that arrived before, in their order. */
+  handOut(): TaskStart {
+    const arrivals = this.#arrivals.splice(0);
     const previous = this.#messageCursor;
-    this.#messageCursor = Math.max(previous, received.messageSequence);
-    this.add('MessageCursorAdvanced', { stream_key: 'instance:test', previous_position: previous, new_position: this.#messageCursor });
-    if (received.name === MESSAGE_STREAM_SIGNAL) {
-      // Native records no SignalApplied for its reserved signal: the
-      // conditions it satisfies name it.
-      this.#closeLatestCondition({ workflow_signal_id: signalId, signal_name: MESSAGE_STREAM_SIGNAL });
+    for (const { kind, id } of arrivals) {
+      if (kind === 'signal') {
+        this.#applySignal(id);
+      } else {
+        const update = this.#updates.get(id);
+        const steps = this.events.filter((event) => isRecordEvent(event)).map((event) => Number(event.payload['sequence'] ?? 0));
+        this.#messageCursor++;
+        this.add('UpdateApplied', { update_id: id, update_name: update?.name, sequence: Math.max(0, ...steps) + 1, arguments: this.#encode(update?.args ?? []) });
+      }
+    }
+    if (arrivals.length > 0) {
+      this.add('MessageCursorAdvanced', { stream_key: 'instance:test', previous_position: previous, new_position: this.#messageCursor });
+    }
+    this.#claimed = { through: this.events.length, at: this.now };
+    return { startedAt: new Date(this.now).toISOString() };
+  }
+
+  /** A signal goes to the wait that was open when it arrived, or to the one that opened last. */
+  #applySignal(signalId: string): void {
+    const received = this.#received.find((entry) => entry.signalId === signalId) as Received;
+    received.claimed = true;
+    this.#messageCursor = Math.max(this.#messageCursor, received.messageSequence);
+    const open = [...this.#signalWaits].filter(([, wait]) => wait.name === received.name && !wait.applied);
+    const [sequence, wait] = open.find(([, candidate]) => candidate.waitId === received.waitId) ?? open.at(-1) ?? [];
+    if (wait !== undefined) {
+      wait.applied = true;
+    }
+    this.add('SignalApplied', { signal_id: signalId, signal_name: received.name, ...(wait === undefined ? {} : { signal_wait_id: wait.waitId, sequence, ...frame(this.#commands.get(sequence as number) ?? {}) }) });
+    if (wait === undefined) {
       return;
     }
-    let bound: number | undefined;
-    for (const [sequence, wait] of this.#signalWaits) {
-      if (wait.waitId === received.waitId && !wait.applied) {
-        wait.applied = true;
-        bound = sequence;
-        if (wait.timed) {
-          this.add('TimerCancelled', { sequence, timer_kind: 'signal_timeout', signal_wait_id: wait.waitId });
-        }
-      }
+    const command = this.#commands.get(sequence as number) ?? {};
+    if (command['parallel_group_mode'] === 'select' && !this.#resolved.has(String(command['parallel_group_id']))) {
+      this.resolve(sequence as number);
     }
-    const value = received.args.length === 1 ? received.args[0] : received.args.length === 0 ? true : received.args;
-    this.add('SignalApplied', {
-      signal_id: signalId,
-      signal_name: received.name,
-      signal_wait_id: received.waitId,
-      value: this.#encode(value),
-      ...(bound === undefined ? {} : { sequence: bound }),
-    });
-    if (bound !== undefined) {
-      const command = this.#commands.get(bound) ?? {};
-      if (command['parallel_group_mode'] === 'select' && !this.#resolved.has(String(command['parallel_group_id']))) {
-        this.resolve(bound);
-      }
+    if (wait.timed) {
+      this.add('TimerCancelled', { sequence, timer_kind: 'signal_timeout', signal_wait_id: wait.waitId });
     }
-    this.#closeLatestCondition({ workflow_signal_id: signalId });
   }
 
   /** A timed signal wait's timeout fires first. */
@@ -364,32 +390,13 @@ export class ServerHistory {
     return this.add('TimerFired', { sequence, timer_kind: 'signal_timeout', signal_wait_id: wait.waitId, signal_name: wait.name });
   }
 
-  /** An update arrives. Returns the claim of the task Native leases for it. */
-  update(name: string, args: unknown[] = []): TaskClaim {
+  /** An update arrives. Returns its id. */
+  update(name: string, args: unknown[] = []): string {
     const updateId = `update-${++this.#ids}`;
     this.#updates.set(updateId, { name, args });
     this.add('UpdateAccepted', { update_id: updateId, update_name: name, arguments: this.#encode(args) });
-    return { kind: 'update', updateId };
-  }
-
-  /** The claim of the task Native leases after an update was applied while a condition wait was open. */
-  conditionInput(updateId: string): TaskClaim {
-    const sequence = this.#openCondition();
-    const applied = this.events.find((event) => event.event_type === 'UpdateApplied' && event.payload['update_id'] === updateId);
-    if (sequence === undefined || applied === undefined) {
-      throw new Error('no open condition wait or applied update');
-    }
-    return { kind: 'condition_input', conditionWaitId: (this.#conditions.get(sequence) as { waitId: string }).waitId, resumeSourceId: applied.id as string };
-  }
-
-  /** The claim's application is recorded by the next `record`, before the task's steps. */
-  claimed(claim: TaskClaim | undefined): this {
-    if (claim?.kind === 'signal') {
-      this.#applications.push(() => {
-        this.#applySignal(claim.signalId);
-      });
-    }
-    return this;
+    this.#arrivals.push({ kind: 'update', id: updateId });
+    return updateId;
   }
 
   conditionTimeout(sequence: number): this {
@@ -431,11 +438,8 @@ export class ServerHistory {
 
   /** Records the steps one task sent, as Native would. */
   record(steps: readonly Step[]): this {
-    const applications = this.#applications;
-    this.#applications = [];
-    for (const apply of applications) {
-      apply();
-    }
+    const claimed = this.#claimed ?? { through: this.events.length, at: this.now };
+    this.#claimed = null;
     const expanded: Step[] = [];
     for (const step of steps) {
       if (step.kind === 'route' && step.route === 'cancellation-scopes/checkpoint') {
@@ -447,6 +451,7 @@ export class ServerHistory {
         expanded.push(step);
       }
     }
+    const resolves = new Set(expanded.map((step) => (step.kind === 'command' && step.command.type === 'resolve_condition_wait' ? step.command['sequence'] : undefined)));
     for (const step of expanded) {
       if (step.kind === 'route') {
         if (step.route === 'cancellation-scopes/open') {
@@ -534,7 +539,9 @@ export class ServerHistory {
           if (this.#whole) {
             this.#fence({ sequence: loser, call_kind: 'parallel', sequence_span: Number(command['member_size'] ?? 1) }, null);
           }
-          this.add('SelectionOperationCancelled', { ...command });
+          // A loser that the same completion started has no ID in the command.
+          const started = this.events.find(({ event_type: type, payload }) => (type === 'TimerScheduled' || type === 'ActivityScheduled') && payload['sequence'] === loser)?.payload;
+          this.add('SelectionOperationCancelled', { ...command, operation_identity: started?.[command['operation_kind'] === 'timer' ? 'timer_id' : 'activity_execution_id'] });
           break;
         }
         case 'open_signal_wait': {
@@ -570,77 +577,53 @@ export class ServerHistory {
         }
         case 'open_condition_wait': {
           const waitId = `condition-${String(sequence)}`;
-          for (const [open, condition] of this.#conditions) {
-            if (condition.open && this.#commands.get(open)?.['condition_wait_occurrence_id'] === command['condition_wait_occurrence_id']) {
-              // Native ignores the command and records nothing.
-              throw new Error(`the condition ${String(command['condition_key'])} is still open at sequence ${open}`);
-            }
-          }
           const timeout = command['timeout_seconds'];
-          const occurrence = String(command['condition_wait_occurrence_id']);
-          const earlier = this.#deadlines.get(occurrence);
-          const fixed = command['deadline_policy'] === 'occurrence';
-          if (earlier !== undefined && (earlier.fixed !== fixed || (!fixed && command['parallel_group_path'] !== undefined && earlier.timeout !== timeout))) {
-            throw new Error(`development_parallel_group_unqualified: the condition ${String(command['condition_key'])} opened again with another time limit`);
-          }
-          const due = fixed && earlier !== undefined ? earlier.due : this.now + Number(timeout ?? 0) * 1000;
-          this.#deadlines.set(occurrence, { due, fixed, timeout });
-          this.#conditions.set(sequence as number, { waitId, timed: timeout !== undefined, open: true });
+          // A wait that the same completion ends gets no timer.
+          const timed = typeof timeout === 'number' && !resolves.has(sequence);
+          this.#conditions.set(sequence as number, { waitId, timed, open: true });
           this.#commands.set(sequence as number, command);
           this.add('ConditionWaitOpened', {
             sequence,
             condition_wait_id: waitId,
             condition_key: command['condition_key'],
             condition_definition_fingerprint: command['condition_definition_fingerprint'],
-            condition_wait_occurrence_id: command['condition_wait_occurrence_id'],
             ...(timeout === undefined ? {} : { timeout_seconds: timeout }),
-            ...(fixed
-              ? {
-                  deadline_policy: 'occurrence',
-                  condition_wait_timeout_budget_seconds: command['condition_wait_timeout_budget_seconds'],
-                  occurrence_deadline_at: new Date(due).toISOString(),
-                }
-              : {}),
             ...frame(command),
             ...scoped(command),
           });
-          if (typeof timeout === 'number') {
+          if (timed) {
             this.add('TimerScheduled', {
               sequence,
               timer_kind: 'condition_timeout',
               condition_wait_id: waitId,
               delay_seconds: timeout,
-              fire_at: new Date(due).toISOString(),
+              fire_at: new Date(this.now + timeout * 1000).toISOString(),
             });
           }
           break;
         }
         case 'resolve_condition_wait': {
-          for (const [open, condition] of this.#conditions) {
-            if (condition.waitId === command['condition_wait_id'] && condition.open) {
-              this.#closeCondition(open, { input_receipt_sequence: command['input_receipt_sequence'] });
-            }
+          const wait = Number(command['sequence']);
+          if (this.#conditions.get(wait)?.open !== true) {
+            throw new Error(`condition_wait_not_open: no condition is open at sequence ${wait}`);
           }
+          this.#closeCondition(wait, { history_sequence: claimed.through, resolved_at: new Date(claimed.at).toISOString() });
           break;
         }
         case 'complete_update':
         case 'fail_update': {
           const updateId = String(command['update_id']);
           const update = this.#updates.get(updateId);
-          if (command.type === 'complete_update') {
-            this.add('UpdateApplied', { update_id: updateId, update_name: update?.name, sequence, arguments: this.#encode(update?.args ?? []) });
-            this.add('UpdateCompleted', { update_id: updateId, update_name: update?.name, sequence, result: command['result'] });
-          } else {
-            this.add('UpdateCompleted', {
-              update_id: updateId,
-              update_name: update?.name,
-              sequence,
-              failure_id: `failure-${updateId}`,
-              message: command['message'],
-              exception_type: command['exception_type'],
-            });
+          if (!this.events.some((event) => event.event_type === 'UpdateApplied' && event.payload['update_id'] === updateId)) {
+            throw new Error(`invalid_commands: no task applied the update ${updateId}`);
           }
-          this.add('MessageCursorAdvanced', { stream_key: 'instance:test' });
+          this.add('UpdateCompleted', {
+            update_id: updateId,
+            update_name: update?.name,
+            ...(command.type === 'complete_update'
+              ? { result: command['result'] }
+              : { failure_id: `failure-${updateId}`, message: command['message'], exception_type: command['exception_type'] }),
+          });
           break;
         }
         case 'start_child_workflow':
@@ -712,8 +695,7 @@ export class ServerHistory {
           });
           break;
         case 'continue_as_new':
-          this.#closeOpen();
-          this.add('WorkflowContinuedAsNew', {
+          this.#end('WorkflowContinuedAsNew', {
             sequence,
             continued_to_run_id: this.nextRunId,
             closed_reason: 'continued',
@@ -733,7 +715,13 @@ export class ServerHistory {
             const marker = (command['failure'] as Record<string, unknown> | undefined)?.['interruption'];
             this.add('WorkflowTimedOut', { timeout_cleanup: { outcome: marker === 'timeout_cleanup' ? 'completed' : 'failed', timeout_kind: 'execution' } });
           } else {
-            this.#end('WorkflowFailed', { message: command['message'], exception_type: command['exception_type'], non_retryable: command['non_retryable'] === true, exception: command['exception'] });
+            this.#end('WorkflowFailed', {
+              message: command['message'],
+              exception_type: command['exception_type'],
+              non_retryable: command['non_retryable'] === true,
+              exception: command['exception'],
+              ...(command['failure'] as Record<string, unknown> | undefined),
+            });
           }
           break;
         default:
@@ -886,6 +874,11 @@ export class ServerHistory {
     const path = command['parallel_group_path'];
     const selection = command['parallel_group_mode'] === 'select' || !Array.isArray(path) ? command : (path[0] as Record<string, unknown>);
     this.#resolved.add(String(selection['parallel_group_id']));
+    for (const [open, condition] of this.#conditions) {
+      if (open !== sequence && condition.open && this.#commands.get(open)?.['parallel_group_id'] === selection['parallel_group_id']) {
+        condition.open = false; // its race is lost
+      }
+    }
     return this.add('SelectionResolved', {
       selection_group_id: selection['parallel_group_id'],
       member_key: selection['selection_member_key'],

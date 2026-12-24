@@ -64,7 +64,7 @@ describe('a run that is cancelled while it waits in a cancellation scope', { ski
       test(`has its cleanup, ${cleanUp}: ${kind}, ${when}`, { timeout: 60_000 }, async () => {
         const taskQueue = unique('in-scope');
         const running = when.startsWith('the task');
-        const cancel = () => client().handle(taskQueue).requestCancellation('stop', { cleanupTimeoutSeconds: 40 });
+        const cancel = () => client().handle(taskQueue).cancel('stop', { cleanupTimeoutSeconds: 40 });
         let cleanups = 0;
         let completions = 0;
         let begun: () => void = () => undefined;

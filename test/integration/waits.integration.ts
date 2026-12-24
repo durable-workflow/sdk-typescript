@@ -15,7 +15,6 @@ import {
   implementActivity,
   replay,
   type ScopeContext,
-  type ServerCapabilities,
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
@@ -367,18 +366,8 @@ function deliveringAfter(handle: Handle, type: string, finish: () => void = () =
   };
 }
 
-let serverCapabilities: ServerCapabilities | undefined;
-
-async function capabilities(): Promise<ServerCapabilities> {
-  if (serverCapabilities === undefined) {
-    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    serverCapabilities = (info['worker_protocol'] as Record<string, unknown>)['server_capabilities'] as ServerCapabilities;
-  }
-  return serverCapabilities;
-}
-
 async function replayRecorded(definition: WorkflowDefinition<readonly unknown[], unknown>, events: readonly HistoryEvent[], args: readonly unknown[] = []): Promise<void> {
-  const result = await replay(definition, events, { input: args, capabilities: await capabilities(), decodePayload: (payload) => fromEnvelope(payload) });
+  const result = await replay(definition, events, { input: args, decodePayload: (payload) => fromEnvelope(payload) });
   assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
   assert.notEqual(result.outcome, 'refused', JSON.stringify(result));
   assert.deepEqual(result.steps, [], 'replaying the recorded history sends nothing new');
@@ -414,14 +403,15 @@ async function opened(handle: Handle, type: string, atLeast: number): Promise<vo
 
 describe('signal and condition waits against a real Native Server', { skip }, () => {
   test('two signal waits and a condition open at once', async () => {
-    const { result } = await run(several as never, async (handle) => {
+    const { result, events } = await run(several as never, async (handle) => {
       await opened(handle, 'ConditionWaitOpened', 1);
       await handle.signal(second, 'B');
-      await opened(handle, 'ConditionWaitOpened', 2);
+      await opened(handle, 'SignalApplied', 1);
       await handle.signal(first, 'A');
-      await opened(handle, 'ConditionWaitOpened', 3);
+      await opened(handle, 'SignalApplied', 2);
       await handle.signal(poke);
     });
+    assert.equal(events.filter((event) => event.event_type === 'ConditionWaitOpened').length, 1);
     assert.deepEqual(result, { x: 'A', b: 'B', held: true, pokes: 1 });
   });
 
@@ -466,11 +456,11 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     assert.equal(resolved?.payload['member_size'], 2);
   });
 
-  test('a condition reopened after a false wake wins a race against a timer', async () => {
+  test('a condition that a signal left false wins a race against a timer', async () => {
     const { result } = await run(timerOrCondition as never, async (handle) => {
       await opened(handle, 'ConditionWaitOpened', 1);
       await handle.signal(poke);
-      await opened(handle, 'ConditionWaitOpened', 2);
+      await opened(handle, 'SignalApplied', 1);
       await handle.signal(poke);
     });
     assert.deepEqual(result, { winner: 'ok', pokes: 2 });
@@ -515,7 +505,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     });
     assert.deepEqual(result, { inScope: 'CancelledError', after: 'echo:after' });
     const delivered = events.find((event) => event.event_type === 'CancellationScopeDelivered');
-    assert.equal(delivered?.payload['sequence_span'], 2);
+    assert.equal(delivered?.payload['sequence_span'], 3);
   });
 
   test('groups and selections in a scope that was already cancelled settle with the cancellation', async () => {
@@ -550,7 +540,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
             }
           }
           await scoped.signal(poke);
-          await whole.requestCancellation('stop');
+          await whole.cancel('stop');
           assert.deepEqual(await scoped.result({ signal: AbortSignal.timeout(60_000) }), { inScope: 'CancelledError', after: 'echo:after' }, name);
           await eventually(async () => ((await count(whole, 'WorkflowCancelled')) + (await count(whole, 'WorkflowCompleted')) > 0 ? true : undefined), 60_000);
           const events = (await whole.history()) as unknown as HistoryEvent[];
@@ -578,7 +568,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     // No worker runs now, so each request comes before the run's next task.
     await Promise.all(later.map(({ handle }) => opened(handle, 'TimerFired', 1)));
     const runs = [...later, ...(await start(true))];
-    await Promise.all(runs.map(({ handle }) => handle.requestCancellation('stop')));
+    await Promise.all(runs.map(({ handle }) => handle.cancel('stop')));
     await withWorker(definitions, async () => {
       await Promise.all(
         runs.map(async ({ kind, first, handle }) => {
@@ -586,9 +576,14 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
           await eventually(async () => ((await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000);
           const events = (await handle.history()) as unknown as HistoryEvent[];
           const delivered = events.find((event) => event.event_type === 'CooperativeCancellationDelivered');
-          const at = (first ? 1 : 2) + (kind.startsWith('side effect') ? 1 : 0);
-          assert.equal(delivered?.payload['sequence'], at, name);
           const cleanups = events.filter((event) => event.event_type === 'ActivityCompleted');
+          if (first) {
+            // No worker had the run, so there is nothing to clean up: the Server closes it at once.
+            assert.deepEqual([delivered, cleanups], [undefined, []], name);
+            return;
+          }
+          const at = kind.startsWith('side effect') ? 3 : 2;
+          assert.equal(delivered?.payload['sequence'], at, name);
           assert.deepEqual(cleanups.map((event) => event.payload['sequence']), [at + 1, at + 2], name);
           await replayRecorded(cancelledAhead as never, events, [kind, first]);
         }),
@@ -607,7 +602,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
         const options = { taskQueue, workflows: [overtaken, child], activities, stickyCacheSize: 0, fetch: deliveringAfter(handle, settles) };
         await withWorker(options, async () => {
           await eventually(async () => ((await count(handle, 'ActivityScheduled')) + (await count(handle, 'TimerScheduled')) + (await count(handle, 'ChildWorkflowScheduled')) > 0 ? true : undefined));
-          await (scoped ? handle.signal(poke) : handle.requestCancellation('stop'));
+          await (scoped ? handle.signal(poke) : handle.cancel('stop'));
           await eventually(async () => ((await count(handle, 'WorkflowCompleted')) + (await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000).catch(() =>
             assert.fail(`${name} did not close`),
           );
@@ -640,7 +635,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
     });
     await withWorker({ taskQueue, workflows: [undoing], activities: [work, ...activities.slice(1)], stickyCacheSize, fetch: send(handle, finish) }, async () => {
       await opened(handle, 'ActivityStarted', 1);
-      await (scoped ? handle.signal(poke) : handle.requestCancellation('stop'));
+      await (scoped ? handle.signal(poke) : handle.cancel('stop'));
       await eventually(async () => ((await count(handle, 'WorkflowCompleted')) + (await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000);
     });
     const events = (await handle.history()) as unknown as HistoryEvent[];

@@ -15,6 +15,7 @@ export {
   type ActivationResult,
   type AllOptions,
   type CancellationScopeOptions,
+  type ScopeCancelOptions,
   type ChaosOptions,
   type ChildWorkflowOptions,
   type ConditionOptions,
@@ -55,6 +56,7 @@ export {
 } from './engine.ts';
 export {
   ActivityFailure,
+  type CancellationRequest,
   CancelledError,
   ChildWorkflowFailure,
   HistoryPayloadError,
@@ -68,7 +70,6 @@ export {
 } from './errors.ts';
 export { Saga } from './saga.ts';
 export type {
-  CancellationScopeCapability,
   CheckpointStep,
   Command,
   CommandStep,
@@ -77,16 +78,15 @@ export type {
   DeliveryAnswer,
   HistoryBudgetFigures,
   HistoryEvent,
-  LocalActivitiesCapability,
+  HostFeature,
   LocalActivityAttemptReport,
   LocalActivityHeartbeatReport,
   LocalActivityReport,
   LocalActivityRequest,
   LocalActivityRetryPolicy,
   OpenScopeStep,
-  ServerCapabilities,
   Step,
-  TaskClaim,
+  TaskStart,
   WorkflowTaskRoutes,
 } from './protocol.ts';
 export {

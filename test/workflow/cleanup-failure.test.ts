@@ -1,0 +1,179 @@
+// How a cancelled workflow says whether its cleanup went well: the marker on
+// `fail_workflow`, and what a replay makes of the outcome that history records.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import { WorkflowClosedError } from '../../src/client/index.ts';
+import { type ActivationResult, CancelledError, ChildWorkflowFailure, defineActivity, defineWorkflow, type HistoryEvent, implementActivity, replay, type WorkflowContext, type WorkflowDefinition } from '../../src/index.ts';
+import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
+import { drive, options } from './support.ts';
+
+type Definition = WorkflowDefinition<readonly unknown[], unknown>;
+
+const commands = (result: ActivationResult) => result.steps.flatMap((step) => (step.kind === 'command' ? [step.command] : []));
+
+const later = (ctx: WorkflowContext) => ctx.sleep(3600);
+
+/** Workflows that a cancellation ends, and no other error. */
+const clean: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
+  'a step': async (ctx) => later(ctx),
+  'a group': async (ctx) => ctx.all([ctx.sleep(7200), later(ctx)]),
+  'a race': async (ctx) => ctx.race({ paid: ctx.condition('paid', () => false), late: later(ctx) }),
+  'a saga': async (ctx) =>
+    ctx.saga().run(async (saga) => {
+      saga.addCompensation('undo', () => ctx.sideEffect(() => 'undone'));
+      await later(ctx);
+    }),
+  'a catch that cleans up and throws it again': async (ctx) => {
+    try {
+      await later(ctx);
+    } catch (error) {
+      await ctx.sideEffect(() => 'cleaned');
+      throw error;
+    }
+  },
+};
+
+/** A run that is cancelled inside a scope may end with the scope's error. */
+const scoped: typeof clean = {
+  'a scope': async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(3600)),
+  'a scope in a scope': async (ctx) => ctx.cancellationScope(async (outer) => outer.cancellationScope(async (inner) => inner.sleep(3600))),
+};
+
+/** The same with an error of the cleanup. */
+const scopedFailing: typeof clean = {
+  'another error after a scope': async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(3600)).then(null, () => Promise.reject(new Error('refund failed'))),
+};
+
+/** Workflows whose cleanup has an error of its own. */
+const failing: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
+  'another error': async (ctx) => later(ctx).then(null, () => Promise.reject(new Error('refund failed'))),
+  'another error with the cancellation as its cause': async (ctx) => later(ctx).then(null, (cause: unknown) => Promise.reject(new Error('refund failed', { cause }))),
+  'an AggregateError': async (ctx) => later(ctx).then(null, (error: unknown) => Promise.reject(new AggregateError([error, new Error('no stock')], 'refund failed'))),
+  'a cancellation with another error as its cause': async (ctx) =>
+    later(ctx).then(null, () => Promise.reject(Object.assign(new CancelledError('cancelled'), { cause: new Error('refund failed') }))),
+  'a saga whose compensation failed': async (ctx) =>
+    ctx.saga().run(async (saga) => {
+      saga.addCompensation('refund', () => Promise.reject(new Error('refund failed')));
+      await later(ctx);
+    }),
+};
+
+async function cancelled(run: (ctx: WorkflowContext) => Promise<unknown>, mode: 'warm' | 'cold') {
+  const flow = defineWorkflow('cf.flow', run) as Definition;
+  const { results, history } = await drive(flow, [(h) => h.requestRunCancellation('sold out')], options(), mode);
+  return { flow, closing: results.flatMap(commands).at(-1), history };
+}
+
+describe('A cancelled workflow', () => {
+  for (const mode of ['warm', 'cold'] as const) {
+    for (const [name, run] of Object.entries(clean)) {
+      test(`${name}: says that the cancellation ended it (${mode})`, async () => {
+        const { closing } = await cancelled(run, mode);
+        assert.deepEqual([closing?.type, closing?.['failure']], ['fail_workflow', { interruption: 'cancellation' }]);
+      });
+    }
+    for (const [name, run] of Object.entries(failing)) {
+      test(`${name}: is a failed cleanup (${mode})`, async () => {
+        const { closing } = await cancelled(run, mode);
+        assert.deepEqual([closing?.type, closing?.['failure']], ['fail_workflow', undefined]);
+        assert.match(String(closing?.['message']), /refund failed|cancelled/);
+      });
+    }
+  }
+
+  test('says nothing about a cancellation that was not the run\'s own', async () => {
+    const flow = defineWorkflow('cf.own-scope', async (ctx) => {
+      await ctx.cancellationScope(async (scope) => {
+        await scope.cancel('enough');
+        await scope.sleep(3600);
+      });
+    }) as Definition;
+    const { results } = await drive(flow, []);
+    assert.equal(results.flatMap(commands).at(-1)?.['failure'], undefined);
+  });
+});
+
+describe('The recorded outcome of a cleanup', () => {
+  const [error, returns] = [failing['another error'], async (ctx: WorkflowContext) => later(ctx).catch(() => 'cleaned')] as const;
+
+  /** The history of a run that `run` made, closed with `outcome`. */
+  async function closedWith(run: (ctx: WorkflowContext) => Promise<unknown>, outcome: string): Promise<{ flow: Definition; events: HistoryEvent[] }> {
+    const { flow, history } = await cancelled(run, 'cold');
+    const events = structuredClone(history.events) as HistoryEvent[];
+    const close = events.at(-1) as HistoryEvent;
+    Object.assign(close, { event_type: 'WorkflowCancelled', payload: { closed_reason: 'cancelled', cancellation_cleanup: { outcome } } });
+    return { flow, events };
+  }
+
+  for (const outcome of ['failed', 'completed']) {
+    test(`${outcome}: a workflow that threw replays`, async () => {
+      const { flow, events } = await closedWith(error as (ctx: WorkflowContext) => Promise<unknown>, outcome);
+      const answer = await replay(flow, events);
+      assert.deepEqual([answer.outcome, answer.steps], ['failed', []]);
+    });
+  }
+
+  test('failed: a workflow that returns is not the one that history records', async () => {
+    const { flow, events } = await closedWith(returns, 'failed');
+    assert.equal((await replay(flow, events)).outcome, 'nondeterminism');
+  });
+
+  for (const outcome of ['deadline_expired', 'invented']) {
+    test(`${outcome}: the end of the workflow is not compared`, async () => {
+      for (const run of [error as (ctx: WorkflowContext) => Promise<unknown>, returns]) {
+        const { flow, events } = await closedWith(run, outcome);
+        assert.notEqual((await replay(flow, events)).outcome, 'nondeterminism');
+      }
+    });
+  }
+});
+
+describe('The test environment', () => {
+  const refund = defineActivity<[], void>('cf.refund', { retryPolicy: { maxAttempts: 1 } });
+  const order = defineWorkflow('cf.order', async (ctx) => {
+    try {
+      await later(ctx);
+    } catch (error) {
+      await ctx.activity(refund);
+      throw error;
+    }
+  });
+  const works = implementActivity(refund, async () => {
+    throw new Error('card declined');
+  });
+
+  for (const [name, run] of Object.entries({ ...clean, ...scoped, ...failing, ...scopedFailing })) {
+    const reason = name in failing || name in scopedFailing ? 'cleanup_failed' : 'cancelled';
+    test(`${name}: closes as ${reason}`, async () => {
+      const flow = defineWorkflow('cf.env', run);
+      const env = new WorkflowTestEnvironment({ workflows: [flow] });
+      const handle = await env.start(flow);
+      await env.sleep(5);
+      await handle.cancel();
+      const error = await handle.result().catch((thrown: unknown) => thrown);
+      assert.ok(error instanceof WorkflowClosedError);
+      assert.deepEqual([error.status, error.closedReason, error.cleanupFailure === null], ['cancelled', reason, reason === 'cancelled']);
+    });
+  }
+
+  test('reports a failed cleanup with its error', async () => {
+    const env = new WorkflowTestEnvironment({ workflows: [order], activities: [works] });
+    const handle = await env.start(order);
+    await handle.cancel('sold out');
+    await assert.rejects(handle.result(), (error: unknown) => {
+      assert.ok(error instanceof WorkflowClosedError);
+      assert.deepEqual([error.status, error.closedReason, error.cleanupFailure], ['cancelled', 'cleanup_failed', { type: 'ActivityFailure', message: 'card declined' }]);
+      return true;
+    });
+  });
+});
+
+test('A parent learns why its cancelled child closed', async () => {
+  for (const [recorded, seen] of [['cancelled', 'cancelled'], ['cleanup_failed', 'cleanup_failed'], ['cleanup_timed_out', 'cleanup_timed_out'], ['invented', 'invented'], [undefined, 'cancelled']]) {
+    const parent = defineWorkflow('cf.parent', async (ctx) => ctx.child('cf.child').catch((error: unknown) => [(error as ChildWorkflowFailure).closedReason, (error as ChildWorkflowFailure).message])) as Definition;
+    const { results } = await drive(parent, [(h) => h.add('ChildRunCancelled', { sequence: 1, closed_reason: recorded, message: 'Workflow cancelled: sold out' })]);
+    assert.deepEqual(results.flatMap(commands).at(-1)?.['result'], [seen, 'Workflow cancelled: sold out']);
+  }
+});

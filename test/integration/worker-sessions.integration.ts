@@ -196,9 +196,9 @@ describe('worker sessions against a real Native Server', { skip }, () => {
             assert.ok(listed.metrics.total >= 1);
           },
         );
-        // After graceful shutdown of the holder, the session must be closed.
+        // The holder has stopped, so the next worker can take the session over.
         const afterShutdown = await c.workerSession(sessionId);
-        assert.equal(afterShutdown.status, 'closed');
+        assert.equal(afterShutdown.status, 'orphaned');
       },
     );
   });
@@ -323,7 +323,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
       // Leaving stops the worker, which waits for the running activity.
     });
     assert.equal(statusAtEnd, 'active:renewed');
-    assert.equal((await c.workerSession(sessionId)).status, 'closed');
+    assert.equal((await c.workerSession(sessionId)).status, 'orphaned');
   });
 
   test('a closed session leaves later activities to their schedule-to-start timeout', async () => {

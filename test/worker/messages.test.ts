@@ -30,7 +30,7 @@ async function failedAttempt(task: Record<string, unknown>, error: Error): Promi
   return entry.fields;
 }
 
-const policy = (max_attempts: number, more: Record<string, unknown> = {}): Record<string, unknown> => ({ max_attempts, backoff_seconds: [1, 5], non_retryable_error_types: [], ...more });
+const policy = (max_attempts: number | null, more: Record<string, unknown> = {}): Record<string, unknown> => ({ max_attempts, backoff_seconds: [1, 5], non_retryable_error_types: [], ...more });
 
 test('a failed attempt says what follows', async () => {
   const declined = new Error('card declined');
@@ -39,9 +39,11 @@ test('a failed attempt says what follows', async () => {
     [{ attempt_number: 3, retry_policy: policy(4) }, declined, 'attempt 4 of 4 follows in 5 s'],
     [{ attempt_number: 1, retry_policy: policy(4, { backoff_seconds: [] }) }, declined, 'attempt 2 of 4 follows'],
     [{ attempt_number: 4, retry_policy: policy(4) }, declined, 'no retry: it was the last of 4 attempts'],
-    [{ attempt_number: 1, retry_policy: policy(1) }, declined, 'no retry: the activity has one attempt; set its retryPolicy to allow more'],
+    [{ attempt_number: 1, retry_policy: policy(1) }, declined, 'no retry: its retryPolicy allows one attempt'],
     [{ attempt_number: 1, retry_policy: policy(4) }, new ApplicationFailure('no', { type: 'Declined', nonRetryable: true }), 'no retry: the failure is non-retryable'],
     [{ attempt_number: 1, retry_policy: policy(4, { non_retryable_error_types: ['Declined'] }) }, new ApplicationFailure('no', { type: 'Declined' }), 'no retry: the failure is non-retryable'],
+    [{ attempt_number: 50, retry_policy: policy(null) }, declined, 'attempt 51 follows in 5 s'],
+    [{ attempt_number: 1, retry_policy: policy(null, { non_retryable_error_types: ['Declined'] }) }, new ApplicationFailure('no', { type: 'Declined' }), 'no retry: the failure is non-retryable'],
     [{ attempt_number: 2 }, declined, undefined],
   ];
   for (const [task, error, next] of cases) {

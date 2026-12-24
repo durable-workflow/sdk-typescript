@@ -195,6 +195,27 @@ export function eventKeys(events: ReadonlyArray<{ sequence: number; event_type: 
   return events.map((event) => `${event.sequence}:${event.event_type}:${JSON.stringify(event.payload)}`);
 }
 
+/**
+ * The history that a task gets for a signal, as {@link eventKeys}: through the
+ * two rows that the Server records when it hands out the task, before a worker
+ * reads anything. These are the signal's own `SignalApplied` and the step of
+ * the run's message cursor to it. Without exactly these two, it ends at the signal.
+ */
+export function throughHandOut(events: ReadonlyArray<{ sequence: number; event_type: string; payload: unknown }>, signal: number): string[] {
+  const row = (sequence: number): { type: string | undefined; payload: Record<string, unknown> } => {
+    const event = events.find((each) => each.sequence === sequence);
+    return { type: event?.event_type, payload: (event?.payload ?? {}) as Record<string, unknown> };
+  };
+  const [received, applied, cursor] = [row(signal), row(signal + 1), row(signal + 2)];
+  const { signal_id: id, command } = received.payload;
+  const position = (command as Record<string, unknown> | undefined)?.['message_sequence'];
+  const handedOut =
+    applied.type === 'SignalApplied' && id !== undefined && applied.payload['signal_id'] === id
+    && cursor.type === 'MessageCursorAdvanced' && String(cursor.payload['stream_key']).startsWith('instance:')
+    && position !== undefined && cursor.payload['new_position'] === position;
+  return prefixThrough(events, handedOut ? signal + 2 : signal);
+}
+
 /** The events through `sequence`, as keys. */
 export function prefixThrough(events: ReadonlyArray<{ sequence: number; event_type: string; payload: unknown }>, sequence: number): string[] {
   return eventKeys(events.filter((event) => event.sequence <= sequence));

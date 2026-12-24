@@ -173,7 +173,7 @@ describe('the saga helper against a real Native Server', { skip }, () => {
       await registered(taskQueue);
       const handle = await client().start(cancelForward, { workflowId: unique('saga-cancel'), taskQueue });
       await eventually(async () => ((await handle.history()).some((event) => event.event_type === 'TimerScheduled') ? true : undefined));
-      await handle.requestCancellation('trip abandoned');
+      await handle.cancel('trip abandoned');
       const description = await eventually(async () => {
         const current = await handle.describe();
         return current.isTerminal ? current : undefined;
@@ -200,7 +200,7 @@ describe('the saga helper against a real Native Server', { skip }, () => {
       await registered(taskQueue);
       const handle = await client().start(cancelCompensation, { workflowId: unique('saga-shield'), taskQueue });
       await started;
-      await handle.requestCancellation('while compensating');
+      await handle.cancel('while compensating');
       await eventually(async () => ((await handle.history()).some((event) => event.event_type === 'CooperativeCancellationRequested') ? true : undefined));
       // Let the run take the request's workflow task before the gate opens.
       await new Promise((resolve) => setTimeout(resolve, 1500));

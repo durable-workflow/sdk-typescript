@@ -1,7 +1,6 @@
 // An outcome recorded while a task delivers a cancellation at the same wait.
 // Native lists the outcome first, but the workflow saw the cancellation. The
-// histories were recorded on Native 3.73.0; under SDK 0.4.4 these runs stopped
-// at their next cold replay.
+// histories were recorded on Native 3.73.0.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -20,9 +19,7 @@ interface Recorded {
   history: HistoryEvent[];
 }
 
-function recorded(version: string): Recorded[] {
-  return JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'overtaken', `sdk-${version}.json`), 'utf8')) as Recorded[];
-}
+const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'overtaken', 'native-3.73.0.json'), 'utf8')) as Recorded[];
 
 const poke = defineSignal<[]>('ov.poke');
 
@@ -52,44 +49,8 @@ function skewed(history: HistoryEvent[]): HistoryEvent[] {
 
 const kind = (step: Step): string => (step.kind === 'command' ? step.command.type : step.kind);
 
-describe('A wait that settles while its cancellation is delivered', () => {
-  for (const run of recorded('0.4.4').filter((candidate) => candidate.workflow_type === 'ov.flow')) {
-    test(`SDK 0.4.4, ${run.args[0]}, ${run.args[1] === true ? 'scope' : 'run'}: the stopped run goes on with its cleanup`, async () => {
-      for (const history of [run.history, skewed(run.history)]) {
-        const result: ActivationResult = await activate(run, history);
-        assert.ok(result.outcome !== 'nondeterminism', JSON.stringify(result));
-        assert.deepEqual(result.steps.map(kind), ['schedule_activity'], 'the second cleanup step');
-      }
-    });
-  }
-
-  for (const run of recorded('0.4.5')) {
-    test(`SDK 0.4.5, ${run.args[0]}, ${run.args[1] === true ? 'scope' : 'run'}: replays with nothing new`, async () => {
-      for (const history of [run.history, skewed(run.history)]) {
-        const result = await activate(run, history);
-        assert.equal(result.outcome, 'completed', JSON.stringify(result));
-        assert.deepEqual(result.steps, []);
-      }
-    });
-  }
-});
-
-describe('A group that is cancelled after one member finished', () => {
-  for (const run of recorded('0.4.4').filter((candidate) => candidate.workflow_type === 'ov.member')) {
-    test(`replays with that member finished, ${run.args[0] === true ? 'scope' : 'run'}`, async () => {
-      for (const history of [run.history, skewed(run.history)]) {
-        const result = await activate(run, history);
-        assert.equal(result.outcome, 'completed', JSON.stringify(result));
-        assert.deepEqual(result.steps, []);
-        // The workflow returns whether it saw the member finish.
-        assert.equal((result as { result?: unknown }).result, true);
-      }
-    });
-  }
-});
-
 describe('A group member that finishes while the cancellation of its group is delivered', () => {
-  for (const run of recorded('0.4.6')) {
+  for (const run of recorded) {
     const name = run.args[0] === true ? 'scope' : 'run';
     const finished = run.history.findIndex((event) => event.event_type === 'ActivityCompleted');
     const delivered = run.history.findIndex((event) => /^(CancellationScopeDelivered|CooperativeCancellationDelivered)$/.test(event.event_type)) + 1;
@@ -151,7 +112,7 @@ describe('A group member that finishes while the cancellation of its group is de
     { signals: [poke] },
   );
 
-  for (const run of recorded('0.4.6')) {
+  for (const run of recorded) {
     const name = run.args[0] === true ? 'scope' : 'run';
     const finished = run.history.findIndex((event) => event.event_type === 'ActivityCompleted');
     const without = run.history.filter((_, index) => index !== finished).map((event, index) => ({ ...event, sequence: index + 1 }));

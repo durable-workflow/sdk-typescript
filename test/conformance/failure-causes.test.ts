@@ -13,7 +13,7 @@ import { conformanceFixture } from './support.ts';
 
 const { causes, encoded_causes_bytes: size } = conformanceFixture<{ causes: ActivityFailureCause[]; encoded_causes_bytes: number }>('failures/activity-failure-causes-v1.json');
 const DESCRIPTOR = { version: 1, ...CAUSE_LIMITS };
-const post = defineActivity<[], string>('ledger.post');
+const post = defineActivity<[], string>('ledger.post', { retryPolicy: { maxAttempts: 1 } });
 
 /** A failure over `chain`, the immediate cause first. */
 function failure(chain: readonly ActivityFailureCause[], last?: unknown): ApplicationFailure {
@@ -24,7 +24,7 @@ function failure(chain: readonly ActivityFailureCause[], last?: unknown): Applic
 /** The failure reports a worker sends for an activity that throws `error`. */
 async function reports(error: Error, descriptor: unknown, refusal?: { status: number; reason: string }, warnings: string[] = []): Promise<Record<string, unknown>[]> {
   const server = new FakeServer();
-  server.registrationCapabilities = descriptor === undefined ? {} : { activity_failure_cause_chain: descriptor };
+  server.capabilities = descriptor === undefined ? {} : { activity_failure_cause_chain: descriptor };
   server.activityTasks.push(activityTask({ id: 'x', type: 'ledger.post', arguments: encodeArguments([]) }));
   if (refusal !== undefined) {
     server.handlers.set('/fail', (body) => ('causes' in (body['failure'] as object) ? { status: refusal.status, body: { reason: refusal.reason, recorded: false } } : undefined));

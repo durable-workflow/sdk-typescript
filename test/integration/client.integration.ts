@@ -23,6 +23,13 @@ const refuse = defineWorkflow('it.client.refuse', async (_ctx, reason: string) =
 const sleeper = defineWorkflow('it.client.sleeper', async (ctx) => {
   await ctx.sleep(3600);
 });
+const slowCleanup = defineWorkflow('it.client.slow-cleanup', async (ctx) => {
+  try {
+    await ctx.sleep(3600);
+  } finally {
+    await ctx.cancellationScope((scope) => scope.sleep(3600), { shieldParent: true });
+  }
+});
 const staller = defineWorkflow('it.client.staller', async (ctx) => ctx.activity(stall));
 
 describe('client against a real Native Server', { skip }, () => {
@@ -79,13 +86,32 @@ describe('client against a real Native Server', { skip }, () => {
     await withWorker({ taskQueue, workflows: [sleeper] }, async () => {
       const cancelled = await client().start(sleeper, { workflowId: unique('cancel'), taskQueue });
       await eventually(async () => ((await cancelled.history()).some((event) => event.event_type === 'TimerScheduled') ? true : undefined));
-      await cancelled.cancel('no longer needed');
+      const receipt = await cancelled.cancel('no longer needed', { cleanupTimeoutSeconds: 60 });
+      assert.deepEqual([receipt.closed, receipt.duplicate], [false, false]);
+      assert.equal(Date.parse(receipt.cleanupDeadlineAt ?? '') - Date.parse(receipt.requestedAt ?? ''), 60_000);
       await assert.rejects(cancelled.result(), (error: unknown) => error instanceof WorkflowClosedError && error.status === 'cancelled');
 
       const terminated = await client().start(sleeper, { workflowId: unique('terminate'), taskQueue });
       await eventually(async () => ((await terminated.history()).some((event) => event.event_type === 'TimerScheduled') ? true : undefined));
       await terminated.terminate('stop');
       await assert.rejects(terminated.result(), (error: unknown) => error instanceof WorkflowClosedError && error.status === 'terminated');
+    });
+  });
+
+  test('a run that no worker has begun closes at once', async () => {
+    const handle = await client().start(sleeper, { workflowId: unique('nobody'), taskQueue: unique('ts-it-client-nobody') });
+    const receipt = await handle.cancel('no longer needed');
+    assert.deepEqual([receipt.closed, receipt.duplicate, receipt.cleanupDeadlineAt], [true, false, null]);
+    assert.equal((await handle.describe()).status, 'cancelled');
+  });
+
+  test('the Server closes a run whose cleanup takes too long', async () => {
+    const taskQueue = unique('ts-it-client-slow-cleanup');
+    await withWorker({ taskQueue, workflows: [slowCleanup] }, async () => {
+      const handle = await client().start(slowCleanup, { workflowId: unique('slow-cleanup'), taskQueue });
+      await eventually(async () => ((await handle.history()).some((event) => event.event_type === 'TimerScheduled') ? true : undefined));
+      await handle.cancel('stop', { cleanupTimeoutSeconds: 2 });
+      await assert.rejects(handle.result(), (error: unknown) => error instanceof WorkflowClosedError && error.status === 'cancelled' && error.closedReason === 'cleanup_timed_out');
     });
   });
 

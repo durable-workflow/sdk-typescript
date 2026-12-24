@@ -39,30 +39,11 @@ the packed tarball; see [packaging.md](packaging.md).
   envelopes on the raw text, before parsing. A route refused with
   `unsupported_payload_codec` is resent binary. Off by default.
 - Worker-plane JSON requests send
-  `X-Durable-Workflow-Server-Capabilities-Digest`: the digest of the
-  `server_capabilities` the transport holds, or `none` before it holds any
-  (Server `docs/contracts/server-capabilities-digest.md`). The Server then
-  answers each copy of its current capabilities with the 71-byte digest
-  string instead of the 19 KB object, or, when the digest differs, with the
-  object tagged by a `digest` member. Each request captures the digest and
-  object it was sent with. Before anything reads the answer (or a refusal
-  body), the transport strips and keeps each tagged copy, and puts the
-  object back in place of each digest string: from a tagged copy in the
-  same answer, or from the pair that request captured, never from a pair
-  learned while it was in flight. The top-level `server_capabilities` and
-  the copies two objects deep, as in a carried poll's `answer`, are
-  restored. A changed digest is learned from the answer that carries the
-  new object, so the task in that answer already runs under it. A digest
-  the transport cannot resolve keeps the answer as received: its
-  capabilities are read from `GET /api/cluster/info` (or left out if that
-  read fails, and always in a refusal body). That is
-  `worker_protocol.answer_capabilities`, the object a digest names, or on a
-  Server before Native 3.72.0, which does not publish it,
-  `worker_protocol.server_capabilities`, the full set. When
-  `answer_capabilities_digest` equals the unresolved digest, the transport
-  holds that pair; otherwise it forgets the held digest, and the next
-  request sends `none`. No request is sent again for it. A Server that
-  ignores the header answers in full, which reads unchanged.
+  `X-Durable-Workflow-Server-Capabilities-Digest` with the digest the last
+  worker answer named in that header, or `none` before the first (Server
+  `docs/contracts/server-capabilities-digest.md`). The Server then leaves its
+  capabilities (19 KB) out of each answer. Nothing reads them there, so the
+  transport keeps no copy.
   Control-plane requests and `exchange` send no digest.
 
 ## The codec at the wire boundary
@@ -141,13 +122,14 @@ Encoding failures:
 
 ## Registration and liveness
 
-Before each registration the worker reads `GET /api/cluster/info` for the
-capabilities registration does not return: those a worker must declare when
-it registers (`worker_protocol.server_capabilities.activity_heartbeat_resume`)
-and the top-level `capabilities` (`child_workflow_retry_policy`, which the
-engine needs to send a child's retry policy). A retryable failure of that
-read fails the registration attempt, which is retried; a refusal registers
-without those capabilities.
+The first registration reads `GET /api/cluster/info` and checks the Server's
+`version`: this SDK needs `MINIMUM_SERVER_VERSION` (`src/transport/version.ts`)
+or later, and `Worker.run()` rejects with "This SDK needs Durable Workflow
+Server …" otherwise, also when the answer names no version. A Server built
+from source calls itself 0.0.0 and passes. A Server that can't be reached, or
+that answers with a retryable failure, is retried like the registration
+itself. Nothing else in the SDK asks what the Server can do, except for what
+an operator can switch off: failure causes, external payloads and Avro JSON.
 
 `Worker.run({ signal })` registers with:
 
@@ -168,22 +150,20 @@ without those capabilities.
   `continue_as_new_target_build` (`minimum_protocol_version: 1.21`);
 - the flat capabilities `lease_registration_token`,
   `parallel_group_policies`, `query_tasks`, `workflow_updates`,
-  `condition_wait_update_settlement`, `cooperative_cancellation`,
+  `cooperative_cancellation`,
   `activity_cancellation_acknowledgement`, `memo_upserts` and
   `typed_search_attributes`, plus `update_validation_tasks`
   when a workflow type declares an update validator, `local_activities`,
-  `timeout_cleanup` and `message_streams` when the worker runs a workflow
-  type (Native refuses a registration whose flat capability and manifest
+  `timeout_cleanup`, `message_streams` and `nexus_cooperative_cancellation`
+  when the worker runs a workflow type (Native refuses a registration whose flat capability and manifest
   entry disagree, and
   admits a start that reserves timeout cleanup only when a live worker on
   its queue declares it), `sticky_execution` when the worker runs a workflow
-  type with `stickyCacheSize > 0`, `sticky_history_suffix` as well when the
-  cluster info advertises `worker_protocol.server_capabilities.sticky_history_suffix`
-  as `{ supported: true, version: 1 }`, `worker_sessions` plus any configured
+  type with `stickyCacheSize > 0`, and `sticky_history_suffix` with it,
+  `worker_sessions` plus any configured
   session capability labels (and `max_concurrent_worker_sessions`, default 10)
-  when `workerSessions` is enabled, and `activity_heartbeat_resume` when the worker
-  runs activities and the cluster info advertises it as
-  `{ supported: true, version: 1 }` (see [Heartbeat resume](#heartbeat-resume));
+  when `workerSessions` is enabled, and `activity_heartbeat_resume` when the
+  worker runs activities (see [Heartbeat resume](#heartbeat-resume));
 - `workflow_definition_fingerprints`: `revision:v1:<revision>` for each
   workflow type defined with a `revision`, the fingerprint a Go worker
   registers for the same revision. Native records the fingerprint the live
@@ -206,19 +186,14 @@ without those capabilities.
   validated updates in `update_validators`. Native refuses a signal, query
   or update the worker did not declare.
 
-Native acknowledges the target-build entry only in the registration answer:
-`protocol_version: "1.21"` and `server_capabilities.continue_as_new_target_build`.
-The worker then lets workflow code send `target_build`, and sends a
-completion that carries one, and the task failure for its refusal, at
-protocol 1.21; every other request stays at 1.20. When the queue has no
+The worker sends a completion that carries a `target_build`, and the task
+failure for its refusal, at protocol 1.21; every other request stays at 1.20. When the queue has no
 promoted build, Native refuses the completion with
 `409 promoted_build_unavailable` and records the refusal, which the run's
 observation reports as `continue_as_new_refusal`; the worker fails the task
 with `type: PromotedBuildUnavailable` and `reason:
 promoted_build_unavailable`, as the Go SDK does, so the task is retried
-later. Because that registration answer adds a capability, it is not the
-Server's current capabilities, so Native sends it in full without a digest
-tag, and the worker learns the digest from its next answer.
+later.
 
 Every lease request (polls, completions, failures, heartbeats, history pages)
 carries the returned `registration_token`. The fleet heartbeat runs every
@@ -227,11 +202,9 @@ carries the returned `registration_token`. The fleet heartbeat runs every
 poll to that identity. Without one it compares the registration's heartbeat
 time instead, so the worker's own heartbeat ends the poll as stale.
 
-A registration puts the worker's leased activities back in the queue, so a
-worker that registers again while activities run has them started twice. It
-registers again only when a heartbeat is refused as
-`worker_registration_superseded`, `lease_credential_mismatch`,
-`stale_worker_registration` or `worker_not_registered`. Another 404, such as
+A worker registers again only when a heartbeat is refused as
+`worker_registration_superseded`, `stale_worker_registration` or
+`worker_not_registered`. Another 404, such as
 a proxy's, doesn't count. A poll that answers
 `poll_status: stale_worker_registration` may only mean missed heartbeats,
 after an outage or while the process was blocked. The worker then sends a
@@ -245,9 +218,12 @@ activities finish, heartbeat and report under the old registration:
   recover a workflow task this one held, and the Server then marks this
   registration superseded. Its token stays valid for activities, so their
   heartbeats still renew the lease and their results are accepted.
-- **Replaced.** When another process has registered the same worker id, the
-  token is no longer valid and the Server refuses the result. The worker logs
-  that the outcome is lost and that the activity may run again.
+- **Replaced.** `lease_credential_mismatch` means that another process has
+  registered the same worker id. All SDKs share the rule: the worker stops as
+  after `shutdown()`, so its running activities still report, and `run()`
+  rejects with a `WorkerIdInUseError`. It neither registers again nor
+  deregisters. Only a worker with a random id registers again, because no
+  other process has that id: a late registration of its own replaced it.
 
 The worker doesn't wait for an attempt that already stopped with `lease_lost`
 or `session_lost`. Nothing else limits the wait: a long activity keeps the
@@ -278,9 +254,9 @@ Registration retries transient failures with jittered backoff.
 ## Lost requests and answers
 
 A request about a claimed task is sent again after a transient failure: a
-lost connection, a 429 or 5xx answer that says `retryable: true`, or a 500,
-502, 503 or 504 that names no other reason than an outage. `retryable: false`
-is final. The wait is random, up to 250 ms, doubling to 4 seconds, and at
+lost connection, a 429 or 5xx answer that says `retryable: true`, any other
+503, or a 500, 502 or 504 that names no other reason than an outage.
+`retryable: false` is final. The wait is random, up to 250 ms, doubling to 4 seconds, and at
 least the answer's `retry_after`, up to 60 seconds. The PHP, Python and Rust
 SDKs share these rules.
 
@@ -320,10 +296,28 @@ is gone stops it at once.
   silent can't hold the worker. A worker without `pollTimeoutSeconds` can't
   learn the Server's `DW_WORKER_POLL_TIMEOUT`, so it allows 75 seconds and then
   repeats the poll without a warning, in case an operator set a longer wait.
+- **Lease renewals.** From the claim until the outcome is reported, the worker
+  renews an activity's lease with `renew-lease`, whether or not its function
+  sends heartbeats: when a third of the time left is over, and every 30 seconds
+  at the latest, as the Python SDK does. The first lease of a step in a cancelled
+  run is 10 seconds. An ordinary renewal gives 300, but a heartbeat gives 10
+  again, so each answer plans the next renewal.
+  - A renewal records nothing and moves no deadline. An activity with a
+    `heartbeatTimeout` that sends no heartbeats still times out.
+  - A refusal aborts the activity's signal: with `cancelled` if it says
+    `cancel_requested`, otherwise with `lease_lost` or `session_lost`. If the
+    function returns a value all the same, the worker still sends it, and the
+    Server alone decides: it refuses the outcome of an attempt that isn't current.
+  - Without an answer, the renewal is repeated until the lease is over. Then the
+    signal aborts with `lease_lost`.
+  - The renewals end when the signal aborts, so also at the end of the shutdown
+    grace period. No timer is left that could keep the process alive.
 - **Activity heartbeats** aren't repeated. `context.heartbeat()` rejects, and
   the activity decides what to do, as in the Go and Python SDKs.
-- **Local activities** go on while a lease renewal fails, until 15 seconds
-  before the workflow task's lease ends.
+- **Local activities** go on while the Server gives no answer to a lease
+  renewal, until 1 second before the end of the lease that was confirmed last.
+  One that blocks the event loop can outlast its lease. Its outcome stays in
+  memory (`#localOutcomes`) for the run's next task, for at most 100 runs.
 
 ## Polling and concurrency
 
@@ -351,7 +345,7 @@ step other arguments, the run goes on with the result of the old ones.
 signals to other workflows, and shows both values. In a worker, `changedArguments`
 decides: `off` (the default) compares nothing, `warn` logs a step once per run,
 and `block` fails the task with the reason `activity_identity_mismatch`, for
-which the Server holds the run until it is repaired. Logs and failures name only
+which the Server tries the task again from time to time, until the code is right. Logs and failures name only
 the places that differ, because arguments can be confidential. All SDKs share
 the rules and their cases (`conformance/argument-comparison` in
 durable-workflow/.github). Arguments that can't be read are not compared.
@@ -372,11 +366,10 @@ durable-workflow/.github). Arguments that can't be read are not compared.
    an event without `workflow_sequence` matches the same `SignalReceived`
    with it (keeping the copy that carries `workflow_sequence`), while
    conflicting values or any other mismatch drop the warm run and replay
-   cold without failing the task. The warm run also refuses a task whose new
-   events list an outcome before the application of a claim it already
-   applied (see [Claims](#claims-signals-updates-and-condition-input)). A warm run that refuses the history (for
+   cold without failing the task. A warm run that refuses the history (for
    example after a task retry) is disposed and the task replays cold once.
-3. `run.activate(history, claim)`. The engine accepts Native's history as
+3. `run.activate(history, start)`, with the time at which the task was handed
+   out. The engine accepts Native's history as
    recorded: a leading `StartAccepted`, and the informational
    `ActivityStarted`, `ActivityHeartbeatRecorded`, `ActivityRetryScheduled`,
    `SignalReceived`, `UpdateAccepted` and `MessageCursorAdvanced` events.
@@ -394,37 +387,23 @@ durable-workflow/.github). Arguments that can't be read are not compared.
 | `open` with no commands | `fail` with `WorkflowTaskWaitingForHistory`, as Go does; Native refuses an empty completion |
 | `completed` / `failed` / `continued` | `complete` with the terminal command; the run is disposed. A `fail_workflow` for an activity failure the workflow let escape (as is or through `Error.cause`) carries `failed_step_sequence` and `failed_activity_execution_id`, which make the run redrivable |
 | `refused` | `fail` with type `WorkflowRefusal:<kind>`; the Server retries the task with backoff, so a fixed deployment resumes the run |
-| `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native holds the run for repair |
+| `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native tries the task again from time to time, and soon after a new worker registers |
 
-### Claims: signals, updates and condition input
+### Signals and updates
 
-Native records a signal (`SignalReceived`) or an update (`UpdateAccepted`)
-when it arrives, and records its application (`SignalApplied`,
-`UpdateApplied`, `UpdateCompleted`) when the workflow task that handles it
-completes. The task's resume fields name what it was leased for, and the
-worker passes that to the engine as a `TaskClaim`:
+Native records a signal (`SignalReceived`) or an update (`UpdateAccepted`) when
+it arrives, and applies all that have arrived when it hands out a workflow task
+(`SignalApplied`, `UpdateApplied`). So the task's history already has them, and
+the worker passes nothing else to the engine. See
+[Messages and conditions of a task](authoring-model.md#messages-and-conditions-of-a-task).
 
-| `resume_source_kind` | Claim | The engine, after the rest of the history |
-| --- | --- | --- |
-| `workflow_signal` | `signal`, from `workflow_signal_id` | Resolves the open `waitForSignal` the receipt is bound to (its `signal_wait_id`). Otherwise the signal is delivered: the handler set with `setSignalHandler` runs, or the signal is kept for the next `waitForSignal`, which then sends nothing. A delivery also wakes an open condition wait, as Native closes it with `ConditionWaitSatisfied`. |
-| `workflow_update` | `update`, from `workflow_update_id` | Runs the update handler and sends `complete_update` or `fail_update`. |
-| `condition_input` | `condition_input`, from `condition_wait_id` and `resume_source_id` | Native leases this after an update is applied while a condition wait is open. If the predicate now holds, the engine sends `resolve_condition_wait` with `input_receipt_sequence` set to the update's `UpdateAccepted` event. |
+An activity, timer or child can finish while the task runs. History then has the
+outcome before the task's own steps, which the running code hasn't seen. A warm
+run in that position refuses its next task, and the worker replays cold.
 
-Replay follows the recorded applications instead: `SignalApplied` with a
-`sequence` resolves that signal wait, one without is a delivery,
-`UpdateApplied` (or `UpdateCompleted` with a `failure_id`) runs the update
-handler, and `ConditionWaitSatisfied` or the wait's `condition_timeout`
-`TimerFired` re-checks the predicate. A false wake reopens the same logical
-wait (same key, fingerprint and occurrence id) with the time left until the
-first opening's deadline, measured from the signal's `recorded_at`.
-
-An activity, timer or child can finish while a claim's task is leased.
-Native then records the outcome before the application that the task's
-completion records, so replay applies the outcome first, although the run
-that held the claim had not seen it. A warm run in that position refuses its
-next task, and the worker replays cold. A run whose turns are known (see
-[Staged patches](#staged-patches)) keeps the order of its turns instead,
-warm and cold.
+If a message or an outcome changes what the task may send, the Server answers
+409 (`update_not_answered`, `condition_wait_ended`, `condition_wait_not_open`),
+records nothing and hands the task out again. The worker logs that at `debug`.
 
 ### Sequences
 
@@ -451,11 +430,11 @@ the Go SDK sends.
 
 Sticky execution uses the Server's sticky cache protocol when the worker runs
 workflows with `stickyCacheSize > 0`: the worker registers `sticky_execution`
-(and `sticky_history_suffix` when cluster info advertises version 1), keeps
+and `sticky_history_suffix`, keeps
 warm runs and their applied history in `RunCache` keyed by `run_id`, sends
 `sticky_cache` (`worker_id`, `workflow_id`, `run_id`, `build_id`,
 `ttl_seconds` from `stickyCacheTtlSeconds` in `1..3600` defaulting to `300`,
-`history_last_sequence` when suffixes are negotiated, and the `metrics`
+`history_last_sequence`, and the `metrics`
 counters `hit`, `miss`, `eviction`, `forced_cold_replay`, cumulative since the
 worker started; a forced cold replay counts as a miss too) on open completions,
 and omits `sticky_cache` and evicts the run on terminal completions.
@@ -470,9 +449,8 @@ workflow code runs. When `stickyCacheSize` is `0` or the worker runs only activi
 
 With `supportedPatchIds` set, a worker that runs workflows offers the
 manifest entries `workflow_task_turns` and `staged_workflow_patches`
-(`minimum_protocol_version: 1.24`) and the top-level `supported_patch_ids`,
-when the cluster info advertises both entries at 1.24. Native confirms with
-`protocol_version: 1.24` and both capabilities. From then on workflow-task
+(`minimum_protocol_version: 1.24`) and the top-level `supported_patch_ids`.
+Native confirms with `protocol_version: 1.24`. From then on workflow-task
 polls, history pages, scope-prefix checkpoints, completions and failures are
 sent at 1.24, also when a completion carries a target build. Native accepts
 1.24 on no other workflow-task route, so heartbeats, cancellation deliveries
@@ -579,9 +557,7 @@ the run and reports nothing.
 
 ## Local activities
 
-The worker passes `local_activities` to the engine only when the Server
-advertises the version 1 contract with `command_type:
-record_local_activity`. When the engine calls the task's `runLocalActivity`
+When the engine calls the task's `runLocalActivity`
 route (see [authoring-model.md](authoring-model.md#local-activities)), the
 worker:
 
@@ -620,13 +596,28 @@ worker:
    result, or the terminal message, type, `non_retryable`, `timeout_kind`
    and, for a failure, `failure_details` of at most 64 KiB.
 
-**A lost claim.** A renewal that fails, is refused, does not answer
-`renewed: true`, or carries a `cancellation_request` the task's claim did not
-carry ends the claim, as in Go. The attempt's signal aborts with `lease_lost`
+**A lost claim.** A renewal that fails, is refused or does not answer
+`renewed: true` ends the claim. The attempt's signal aborts with `lease_lost`
 and the worker reports nothing for the task: no completion, no failure.
 Native's repair reclaims the task once its lease expires, and the next task
-runs the local activity again; a new run cancellation reaches the run
-through that task.
+runs the local activity again, unless this worker still has its outcome.
+
+**The run is cancelled meanwhile.** A renewal can carry a
+`cancellation_request` that the task's claim did not. The attempt's signal
+then aborts with `cancelled`, and the attempt goes on until it settles:
+
+- It ends by itself, with a result or with an error of its own: the outcome
+  is recorded. The task sends it with the steps before it and ends there.
+  The Server refuses a whole completion that also opens a wait, and the
+  outcome would be lost with it. The next task delivers the cancellation at
+  the next call.
+- It throws the signal's reason, an error with that reason as a `cause`, or
+  an `AbortError`: it stopped for the cancellation and has no outcome. The
+  same goes for an attempt that has yet to start. The task sends the steps
+  before the activity, and the next one delivers the cancellation at this
+  call.
+- In a shield, the signal does not abort, and further attempts run. The task
+  still ends behind the outcome.
 
 **Shutdown.** Running local attempts and backoffs get
 `activityShutdownGraceMs`. After that their signals abort with
@@ -648,9 +639,8 @@ implementation. The function receives an `ActivityContext`:
   `cancelled` (Native answers so once the run, or the activity's
   cancellation scope, is cancelled); `can_continue: false` or a 409 aborts it
   with `session_lost` (when the refusal reason indicates session loss) or
-  `lease_lost`. An activity sees a cancellation only at a heartbeat, so a
-  `wait_cancellation_completed` activity should heartbeat. If it doesn't, the
-  workflow sees the cancellation when the function has ended by itself.
+  `lease_lost`. Without heartbeats, an activity sees a cancellation when its
+  lease is renewed next, so after 30 seconds at the latest;
 - `lastHeartbeatCheckpoint()`: the last heartbeat details an earlier
   attempt recorded, for a retry to resume from; see
   [Heartbeat resume](#heartbeat-resume).
@@ -683,9 +673,8 @@ Outcomes:
 - a 409 on `complete` or `fail` (a cancelled run, a stale attempt) is logged
   and dropped. The activity may have been cancelled before the function could
   notice, so the worker then reads `/status` and acknowledges the stop in the
-  same way. SDK 0.4.9 and earlier didn't, and the run waited for good
-  (https://github.com/durable-workflow/sdk-typescript/issues/144). Both requests
-  are sent again after every answer that decides nothing, also a 5xx with its own
+  same way (https://github.com/durable-workflow/sdk-typescript/issues/144). Both
+  requests are sent again after every answer that decides nothing, also a 5xx with its own
   reason: Native accepts the acknowledgement after the lease too.
 
 ### Heartbeat resume
@@ -701,8 +690,8 @@ both. `ctx.lastHeartbeatCheckpoint()` returns them as an
 `ActivityHeartbeatCheckpoint` (`details()`, a fresh copy on each call,
 `acknowledgedAt`, the RFC 3339 text as received, and `contractVersion` 1),
 or `null`. It throws `ActivityHeartbeatResumeUnavailable` when the claim
-carries neither field: the worker did not declare the capability, or the
-attempt is a local activity, which has no claim (as in Go and Rust).
+carries neither field, as for a local activity, which has no claim (as in Go
+and Rust).
 
 The details are plain JSON, never a payload envelope, so no codec or `longs`
 mode applies. Native 3.71.0 records a heartbeat's details as a flat object:
@@ -726,8 +715,7 @@ An activity reference configured with `workerSession` (`defineActivity` or
 `max_concurrent_activities` (1 to 1,000, default 1), `create_if_missing`
 (`!mustExist`), and `allow_reacquire_after_failure` (`!noReacquire`). Local
 activities refuse `workerSession`. Scheduling a new session activity requires
-`workerSessions` on the workflow worker and Server support; replaying a
-recorded session activity works on any worker.
+`workerSessions` on the workflow worker; replaying a recorded session activity works on any worker.
 
 A worker configured with `workerSessions` (`true` or
 `{ capabilities, maxConcurrentSessions }`) registers `worker_sessions` (manifest
@@ -779,16 +767,6 @@ their work here:
 
 - `test/transport/http.test.ts`: headers, endpoint checks, refusals, the
   response cap, aborts and envelopes.
-- `test/transport/capabilities-digest.test.ts`: the capabilities digest
-  header, tagged copies and digest strings, a changed digest, overlapping
-  requests across a change, a Server that answers in full, refusal bodies,
-  carried answers, and a digest the transport cannot resolve, against a
-  cluster/info with `answer_capabilities` (and its digest) and one without.
-  `test/worker/worker.test.ts` runs a worker against a fake Server that
-  elides the capabilities, including a change that admits a command the
-  task in the same answer needs, and
-  `test/integration/capabilities-digest.integration.ts` measures each
-  worker answer against a real Native Server with and without the header.
 - `test/transport/external-payload.test.ts`,
   `test/worker/external-payloads.test.ts` and
   `test/integration/external-payloads.integration.ts`: external payloads
@@ -808,7 +786,7 @@ their work here:
   markers `patched()` recorded and the reverse, `scheduleOrigin`, history
   budget readings (task figures, fallbacks, frozen results, replay without
   figures, and a recorded side effect that is not a reading), continue-as-new
-  target builds with and without the capability, timeout cleanup (the
+  target builds, timeout cleanup (the
   marker only on the delivered error, a wrapped or copied error, a return
   during cleanup, a cancellation request) and a child's cleanup allowance.
 - `test/workflow/message-streams.test.ts`: messages received once each in
@@ -826,7 +804,7 @@ their work here:
   faults (an async validator, a durable call).
 - `test/workflow/waits.test.ts`: several signal and condition waits open at
   once, timed signal waits, signal waits, conditions and a child group as
-  race members, condition reopenings in a race, conditions in all-groups,
+  race members, conditions in all-groups,
   and the refused wait shapes, warm and cold, each followed by a cold
   replay.
 - `test/workflow/local-activities.test.ts`: local activities run through
@@ -840,25 +818,24 @@ their work here:
 - `test/worker/local-activities.test.ts`: the worker's side against the fake
   Server: the declared capability, a completed attempt with heartbeats and
   lease renewals, retries with backoff, a non-retryable failure with
-  details, a start-to-close timeout, an unregistered activity, a Server
-  without the capability, and the claims abandoned on a refused renewal, a
+  details, a start-to-close timeout, an unregistered activity, and the
+  claims abandoned on a refused renewal, a
   run cancellation and shutdown.
 - `test/worker/heartbeat-resume.test.ts`: the declared
-  `activity_heartbeat_resume` and when it is left out, the checkpoint a
-  retry reads, `null` on a first attempt, a claim without the fields, the
-  inconsistent claims refused before the activity runs, and the cluster
-  info's `child_workflow_retry_policy` reaching the engine.
+  `activity_heartbeat_resume`, the checkpoint a retry reads, `null` on a
+  first attempt, a claim without the fields, and the inconsistent claims
+  refused before the activity runs.
   `test/integration/heartbeat-resume.integration.ts` runs an activity that
   heartbeats a checkpoint, fails, and resumes from it on its retry against
   a real Native Server.
 - `test/worker/worker.test.ts`: the worker against a scripted fake Server
-  (`test/worker/fake-server.ts`): registration, heartbeats, stale
+  (`test/worker/fake-server.ts`): the Server's version, registration, heartbeats, stale
   re-registration, warm and cold replay, failure shapes, refusals,
   nondeterminism, decode failures, heartbeat cancellation, update
   validation tasks, the shutdown grace period, the timeout cleanup and
   target-build declarations, protocol 1.21 on a target-build completion and
   its `promoted_build_unavailable` task failure, the history budget figures
-  a task carries, and a child's cleanup allowance by advertised version.
+  a task carries, a child's cleanup allowance, and the capabilities digest.
 - `test/integration/*.integration.ts`: the same worker against a real Native
   Server, run with `npm run test:integration` when `DW_SERVER_URL` is set.
   They cover activities, groups, races, timers, failures, shutdown, the
@@ -878,7 +855,7 @@ their work here:
   run, failed for a child, and the refused start), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
-  3.76.0 (SQLite, pinned by digest) as a service container on every pull
+  3.77.1 (SQLite, pinned by digest) as a service container on every pull
   request and push to `main`. A second leg, `(staged patches)`,
   runs the suite with `DW_STAGED_PATCHES=1` against a Server with
   `DW_WORKFLOW_TURN_ENROLLMENT=true`: every worker opts in, so workflow

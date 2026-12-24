@@ -81,4 +81,16 @@ describe('A query on a run the Server closed', () => {
     const history = ['ArchiveRequested', 'WorkflowArchived'].reduce<HistoryEvent[]>((events, event_type) => [...events, { sequence: events.length + 1, event_type, payload: {} }], run.history);
     assert.equal(await asked(run.workflow_type, history), 'waiting');
   });
+
+  for (const word of ['cleanup_timed_out', 'invented']) {
+    test(`finds the workflow where it was if the run closed as ${word}`, async () => {
+      const run = structuredClone(recorded.find(({ end }) => end === 'deadline')) as (typeof recorded)[number];
+      const close = run.history.at(-1) as HistoryEvent;
+      close.payload['closed_reason'] = word;
+      if (word === 'invented') {
+        (close.payload['cancellation_cleanup'] as Record<string, unknown>)['outcome'] = word;
+      }
+      assert.equal(await asked(run.workflow_type, run.history), 'cleaning');
+    });
+  }
 });

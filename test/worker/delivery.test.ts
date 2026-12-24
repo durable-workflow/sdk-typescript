@@ -17,6 +17,7 @@ import {
   implementActivity,
   Worker,
   type WorkerOptions,
+  type WorkflowContext,
 } from '../../src/index.ts';
 import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
 
@@ -88,6 +89,7 @@ describe('An activity outcome', () => {
   const failures: Array<[string, () => Answer]> = [
     ['a lost connection', lost],
     ['a 503 without a body', () => outage()],
+    ['a 503 with a reason that the worker does not know', () => outage(503, { reason: 'failure_codec_unavailable' })],
     ['a 429 from a proxy', () => outage(429)],
     ['a 500 with the generic reason', () => outage(500, { reason: 'server_error' })],
     ['a typed refusal that says retryable', () => outage(503, { reason: 'storage_pressure', retryable: true })],
@@ -124,7 +126,7 @@ describe('An activity outcome', () => {
   });
 
   test('is not sent again after a refusal', async () => {
-    for (const refusal of [outage(422, { reason: 'invalid_result' }), outage(503, { reason: 'some_rule' }), outage(503, { reason: 'server_error', retryable: false })]) {
+    for (const refusal of [outage(422, { reason: 'invalid_result' }), outage(500, { reason: 'some_rule' }), outage(503, { reason: 'some_rule', retryable: false })]) {
       const server = new FakeServer();
       script(server, '/at-x/complete', () => refusal);
       server.activityTasks.push(task());
@@ -356,7 +358,8 @@ describe('A workflow task', () => {
     ['a command it does not accept', outage(400, { reason: 'invalid_command' })],
     ['a rule that conflicts', outage(409, { reason: 'some_conflict' })],
     ['a reason that would block the run', outage(422, { reason: 'unsupported_payload_codec' })],
-    ['a 503 that is final', outage(503, { reason: 'some_rule' })],
+    ['a 503 that is final', outage(503, { reason: 'some_rule', retryable: false })],
+    ['a 500 with a reason of its own', outage(500, { reason: 'some_rule' })],
   ];
   for (const [name, refusal] of refusals) {
     test(`is reported as failed when the Server refuses its completion: ${name}`, async () => {
@@ -455,6 +458,150 @@ describe('A workflow task', () => {
     assert.ok(server.calls('/wt-r1-1/heartbeat').length >= 2);
     assert.deepEqual([starts, aborted], [1, false]);
   });
+});
+
+describe('A local activity', () => {
+  const local = defineWorkflow('test.local', async (ctx) => ctx.localActivity(charge));
+
+  /** Runs a local activity of `ms` milliseconds under a lease of `leaseMs`, and returns how often it started and whether it was told to stop. */
+  async function lasting(ms: number, leaseMs: number, prepare: (server: FakeServer) => void, completions = 1) {
+    const server = new FakeServer();
+    server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+    prepare(server);
+    server.workflowTasks.push({ ...startTask('r1', 'test.local'), lease_expires_at: inMs(leaseMs) });
+    const seen = { starts: 0, stopped: false };
+    const slow = implementActivity(charge, async (ctx) => {
+      seen.starts++;
+      await settle(ms);
+      seen.stopped = ctx.signal.aborted;
+      return 'charged';
+    });
+    const { subject } = worker(server, { workflows: [local], activities: [slow] });
+    await running(subject, async () => {
+      await server.until('/complete', completions, 12_000);
+      await settle();
+    });
+    return { server, seen };
+  }
+
+  for (const [name, answer] of [
+    ['answers 503', () => outage()],
+    ['answers 503 with a reason that the worker does not know', () => outage(503, { reason: 'some_reason' })],
+    ['gives no answer', lost],
+  ] as Array<[string, () => Answer]>) {
+    test(`goes on until its lease is over when the Server ${name}`, async () => {
+      const { server, seen } = await lasting(2_500, 5_000, (fake) => fake.handlers.set('/heartbeat', answer));
+      assert.ok(server.calls('/heartbeat').length >= 2);
+      assert.deepEqual(seen, { starts: 1, stopped: false });
+    });
+  }
+
+  test('has its result repeated until the renewed lease is over, not the first one', async () => {
+    const { server, seen } = await lasting(
+      1_500,
+      2_500,
+      // Only a renewal brings the lease past the outage.
+      (fake) => {
+        const over = Date.now() + 5_000;
+        fake.handlers.set('/complete', () => (Date.now() < over ? outage(503, { reason: 'local_activity_codec_unavailable' }) : undefined));
+      },
+      5,
+    );
+    assert.ok(server.calls('/heartbeat').length >= 1);
+    const sent = server.received.filter(({ path }) => path.endsWith('/complete'));
+    assert.deepEqual(sent.at(-1)?.body, sent[0]?.body);
+    assert.deepEqual([seen, server.calls('/fail').length], [{ starts: 1, stopped: false }, 0]);
+  });
+});
+
+describe('A local activity that blocks the event loop for longer than the lease', () => {
+  for (const [name, result, outcome] of [
+    ['result', () => 'charged', 'completed'],
+    [
+      'failure',
+      () => {
+        throw new Error('declined');
+      },
+      'failed',
+    ],
+  ] as Array<[string, () => string, string]>) {
+    test(`runs once, and the next task of the run records its ${name}`, async () => {
+      const server = new FakeServer();
+      server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+      const first = startTask('r1', 'test.local');
+      let over = false;
+      server.handlers.set('/wt-r1-1/heartbeat', () => (over ? outage(409, { reason: 'lease_expired' }) : { status: 200, body: { renewed: true, lease_expires_at: inMs(300) } }));
+      server.handlers.set('/wt-r1-1/complete', () => outage(409, { reason: 'lease_expired' }));
+      server.workflowTasks.push({ ...first, lease_expires_at: inMs(300) });
+      let starts = 0;
+      const blocking = implementActivity(charge, async () => {
+        starts++;
+        // The Server offers the task again while the loop is blocked.
+        server.workflowTasks.push({ ...first, task_id: 'wt-r1-again', workflow_task_attempt: 2, lease_expires_at: inMs(60_000) });
+        server.wake();
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+        over = true;
+        return result();
+      });
+      const flow = defineWorkflow('test.local', async (ctx) => ctx.localActivity(charge).catch(() => 'caught'));
+      const { subject, lines } = worker(server, { workflows: [flow], activities: [blocking] });
+      await running(subject, async () => {
+        await server.until('/wt-r1-again/complete');
+        await settle();
+      });
+      const [sent] = server.calls('/wt-r1-again/complete');
+      const [recorded] = sent?.body['commands'] as Array<Record<string, unknown>>;
+      assert.deepEqual([starts, recorded?.['type'], recorded?.['outcome']], [1, 'record_local_activity', outcome]);
+      assert.equal(server.calls('/fail').length, 0);
+      assert.ok(lines.some(({ level, message, fields }) => level === 'warn' && message.includes('blocks the event loop') && fields['activityType'] === 'test.charge'));
+    });
+  }
+});
+
+describe('A request that a workflow task needs before it goes on', () => {
+  const opened = (id: string) => ({ status: 200, body: { opened: true, scope_id: id, sequence: 2 } });
+  const cases: Record<string, { path: string; answer: Answer; events?: Array<[string, Record<string, unknown>]>; withoutLocal?: boolean; run: (ctx: WorkflowContext) => Promise<unknown> }> = {
+    'the checkpoint before a scope': {
+      path: '/cancellation-scopes/checkpoint',
+      answer: { status: 200, body: { checkpointed: true, next_sequence: 2 } },
+      run: async (ctx) => ctx.cancellationScope(async () => 'done'),
+    },
+    'the opening of a scope': { path: '/cancellation-scopes/open', answer: opened('s1'), run: async (ctx) => ctx.cancellationScope(async () => 'done') },
+    "the delivery of the run's cancellation": {
+      path: '/deliver-cancellation',
+      answer: { status: 200, body: { delivered: true } },
+      // The local activity would go to the Server first, and the delivery would be the next task's.
+      withoutLocal: true,
+      events: [['CooperativeCancellationRequested', { workflow_command_id: 'c1', reason: 'stop' }]],
+      run: async (ctx) => ctx.sleep(600),
+    },
+  };
+  for (const [name, { path, answer, events = [], withoutLocal = false, run }] of Object.entries(cases)) {
+    test(`${name}: is sent again after a 503 and a lost connection${withoutLocal ? '' : ', and the local activity before it runs once'}`, async () => {
+      const server = new FakeServer();
+      server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+      for (const other of Object.values(cases)) {
+        server.handlers.set(other.path, () => other.answer);
+      }
+      script(server, path, () => outage(), lost, () => answer);
+      const flow = defineWorkflow('test.local', async (ctx) => {
+        if (!withoutLocal) {
+          await ctx.localActivity(charge);
+        }
+        return run(ctx);
+      });
+      server.workflowTasks.push({ ...workflowTask({ run: 'r1', type: 'test.local', arguments: encodeArguments([]), events: [['WorkflowStarted', {}], ...events] }), lease_expires_at: inMs(60_000) });
+      const { subject, lines, starts } = worker(server, { workflows: [flow] });
+      await running(subject, async () => {
+        await server.until('/complete', 1, 6_000);
+      });
+      const sent = server.calls(path);
+      assert.equal(sent.length, 3);
+      assert.deepEqual(sent[2]?.body, sent[0]?.body);
+      assert.deepEqual([starts(), server.calls('/fail').length], [withoutLocal ? 0 : 1, 0]);
+      assert.deepEqual(lines.map(({ level }) => level), ['warn']);
+    });
+  }
 });
 
 describe('An update validation', () => {
@@ -859,4 +1006,125 @@ describe('a worker that stops while an activity runs', () => {
       assert.ok(lines.some((line) => line.level === 'error' && /its outcome is lost/.test(line.message)));
     });
   }
+});
+
+describe('The lease of a running activity', () => {
+  /** What the Server answers to a renewal or a heartbeat that leaves `ms` of lease. */
+  const held = (ms: number): Answer => ({ status: 200, body: { can_continue: true, cancel_requested: false, lease_renewed: true, server_time: inMs(0), lease_expires_at: inMs(ms) } });
+  const claim = (ms: number, extra: Record<string, unknown> = {}): Record<string, unknown> => task({ lease_expires_at: inMs(ms), ...extra });
+  /** Runs for `ms` or until its signal aborts, and never sends a heartbeat. */
+  const silent = (ms: number, seen: { reason?: unknown } = {}): ActivityImplementation<[], string> =>
+    implementActivity(charge, async (ctx) => {
+      for (const over = Date.now() + ms; Date.now() < over && !ctx.signal.aborted; ) {
+        await settle(5);
+      }
+      seen.reason = ctx.signal.reason;
+      return 'charged';
+    });
+
+  test('is renewed without a heartbeat for as long as the activity runs, and no longer', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', ...Array.from({ length: 100 }, () => () => held(150)));
+    server.activityTasks.push(claim(150));
+    const { subject } = worker(server, { activities: [silent(500)] });
+    await running(subject, async () => {
+      await server.until('/at-x/complete');
+      const renewed = server.calls('/at-x/renew-lease');
+      assert.ok(renewed.length >= 4, String(renewed.length));
+      assert.deepEqual(Object.keys(renewed[0]?.body ?? {}).sort(), ['activity_attempt_id', 'lease_owner', 'registration_token']);
+      await settle();
+      assert.equal(server.calls('/at-x/renew-lease').length, renewed.length);
+    });
+    assert.equal(server.calls('/at-x/heartbeat').length, 0);
+  });
+
+  test('is renewed in time after a heartbeat made it shorter', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', () => held(150));
+    script(server, '/at-x/renew-lease', () => held(60_000));
+    server.activityTasks.push(claim(60_000));
+    const beatsOnce = implementActivity(charge, async (ctx) => {
+      await ctx.heartbeat();
+      await settle(300);
+      return 'charged';
+    });
+    await running(worker(server, { activities: [beatsOnce] }).subject, async () => {
+      await server.until('/at-x/complete');
+    });
+    assert.equal(server.calls('/at-x/renew-lease').length, 1);
+  });
+
+  for (const [title, refusal, reason] of [
+    ['a cancellation', { reason: 'activity_cancelled', cancel_requested: true, can_continue: false }, 'cancelled'],
+    ['an attempt that another worker has', { reason: 'stale_attempt', cancel_requested: false, can_continue: false }, 'lease_lost'],
+    ['a heartbeat timeout', { reason: 'heartbeat_timeout', cancel_requested: false, can_continue: false }, 'lease_lost'],
+  ] as const) {
+    test(`${title} in the answer to a renewal stops the activity`, async () => {
+      const server = new FakeServer();
+      script(server, '/at-x/renew-lease', () => ({ status: 409, body: refusal }));
+      server.activityTasks.push(claim(150));
+      const seen: { reason?: unknown } = {};
+      const { subject } = worker(server, { activities: [silent(2_000, seen)] });
+      await running(subject, async () => {
+        while (seen.reason === undefined) {
+          await settle(5);
+        }
+      });
+      assert.ok(seen.reason instanceof ActivityStopped && seen.reason.reason === reason, String(seen.reason));
+      assert.equal(server.calls('/at-x/renew-lease').length, 1);
+    });
+  }
+
+  test('is asked for again while the Server gives no answer', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', lost, () => outage(), () => held(60_000));
+    server.activityTasks.push(claim(3_000));
+    const { subject, lines } = worker(server, { activities: [silent(2_500)] });
+    await running(subject, async () => {
+      await server.until('/at-x/complete', 1, 5_000);
+    });
+    assert.equal(server.calls('/at-x/renew-lease').length, 3);
+    assert.equal(lines.filter((line) => line.message.startsWith('an activity lease renewal got no answer')).length, 1);
+  });
+
+  test('ends the activity when it is over and the Server never answered', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', ...Array.from({ length: 1_000 }, () => lost));
+    server.activityTasks.push(claim(300));
+    const seen: { reason?: unknown } = {};
+    const began = Date.now();
+    await running(worker(server, { activities: [silent(2_500, seen)] }).subject, async () => {
+      while (seen.reason === undefined) {
+        await settle(5);
+      }
+    });
+    assert.ok(seen.reason instanceof ActivityStopped && seen.reason.reason === 'lease_lost', String(seen.reason));
+    assert.ok(Date.now() - began >= 250);
+  });
+
+  test('is renewed during the shutdown grace period, and not after it', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/renew-lease', ...Array.from({ length: 100 }, () => () => held(90)));
+    server.activityTasks.push(claim(90));
+    let started = false;
+    const deaf = implementActivity(charge, async () => {
+      started = true;
+      await settle(900);
+      return 'charged';
+    });
+    const { subject } = worker(server, { activities: [deaf], activityShutdownGraceMs: 300 });
+    const stop = new AbortController();
+    const ended = subject.run({ signal: stop.signal });
+    while (!started) {
+      await settle(5);
+    }
+    const before = server.calls('/at-x/renew-lease').length;
+    stop.abort();
+    await settle(450);
+    const after = server.calls('/at-x/renew-lease').length;
+    assert.ok(after >= before + 3, `${before}, ${after}`);
+    await settle(200);
+    assert.equal(server.calls('/at-x/renew-lease').length, after);
+    await ended;
+  });
 });

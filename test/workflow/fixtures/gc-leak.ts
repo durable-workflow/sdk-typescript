@@ -18,7 +18,7 @@ import {
   WorkflowRun,
   type WorkflowRunOptions,
 } from '../../../src/index.ts';
-import { capabilities, stubRoutes } from '../../corpus/harness.ts';
+import { stubRoutes } from '../../corpus/harness.ts';
 
 declare const gc: (() => void) | undefined;
 
@@ -171,7 +171,7 @@ async function suspend(caseName: string, body: Body, variant: Variant, cache: Ru
     track(`${label}#context`, ctx);
     return body(ctx, hold);
   });
-  const options: WorkflowRunOptions = { capabilities: { ...capabilities(), signal_external_workflow: true }, routes: stubRoutes() };
+  const options: WorkflowRunOptions = { routes: stubRoutes() };
   if (variant.signal) {
     options.signal = workerSignal;
   }

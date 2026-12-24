@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import {
   type ActivationResult,
   type HistoryEvent,
-  type ServerCapabilities,
   type Step,
   WorkflowRun,
   type WorkflowTaskRoutes,
@@ -29,7 +28,7 @@ export interface Scenario {
   expected: {
     outcome: 'completed' | 'refused';
     result?: unknown;
-    refusal?: { kind: string; before_steps: boolean; capability?: string };
+    refusal?: { kind: string; before_steps: boolean };
   };
   upgrade?: {
     acceptable: Array<'same_steps' | 'replay_refused'>;
@@ -40,26 +39,12 @@ export interface Scenario {
 export interface Corpus {
   schema: string;
   minimum_worker_protocol_version: string;
-  selection_member_pairs: Array<[string, string]>;
   scenarios: Scenario[];
 }
 
 export const corpus: Corpus = JSON.parse(
   readFileSync(join(import.meta.dirname, '..', '..', 'fixtures', 'async-ordering', 'scenarios-v1.json'), 'utf8'),
 );
-
-export function capabilities(): ServerCapabilities {
-  return {
-    selection_member_pairs: corpus.selection_member_pairs,
-    memo_upserts: true,
-    search_attribute_upserts: true,
-    cancellation_scopes: {
-      supported: true,
-      member_kinds: ['activity', 'timer', 'child_workflow', 'local_activity', 'signal_wait', 'condition_wait'],
-      delivery_call_kinds: ['activity', 'local_activity', 'timer', 'condition', 'signal', 'child', 'parallel', 'selection_handle'],
-    },
-  };
-}
 
 /** Routes a stub Server answers with the corpus's deterministic placeholders. */
 export function stubRoutes(): WorkflowTaskRoutes & { opened: number; delivered: number; checkpoints: number; runDeliveries: number } {
@@ -103,7 +88,6 @@ export type Body = ReturnType<typeof scenarioBody>;
 export function newRun(scenario: Scenario, body: Body, j: Jitter, random?: () => number): WorkflowRun {
   const options = {
     input: scenario.workflow.input,
-    capabilities: capabilities(),
     routes: stubRoutes(),
     ...(random === undefined ? {} : { chaos: { random } }),
   };
@@ -120,10 +104,9 @@ export function assertTurn(scenario: Scenario, turn: Turn, result: ActivationRes
   if (scenario.expected.outcome === 'refused') {
     assert.equal(result.outcome, 'refused', `${context}: expected a refusal, got ${JSON.stringify(result)}`);
     if (result.outcome === 'refused') {
-      const expected = scenario.expected.refusal as { kind: string; before_steps: boolean; capability?: string };
+      const expected = scenario.expected.refusal as { kind: string; before_steps: boolean };
       assert.equal(result.refusal.kind, expected.kind, context);
       assert.equal(result.refusal.before_steps, expected.before_steps, context);
-      assert.equal(result.refusal.capability, expected.capability, context);
     }
     assert.deepEqual(result.steps, [], context);
     return;

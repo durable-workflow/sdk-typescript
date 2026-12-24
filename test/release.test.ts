@@ -294,6 +294,11 @@ test('a check that did not run every case approves nothing', () => {
   assert.throws(() => candidate({ decode: { child_result_unsafe_long: null } }), /payload decode recovery: child_result_unsafe_long did not run/);
   assert.throws(() => candidate({ decode: { update_input: 'fail' } }), /payload decode recovery: update_input is fail/);
   assert.throws(() => candidate({ comparison: { live: { upgrade: directions } } }), /release replay: live, rollback: single-activity, .* did not run/);
+  const onlyForward = { offline: { candidate_replays_retained: replays }, live: { upgrade: directions } };
+  const servers = (before: string, after: string) => ({ servers: { predecessor: { image_index: `sha256:${before.repeat(64)}` }, candidate: { image_index: `sha256:${after.repeat(64)}` } } });
+  tracked(candidate({ comparison: { ...onlyForward, ...servers('1', '2') } }));
+  assert.throws(() => candidate({ comparison: { ...onlyForward, ...servers('1', '1') } }), /live, rollback/);
+  assert.throws(() => candidate({ comparison: { ...onlyForward, ...servers('1', '2'), live: {} } }), /live, upgrade/);
   const made = tracked(candidate());
   const evidence = JSON.parse(made.receipt['evidence.json']!.toString('utf8')) as { decode_recovery: { cases: Record<string, string> } };
   delete evidence.decode_recovery.cases['external_payload'];

@@ -5,11 +5,12 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineWorkflow, type HistoryEvent, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
+const child = defineWorkflow('test.child', async () => 'child');
 type Body = (ctx: WorkflowContext) => Promise<unknown>;
 const definition = (body: Body) =>
   defineWorkflow('test.overtaken', async (ctx) => {
@@ -51,6 +52,8 @@ describe('Work that ends after the run was cancelled', () => {
     ['an activity', activity, (h) => h.complete(1, 'one'), ['deliver-cancellation 1', 'schedule_activity 2']],
     ['an activity that fails', activity, (h) => h.fail(1, 'broken'), ['deliver-cancellation 1', 'schedule_activity 2']],
     ['a timer', async (ctx) => ctx.sleep(5), (h) => h.fire(1), ['deliver-cancellation 1', 'schedule_activity 2']],
+    ['a group with a child', async (ctx) => ctx.all([ctx.child(child), ctx.sleep(5)]), (h) => h.childCompleted(1, 'child').fire(2), ['deliver-cancellation 1', 'schedule_activity 3']],
+    ['a race with a child', async (ctx) => ctx.race({ child: ctx.child(child), timer: ctx.sleep(5) }), (h) => h.childCompleted(1, 'child').add('SelectionResolved', { selection_group_id: 'select-calls:1:2', member_key: 'child', member_index: 0, outcome: 'completed' }), ['deliver-cancellation 3', 'schedule_activity 4']],
     ['a group', async (ctx) => ctx.all([ctx.activity(work, '1'), ctx.sleep(5)]), (h) => h.complete(1, 'one').fire(2), ['deliver-cancellation 1', 'schedule_activity 3']],
   ];
   for (const [name, body, ends, expected] of waits) {
@@ -73,42 +76,14 @@ describe('Work that ends after the run was cancelled', () => {
     });
   }
 
-  test('a group with a child, where the Server refuses the delivery, takes the outcome', async () => {
-    const child = defineWorkflow('test.child', async () => 'child');
+  test('a group with a child in a run from Server 3.76.0, which delivered at the next step, takes the outcome', async () => {
     const body: Body = async (ctx) => {
       await ctx.all([ctx.child(child), ctx.sleep(5)]);
       return ctx.activity(work, 'next');
     };
     const history = await until(body, (h) => h.requestRunCancellation('stop').childCompleted(1, 'child').fire(2));
-    assert.deepEqual(steps(await replay(body, history.events)), ['deliver-cancellation 3', 'schedule_activity 4']);
-  });
-
-  test('a cleanup that SDK 0.4.4 started after a cancelled scope keeps its outcome', async () => {
-    const body: Body = async (ctx) => {
-      try {
-        return await ctx.cancellationScope((scope) => scope.activity(work, 'in the scope'));
-      } catch {
-        return [await ctx.activity(work, '1'), await ctx.activity(work, '2')];
-      }
-    };
-    const { history } = await drive(definition(body), [
-      (h) => {
-        h.requestRunCancellation('stop');
-        h.propagateScopeRequest(String(h.events.find(({ event_type }) => event_type === 'CancellationScopeOpened')?.payload['scope_id']), 'root');
-      },
-    ]);
-    const scopeSaw = history.events.findIndex(({ event_type }) => event_type === 'CancellationScopeDelivered');
-    history.events.splice(scopeSaw + 1);
-    history.add('ActivityScheduled', { sequence: 3, activity_type: 'test.work' }).add('ActivityCompleted', { sequence: 3, activity_type: 'test.work', result: 'one' });
-    assert.deepEqual(steps(await replay(body, history.events)), ['deliver-cancellation 4', 'schedule_activity 5']);
-  });
-
-  test('a run that went on from the outcome keeps that order', async () => {
-    const body: Body = async (ctx) => [await ctx.activity(work, '1'), await ctx.activity(work, '2')];
-    const history = await until(body, (h) => h.requestRunCancellation('stop').complete(1, 'one'));
-    // As SDK 0.4.9 did: the delivery takes the place of the second activity.
-    history.add('CooperativeCancellationDelivered', { ...(history.events.find(({ event_type }) => event_type === 'CooperativeCancellationRequested') as HistoryEvent).payload, sequence: 2, call_kind: 'activity', sequence_span: 1 });
-    assert.deepEqual(steps(await replay(body, history.events)), ['schedule_activity 3']);
+    history.add('CooperativeCancellationDelivered', { sequence: 3, call_kind: 'activity', sequence_span: 1 });
+    assert.deepEqual(steps(await replay(body, history.events)), ['schedule_activity 4']);
   });
 
   test('a query of a run that closed with the outcome still sees it', async () => {
@@ -116,4 +91,95 @@ describe('Work that ends after the run was cancelled', () => {
     const result = await replay(activity, history.events, false);
     assert.equal(result.outcome === 'completed' ? result.result : result.outcome, 'one');
   });
+});
+
+describe('A signal whose wait the cancellation takes', () => {
+  const go = defineSignal<[number]>('go');
+  const stop = defineSignal('stop');
+  const waits: Array<[string, (ctx: WorkflowContext) => Promise<unknown>]> = [
+    ['a wait', async (ctx) => ctx.waitForSignal(go)],
+    ['a race', async (ctx) => ctx.race({ go: ctx.waitForSignal(go), stop: ctx.waitForSignal(stop) })],
+    ['a wait in a scope', async (ctx) => ctx.cancellationScope((scope) => scope.waitForSignal(go))],
+  ];
+  for (const [name, wait] of waits) {
+    test(`${name}: the cleanup reads it, and the ones after it in their order`, async () => {
+      const cleansUp = defineWorkflow(
+        'test.unread',
+        async (ctx) => {
+          try {
+            await wait(ctx);
+          } catch (error) {
+            await ctx.cancellationShield(async () => {
+              const read = [(await ctx.waitForSignal(go))[0], (await ctx.waitForSignal(go))[0], (await ctx.waitForSignal(go))[0]];
+              await ctx.activity(work, read.join());
+            });
+            throw error;
+          }
+        },
+        { signals: [go, stop] },
+      );
+      const { history } = await drive(cleansUp, []);
+      history.requestRunCancellation('stop');
+      if (name === 'a wait in a scope') {
+        const { scope_id: scope } = history.events.find((event) => event.event_type === 'CancellationScopeOpened')?.payload as { scope_id: string };
+        history.add('CancellationScopeRequested', { scope_id: scope, request_id: 'request-1', reason: 'stop' });
+      }
+      for (const value of [0, 1, 2]) {
+        history.signal('go', [value]);
+      }
+      const start = history.handOut();
+      const cleanup = (result: ActivationResult): unknown => result.steps.flatMap((step) => (step.kind === 'command' && step.command.type === 'schedule_activity' ? [step.command['arguments']] : []))[0];
+      const run = new WorkflowRun(cleansUp, options({ routes: stubRoutes() }));
+      const first = await run.activate(history.events, start);
+      run.dispose();
+      assert.deepEqual(cleanup(first), ['0,1,2'], JSON.stringify(first));
+    });
+  }
+
+  for (const readsAgain of [false, true]) {
+    for (const first of ['signal', 'cancellation'] as const) {
+      test(`a plain wait, the ${first} came first, ${readsAgain ? 'and the cleanup waits for the same signal' : 'and the cleanup reads nothing'}`, async () => {
+        const seen: string[] = [];
+        const plain = defineWorkflow(
+          'test.plain-wait',
+          async (ctx) => {
+            try {
+              seen.push(`read ${(await ctx.waitForSignal(go))[0]}`);
+              await ctx.sleep(60);
+            } catch (error) {
+              seen.push(error instanceof CancelledError ? 'cancelled' : 'failed');
+              await ctx.cancellationShield(async () => {
+                if (readsAgain) {
+                  seen.push(`cleanup read ${(await ctx.waitForSignal(go))[0]}`);
+                }
+                await ctx.activity(work, 'cleanup');
+              });
+              throw error;
+            }
+          },
+          { signals: [go] },
+        );
+        const { history } = await drive(plain, []);
+        // The first worker that got the signal died, so one task has to deal with both.
+        if (first === 'signal') {
+          history.signal('go', [0]);
+          history.handOut();
+          history.requestRunCancellation('stop');
+          history.signal('go', [1]);
+        } else {
+          history.requestRunCancellation('stop');
+          history.signal('go', [0]);
+          history.signal('go', [1]);
+        }
+        const start = history.handOut();
+        seen.length = 0;
+        const run = new WorkflowRun(plain, options({ routes: stubRoutes() }));
+        const result = await run.activate(history.events, start);
+        run.dispose();
+        const reads = readsAgain ? [`cleanup read ${first === 'signal' ? 1 : 0}`] : [];
+        assert.deepEqual(seen, [...(first === 'signal' ? ['read 0'] : []), 'cancelled', ...reads], JSON.stringify(result));
+        assert.deepEqual(steps(result), first === 'signal' ? ['deliver-cancellation 2', 'schedule_activity 3'] : ['deliver-cancellation 1', 'schedule_activity 2']);
+      });
+    }
+  }
 });

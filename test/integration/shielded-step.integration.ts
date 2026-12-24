@@ -49,9 +49,8 @@ const flow = defineWorkflow(
 );
 
 describe('a shielded step in a scope that is already cancelled', { skip }, () => {
-  // While a run is cancelled, Server 3.74.0 accepts only some steps (server#2073).
-  for (const [by, kinds] of [['scope', Object.keys(steps)], ['run', ['activity', 'timer']]] as const) {
-    for (const kind of kinds) {
+  for (const by of ['scope', 'run']) {
+    for (const kind of Object.keys(steps)) {
       test(`runs once, outside the scope: ${kind}, the ${by} is cancelled`, { timeout: 60_000 }, async () => {
         const taskQueue = unique('shielded-step');
         const calls: string[] = [];
@@ -63,7 +62,7 @@ describe('a shielded step in a scope that is already cancelled', { skip }, () =>
           const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind] });
           const events = () => history(taskQueue, String(handle.runId));
           await eventually(async () => ((await events()).some((event) => event.event_type === 'TimerScheduled') ? true : undefined));
-          await (by === 'run' ? handle.requestCancellation('stop') : handle.signal(stop));
+          await (by === 'run' ? handle.cancel('stop') : handle.signal(stop));
           const status = await eventually(async () => {
             const now = (await handle.describe()).status;
             return ['completed', 'cancelled', 'failed'].includes(now) ? now : undefined;

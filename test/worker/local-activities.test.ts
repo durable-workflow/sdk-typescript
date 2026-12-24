@@ -17,19 +17,12 @@ import {
   toEnvelope,
   Worker,
   type WorkerOptions,
+  type WorkflowContext,
   withActivityOptions,
 } from '../../src/index.ts';
 import { FakeServer, workflowTask } from './fake-server.ts';
 
 const charge = defineActivity<[string], string>('test.charge');
-
-const LOCAL_CAPABILITY = { supported: true, version: 1, command_type: 'record_local_activity' };
-
-function localServer(): FakeServer {
-  const server = new FakeServer();
-  server.capabilities = { ...server.capabilities, local_activities: LOCAL_CAPABILITY };
-  return server;
-}
 
 function worker(server: FakeServer, options: Partial<WorkerOptions>): Worker {
   return new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', workerId: 'worker-1', fetch: server.fetch, ...options });
@@ -56,7 +49,7 @@ function commandsOf(body: Record<string, unknown> | undefined): Array<Record<str
 
 describe('local activity registration', () => {
   test('a workflow worker declares local_activities in its capabilities and manifest', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     const definition = defineWorkflow('test.local.noop', async () => null);
     await running(worker(server, { workflows: [definition] }), async () => {
       const [registration] = await server.until('/worker/register');
@@ -66,7 +59,7 @@ describe('local activity registration', () => {
   });
 
   test('an activity-only worker declares it unsupported', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     await running(worker(server, { activities: [implementActivity(charge, async (_ctx, _name) => 'x')] }), async () => {
       const [registration] = await server.until('/worker/register');
       assert.ok(!(registration?.body['capabilities'] as string[]).includes('local_activities'));
@@ -77,7 +70,7 @@ describe('local activity registration', () => {
 
 describe('local activities in workflow tasks', () => {
   test('runs the attempt in the task, renews the lease and sends record_local_activity with the result', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let seen: ActivityInfo | undefined;
     const definition = defineWorkflow('test.local.charge', async (ctx, name: string) => {
       const receipt = await ctx.localActivity(charge, name);
@@ -121,7 +114,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('retries a failing attempt with the policy backoff and reports every attempt', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let calls = 0;
     const retried = withActivityOptions(charge, { retryPolicy: { maxAttempts: 3, backoffSeconds: [0] } });
     const definition = defineWorkflow('test.local.retry', async (ctx) => ctx.localActivity(retried, 'x'));
@@ -155,7 +148,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('a non-retryable failure stops the retries and carries its details; the workflow sees an ActivityFailure', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let calls = 0;
     const retried = withActivityOptions(charge, { retryPolicy: { maxAttempts: 5, nonRetryableErrorTypes: ['Declined'] } });
     const definition = defineWorkflow('test.local.declined', async (ctx) => {
@@ -185,7 +178,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('an attempt past its start-to-close timeout is stopped and reported timed out', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let reason: unknown;
     const bounded = withActivityOptions(charge, { startToCloseTimeout: 1 });
     const definition = defineWorkflow('test.local.timeout', async (ctx) => {
@@ -218,7 +211,7 @@ describe('local activities in workflow tasks', () => {
   });
 
   test('an activity this worker does not register fails the workflow task, so a fixed deployment resumes the run', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     const definition = defineWorkflow('test.local.missing', async (ctx) => ctx.localActivity(charge, 'x'));
     server.workflowTasks.push(startTask('r5', 'test.local.missing'));
     await running(worker(server, { workflows: [definition] }), async () => {
@@ -230,20 +223,8 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
-  test('a Server without the capability gets a refusal, and nothing runs', async () => {
-    const server = new FakeServer();
-    let calls = 0;
-    const definition = defineWorkflow('test.local.nocap', async (ctx) => ctx.localActivity(charge, 'x'));
-    server.workflowTasks.push(startTask('r6', 'test.local.nocap'));
-    await running(worker(server, { workflows: [definition], activities: [implementActivity(charge, async (_ctx, _name) => String(++calls))] }), async () => {
-      const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowRefusal:unsupported_capability');
-      assert.equal(calls, 0);
-    });
-  });
-
   test('a refused lease renewal abandons the claim: nothing runs and nothing is reported', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let calls = 0;
     server.handlers.set('/heartbeat', (_body, path) =>
       path.startsWith('/worker/workflow-tasks/') ? { status: 409, body: { reason: 'lease_expired', message: 'the lease expired' } } : undefined,
@@ -259,42 +240,100 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
-  test("a run cancellation that arrives during the attempt stops it and abandons the claim, as Go does", async () => {
-    const server = localServer();
-    let renewals = 0;
-    let reason: unknown;
-    server.handlers.set('/heartbeat', (_body, path) => {
-      if (!path.startsWith('/worker/workflow-tasks/')) {
-        return undefined;
-      }
-      renewals++;
-      const body: Record<string, unknown> = { renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString() };
-      if (renewals > 1) {
-        body['cancellation_request'] = { request_id: 'cancel-1' };
-      }
-      return { status: 200, body };
+  describe('a run that is cancelled during the task', () => {
+    /** Runs the workflow's first task. The renewal after the first `calls` of the activity carries the cancellation. Returns what the worker sent. */
+    const cancelledAfter = async (name: string, calls: number, body: (ctx: WorkflowContext) => PromiseLike<unknown>, run: (signal: AbortSignal, name: string) => Promise<string>) => {
+      const server = new FakeServer();
+      let started = 0;
+      server.handlers.set('/heartbeat', (_body, path) =>
+        path.startsWith('/worker/workflow-tasks/')
+          ? {
+              status: 200,
+              body: { renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString(), ...(started >= calls ? { cancellation_request: { request_id: 'cancel-1' } } : {}) },
+            }
+          : undefined,
+      );
+      const implementation = implementActivity(charge, (ctx, value) => {
+        started++;
+        return run(ctx.signal, value);
+      });
+      const type = `test.local.cancelled.${name}`;
+      server.workflowTasks.push(startTask(name, type));
+      await running(worker(server, { workflows: [defineWorkflow(type, async (ctx) => body(ctx))], activities: [implementation] }), async () => {
+        while (server.calls('/complete').length + server.calls('/fail').length === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      });
+      const commands = server.calls('/complete').flatMap((call) => call.body['commands'] as Record<string, unknown>[]);
+      return { started, commands: commands.map((command) => [command['type'], command['outcome']].filter((part) => part !== undefined).join(' ')), failed: server.calls('/fail').length };
+    };
+    const stopped = (signal: AbortSignal, error: () => unknown): Promise<string> =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(error()));
+      });
+    const twice = async (ctx: WorkflowContext): Promise<unknown> => {
+      await ctx.localActivity(charge, 'a');
+      return ctx.localActivity(charge, 'b');
+    };
+
+    test('an activity that ends by itself keeps its outcome, and the task ends there', async () => {
+      const body = async (ctx: WorkflowContext): Promise<void> => {
+        await ctx.localActivity(charge, 'a');
+        await ctx.sleep(60);
+      };
+      const sent = await cancelledAfter('ends', 1, body, async (signal, value) => {
+        await new Promise((resolve) => signal.addEventListener('abort', resolve));
+        assert.ok(signal.reason instanceof ActivityStopped && signal.reason.reason === 'cancelled');
+        return value;
+      });
+      assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
     });
-    const definition = defineWorkflow('test.local.cancelled', async (ctx) => ctx.localActivity(charge, 'x'));
-    const implementation = implementActivity(charge, (ctx, _name) =>
-      new Promise<string>((_resolve, reject) => {
-        ctx.signal.addEventListener('abort', () => {
-          reason = ctx.signal.reason;
-          reject(new Error('stopped'));
-        });
-      }),
-    );
-    server.workflowTasks.push(startTask('r8', 'test.local.cancelled'));
-    await running(worker(server, { workflows: [definition], activities: [implementation] }), async () => {
-      await server.until('/worker/workflow-tasks/wt-r8-1/heartbeat', 2, 5000);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      assert.ok(reason instanceof ActivityStopped && reason.reason === 'lease_lost');
-      assert.equal(server.calls('/complete').length, 0);
-      assert.equal(server.calls('/fail').length, 0);
+
+    test('an activity that fails for another reason keeps its failure', async () => {
+      const sent = await cancelledAfter('fails', 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => new Error('card declined')));
+      assert.deepEqual(sent, { started: 1, commands: ['record_local_activity failed'], failed: 0 });
+    });
+
+    const reasons: Record<string, (signal: AbortSignal) => unknown> = {
+      'the reason of its signal': (signal) => signal.reason,
+      'an error that names it as its cause': (signal) => new Error('stopped', { cause: signal.reason }),
+      'an AbortError': () => new DOMException('stopped', 'AbortError'),
+    };
+    for (const [index, [name, reason]] of Object.entries(reasons).entries()) {
+      test(`an activity that stops with ${name} has no outcome, and the task is given back`, async () => {
+        const sent = await cancelledAfter(`stops-${index}`, 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => reason(signal)));
+        assert.deepEqual(sent, { started: 1, commands: [], failed: 1 });
+      });
+    }
+
+    test('the next activity does not start, and the task sends the outcomes it has', async () => {
+      const sent = await cancelledAfter('next', 1, twice, async (_signal, value) => value);
+      assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
+    });
+
+    test('an activity that stops leaves the outcomes before it', async () => {
+      const sent = await cancelledAfter('second', 2, twice, (signal, value) => (value === 'a' ? Promise.resolve(value) : stopped(signal, () => signal.reason)));
+      assert.deepEqual(sent, { started: 2, commands: ['record_local_activity completed'], failed: 0 });
+    });
+
+    test('side effects before the activity are sent too', async () => {
+      const body = async (ctx: WorkflowContext): Promise<unknown> => {
+        await ctx.sideEffect(() => 1);
+        return ctx.localActivity(charge, 'a');
+      };
+      const sent = await cancelledAfter('side-effect', 0, body, async (_signal, value) => value);
+      assert.deepEqual(sent, { started: 0, commands: ['record_side_effect'], failed: 0 });
+    });
+
+    test('there is no further attempt', async () => {
+      const body = (ctx: WorkflowContext) => ctx.localActivity(withActivityOptions(charge, { retryPolicy: { maxAttempts: 5, backoffSeconds: [60] } }), 'a');
+      const sent = await cancelledAfter('retry', 1, body, () => Promise.reject(new Error('busy')));
+      assert.deepEqual(sent, { started: 1, commands: [], failed: 1 });
     });
   });
 
   test('shutdown gives a running local attempt the grace period, then stops it and reports nothing', async () => {
-    const server = localServer();
+    const server = new FakeServer();
     let reason: unknown;
     let started = false;
     const definition = defineWorkflow('test.local.shutdown', async (ctx) => ctx.localActivity(charge, 'x'));
