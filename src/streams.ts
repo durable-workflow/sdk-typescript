@@ -88,6 +88,9 @@ export function streamCloseFields(options: WorkflowStreamCloseOptions, reason?: 
   if (retention !== undefined && (!Number.isSafeInteger(retention) || retention < 1 || retention > MAX_RETENTION_SECONDS)) {
     throw new TypeError(`retentionSeconds is a whole number from 1 to ${MAX_RETENTION_SECONDS}`);
   }
+  if (typeof reason === 'string' && reason.trim() === '') {
+    throw new TypeError("a workflow stream's error reason must not be blank");
+  }
   return {
     ...(retention === undefined ? {} : { retention_seconds: retention }),
     ...(reason === undefined ? {} : { error_reason: limited("a workflow stream's error reason", reason, MAX_TEXT_BYTES) }),

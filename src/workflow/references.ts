@@ -329,6 +329,10 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   const retry = options.retryPolicy;
   if (retry !== undefined) {
     checkRetryPolicy(retry, 'activity option retryPolicy');
+    // The Server refuses a blank one for an activity. A child workflow's policy may have one, which matches nothing.
+    if (retry.nonRetryableErrorTypes?.some((type) => type.trim() === '') === true) {
+      throw new TypeError('retryPolicy.nonRetryableErrorTypes must not have a blank failure type');
+    }
   }
   if (options.cancellationPolicy !== undefined && !POLICIES.has(options.cancellationPolicy)) {
     throw new TypeError("activity option cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");

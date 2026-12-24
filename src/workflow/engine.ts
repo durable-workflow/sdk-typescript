@@ -31,7 +31,7 @@ import {
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { promiseHints } from '../codec/hints.ts';
-import { type ActivityFailureCause, ApplicationFailure, classifyFailure, messageOf, utf8Length } from '../failure.ts';
+import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf, utf8Length } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
@@ -679,6 +679,30 @@ function sendableAttribute(value: unknown, type: string | undefined): unknown {
   const limits = type === 'string' ? [2048] : type === 'keyword' ? [255] : [255, 2048];
   const date = type === 'datetime' || (type === undefined && RFC3339.test(trimmed));
   return date || limits.some((limit) => utf8Length(value) > limit && utf8Length(trimmed) <= limit) ? trimmed : value;
+}
+
+const isText = (value: unknown): boolean => typeof value === 'string';
+
+/** What each declared type of a search attribute takes. The attribute's registered type and the limits are the Server's to check. */
+const ATTRIBUTE_VALUES: Readonly<Record<SearchAttributeType, readonly [takes: (value: unknown) => boolean, what: string]>> = {
+  string: [isText, 'a text'],
+  keyword: [isText, 'a text'],
+  datetime: [isText, 'an RFC 3339 time as a text'],
+  keyword_list: [(value) => Array.isArray(value) && value.every(isText), 'a list of texts'],
+  int: [(value) => typeof value === 'bigint' || Number.isSafeInteger(value), 'a whole number'],
+  float: [(value) => typeof value === 'bigint' || typeof value === 'number', 'a number'],
+  bool: [(value) => typeof value === 'boolean', 'true or false'],
+};
+
+/** Refuses a value that the Server refuses in every case, which would repeat the task without end. */
+function checkAttribute(name: string, value: unknown, type: SearchAttributeType | undefined): void {
+  if (value === null) {
+    return;
+  }
+  const [takes, what] = type === undefined ? [(other: unknown): boolean => typeof other !== 'object' || (Array.isArray(other) && other.every(isText)), 'a text, a number, a boolean or a list of texts'] : ATTRIBUTE_VALUES[type];
+  if (!takes(value)) {
+    throw new TypeError(`upsertSearchAttributes() ${name} must be ${what}${type === undefined ? '' : `, as its type is ${type}`}, or null to clear it`);
+  }
 }
 
 const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
@@ -2782,8 +2806,8 @@ class RunCore {
     }
     const [first, second] = entries as [readonly [string, unknown], readonly [string, unknown]];
     for (const [key] of entries) {
-      if (typeof key !== 'string' || key.length === 0) {
-        throw new TypeError(`${label} member keys must be non-empty strings`);
+      if (typeof key !== 'string' || key === '' || key.trim() !== key) {
+        throw new TypeError(`${label} member key ${JSON.stringify(key)} must not be empty or have spaces at its ends`);
       }
     }
     if (first[0] === second[0]) {
@@ -4758,9 +4782,10 @@ class RunCore {
       try {
         value = slot.fn();
       } catch (error) {
-        settle(slot.promise, false, error);
-        this.#resettle = true;
-        return true;
+        if (this.halted) {
+          return false;
+        }
+        value = sideEffectFailure(error);
       }
       if (isThenable(value)) {
         Promise.resolve(value).catch(() => undefined);
@@ -4782,7 +4807,8 @@ class RunCore {
         ? null
         : `the workflow recorded a side effect at sequence ${sequence}, where history records ${event.event_type}`,
     );
-    settle(slot.promise, true, slot.read === undefined ? value : slot.read(value));
+    const failure = slot.read === undefined ? readSideEffectFailure(value) : null;
+    settle(slot.promise, failure === null, failure ?? (slot.read === undefined ? value : slot.read(value)));
     this.#resettle = true;
     return true;
   }
@@ -6650,11 +6676,11 @@ function externalTarget(target: unknown): { workflowId: string; runId: string | 
   const record = target !== null && typeof target === 'object' ? (target as Record<string, unknown>) : null;
   const workflowId = typeof target === 'string' ? target : record?.['workflowId'];
   const runId = record?.['runId'] ?? null;
-  if (typeof workflowId !== 'string' || workflowId.trim() === '' || !workflowId.isWellFormed() || [...workflowId].length > 191) {
-    throw new TypeError('ctx.signalExternalWorkflow() takes a target workflow id of 1 to 191 characters, or { workflowId, runId }');
+  if (typeof workflowId !== 'string' || workflowId === '' || workflowId.trim() !== workflowId || !workflowId.isWellFormed() || [...workflowId].length > 191) {
+    throw new TypeError('ctx.signalExternalWorkflow() takes a target workflow id of 1 to 191 characters without spaces at its ends, or { workflowId, runId }');
   }
-  if (runId !== null && (typeof runId !== 'string' || runId.trim() === '' || !runId.isWellFormed() || [...runId].length > 191)) {
-    throw new TypeError('a signalExternalWorkflow() target runId is a non-blank string of at most 191 characters');
+  if (runId !== null && (typeof runId !== 'string' || runId === '' || runId.trim() !== runId || !runId.isWellFormed() || [...runId].length > 191)) {
+    throw new TypeError('a signalExternalWorkflow() target runId has 1 to 191 characters and no spaces at its ends');
   }
   return { workflowId, runId };
 }
@@ -7032,6 +7058,25 @@ function historyBudgetRecord(figures: HistoryBudgetFigures, historyLength: numbe
     pressure: typeof pressure === 'string' && HISTORY_BUDGET_PRESSURES.has(pressure) ? pressure : null,
     pressure_dimensions: Array.isArray(dimensions) ? dimensions.filter((dimension) => typeof dimension === 'string' && HISTORY_BUDGET_DIMENSIONS.has(dimension)) : [],
   };
+}
+
+/** Tells a side effect whose function threw from one that returned a value. */
+const SIDE_EFFECT_FAILURE_TYPE = 'durable-workflow.side-effect-failure';
+
+/** What history records of a side effect whose function threw, so that a replay throws too. */
+function sideEffectFailure(error: unknown): Record<string, unknown> {
+  const { type, details, ...report } = failureReport(error, 'Error');
+  // The record is encoded as a whole, so the details go in as they are, if the codec takes them.
+  return { type: SIDE_EFFECT_FAILURE_TYPE, exception_type: type, ...report, ...(details === undefined ? {} : { details: fromEnvelope(details) }) };
+}
+
+/** The error that workflow code gets from such a record, in the first run as on replay, or null for a side effect's value. */
+function readSideEffectFailure(value: unknown): ApplicationFailure | null {
+  if (!isRecord(value) || value['type'] !== SIDE_EFFECT_FAILURE_TYPE) {
+    return null;
+  }
+  const { message, exception_type: type, non_retryable: nonRetryable, details } = value;
+  return new ApplicationFailure(String(message), { type: String(type), nonRetryable: nonRetryable === true, ...(details === undefined ? {} : { details }) });
 }
 
 /** A recorded history budget reading as workflow code gets it, or `undefined` when the record is not one. */
@@ -7749,7 +7794,9 @@ export class WorkflowContext {
       command['attribute_types'] = declared;
     }
     for (const [name, value] of Object.entries(checked)) {
-      checked[name] = sendableAttribute(value, types?.[name]);
+      const sent = sendableAttribute(value, types?.[name]);
+      checkAttribute(name, sent, types?.[name]);
+      checked[name] = sent;
     }
     const run = core(this);
     guarded(run, () => run.upsert('search attributes', command), () => undefined);
@@ -7787,7 +7834,9 @@ export class WorkflowContext {
 
   /**
    * Runs `fn` once and records its result. Replay returns the recorded value
-   * without calling `fn` again. `fn` must return its value synchronously.
+   * without calling `fn` again. `fn` must return its value synchronously. If it
+   * throws, the call rejects with an {@link ApplicationFailure} that has the
+   * error's message and, as its `type`, the error's name.
    *
    * ```ts
    * const quoteId = await ctx.sideEffect(() => crypto.randomUUID());

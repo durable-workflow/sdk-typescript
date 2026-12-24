@@ -4,6 +4,20 @@
 
 - **Runs that began before 0.7.0 have to finish before the upgrade.** Runs of 0.7.0 on
   Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded.
+- **A value that no Server accepts fails the run at once, in the line that sets it.** Until
+  now the Server refused the task, or a replay found another value, and the task repeated
+  without end. A run that stands still for one of these reasons fails after the upgrade,
+  with the name of the option. It concerns:
+  - the key of a member of `ctx.race()` or `ctx.any()`, and the workflow ID in
+    `ctx.signalExternalWorkflow()`, with spaces at the ends
+  - an entry of `nonRetryableErrorTypes` or the reason of `ctx.failWorkflowStream()` that is
+    only spaces
+  - a search attribute that is a map or doesn't fit the type you declare for it
+- **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
+  the next replay failed. The error is recorded now. The workflow gets it as an
+  `ApplicationFailure` with the message, and the error's name as `type`.
+- **`nonRetryableErrorTypes` of a local activity ignores spaces at the ends of a type,** as it
+  does for other activities.
 
 ## 0.7.0 - 2026-12-24
 
