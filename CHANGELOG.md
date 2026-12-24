@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+- **Workflows that wait for months:** an open run goes on after an upgrade to the next minor
+  version. A run that began two minor versions earlier may stop with an error. Before you
+  upgrade, read
+  [Workflows that wait for months](https://durable-workflow.com/docs/deployment#long-waits).
 - **Runs that began before 0.7.0 have to finish before the upgrade.** Runs of 0.7.0 on
-  Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded.
+  Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded. Runs
+  stop that waited there for a condition, read a message stream, or got a signal before the
+  workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
+  nothing is lost: they go on when a worker with 0.7.0 takes them over.
 - **A value that no Server accepts fails the run at once, in the line that sets it.** Until
   now the Server refused the task, or a replay found another value, and the task repeated
   without end. A run that stands still for one of these reasons fails after the upgrade,
@@ -16,6 +23,11 @@
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
+- **An update no longer stops a run whose task ended early.** If a workflow task got an update
+  and delivered the cancellation of a scope, and then ended before the Server had its
+  result, the next attempt left out the update's answer. The Server refused each attempt
+  with `update_not_answered`. That could happen if the run was cancelled in between, or if
+  the worker stopped.
 - **`nonRetryableErrorTypes` of a local activity ignores spaces at the ends of a type,** as it
   does for other activities.
 

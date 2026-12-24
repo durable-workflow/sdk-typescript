@@ -5715,20 +5715,27 @@ class RunCore {
     return this.#outbox.filter((entry) => entry.auto !== true);
   }
 
+  /**
+   * Matches the steps with what history records. A reply, such as the answer
+   * to an update, is none: it stays until the task sends it. The Server may
+   * have taken back the task that got the update after that delivered a
+   * cancellation, which history then records behind the update.
+   */
   #acknowledge(): void {
-    while (this.#outbox.length > 0 && this.#cursor < this.#history.length) {
+    while (this.#cursor < this.#history.length) {
       const event = this.#history[this.#cursor] as HistoryEvent;
-      if (!this.#isRecord(event) || this.#deliveredAhead(event)) {
+      const at = this.#outbox.findIndex(({ auto }) => auto !== true);
+      if (at < 0 || !this.#isRecord(event) || this.#deliveredAhead(event)) {
         return;
       }
-      const entry = this.#outbox[0] as OutboxEntry;
+      const entry = this.#outbox[at] as OutboxEntry;
       const mismatch = entry.match(event);
       if (mismatch !== null) {
         const recorded = event.payload['sequence'];
         this.#nondeterministic(mismatch, entry.sequence ?? (typeof recorded === 'number' ? recorded : null), event.event_type);
         return;
       }
-      this.#outbox.shift();
+      this.#outbox.splice(at, 1);
       if (this.#reusedResults.has(event.sequence)) {
         // A reused result records the step and settles it: it is applied next.
         this.#reusedMatched.add(event.sequence);
