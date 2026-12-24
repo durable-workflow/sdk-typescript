@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+- **Workflows that wait for months:** an open run goes on after an upgrade to the next minor
+  version. A run that began two minor versions earlier may stop with an error. Before you
+  upgrade, read
+  [Workflows that wait for months](https://durable-workflow.com/docs/deployment#long-waits).
 - **Runs that began before 0.7.0 have to finish before the upgrade.** Runs of 0.7.0 on
-  Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded.
+  Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded. Runs
+  stop that waited there for a condition, read a message stream, or got a signal before the
+  workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
+  nothing is lost: they go on when a worker with 0.7.0 takes them over.
 - **A value that no Server accepts fails the run at once, in the line that sets it.** Until
   now the Server refused the task, or a replay found another value, and the task repeated
   without end. A run that stands still for one of these reasons fails after the upgrade,
