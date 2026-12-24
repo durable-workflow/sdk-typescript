@@ -297,8 +297,8 @@ is gone stops it at once.
   repeats the poll without a warning, in case an operator set a longer wait.
 - **Activity heartbeats** aren't repeated. `context.heartbeat()` rejects, and
   the activity decides what to do, as in the Go and Python SDKs.
-- **Local activities** go on while a lease renewal fails, until 15 seconds
-  before the workflow task's lease ends.
+- **Local activities** go on while the Server gives no answer to a lease
+  renewal, until 1 second before the end of the lease that was confirmed last.
 
 ## Polling and concurrency
 

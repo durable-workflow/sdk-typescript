@@ -567,10 +567,11 @@ const WORKER_LOST: FailureReport = {
 const OUTAGE_REASONS: ReadonlySet<string> = new Set(['request_refused', 'server_error', 'storage_unavailable', 'backend_unavailable']);
 
 /**
- * Whether the same request can be sent again after this failure, as the PHP,
- * Python and Rust SDKs decide it: the network lost it, or the Server or a
- * proxy before it was briefly unavailable. A refusal that names its own
- * reason is final unless it says `retryable`.
+ * Whether the same request can be sent again after this failure: the network
+ * lost it, or the Server or a proxy before it was briefly unavailable. A 503
+ * decides nothing about the request, whatever reason it names, unless it says
+ * that it isn't `retryable`. Any other refusal that names its own reason is
+ * final unless it says `retryable`.
  */
 function transient(error: unknown): boolean {
   if (error instanceof TransportError) {
@@ -584,7 +585,7 @@ function transient(error: unknown): boolean {
     return false;
   }
   const said = error.body?.['retryable'];
-  return typeof said === 'boolean' ? said : OUTAGE_REASONS.has(error.reason);
+  return typeof said === 'boolean' ? said : error.status === 503 || OUTAGE_REASONS.has(error.reason);
 }
 
 /** The wait before the nth repeat: random, up to 250 ms doubling to 4 seconds, and at least what the Server asked for. The other SDKs share it. */
@@ -846,8 +847,8 @@ function stoppedBySignal(error: unknown, signal: AbortSignal): boolean {
 
 /** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
 const LOCAL_LEASE_RENEWAL_MS = 1_000;
-/** How long before its lease ends a local activity stops when the lease cannot be renewed. */
-const LOCAL_LEASE_MARGIN_MS = 15_000;
+/** How long before its lease ends a local activity stops when the Server gives no answer to a renewal. */
+const LOCAL_LEASE_MARGIN_MS = 1_000;
 /** The protocol version from which Native accepts `local_activities`. */
 const LOCAL_ACTIVITIES_PROTOCOL_VERSION = '1.18';
 
@@ -3005,10 +3006,10 @@ export class Worker {
 
   /** The synchronous routes the engine calls while it holds this task's claim. */
   #taskRoutes(task: WorkflowTask): WorkflowTaskRoutes {
-    const send = async (operation: string, path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> =>
+    const send = async (operation: string, path: string, body: Record<string, unknown>, signal?: AbortSignal, timeoutMs = TASK_ROUTE_TIMEOUT_MS): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
-        timeoutMs: TASK_ROUTE_TIMEOUT_MS,
+        timeoutMs,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
         ...(signal === undefined ? {} : { signal }),
         ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
@@ -3075,15 +3076,16 @@ export class Worker {
         return { delivered: answer['delivered'] === true };
       },
       runLocalActivity: async (request) => {
-        // A refused renewal ends the claim.
+        // A refused renewal ends the claim. Without an answer, the local
+        // activity goes on while the lease lasts that was confirmed last.
         const renew = async (): Promise<void> => {
           let answer: Record<string, unknown>;
           const sentAt = performance.now();
+          const ends = this.#claimEnds(task) - LOCAL_LEASE_MARGIN_MS;
           try {
-            answer = await send('heartbeat workflow task', 'heartbeat', {});
+            answer = await send('heartbeat workflow task', 'heartbeat', {}, undefined, Math.min(TASK_ROUTE_TIMEOUT_MS, Math.max(Math.round(ends - sentAt), LOCAL_LEASE_MARGIN_MS)));
           } catch (error) {
-            // The local activity goes on while the lease it was given lasts.
-            if ((transient(error) || tokenRefused(error)) && performance.now() + LOCAL_LEASE_MARGIN_MS < (this.#leases.get(task) ?? 0)) {
+            if (unanswered(error) && performance.now() < ends) {
               return;
             }
             throw new LocalClaimLost(`the workflow task lease could not be renewed: ${error instanceof Error ? error.message : String(error)}`);

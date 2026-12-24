@@ -111,7 +111,8 @@ Server is older.
   didn't answer while a workflow task opened a cancellation scope or delivered a
   cancellation, the worker gave the task up, and the next one ran the local activity again.
   The worker now repeats these requests until the task's lease is over, as it already did
-  for the result of a task.
+  for the result of a task. A running local activity also goes on until the lease is
+  over when its renewals fail. Until now it stopped 15 seconds earlier.
 - **An update can end a race.** If it made the condition in a race, a group or a
   cancellation scope true, the workflow waited on.
 - **Several races can start in one task,** without a step to wait for in between. The Server

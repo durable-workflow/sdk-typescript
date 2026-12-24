@@ -89,6 +89,7 @@ describe('An activity outcome', () => {
   const failures: Array<[string, () => Answer]> = [
     ['a lost connection', lost],
     ['a 503 without a body', () => outage()],
+    ['a 503 with a reason that the worker does not know', () => outage(503, { reason: 'failure_codec_unavailable' })],
     ['a 429 from a proxy', () => outage(429)],
     ['a 500 with the generic reason', () => outage(500, { reason: 'server_error' })],
     ['a typed refusal that says retryable', () => outage(503, { reason: 'storage_pressure', retryable: true })],
@@ -125,7 +126,7 @@ describe('An activity outcome', () => {
   });
 
   test('is not sent again after a refusal', async () => {
-    for (const refusal of [outage(422, { reason: 'invalid_result' }), outage(503, { reason: 'some_rule' }), outage(503, { reason: 'server_error', retryable: false })]) {
+    for (const refusal of [outage(422, { reason: 'invalid_result' }), outage(500, { reason: 'some_rule' }), outage(503, { reason: 'some_rule', retryable: false })]) {
       const server = new FakeServer();
       script(server, '/at-x/complete', () => refusal);
       server.activityTasks.push(task());
@@ -357,7 +358,8 @@ describe('A workflow task', () => {
     ['a command it does not accept', outage(400, { reason: 'invalid_command' })],
     ['a rule that conflicts', outage(409, { reason: 'some_conflict' })],
     ['a reason that would block the run', outage(422, { reason: 'unsupported_payload_codec' })],
-    ['a 503 that is final', outage(503, { reason: 'some_rule' })],
+    ['a 503 that is final', outage(503, { reason: 'some_rule', retryable: false })],
+    ['a 500 with a reason of its own', outage(500, { reason: 'some_rule' })],
   ];
   for (const [name, refusal] of refusals) {
     test(`is reported as failed when the Server refuses its completion: ${name}`, async () => {
@@ -455,6 +457,60 @@ describe('A workflow task', () => {
     });
     assert.ok(server.calls('/wt-r1-1/heartbeat').length >= 2);
     assert.deepEqual([starts, aborted], [1, false]);
+  });
+});
+
+describe('A local activity', () => {
+  const local = defineWorkflow('test.local', async (ctx) => ctx.localActivity(charge));
+
+  /** Runs a local activity of `ms` milliseconds under a lease of `leaseMs`, and returns how often it started and whether it was told to stop. */
+  async function lasting(ms: number, leaseMs: number, prepare: (server: FakeServer) => void, completions = 1) {
+    const server = new FakeServer();
+    server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+    prepare(server);
+    server.workflowTasks.push({ ...startTask('r1', 'test.local'), lease_expires_at: inMs(leaseMs) });
+    const seen = { starts: 0, stopped: false };
+    const slow = implementActivity(charge, async (ctx) => {
+      seen.starts++;
+      await settle(ms);
+      seen.stopped = ctx.signal.aborted;
+      return 'charged';
+    });
+    const { subject } = worker(server, { workflows: [local], activities: [slow] });
+    await running(subject, async () => {
+      await server.until('/complete', completions, 12_000);
+      await settle();
+    });
+    return { server, seen };
+  }
+
+  for (const [name, answer] of [
+    ['answers 503', () => outage()],
+    ['answers 503 with a reason that the worker does not know', () => outage(503, { reason: 'some_reason' })],
+    ['gives no answer', lost],
+  ] as Array<[string, () => Answer]>) {
+    test(`goes on until its lease is over when the Server ${name}`, async () => {
+      const { server, seen } = await lasting(2_500, 5_000, (fake) => fake.handlers.set('/heartbeat', answer));
+      assert.ok(server.calls('/heartbeat').length >= 2);
+      assert.deepEqual(seen, { starts: 1, stopped: false });
+    });
+  }
+
+  test('has its result repeated until the renewed lease is over, not the first one', async () => {
+    const { server, seen } = await lasting(
+      1_500,
+      2_500,
+      // Only a renewal brings the lease past the outage.
+      (fake) => {
+        const over = Date.now() + 5_000;
+        fake.handlers.set('/complete', () => (Date.now() < over ? outage(503, { reason: 'local_activity_codec_unavailable' }) : undefined));
+      },
+      5,
+    );
+    assert.ok(server.calls('/heartbeat').length >= 1);
+    const sent = server.received.filter(({ path }) => path.endsWith('/complete'));
+    assert.deepEqual(sent.at(-1)?.body, sent[0]?.body);
+    assert.deepEqual([seen, server.calls('/fail').length], [{ starts: 1, stopped: false }, 0]);
   });
 });
 
