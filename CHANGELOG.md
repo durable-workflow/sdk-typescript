@@ -167,7 +167,7 @@ Server is older.
   signal's handler changed the returned object in the same task, a replay reported a
   different result.
 - **Runs that began before 0.6.2** have to finish before the upgrade. Runs that began with
-  0.6.2 go on, with one exception that the SDK has never supported: several `async`
+  0.6.2 go on, with two exceptions. The first one the SDK has never supported: several `async`
   branches that run at once under `Promise.all()` instead of `ctx.all()`. 0.6.2 normally
   refuses them (`ungrouped_concurrent_await`), but let them pass when none of them had to
   wait. Such a run stops after the upgrade if one branch went on from a condition that was
@@ -185,6 +185,22 @@ Server is older.
   "the workflow recorded a side effect where history records ActivityScheduled". The run
   stays open, and `dw workflow:describe ID --json` shows the text under `task_attention`. Let
   such runs finish on 0.6.2, or terminate them, and put the steps into `ctx.all()`.
+
+  The second one is a workflow that waits for a signal, a condition or a race, and then reads
+  a message stream whose messages had arrived before the signal:
+
+  ```ts
+  await ctx.waitForSignal(approve);
+  const orders = await ctx.messageStream('orders').receive(10); // two orders came before the approval
+  ```
+
+  Most of these runs go on. A few stop, because Server 3.76.0 recorded the messages in an
+  order that no replay can follow: 0.6.2 continues such a run only while its worker keeps it
+  in memory, and it would stop there too when the worker restarts. The same goes for a run
+  that was cancelled at the moment in which it took a signal. The worker logs
+  `NondeterminismError`, often with "history records ConditionWaitOpened" or the name
+  `message-stream:orders` in the text. Before the upgrade, let runs that have already read
+  from such a stream finish. If one has stopped, terminate it and start it again.
 - **`WorkflowTestEnvironment` names a timed-out activity's failure `activity_timed_out`,** as
   Server 3.76.0 does. It appears as the `failureType` of the `ActivityFailure`.
 

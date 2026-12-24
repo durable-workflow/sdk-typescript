@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineWorkflow, type HistoryEvent, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
@@ -91,4 +91,95 @@ describe('Work that ends after the run was cancelled', () => {
     const result = await replay(activity, history.events, false);
     assert.equal(result.outcome === 'completed' ? result.result : result.outcome, 'one');
   });
+});
+
+describe('A signal whose wait the cancellation takes', () => {
+  const go = defineSignal<[number]>('go');
+  const stop = defineSignal('stop');
+  const waits: Array<[string, (ctx: WorkflowContext) => Promise<unknown>]> = [
+    ['a wait', async (ctx) => ctx.waitForSignal(go)],
+    ['a race', async (ctx) => ctx.race({ go: ctx.waitForSignal(go), stop: ctx.waitForSignal(stop) })],
+    ['a wait in a scope', async (ctx) => ctx.cancellationScope((scope) => scope.waitForSignal(go))],
+  ];
+  for (const [name, wait] of waits) {
+    test(`${name}: the cleanup reads it, and the ones after it in their order`, async () => {
+      const cleansUp = defineWorkflow(
+        'test.unread',
+        async (ctx) => {
+          try {
+            await wait(ctx);
+          } catch (error) {
+            await ctx.cancellationShield(async () => {
+              const read = [(await ctx.waitForSignal(go))[0], (await ctx.waitForSignal(go))[0], (await ctx.waitForSignal(go))[0]];
+              await ctx.activity(work, read.join());
+            });
+            throw error;
+          }
+        },
+        { signals: [go, stop] },
+      );
+      const { history } = await drive(cleansUp, []);
+      history.requestRunCancellation('stop');
+      if (name === 'a wait in a scope') {
+        const { scope_id: scope } = history.events.find((event) => event.event_type === 'CancellationScopeOpened')?.payload as { scope_id: string };
+        history.add('CancellationScopeRequested', { scope_id: scope, request_id: 'request-1', reason: 'stop' });
+      }
+      for (const value of [0, 1, 2]) {
+        history.signal('go', [value]);
+      }
+      const start = history.handOut();
+      const cleanup = (result: ActivationResult): unknown => result.steps.flatMap((step) => (step.kind === 'command' && step.command.type === 'schedule_activity' ? [step.command['arguments']] : []))[0];
+      const run = new WorkflowRun(cleansUp, options({ routes: stubRoutes() }));
+      const first = await run.activate(history.events, start);
+      run.dispose();
+      assert.deepEqual(cleanup(first), ['0,1,2'], JSON.stringify(first));
+    });
+  }
+
+  for (const readsAgain of [false, true]) {
+    for (const first of ['signal', 'cancellation'] as const) {
+      test(`a plain wait, the ${first} came first, ${readsAgain ? 'and the cleanup waits for the same signal' : 'and the cleanup reads nothing'}`, async () => {
+        const seen: string[] = [];
+        const plain = defineWorkflow(
+          'test.plain-wait',
+          async (ctx) => {
+            try {
+              seen.push(`read ${(await ctx.waitForSignal(go))[0]}`);
+              await ctx.sleep(60);
+            } catch (error) {
+              seen.push(error instanceof CancelledError ? 'cancelled' : 'failed');
+              await ctx.cancellationShield(async () => {
+                if (readsAgain) {
+                  seen.push(`cleanup read ${(await ctx.waitForSignal(go))[0]}`);
+                }
+                await ctx.activity(work, 'cleanup');
+              });
+              throw error;
+            }
+          },
+          { signals: [go] },
+        );
+        const { history } = await drive(plain, []);
+        // The first worker that got the signal died, so one task has to deal with both.
+        if (first === 'signal') {
+          history.signal('go', [0]);
+          history.handOut();
+          history.requestRunCancellation('stop');
+          history.signal('go', [1]);
+        } else {
+          history.requestRunCancellation('stop');
+          history.signal('go', [0]);
+          history.signal('go', [1]);
+        }
+        const start = history.handOut();
+        seen.length = 0;
+        const run = new WorkflowRun(plain, options({ routes: stubRoutes() }));
+        const result = await run.activate(history.events, start);
+        run.dispose();
+        const reads = readsAgain ? [`cleanup read ${first === 'signal' ? 1 : 0}`] : [];
+        assert.deepEqual(seen, [...(first === 'signal' ? ['read 0'] : []), 'cancelled', ...reads], JSON.stringify(result));
+        assert.deepEqual(steps(result), first === 'signal' ? ['deliver-cancellation 2', 'schedule_activity 3'] : ['deliver-cancellation 1', 'schedule_activity 2']);
+      });
+    }
+  }
 });

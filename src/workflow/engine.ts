@@ -1510,6 +1510,8 @@ class RunCore {
   #appliedSignals = new Set<string>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
+  /** Where history applied each signal, by its arguments. */
+  readonly #appliedAt = new WeakMap<unknown[], number>();
   /** When each signal arrived, by its arguments. */
   readonly #signalTimes = new WeakMap<unknown[], number>();
   /** When the signal or update that was applied last had arrived. */
@@ -1895,12 +1897,24 @@ class RunCore {
   #takenByWait(event: HistoryEvent): boolean {
     const { sequence } = event.payload;
     const op = event.event_type === 'SignalApplied' && typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
-    if (op === undefined || this.#passesSignalOn(op)) {
-      return false;
-    }
-    // A race that history decides before the signal has another winner.
+    return op !== undefined && !this.#passesSignalOn(op) && !this.#lostBefore(op, event);
+  }
+
+  /** Whether history decides the race of `op` before the signal `event`, so another member wins. */
+  #lostBefore(op: OpState, event: HistoryEvent): boolean {
     const race = op.combinator?.type === 'selection' ? op.combinator.id : null;
-    return race === null || !this.#history.slice(this.#cursor, event.sequence).some(({ event_type: type, payload }) => type === 'SelectionResolved' && payload['selection_group_id'] === race);
+    return race !== null && this.#unseenBefore(event, 'SelectionResolved', (payload) => payload['selection_group_id'] === race);
+  }
+
+  /** Whether history has such an event before `event`, which the workflow hasn't reached yet. */
+  #unseenBefore(event: HistoryEvent, eventType: string, matches: (payload: Record<string, unknown>) => boolean): boolean {
+    for (let index = this.#cursor; index < event.sequence - 1; index++) {
+      const { event_type: type, payload } = this.#history[index] as HistoryEvent;
+      if (type === eventType && matches(payload)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -3316,6 +3330,7 @@ class RunCore {
     const name = String(signal);
     const received = this.#receivedSignal(String(signalId));
     const args = this.#appliedSignalArgs(event, received);
+    this.#appliedAt.set(args, event.sequence);
     if (name === MESSAGE_STREAM_SIGNAL) {
       this.#appliedSignals.add(String(signalId));
       this.#acceptMessageStream(args, received ?? event);
@@ -3327,7 +3342,7 @@ class RunCore {
       this.#nondeterministic(`SignalApplied resolves sequence ${sequence}, which this workflow did not open as a wait for signal ${name}`, sequence, event.event_type);
       return;
     }
-    if (op !== undefined && !this.#passesSignalOn(op)) {
+    if (op !== undefined && this.#takenByWait(event)) {
       if (op.combinator !== null) {
         op.combinator.resolving = true;
       }
@@ -3338,20 +3353,54 @@ class RunCore {
     const handler = this.#signalHandlers.get(name);
     if (handler !== undefined) {
       this.#invokeSignalHandler(handler, args);
-    } else if (this.#giveToWait(name, args)) {
+    } else if (this.#giveToWait(event, name, args)) {
       this.#givenToWait.add(event.sequence);
     } else {
-      this.#signalBuffer.set(name, [...(this.#signalBuffer.get(name) ?? []), args]);
+      this.#bufferSignal(name, args);
+    }
+  }
+
+  /** Keeps a signal for the next wait, in the order in which history applied them. */
+  #bufferSignal(name: string, args: unknown[]): void {
+    const at = (signal: unknown[]): number => this.#appliedAt.get(signal) ?? 0;
+    const buffered = this.#signalBuffer.get(name) ?? [];
+    let place = buffered.length;
+    while (place > 0 && at(buffered[place - 1] as unknown[]) > at(args)) {
+      place--;
+    }
+    buffered.splice(place, 0, args);
+    this.#signalBuffer.set(name, buffered);
+  }
+
+  /** A cancellation ends `race`, so the workflow doesn't get the signal that had decided it: the next wait does. */
+  #keepUnread(race: CombinatorState): void {
+    if (race.type !== 'selection' || inspect(race.handle).settled) {
+      return;
+    }
+    for (const { op } of race.members) {
+      if (op?.kind === 'signal' && inspect(op.promise).fulfilled && inspect(op.promise).value !== null) {
+        this.#bufferSignal(String(op.fields['signal_name']), inspect(op.promise).value as unknown[]);
+      }
+    }
+  }
+
+  /** The signals of this task whose waits a cancellation has just ended go to the next waits, before the workflow asks for them. */
+  #passSignalsOn(): void {
+    for (let event = this.#nextArrival(this.#cursor); event !== undefined; event = this.#nextArrival(this.#cursor)) {
+      this.#appliedAhead.add(event.sequence);
+      this.#apply(event);
     }
   }
 
   /**
    * Gives a signal that the Server bound to no open wait to the oldest one of
    * the workflow: one that this task was about to open, or one that opened
-   * while the signal went to an earlier wait that had lost its race.
+   * while the signal went to an earlier wait that had lost its race. An
+   * earlier signal that the workflow hasn't seen yet keeps its wait.
    */
-  #giveToWait(name: string, args: unknown[]): boolean {
-    const wait = [...this.#messageWaits].find((op) => op.kind === 'signal' && op.fields['signal_name'] === name && !this.#passesSignalOn(op));
+  #giveToWait(event: HistoryEvent, name: string, args: unknown[]): boolean {
+    const taken = (op: OpState): boolean => op.seq !== null && this.#unseenBefore(event, 'SignalApplied', ({ sequence }) => sequence === op.seq);
+    const wait = [...this.#messageWaits].find((op) => op.kind === 'signal' && op.fields['signal_name'] === name && !this.#passesSignalOn(op) && !this.#lostBefore(op, event) && !taken(op));
     if (wait === undefined) {
       return false;
     }
@@ -3365,7 +3414,7 @@ class RunCore {
   /** Whether the workflow went on without the signal wait `op`: it lost a race, or got an earlier signal. */
   #passesSignalOn(op: OpState): boolean {
     const race = op.role === 'member' && op.combinator?.type === 'selection' ? op.combinator : null;
-    return inspect(op.promise).settled || (race !== null && race.winner !== null && race.members[race.winner]?.op !== op);
+    return inspect(op.promise).settled || (race !== null && (race.winner === null ? inspect(race.handle).settled : race.members[race.winner]?.op !== op));
   }
 
   createCondition(scope: ScopeState, key: string, predicate: () => boolean, options: ConditionOptions, existing?: DurablePromise<unknown>): DurablePromise<unknown> {
@@ -3850,6 +3899,34 @@ class RunCore {
   // that was true at once, a wait whose signal was already there, and a race
   // that one of them decided left nothing in history.
 
+  // Two rules let a run go on whose own SDK 0.6.2 can only go on from memory:
+  // `streamWaitRecorded` and `#scopesBeforeSignal`. They go with the rest of
+  // this section when 0.6.2 is no longer the previous release.
+
+  /** Whether `event` is from Server 3.76.0. The next one records each message that it applies, before anything that depends on it. */
+  #recordedByPrevious(event: HistoryEvent): boolean {
+    const [firstArrival = Infinity] = this.#arrivals;
+    return event.sequence < firstArrival;
+  }
+
+  /**
+   * Whether history opens the wait `key` of a stream, although a message is
+   * there. The run's cursor had passed a message that the task hadn't seen.
+   */
+  streamWaitRecorded(key: string): boolean {
+    const opening = this.#lookahead('ConditionWaitOpened', (payload) => payload['condition_key'] === key);
+    return opening !== undefined && this.#recordedByPrevious(opening);
+  }
+
+  /**
+   * How many scopes that this task opened can stand in history before a signal
+   * that a wait in them took. None if the wait was sent.
+   */
+  #scopesBeforeSignal(): number {
+    const next = this.#history.slice(this.#cursor).find((event) => this.#isRecord(event) && event.event_type !== 'CancellationScopeOpened');
+    return next?.event_type === 'SignalWaitOpened' ? 0 : this.#outbox.filter(({ step }) => step.kind === 'route' && step.route === 'cancellation-scopes/open').length;
+  }
+
   /** Notes a condition wait that opens again. It is still the same wait. */
   #noteReopening(event: HistoryEvent): void {
     const occurrence = event.event_type === 'ConditionWaitOpened' ? text(event.payload['condition_wait_occurrence_id']) : null;
@@ -4189,8 +4266,12 @@ class RunCore {
    */
   #takeSignalAhead(op: OpState): boolean {
     let reopened = false;
-    for (let index = this.#cursor; index < this.#history.length && !this.#isRecord(this.#history[index] as HistoryEvent); index++) {
+    let scopes = this.#scopesBeforeSignal();
+    for (let index = this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
+      if (this.#isRecord(event) && (event.event_type !== 'CancellationScopeOpened' || scopes-- <= 0)) {
+        break;
+      }
       reopened ||= this.#reopenings.has(event.sequence);
       if (reopened && event.event_type === 'SignalApplied' && closesCondition(this.#history[index + 1])) {
         return false;
@@ -4442,11 +4523,11 @@ class RunCore {
   }
 
   /**
-   * Native records no `SignalApplied` for its reserved message stream
-   * signal. The task that applied one records the instance's message cursor
-   * moving past the signal's `message_sequence` first, so replay applies
-   * each reserved signal the cursor passed there, in message order, as the
-   * live task applied its claim.
+   * Until 3.78.0: Server 3.76.0 records no `SignalApplied` for its reserved
+   * message stream signal. The task that applied one records the instance's
+   * message cursor moving past the signal's `message_sequence` first, so
+   * replay applies each reserved signal the cursor passed there, in message
+   * order, as the live task applied its claim.
    */
   #applyInstanceCursor(event: HistoryEvent): void {
     const key = event.payload['stream_key'];
@@ -4662,7 +4743,7 @@ class RunCore {
       return true;
     }
     if (type === 'MessageCursorAdvanced') {
-      if (!this.#arrivals.has(event.sequence - 1)) {
+      if (this.#recordedByPrevious(event)) {
         this.#applyInstanceCursor(event);
       }
       return true;
@@ -6951,6 +7032,7 @@ class RunCore {
       for (const combinator of current.combinators) {
         if (!combinator.done) {
           combinator.done = true;
+          this.#keepUnread(combinator);
           settle(combinator.handle, false, reason);
         }
       }
@@ -6974,6 +7056,7 @@ class RunCore {
       }
     };
     abort(scope);
+    this.#passSignalsOn();
     return 'delivered';
   }
 
@@ -7043,6 +7126,7 @@ class RunCore {
     }
     this.#cancelAtBoundary(boundary, reason, unsent);
     this.rootScope.controller.abort(reason);
+    this.#passSignalsOn();
     return 'delivered';
   }
 
@@ -7133,6 +7217,7 @@ class RunCore {
   #cancelAtBoundary(boundary: Boundary, reason: CancelledError, unsent: boolean): void {
     if (boundary.combinator !== null) {
       boundary.combinator.done = true;
+      this.#keepUnread(boundary.combinator);
       settle(boundary.combinator.handle, false, reason);
       for (const member of boundary.combinator.members) {
         if (member.op !== null) {
@@ -8753,11 +8838,15 @@ export class MessageStream {
     }
     const run = core(this.#context);
     const name = this.name;
-    while (!run.streamPending(name)) {
-      const cursor = run.streamCursor(name);
+    const cursor = run.streamCursor(name);
+    const key = `message-stream:${name}:${cursor}`;
+    for (let recorded = run.streamWaitRecorded(key); recorded || !run.streamPending(name); recorded = false) {
       run.setStreamWait(name, cursor);
+      let opened = false;
       try {
-        await this.#context.condition(`message-stream:${name}:${cursor}`, () => run.streamPending(name));
+        const wait = this.#context.condition(key, () => opened && run.streamPending(name));
+        opened = true;
+        await wait;
       } catch (error) {
         run.setStreamWait(name, null);
         throw error;

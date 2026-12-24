@@ -131,6 +131,33 @@ describe('what SDK 0.6.2 recorded beside a step that is awaited later', () => {
     assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
   });
 
+  test('a wait in a scope that the same task opened: taken with its signal, or sent', async () => {
+    const definition = defineWorkflow(
+      'test.scope-wait',
+      async (ctx) => {
+        await ctx.sleep(1);
+        const [value] = await ctx.cancellationScope((scope) => scope.waitForSignal(go));
+        await ctx.activity(work, value);
+      },
+      { signals: [go] },
+    );
+    const [arrived, ...applied] = signal(1, 'go');
+    const before: Array<[string, Record<string, unknown>]> = [
+      ['TimerScheduled', { sequence: 1, delay_seconds: 1 }],
+      arrived as [string, Record<string, unknown>],
+      ['TimerFired', { sequence: 1 }],
+      ['CancellationScopeOpened', { sequence: 2, scope_id: 'scope-2', parent_scope_id: 'root', shield_parent: false }],
+      ...applied,
+    ];
+    for (const next of [
+      ['ActivityScheduled', { sequence: 3, activity_type: 'test.work' }],
+      ['SignalWaitOpened', { sequence: 3, signal_name: 'go', signal_wait_id: 'wait-3', cancellation_scope_id: 'scope-2' }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const replayed = await replay(definition, events([...before, next]));
+      assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
+    }
+  });
+
   test('a race that a signal decided before it was sent, and a condition that was true at once', async () => {
     const definition = defineWorkflow(
       'test.race',

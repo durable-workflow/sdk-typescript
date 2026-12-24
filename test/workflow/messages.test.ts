@@ -60,6 +60,49 @@ const newWork = defineActivity<[], string>('test.new');
 
 for (const mode of ['warm', 'cold'] as const) {
   describe(`signals and conditions (${mode})`, () => {
+    test('signals that one task applies reach the waits in the order in which they arrived', async () => {
+      const definition = defineWorkflow(
+        'test.signals-in-order',
+        async (ctx) => {
+          const order: string[] = [];
+          order.push((await ctx.waitForSignal(approve))[0]);
+          order.push((await ctx.race({ approve: ctx.waitForSignal(approve), done: ctx.waitForSignal(done) })).key);
+          order.push((await ctx.waitForSignal(approve))[0]);
+          return order;
+        },
+        { signals: [approve, done] },
+      );
+      const three = (h: History): void => {
+        h.signal('approve', ['first']);
+        h.signal('approve', ['second']);
+        h.signal('approve', ['third']);
+      };
+      const { results, history } = await drive(definition as Definition, [three], options(), mode);
+      assert.deepEqual(commands(results.at(-1)).at(-1)?.['result'], ['first', 'approve', 'third']);
+      const again = await replayed(definition as Definition, history);
+      assert.deepEqual((again as { result?: unknown }).result, ['first', 'approve', 'third']);
+    });
+
+    test('a signal that comes right behind the one that decided its race goes to the next wait', async () => {
+      const definition = defineWorkflow(
+        'test.signals-behind-race',
+        async (ctx) => {
+          const { key } = await ctx.race({ approve: ctx.waitForSignal(approve), done: ctx.waitForSignal(done) });
+          return [key, (await ctx.waitForSignal(approve))[0], (await ctx.waitForSignal(approve))[0]];
+        },
+        { signals: [approve, done] },
+      );
+      const burst = (h: History): void => {
+        h.signal('done');
+        h.signal('approve', ['first']);
+        h.signal('approve', ['second']);
+      };
+      const { results, history } = await drive(definition as Definition, [burst], options(), mode);
+      assert.deepEqual(commands(results.at(-1)).at(-1)?.['result'], ['done', 'first', 'second']);
+      const again = await replayed(definition as Definition, history);
+      assert.deepEqual((again as { result?: unknown }).result, ['done', 'first', 'second']);
+    });
+
     test('a signal wait resolves with the claimed signal; a second wait takes the next one', async () => {
       const definition = defineWorkflow(
         'test.signals',
