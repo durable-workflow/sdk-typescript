@@ -4367,8 +4367,8 @@ class RunCore {
         waiting.push(waitable);
       }
     }
-    if (waiting.length < 2) {
-      return;
+    if (waiting.length < 2 || this.#runCancellationWaits()) {
+      return; // the run's cancellation ends every wait, so none of them is recorded beside another
     }
     const scopes = new Set(waiting.map((waitable) => this.#scopeOfWait(waitable)));
     const alone = waiting.map((waitable) => this.#waitsAlone(waitable)).find((advice) => advice !== null) ?? (scopes.size > 1 ? 'Wait in one cancellation scope at a time, or start a child workflow for each' : null);
@@ -6455,7 +6455,7 @@ class RunCore {
       this.#timeoutInterruption = reason;
     }
     this.#cancelAtBoundary(boundary, reason, unsent);
-    this.#cancelOtherWaits(boundary, reason);
+    this.#cancelOtherWaits(boundary, reason, boundary.sequence === null || unsent ? sequence : 0);
     this.rootScope.controller.abort(reason);
     this.#passSignalsOn();
     return 'delivered';
@@ -6557,9 +6557,10 @@ class RunCore {
   /**
    * Every branch that waits sees the run's cancellation. Their steps that
    * weren't sent yet would only be started to be cancelled, so they aren't
-   * sent, unless another step follows them, whose number would change.
+   * sent, unless another step follows them, whose number would change. The
+   * delivery itself took the number `taken`, or none.
    */
-  #cancelOtherWaits(boundary: Boundary, reason: CancelledError): void {
+  #cancelOtherWaits(boundary: Boundary, reason: CancelledError, taken: number): void {
     const others = this.#otherWaits(boundary);
     for (const other of [...others].reverse()) {
       const sequences = boundaryOps(other).flatMap(({ seq }) => seq ?? []);
@@ -6568,8 +6569,8 @@ class RunCore {
       if (sequences.length > 0 && last.length === sequences.length && last.every((sequence) => sequences.includes(sequence as number))) {
         const [first] = sequences;
         this.#withdraw(other, (first as number) - 1);
-        this.#authored = (first as number) - 1;
-        this.#live = this.#live === null ? null : this.#authored;
+        this.#authored = Math.max((first as number) - 1, taken);
+        this.#live = null;
       }
     }
     for (const other of others) {
