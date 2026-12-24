@@ -195,6 +195,9 @@ for (const mode of ['warm', 'cold'] as const) {
             if (amount < 0) {
               throw new ApplicationFailure('a bump is positive', { type: 'BadBump', nonRetryable: true });
             }
+            if (amount === 0) {
+              throw new RangeError();
+            }
             count += amount;
             return count;
           });
@@ -205,7 +208,7 @@ for (const mode of ['warm', 'cold'] as const) {
       );
       const { results, history } = await drive(
         definition as Definition,
-        [(h) => h.update('bump', [2]), (h) => h.update('bump', [-1]), (h) => h.update('bump', [3]), (h) => h.signal('done')],
+        [(h) => h.update('bump', [2]), (h) => h.update('bump', [-1]), (h) => h.update('bump', [3]), (h) => h.update('bump', [0]), (h) => h.signal('done')],
         options(),
         mode,
       );
@@ -217,7 +220,9 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.deepEqual(sequencesOf(results[2]), [null]);
       assert.deepEqual(commands(results[3]), [{ type: 'complete_update', update_id: 'update-3', result: 5 }]);
       assert.deepEqual(sequencesOf(results[3]), [null]);
-      assert.equal(results[4]?.outcome === 'completed' ? results[4].result : null, 5);
+      // The Server refuses a failure without a message.
+      assert.deepEqual(commands(results[4]), [{ type: 'fail_update', update_id: 'update-4', message: 'RangeError was thrown without a message.', exception_type: 'RangeError', non_retryable: false }]);
+      assert.equal(results[5]?.outcome === 'completed' ? results[5].result : null, 5);
       await replayed(definition as Definition, history);
     });
 

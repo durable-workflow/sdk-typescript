@@ -191,9 +191,14 @@ export function failureCauses(error: unknown, limits: CauseLimits): ActivityFail
   return causes;
 }
 
-function boundedMessage(message: string, fallback: string): string {
-  const trimmed = message.trim() === '' ? fallback : message;
-  return trimmed.length > MAX_MESSAGE_LENGTH ? `${trimmed.slice(0, MAX_MESSAGE_LENGTH - 1)}…` : trimmed;
+/** An error's message, or a sentence with its type if there is none: the Server refuses a failure without a message. */
+export function messageOf(message: string, type: string): string {
+  return message.trim() !== '' ? message : `${type.trim() !== '' ? type : 'Error'} was thrown without a message.`;
+}
+
+function boundedMessage(message: string, type: string): string {
+  const text = messageOf(message, type);
+  return text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH - 1)}…` : text;
 }
 
 /** The report of an application failure, with its details when the codec accepts them. */

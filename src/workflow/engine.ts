@@ -31,7 +31,7 @@ import {
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { promiseHints } from '../codec/hints.ts';
-import { type ActivityFailureCause, ApplicationFailure, classifyFailure } from '../failure.ts';
+import { type ActivityFailureCause, ApplicationFailure, classifyFailure, messageOf } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
@@ -7840,11 +7840,9 @@ function readHistoryBudget(record: unknown): HistoryBudget | undefined {
  */
 function failWorkflowCommand(error: unknown, interruption: 'cancellation' | 'timeout_cleanup' | null = null): Command {
   const classified = classifyFailure(error);
-  const message = errorMessage(classified === null ? error : classified.failure);
-  const type = error instanceof Error ? error.name : 'Error';
-  const command: Command = { type: 'fail_workflow', message, exception_type: type };
+  const type = classified !== null ? classified.failure.type : error instanceof Error ? error.name : 'Error';
+  const command: Command = { type: 'fail_workflow', message: messageOf(errorMessage(classified === null ? error : classified.failure), type), exception_type: type };
   if (classified !== null) {
-    command['exception_type'] = classified.failure.type;
     command['non_retryable'] = classified.nonRetryable;
     if (classified.failure.details !== undefined) {
       command['details'] = classified.failure.details;
@@ -7868,16 +7866,17 @@ function failUpdateCommand(updateId: string, error: unknown): Command {
     return {
       type: 'fail_update',
       update_id: updateId,
-      message: errorMessage(classified.failure),
+      message: messageOf(errorMessage(classified.failure), classified.failure.type),
       exception_type: classified.failure.type,
       non_retryable: classified.nonRetryable,
     };
   }
+  const type = error instanceof Error ? error.name : 'Error';
   return {
     type: 'fail_update',
     update_id: updateId,
-    message: errorMessage(error),
-    exception_type: error instanceof Error ? error.name : 'Error',
+    message: messageOf(errorMessage(error), type),
+    exception_type: type,
     non_retryable: false,
   };
 }

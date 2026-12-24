@@ -129,6 +129,11 @@ Server is older.
   The worker now repeats these requests until the task's lease is over, as it already did
   for the result of a task. A running local activity also goes on until the lease is
   over when its renewals fail. Until now it stopped 15 seconds earlier.
+- **An error without a message no longer stops the run.** After `throw new Error()` in a
+  workflow or an update handler, the Server refused the result, and the task repeated
+  without end. The message is now `Error was thrown without a message.`, with the error's
+  own type. An activity's error gets the same sentence; until now its message was only the
+  type.
 - **A worker stops when another process registers its `workerId`.** Until now both processes
   registered again and again and took the ID from each other. Now the one that registered
   first takes no new tasks, lets its running activities finish within the shutdown grace

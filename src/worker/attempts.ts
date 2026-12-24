@@ -2,7 +2,7 @@
 // worker's local activities and the test environment.
 
 import { CodecError } from '../codec/errors.ts';
-import { type FailureReport, failureReport } from '../failure.ts';
+import { type FailureReport, failureReport, messageOf } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { toEnvelope } from '../transport/payload.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
@@ -76,7 +76,7 @@ export function localFailure(attempt: Exclude<LocalAttempt, { kind: 'completed' 
       ? attempt.failure
       : { type: 'LocalActivityTimeout', message: `local activity exceeded its ${attempt.timeoutKind.replaceAll('_', '-')} timeout`, non_retryable: false };
   const type = phpTrim(failure.type) === '' ? 'TypeScriptActivityFailure' : phpTrim(failure.type);
-  const message = phpTrim(failure.message) === '' ? type : phpTrim(failure.message);
+  const message = phpTrim(messageOf(failure.message, type));
   const nonRetryable = failure.non_retryable || (policy?.non_retryable_error_types?.includes(type) ?? false);
   const timeoutKind = attempt.kind === 'timed_out' ? attempt.timeoutKind : null;
   return { failure, type, message, nonRetryable, timeoutKind };
