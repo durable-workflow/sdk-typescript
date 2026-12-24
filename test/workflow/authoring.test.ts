@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
+  ApplicationFailure,
   type ActivationResult,
   CancelledError,
   CodecError,
@@ -453,6 +454,22 @@ describe('outcomes', () => {
     assert.deepEqual(result.steps, [
       { kind: 'command', sequence: null, command: { type: 'fail_workflow', message: 'bad input', exception_type: 'TypeError' } },
     ]);
+  });
+
+  // The Server refuses a failure without a message, and the task would repeat without an end.
+  test('an error without a message fails the workflow and names its type', async () => {
+    for (const [thrown, message, type] of [
+      [new Error(), 'Error was thrown without a message.', 'Error'],
+      [new RangeError('  \n'), 'RangeError was thrown without a message.', 'RangeError'],
+      ['', 'Error was thrown without a message.', 'Error'],
+      [new ApplicationFailure('', { type: 'NoCredit' }), 'NoCredit was thrown without a message.', 'NoCredit'],
+    ] as const) {
+      const result = await firstTask(async () => {
+        throw thrown;
+      });
+      const command = result.steps[0]?.kind === 'command' ? result.steps[0].command : undefined;
+      assert.deepEqual([command?.type, command?.['message'], command?.['exception_type']], ['fail_workflow', message, type]);
+    }
   });
 
   test('a workflow returning nothing completes with null', async () => {
