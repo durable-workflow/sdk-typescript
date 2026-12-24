@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, ChildWorkflowFailure, DEFAULT_VERSION, defineActivity, defineServiceOperation, defineSignal, defineUpdate, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, ServiceOperationFailure, WorkflowClosedError, type WorkflowContext, type WorkflowHandle } from '../../src/index.ts';
+import { CancelledError, ChildWorkflowFailure, DEFAULT_VERSION, defineActivity, defineQuery, defineServiceOperation, defineSignal, defineUpdate, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, ServiceOperationFailure, WorkflowClosedError, type WorkflowContext, type WorkflowHandle } from '../../src/index.ts';
 import { client, eventually, history, type RecordedEvent, skip, unique, withWorker } from './support.ts';
 
 const quick = defineActivity<[string], string>('it.cleanup.quick');
@@ -18,6 +18,7 @@ const child = defineWorkflow('it.cleanup.child', async (ctx, label: string) => {
   await ctx.sleep(1);
   return label;
 });
+const state = defineQuery<[], string>('it.cleanup.state');
 const longChild = defineWorkflow('it.cleanup.long-child', async (ctx) => ctx.sleep(600));
 const receiver = defineWorkflow('it.cleanup.receiver', async (ctx) => (await ctx.waitForSignal(go))[0], { signals: [go] });
 
@@ -449,7 +450,23 @@ describe('how a cancelled run closed', { skip }, () => {
       throw ctx.signal.reason;
     }),
   ];
-  const defined = Object.entries(flows).map(([name, { run, failure }], index) => ({ name, failure, flow: defineWorkflow(`it.cleanup.closed-${index}`, run) }));
+  const defined = Object.entries(flows).map(([name, { run, failure }], index) => ({
+    name,
+    failure,
+    flow: defineWorkflow(
+      `it.cleanup.closed-${index}`,
+      async (ctx) => {
+        let now = 'running';
+        ctx.setQueryHandler(state, () => now);
+        try {
+          return await run(ctx);
+        } finally {
+          now = 'over';
+        }
+      },
+      { queries: [state] },
+    ),
+  }));
   const parent = defineWorkflow('it.cleanup.parent', async (ctx, type: string, workflowId: string) => {
     try {
       return await ctx.child(type, { workflowId, args: [] });
@@ -480,6 +497,7 @@ describe('how a cancelled run closed', { skip }, () => {
             assert.match(error.cleanupFailure?.message ?? '', failure?.message ?? /^$/, seen);
             assert.equal((await handle.describe()).raw['stop_reason'] ?? undefined, reason, seen);
             assert.equal(await over.result(), error.closedReason);
+            assert.equal(await handle.query(state), 'over');
             const replayed = await replay(flow, (await events()) as unknown as HistoryEvent[], { decodePayload: (payload) => fromEnvelope(payload) });
             assert.deepEqual([replayed.outcome === 'nondeterminism' || replayed.outcome === 'refused', replayed.steps], [false, []], JSON.stringify(replayed));
           });
