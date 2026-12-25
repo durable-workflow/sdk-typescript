@@ -4,6 +4,8 @@
 //   node driver.ts write CASE DIR          the writer: run the case until its checkpoint, then stop
 //   node driver.ts resume CASE DIR         a fresh reader: finish the original run and export it
 //   node driver.ts replay CASE EXPORT      offline replay of a completed export
+//   node driver.ts staged-write DIR        the writer: start a run on each branch of a staged patch, then stop
+//   node driver.ts staged-resume DIR       a fresh reader: finish both runs and replay them offline
 //   node driver.ts mismatch-live DIR       a fresh reader on the reordered checkpoint
 //   node driver.ts mismatch-offline EXPORT offline replay of the reordered export
 //
@@ -21,7 +23,7 @@ import { replay, type HistoryEvent } from '@durable-workflow/sdk/testing';
 import { Worker, type ActivityImplementation } from '@durable-workflow/sdk/worker';
 import type { WorkflowDefinition } from '@durable-workflow/sdk/workflow';
 
-import { activities, answer, CASES, caseQueue, decide, firstOnly, REORDER, SAGA_CHILD_QUEUE, sagaChild, UPDATE_REQUEST_ID, type ReplayCase } from './cases.ts';
+import { activities, answer, CASES, caseQueue, decide, firstOnly, REORDER, SAGA_CHILD_QUEUE, sagaChild, STAGED_PATCH, stagedPatch, UPDATE_REQUEST_ID, type ReplayCase } from './cases.ts';
 
 const endpoint = required('DW_ENDPOINT').replace(/\/+$/, '');
 const token = required('DW_AUTH_TOKEN');
@@ -108,8 +110,8 @@ async function waitFor(workflowId: string, runId: string, selector: string): Pro
 }
 
 /** The portable export, byte for byte as Native served it. */
-async function exportHistory(workflowId: string, runId: string, path: string): Promise<Record<string, unknown>> {
-  const answer = await api('GET', `${runPath(workflowId, runId)}/history/export`);
+async function exportHistory(workflowId: string, runId: string, path: string, query = ''): Promise<Record<string, unknown>> {
+  const answer = await api('GET', `${runPath(workflowId, runId)}/history/export${query}`);
   if (answer.status !== 200) {
     throw new Error(`export ${workflowId}: HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
   }
@@ -119,7 +121,7 @@ async function exportHistory(workflowId: string, runId: string, path: string): P
 
 /** Runs a worker until `stop` resolves, then drains it. */
 async function withWorker<T>(
-  options: { workflows?: readonly WorkflowDefinition<readonly never[], unknown>[]; activities?: readonly ActivityImplementation<readonly never[], unknown>[]; taskQueue: string; fetch?: FetchFunction },
+  options: { workflows?: readonly WorkflowDefinition<readonly never[], unknown>[]; activities?: readonly ActivityImplementation<readonly never[], unknown>[]; taskQueue: string; fetch?: FetchFunction; supportedPatchIds?: readonly string[] },
   body: () => Promise<T>,
 ): Promise<T> {
   const worker = new Worker({ ...connection, ...options });
@@ -361,6 +363,86 @@ async function mismatchLive(directory: string): Promise<void> {
   console.log(JSON.stringify({ ...offline.report, message: failure['message'], live: true }));
 }
 
+// ------------------------------------------------------------ staged patch
+
+const STAGED_QUEUE = caseQueue('staged-patch');
+const stagedWorker = { taskQueue: STAGED_QUEUE, activities, workflows: [stagedPatch] as unknown as WorkflowDefinition<readonly never[], unknown>[], supportedPatchIds: [STAGED_PATCH] };
+
+interface StagedRun {
+  branch: 'old' | 'new';
+  workflow_id: string;
+  run_id: string;
+  events: number;
+}
+
+/** Stages or activates the patch, and waits until the Server reports `state` for it. */
+async function changePatch(operation: '' | '/activate', state: string): Promise<void> {
+  const path = `/task-queues/${encodeURIComponent(STAGED_QUEUE)}/staged-workflow-patches`;
+  const changed = await api('POST', `${path}${operation}`, { change_id: STAGED_PATCH });
+  if (changed.status >= 300) {
+    throw new Error(`the Server did not change the staged patch: HTTP ${changed.status} ${changed.text.slice(0, 300)}`);
+  }
+  const deadline = Date.now() + TIMEOUT_MS;
+  while (!(await api('GET', path)).text.includes(`"change_id":"${STAGED_PATCH}","state":"${state}"`)) {
+    if (Date.now() > deadline) {
+      throw new Error(`the staged patch did not become ${state}`);
+    }
+    await sleep(200);
+  }
+}
+
+/** The branch each marker of the staged patch recorded: 1 for the new one, -1 for the old one. */
+function stagedMarkers(events: readonly Event[]): unknown[] {
+  return events.filter((event) => event.event_type === 'VersionMarkerRecorded' && event.payload['staged_workflow_patch'] === true).map((event) => event.payload['version']);
+}
+
+/** Starts one run before the patch is activated and one after it. Both wait for a signal when the worker stops. */
+async function stagedWrite(directory: string): Promise<void> {
+  const runs: StagedRun[] = [];
+  await withWorker(stagedWorker, async () => {
+    for (const [branch, operation, state] of [['old', '', 'inactive'], ['new', '/activate', 'active']] as const) {
+      await changePatch(operation, state);
+      const workflowId = `${STAGED_QUEUE}-${branch}`;
+      const { runId } = await client.start(stagedPatch, { workflowId, taskQueue: STAGED_QUEUE, args: [{ Value: 'replay' }], duplicatePolicy: 'fail' });
+      const events = await waitFor(workflowId, runId as string, 'SignalWaitOpened');
+      if (!isDeepStrictEqual(stagedMarkers(events), [branch === 'new' ? 1 : -1])) {
+        throw new Error(`the run on the ${branch} branch recorded the markers ${JSON.stringify(stagedMarkers(events))}`);
+      }
+      runs.push({ branch, workflow_id: workflowId, run_id: runId as string, events: events.length });
+    }
+  });
+  writeJson(join(directory, 'checkpoint.json'), runs);
+  console.log(JSON.stringify({ case: 'staged-patch', writer: 'stopped', runs }));
+}
+
+/** Completes both runs. Each keeps its branch, and its history replays offline with no new commands. */
+async function stagedResume(directory: string): Promise<void> {
+  const runs = readJson(join(directory, 'checkpoint.json')) as unknown as StagedRun[];
+  for (const { branch, workflow_id: workflowId, run_id: runId, events: recorded } of runs) {
+    const expected = `Hello, ${branch}! Hello, ${branch}!`;
+    const handle = client.handle<string>(workflowId, runId);
+    const result = await withWorker(stagedWorker, async () => {
+      await handle.signal(answer, { Value: 'go on' });
+      return handle.result({ pollIntervalMs: 250, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    });
+    const events = await history(workflowId, runId);
+    if (result !== expected || events.length <= recorded || stagedMarkers(events).length !== 1) {
+      throw new Error(`the run on the ${branch} branch completed with ${JSON.stringify(result)} and the markers ${JSON.stringify(stagedMarkers(events))}`);
+    }
+    const path = join(directory, `${branch}.json`);
+    const { workflow_task_turns: turns } = await exportHistory(workflowId, runId, path, '?schema_version=3');
+    if (!Array.isArray(turns)) {
+      throw new Error('the export has no workflow_task_turns; start the Server with DW_WORKFLOW_TURN_ENROLLMENT=true');
+    }
+    const definition = stagedPatch as unknown as WorkflowDefinition<readonly never[], unknown>;
+    const replayed = await replay(definition, exportEvents(path), { ...decoding, stagedPatchIds: [STAGED_PATCH], turns });
+    if (replayed.outcome !== 'completed' || replayed.result !== expected || replayed.steps.some((step) => step.kind === 'command')) {
+      throw new Error(`the run on the ${branch} branch replayed as ${JSON.stringify(replayed).slice(0, 400)}`);
+    }
+    console.log(JSON.stringify({ case: 'staged-patch', branch, reader: 'completed', workflow_id: workflowId, run_id: runId, result, offline_replay: 'completed' }));
+  }
+}
+
 // ------------------------------------------------------------ main
 
 const [command, ...rest] = process.argv.slice(2);
@@ -374,6 +456,12 @@ switch (command) {
   case 'replay':
     await replayExport(caseNamed(rest[0]), rest[1] as string);
     break;
+  case 'staged-write':
+    await stagedWrite(rest[0] as string);
+    break;
+  case 'staged-resume':
+    await stagedResume(rest[0] as string);
+    break;
   case 'mismatch-live':
     await mismatchLive(rest[0] as string);
     break;
@@ -381,6 +469,6 @@ switch (command) {
     await mismatchOffline(rest[0] as string);
     break;
   default:
-    console.error('usage: node driver.ts write|resume CASE DIR | replay CASE EXPORT | mismatch-live DIR | mismatch-offline EXPORT');
+    console.error('usage: node driver.ts write|resume CASE DIR | replay CASE EXPORT | staged-write DIR | staged-resume DIR | mismatch-live DIR | mismatch-offline EXPORT');
     process.exit(2);
 }

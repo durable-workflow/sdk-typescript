@@ -81,6 +81,14 @@
 - **A scope where history has another step is reported as nondeterminism.** After a change of
   the code, the worker asked the Server to open the scope there, was refused, and tried again
   without end.
+- **A shield protects a cleanup inside a scope that gets cancelled, with Server 3.79.0.** If a
+  scope was cancelled while a shield in it was running, the shield's steps ended with
+  `CancelledError` when they were made through the scope: `scope.activity(refund)` was
+  cancelled, and only `ctx.activity(refund)` went through. Both finish now, and the
+  cancellation arrives at the scope's first wait after the shield. An older Server can't
+  deliver it that late, so nothing changes there.
+- **The refusal of a local activity in a cancellation scope says what to write instead:** an
+  ordinary activity, `scope.activity(...)`.
 - **A local activity beside a side effect ends in the same order on replay.** In
   `Promise.all([ctx.localActivity(price), ctx.sideEffect(now)])` the first run saw the local
   activity end first, and a replay the side effect. After a worker restart the run could stop

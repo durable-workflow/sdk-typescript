@@ -931,8 +931,12 @@ after the parent scope opened: a scope nested in a scope that is itself inside
 the shield is opened without `shield_parent`, so that it is still cancelled
 with its parent. Every scope opened
 during that time counts, also one that concurrent code outside the body opens.
-The cancellation of a scope around the shield is not held back
-([#148](https://github.com/durable-workflow/sdk-typescript/issues/148)).
+The cancellation of a scope is held back too while a shield that began in it
+runs, on a Server that advertises `cancellation_scopes.late_delivery` (3.79.0).
+An older Server refuses a delivery after the scope's cleanup time, and the run
+would never end, so there the cancellation arrives in the shield. A replay takes
+a recorded delivery where history has it, also in a shield, whatever the Server
+can do.
 The shield itself is local to the engine, as in the PHP, Python and Rust SDKs:
 no Server scope is opened for it, so it records nothing and replays the same way. Adding or removing a shield can
 still change where a cancellation is delivered, so it changes the replay of

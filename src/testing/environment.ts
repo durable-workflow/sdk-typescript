@@ -702,6 +702,7 @@ export class WorkflowTestEnvironment {
     const opened = run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length;
     let scopes = opened;
     return {
+      lateScopeDelivery: true,
       openScope: () => ({ scope_id: `scope-${++scopes}` }),
       checkpoint: () => undefined,
       deliverScope: (request) => this.#deliverCancellation(run, request),

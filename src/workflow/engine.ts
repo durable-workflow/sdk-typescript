@@ -3701,7 +3701,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `${label} was called in a cancellation scope; Native admits a local activity into a scope only through its prepared local activity routes, which this SDK does not use. Call it outside the scope`,
+          `${label} was called through a cancellation scope, where a local activity can't run. Use an ordinary activity there: scope.activity(...), with the same reference. Or run the local activity outside the scope: ctx.localActivity(...)`,
         ),
       );
     }
@@ -6275,6 +6275,16 @@ class RunCore {
     return scope.accepted && !scope.delivered && scope.requestId !== null && !this.#delivered(scope);
   }
 
+  /**
+   * Whether the scope's cancellation is still to be delivered and no shield
+   * holds it back: one that began in the scope, on a Server that takes the
+   * delivery at any time. A delivery that history records is replayed where it
+   * is, also in a shield.
+   */
+  #scopeCancellationWaits(scope: ScopeState): boolean {
+    return this.#scopePending(scope) && !(this.#routes?.lateScopeDelivery === true && [...this.#shields.keys()].some((shield) => shield > scope.openedAt));
+  }
+
   /** Whether `event`, a cancellation fence, belongs to the run delivery recorded right after it. */
   #fencedByRunDelivery(event: HistoryEvent): boolean {
     const sequence = event.payload['sequence'];
@@ -6323,7 +6333,7 @@ class RunCore {
    * wait for another one.
    */
   #cancellationAhead(): boolean {
-    return this.#runCancellationWaits() || this.#scopes.some((scope) => (this.#runRequest !== null || scope.taskUsed) && this.#scopePending(scope));
+    return this.#runCancellationWaits() || this.#scopes.some((scope) => (this.#runRequest !== null || scope.taskUsed) && this.#scopeCancellationWaits(scope));
   }
 
   /**
@@ -6337,7 +6347,7 @@ class RunCore {
       return false;
     }
     for (const scope of this.#scopes) {
-      const waiting = this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
+      const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
       if (waiting !== null && waiting.at >= 0) {
         const follow = this.#outbox.length - waiting.at > waiting.boundary.sequence_span;
         const first = this.#outbox.slice(0, follow ? undefined : waiting.at);
@@ -6408,7 +6418,7 @@ class RunCore {
    */
   #deliverBeforeSteps(): 'none' | Promise<Delivery> {
     for (const scope of this.#scopes) {
-      const waiting = this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
+      const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
       if (waiting === null || waiting.at < 0) {
         continue;
       }
@@ -6446,7 +6456,7 @@ class RunCore {
     const ended = this.#outbox.findLastIndex((entry) => entry.activation === this.#activation && entry.step.kind === 'command' && entry.step.command.type === 'resolve_condition_wait');
     const passes = ({ boundary, at }: UnsentBoundary): boolean => at < 0 || boundary.op?.condition?.done === true;
     for (const scope of this.#scopes) {
-      const waiting = this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
+      const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
       if (waiting !== null && !passes(waiting)) {
         return waiting.at > ended ? this.#deliverAfter(scope, waiting) : this.#deliverStarted(scope);
       }
@@ -6586,7 +6596,7 @@ class RunCore {
       return null;
     }
     for (const scope of this.#scopes) {
-      const boundary = this.#scopePending(scope) ? this.#boundary(scope, true) : null;
+      const boundary = this.#scopeCancellationWaits(scope) ? this.#boundary(scope, true) : null;
       if (boundary !== null && this.#boundaries(scope, true).some((wait) => this.#ends(wait, event))) {
         const continued = this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later));
         return continued ? null : { scope, boundary };
@@ -6792,7 +6802,7 @@ class RunCore {
   /** At the frontier, delivers the first pending scope cancellation that is waiting, else the run's. */
   #deliverPending(): 'none' | Promise<Delivery> {
     for (const scope of this.#scopes) {
-      if (!this.#scopePending(scope)) {
+      if (!this.#scopeCancellationWaits(scope)) {
         continue;
       }
       const boundary = this.#boundary(scope, true);
@@ -7974,8 +7984,9 @@ export class WorkflowContext {
    *
    * The options may not set a task queue, a schedule-to-start timeout or
    * cancellation policy `abandon`. With no timeout set, each attempt gets a
-   * one-hour start-to-close timeout. A local activity cannot be called in a
-   * cancellation scope or be a combinator member; those shapes are refused.
+   * one-hour start-to-close timeout. A local activity cannot be called through
+   * a cancellation scope or be a combinator member; those shapes are refused.
+   * Use an ordinary activity there.
    *
    * The wait before a retry also holds the workflow task, so use an activity
    * for long retry schedules.
@@ -8737,12 +8748,12 @@ export class WorkflowContext {
    *
    * In a scope that is already cancelled, the calls of `body` go to the nearest
    * scope around it that isn't, or to the run, also when they are made through
-   * the cancelled scope's context. While `body` runs, a new cancellation of a
-   * scope around the shield isn't held back. The Server's cleanup deadline
-   * stays as it is.
+   * the cancelled scope's context. If a scope is cancelled while a
+   * shield in it runs, the steps made through the scope finish too, and the
+   * cancellation arrives at the scope's first wait after the shield. That takes
+   * Server 3.79.0. With an older one such a step is cancelled at once, so start
+   * the steps with `ctx` there.
    *
-   * In a shield inside a scope, start the steps with `ctx`, not with the scope:
-   * a step of the scope is cancelled with it, also in a shield.
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
   cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {

@@ -255,6 +255,12 @@ export interface LocalActivityReport {
  * recorded yet.
  */
 export interface WorkflowTaskRoutes {
+  /**
+   * Whether the Server delivers a scope's cancellation also after the scope's
+   * cleanup time. Only then can a shield hold it back: elsewhere a shield that
+   * lasts longer would leave the run stuck.
+   */
+  lateScopeDelivery?: boolean;
   /** Opens a cancellation scope (`cancellation-scopes/open`) and returns the scope id the Server assigned. */
   openScope(request: {
     sequence: number;

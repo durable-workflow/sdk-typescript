@@ -495,7 +495,7 @@ for (const cancelled of ['run', 'scope'] as const) {
 
 describe('refused local activity shapes', () => {
   const cases: Array<[string, (ctx: Parameters<Parameters<typeof defineWorkflow>[1]>[0]) => Promise<unknown>, string, RegExp]> = [
-    ['in a cancellation scope', (ctx) => ctx.cancellationScope((scope) => scope.localActivity(charge, 1)), 'unsupported_operation', /cancellation scope/],
+    ['in a cancellation scope', (ctx) => ctx.cancellationScope((scope) => scope.localActivity(charge, 1)), 'unsupported_operation', /cancellation scope.*ordinary activity there: scope\.activity\(/],
     ['as an all-group member', (ctx) => ctx.all([ctx.localActivity(charge, 1), ctx.activity(charge, 2)]), 'unsupported_group_member', /local activity/],
     ['as a race member', (ctx) => ctx.race({ a: ctx.localActivity(charge, 1), b: ctx.sleep(5) }), 'unsupported_group_member', /local activity/],
     ['with a task queue', (ctx) => ctx.localActivity(withActivityOptions(charge, { taskQueue: 'elsewhere' }), 1), 'unsupported_operation', /task queue/],
