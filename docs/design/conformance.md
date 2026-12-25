@@ -5,7 +5,8 @@ The Durable Workflow SDKs share conformance suites in
 This SDK vendors the offline fixtures it runs into `fixtures/`, each pinned
 to a commit with its SHA-256 in `fixtures/manifest.json`
 (`npm run fixtures:verify` checks them; `scripts/refresh-fixtures.ts` moves
-them). `npm test` runs every suite marked `pass` below. Suites that need a
+them). The files in `fixtures/replay-clock` belong to this repository, so the
+manifest doesn't name them. `npm test` runs every suite marked `pass` below. Suites that need a
 running Server are run against one elsewhere, as noted. The live suites run
 the newest npm release, installed with `scripts/conformance/install.sh`, and
 [`conformance/receipts`](../../conformance/receipts) holds that release's
