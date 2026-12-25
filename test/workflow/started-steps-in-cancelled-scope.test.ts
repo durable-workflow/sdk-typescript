@@ -215,6 +215,34 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
     assert.ok(types.indexOf('ActivityCompleted') < prepared && prepared < types.lastIndexOf('CancellationScopeOpened'), types.join(' '));
   });
 
+  test('a step that ends just before the delivery leads to a side effect and to the cancelled step, also on replay', async () => {
+    const definition = defineWorkflow('test.side-effect-behind', async (ctx) => {
+      let held: PromiseLike<unknown> | undefined;
+      await ctx.cancellationScope(async (scope) => {
+        const running = scope.sleep(600);
+        running.ignore();
+        held = running;
+        scope.cancel('enough');
+      });
+      await ctx.activity(step, 'first');
+      await ctx.sideEffect(() => 1);
+      return await Promise.resolve(held).catch((error: unknown) => (error as Error).name);
+    });
+    const history = new History();
+    const types = await play(
+      definition,
+      history,
+      (at) => {
+        history.complete(latest(history), 'done');
+        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+        return true;
+      },
+      () => undefined,
+    );
+    const prepared = types.indexOf('CancellationScopeDeliveryPrepared');
+    assert.ok(types.indexOf('ActivityCompleted') < prepared && prepared < types.indexOf('SideEffectRecorded'), types.join(' '));
+  });
+
   test('a scope in the scope that waits for a child goes first', async () => {
     const definition = defineWorkflow('test.nested', async (ctx) => {
       await ctx
