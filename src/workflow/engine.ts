@@ -284,6 +284,8 @@ interface ConditionState {
   readonly options: ConditionOptions;
   /** Whether it was true when the workflow reached it or its race began. It is not evaluated again. */
   held: boolean;
+  /** On replay: whether the task that opened it also found it true, so no delivery is at this wait. */
+  passed?: boolean;
   done: boolean;
 }
 
@@ -1257,6 +1259,11 @@ function uncertainOperations(scope: ScopeState, boundary: Boundary, cancelled: R
   return [...scope.children].reduce((all, child) => (child.shieldParent ? all : [...all, ...uncertainOperations(child, boundary, cancelled)]), uncertain);
 }
 
+/** The groups that are still open after they lost a race. Workflow code may await one, though no delivery names it. */
+function losingGroups(scope: ScopeState): DurablePromise<unknown>[] {
+  return [...scope.combinators].flatMap((race) => (race.type === 'selection' && race.done ? race.members.flatMap(({ group }) => (group === null || group.done ? [] : [group.handle])) : []));
+}
+
 /** The open members of a group or selection, nested groups included, unless only one operation is open: its outcome ends the wait. */
 function uncertainMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
   const operations = (current: CombinatorState): number => current.members.reduce((open, member) => open + (member.group !== null ? operations(member.group) : member.settled ? 0 : 1), 0);
@@ -1783,6 +1790,8 @@ class RunCore {
       this.#heldSlots = [];
       await this.#settleTurn();
     }
+    // Where a task ended early for a delivery, a replay goes on from its true conditions first.
+    this.#trueConditions.push(...this.#namedAtOnce.splice(0));
     for (;;) {
       if (this.#trueConditions.length > 0 && !this.#poisoned()) {
         this.#goOnFromCondition(this.#trueConditions.shift() as OpState);
@@ -2085,9 +2094,11 @@ class RunCore {
    * others that it names: when it has read its history.
    */
   #commitHeld(op: OpState, sequence: number): void {
-    const recorded = this.#nextRecord() !== undefined;
+    const recorded = this.#nextRecord();
     this.#commitOp(op, sequence);
-    if (!recorded && !this.#readOnly && !this.#deliveryHeld) {
+    if (recorded !== undefined) {
+      (op.condition as ConditionState).passed = this.#openedAndNamed(recorded);
+    } else if (!this.#readOnly && !this.#deliveryHeld) {
       this.#nameCondition(op);
       this.#namedAtOnce.push(op);
     }
@@ -3822,11 +3833,25 @@ class RunCore {
     if (typeof at === 'number') {
       sequence = at;
     } else {
-      this.#live = (this.#live ?? this.#authored) + 1;
-      sequence = this.#live;
+      sequence = (this.#live ?? this.#authored) + 1;
+      if (this.#takenAhead() === sequence) {
+        sequence++;
+      }
+      this.#live = sequence;
     }
     this.#authored = Math.max(this.#authored, sequence);
     return sequence;
+  }
+
+  /**
+   * The number that a recorded run delivery has for itself, if this run hasn't
+   * replayed it yet. An outcome recorded before the delivery can let another
+   * branch go on, and the branch's new steps come after the delivery.
+   */
+  #takenAhead(): number | null {
+    const event = this.#runRequest === null || this.#runRequest.delivered ? undefined : this.#history.slice(this.#cursor).find((each) => each.event_type === 'CooperativeCancellationDelivered');
+    const { sequence, operation_sequence: operation } = event?.payload ?? {};
+    return typeof sequence === 'number' && typeof operation === 'number' ? sequence : null;
   }
 
   #recordedArgs(payload: unknown, event?: HistoryEvent): unknown[] {
@@ -4449,9 +4474,13 @@ class RunCore {
     return slot.type === 'combinator' && (slot.combinator.type === 'selection' ? slot.combinator.members.some(({ op }) => op?.condition?.held === true) : false);
   }
 
-  /** Whether history has the receipt of a cancelled loser, which stands behind the loser's own outcome. */
+  /**
+   * Whether an earlier task sent the step. History may have it further on:
+   * behind the outcomes that were recorded while that task ran.
+   */
   #recordedAhead(entry: OutboxEntry): boolean {
-    return entry.step.kind === 'command' && entry.step.command.type === 'cancel_selection_operation' && this.#history.slice(this.#cursor).some((event) => entry.match(event) === null);
+    const receipt = entry.step.kind === 'command' && entry.step.command.type === 'cancel_selection_operation';
+    return this.#history.slice(this.#cursor).some((event) => (receipt || (this.#isRecord(event) && event.payload['sequence'] === entry.sequence)) && entry.match(event) === null);
   }
 
   /** Refuses a scope opened after `closer`, a command a checkpoint cannot carry. */
@@ -5794,14 +5823,14 @@ class RunCore {
     const found: Array<{ at: number; boundary: Boundary }> = [];
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        const boundary = op.condition?.done === true ? null : opBoundary(op);
+        const boundary = hasEnded(op) ? null : opBoundary(op);
         if (boundary !== null) {
           found.push({ at: op.seq as number, boundary });
         }
       }
       for (const combinator of current.combinators) {
         // A race that began with a true condition has ended with it.
-        const boundary = combinator.alone?.condition?.done === true ? null : combinatorBoundary(combinator);
+        const boundary = combinator.alone !== null && hasEnded(combinator.alone) ? null : combinatorBoundary(combinator);
         if (boundary !== null) {
           found.push({ at: combinator.base as number, boundary });
         }
@@ -6403,10 +6432,15 @@ class RunCore {
       if (routes?.deliverRunCancellation === undefined) {
         throw new Error("delivering the run's cancellation needs workflow-task routes");
       }
-      const others = this.#otherWaits(boundary).filter((other) => boundaryOps(other).every((op) => !this.#isUnsent(op)));
+      const waits = this.#otherWaits(boundary);
+      const others = waits.filter((other) => boundaryOps(other).every((op) => !this.#isUnsent(op)));
       awaited = others.length === 0 ? [] : [...(unsent ? [] : [boundary]), ...others].flatMap(boundaryOps).flatMap(({ seq }) => seq ?? []).sort((left, right) => left - right);
       // The outcome of another wait may be recorded before the delivery, and this task doesn't know it yet.
-      const uncertain = [...(unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator)), ...others.flatMap((other) => other.combinator?.handle ?? (other.op as OpState).promise)];
+      const losers = losingGroups(this.rootScope);
+      const uncertain = [
+        ...(unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator)),
+        ...(waits.length > 0 || losers.some(consumed) ? [...uncertainOperations(this.rootScope, boundary, undefined), ...losers] : []),
+      ];
       const answer = await routes.deliverRunCancellation({
         request_id: request.requestId,
         sequence,
@@ -6997,6 +7031,11 @@ function combinatorBoundary(combinator: CombinatorState): Boundary | null {
 /** The calls of a group or race, those of nested groups included. */
 function combinatorOps(combinator: CombinatorState): OpState[] {
   return combinator.members.flatMap((member) => (member.group !== null ? combinatorOps(member.group) : member.op !== null ? [member.op] : []));
+}
+
+/** Whether `op` is a condition that the workflow goes on from, so it doesn't wait there. */
+function hasEnded({ condition }: OpState): boolean {
+  return condition !== null && (condition.done || condition.passed === true);
 }
 
 /** The calls that `boundary` waits for. */
