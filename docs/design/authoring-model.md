@@ -935,8 +935,7 @@ task delivers nothing. So the engine doesn't start the next step that the
 workflow waits for in the scope: the task that reaches it sends the steps before
 it in a checkpoint and delivers the cancellation in its place. If a checkpoint
 can't carry one of them, for example a signal to another workflow, all are sent,
-and the cancellation arrives when the wait ends. A history of 0.7.0 has the step
-first and then the delivery, and replays that way.
+and the cancellation arrives when the wait ends.
 
 **A scope that waits for the next task.** Native can't open a scope in the task
 that requests the cancellation of another one. The engine keeps that scope for
@@ -947,8 +946,7 @@ first. Only the answers to updates go out.
 handled when the workflow gets to its first `await`. If it calls
 `ctx.continueAsNew()` before, the next run's arguments are fixed, and Native
 takes no completion that leaves an update without an answer. So the engine
-doesn't run the handler and fails the update with `UpdateNotHandled`. A history
-of 0.7.0 with an answer replays with the handler.
+doesn't run the handler and fails the update with `UpdateNotHandled`.
 
 A loop that catches the cancellation and goes on in the scope would never give
 the task back. After 2,000 calls in a row that ended at once, the engine refuses
