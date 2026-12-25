@@ -1525,6 +1525,8 @@ class RunCore {
   /** The position each waiting `receive` waits after. */
   #streamWaits = new Map<string, number>();
   #signalHandlers = new Map<string, HandlerFunction>();
+  /** A handler runs now although the workflow has returned. */
+  #handlesAfterEnd = false;
   #queryHandlers = new Map<string, HandlerFunction>();
   #updateHandlers = new Map<string, HandlerFunction>();
   #updateValidators = new Map<string, HandlerFunction>();
@@ -2640,6 +2642,9 @@ class RunCore {
         ),
       );
     }
+    if (this.#handlesAfterEnd) {
+      throw new ApplicationFailure('the workflow had already returned when this handler ran, so the handler can no longer start a step', { type: 'WorkflowEnded', nonRetryable: true });
+    }
     if (this.#completion !== null) {
       throw this.#poison(
         new WorkflowShapeError('operation_after_completion', 'a durable call was made after the workflow returned or continued as new; write `return ctx.continueAsNew(…)`, and await every durable call'),
@@ -3210,6 +3215,9 @@ class RunCore {
   }
 
   requestCancellation(scope: ScopeState, reason: string | undefined, options: ScopeCancelOptions): void {
+    if (this.#handlesAfterEnd) {
+      return;
+    }
     this.#assertCanSchedule();
     if (scope.root) {
       throw new TypeError('the root scope is cancelled by cancelling the workflow run');
@@ -3225,13 +3233,24 @@ class RunCore {
       return;
     }
     scope.cancelCalled = true;
-    const alreadyRequested = scope.requested;
+    const alreadyRequested = scope.requested || this.#requestedAhead(scope);
     if (!alreadyRequested) {
       scope.requested = true;
       scope.reason = reason ?? null;
       scope.cleanupTimeoutSeconds = seconds ?? null;
     }
     this.#slots.push({ type: 'request-cancel', scope, alreadyRequested });
+  }
+
+  /**
+   * Whether history requests the scope's cancellation ahead of the cursor, but
+   * before a message that the workflow has seen already. A replay applies the
+   * messages of tasks without a step together. The run that got them one by
+   * one knew of the request, so its `cancel()` was no step.
+   */
+  #requestedAhead(scope: ScopeState): boolean {
+    const request = this.#index.all('CancellationScopeRequested', scope.id).find(({ sequence }) => sequence > this.#cursor);
+    return request !== undefined && [...this.#appliedAhead].some((sequence) => sequence > request.sequence);
   }
 
   refuseOperation(message: string): never {
@@ -3296,10 +3315,25 @@ class RunCore {
     }
   }
 
+  /**
+   * Runs a signal or update handler. A message that the Server accepted while
+   * the run's last task ran reaches its handler only after the workflow has
+   * returned. The handler can't start a step then, and doesn't stop the run.
+   */
+  #callHandler(handler: HandlerFunction, args: unknown[]): unknown {
+    const outer = this.#handlesAfterEnd;
+    this.#handlesAfterEnd = this.#completion !== null;
+    try {
+      return handler(...args);
+    } finally {
+      this.#handlesAfterEnd = outer;
+    }
+  }
+
   #invokeSignalHandler(handler: HandlerFunction, args: unknown[]): void {
     let result: unknown;
     try {
-      result = handler(...args);
+      result = this.#callHandler(handler, args);
     } catch (error) {
       this.#finish({ kind: 'failed', error });
       return;
@@ -3727,7 +3761,7 @@ class RunCore {
     }
     let result: unknown;
     try {
-      result = handler(...args);
+      result = this.#callHandler(handler, args);
     } catch (error) {
       outcome.settled = true;
       outcome.value = error;
@@ -5957,7 +5991,7 @@ class RunCore {
     }
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const next = this.#history[index] as HistoryEvent;
-      if (!this.#isRecord(next) && RUN_DELIVERY_FENCES.has(next.event_type)) {
+      if (!this.#isRecord(next) && (RUN_DELIVERY_FENCES.has(next.event_type) || next.event_type === 'ChildCancellationRequested')) {
         continue;
       }
       if (next.event_type !== 'CooperativeCancellationDelivered') {
@@ -6228,7 +6262,12 @@ class RunCore {
       return null;
     }
     const boundary = this.#heldRunBoundary() ?? this.#overtakenRunBoundary();
-    return boundary !== null && this.#ends(boundary, event) ? this.#deliverRun(boundary, null) : null;
+    if (boundary === null || !this.#ends(boundary, event)) {
+      return null;
+    }
+    // History may have the delivery already, behind the outcome that it overtakes.
+    const delivered = this.#history.slice(this.#cursor).some(({ event_type: type }) => type === 'CooperativeCancellationDelivered');
+    return delivered ? null : this.#deliverRun(boundary, null);
   }
 
   /**
