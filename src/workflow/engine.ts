@@ -186,10 +186,14 @@ const CALL_KIND: Record<OpKind, string> = {
 /** The fences a run delivery records before `CooperativeCancellationDelivered`. */
 const RUN_DELIVERY_FENCES: ReadonlySet<string> = new Set(['ActivityCancelled', 'TimerCancelled', 'SignalWaitCancelled', 'ConditionWaitCancelled']);
 
+/** The first Server whose checkpoints open a wait. */
+const CHECKPOINT_WAITS_SERVER_VERSION = '3.79.0';
+
+/** Commands that a checkpoint takes from {@link CHECKPOINT_WAITS_SERVER_VERSION} on. */
+const WAIT_COMMANDS: ReadonlySet<string> = new Set(['open_signal_wait', 'open_condition_wait', 'a signal or condition wait']);
+
 /** Commands a scope-prefix checkpoint cannot carry: they close the turn or report an outcome. */
 const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
-  'open_signal_wait',
-  'open_condition_wait',
   'complete_workflow',
   'fail_workflow',
   'continue_as_new',
@@ -4417,7 +4421,7 @@ class RunCore {
     const waits = this.#resolvesCondition() || this.#foundTrueAt === this.#cursor;
     for (const entry of this.#outbox) {
       const type = entry.activation === this.#activation && entry.checkpointed !== true && entry.step.kind === 'command' ? entry.step.command.type : null;
-      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type) && !(type === 'open_condition_wait' && (waits || this.#opensNamed(entry))) && !this.#recordedAhead(entry)) {
+      if (type !== null && type !== 'request_scope_cancellation' && this.#closesTask(type) && !(type === 'open_condition_wait' && (waits || this.#opensNamed(entry))) && !this.#recordedAhead(entry)) {
         closer = type;
       }
     }
@@ -4431,10 +4435,15 @@ class RunCore {
         continue;
       }
       const type = this.#endsAtOnce(slot) ? null : slotCommandType(slot);
-      if (type !== null && type !== 'request_scope_cancellation' && (NOT_CHECKPOINTABLE.has(type) || type === 'a signal or condition wait')) {
+      if (type !== null && type !== 'request_scope_cancellation' && this.#closesTask(type)) {
         closer = type;
       }
     }
+  }
+
+  /** Whether a step of this type can't go to the Server in a checkpoint, only with the end of the task. */
+  #closesTask(type: string): boolean {
+    return NOT_CHECKPOINTABLE.has(type) || (WAIT_COMMANDS.has(type) && this.#routes?.checkpointWaits !== true);
   }
 
   /** Whether history has the condition that `entry` opens as named by the task that opened it. */
@@ -4462,7 +4471,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}. Open the scope before it, or after waiting for an activity or a timer`,
+          `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}${WAIT_COMMANDS.has(closer) ? ` before Server ${CHECKPOINT_WAITS_SERVER_VERSION}` : ''}. Open the scope before it, or after waiting for an activity or a timer`,
         ),
       );
     }
@@ -6000,7 +6009,7 @@ class RunCore {
       if (waiting !== null && waiting.at >= 0) {
         const follow = this.#outbox.length - waiting.at > waiting.boundary.sequence_span;
         const first = this.#outbox.slice(0, follow ? undefined : waiting.at);
-        scope.taskUsed ||= !first.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
+        scope.taskUsed ||= !first.some((entry) => !isSent(entry) && entry.step.kind === 'command' && this.#closesTask(entry.step.command.type));
         return scope.taskUsed;
       }
     }
@@ -6143,7 +6152,7 @@ class RunCore {
   async #checkpointBeforeDelivery(next: number, before: readonly OutboxEntry[]): Promise<void> {
     // The checkpoint of a task that ended a condition may open the wait that it ended.
     const allowed = this.#resolvesCondition() ? 'open_condition_wait' : null;
-    const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && entry.step.command.type !== allowed && NOT_CHECKPOINTABLE.has(entry.step.command.type));
+    const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && entry.step.command.type !== allowed && this.#closesTask(entry.step.command.type));
     if (closer !== undefined) {
       const { type } = (closer.step as Extract<Step, { kind: 'command' }>).command;
       throw this.#poison(
@@ -7625,9 +7634,9 @@ export class WorkflowContext {
    * step of the cleanup, and it never starts. {@link WorkflowContext.saga} has a
    * shield of its own.
    *
-   * A scope can't open after a signal or condition wait in the same
-   * workflow task, and a child workflow inside a group can't belong to
-   * one.
+   * Before Server 3.79.0, a scope can't open after a signal or condition wait
+   * in the same workflow task. A child workflow inside a group can't belong to
+   * a scope.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,

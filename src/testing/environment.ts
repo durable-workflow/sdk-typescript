@@ -703,6 +703,7 @@ export class WorkflowTestEnvironment {
     let scopes = opened;
     return {
       lateScopeDelivery: true,
+      checkpointWaits: true,
       openScope: () => ({ scope_id: `scope-${++scopes}` }),
       checkpoint: () => undefined,
       deliverScope: (request) => this.#deliverCancellation(run, request),

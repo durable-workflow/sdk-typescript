@@ -258,6 +258,8 @@ export interface WorkflowTaskRoutes {
    * lasts longer would leave the run stuck.
    */
   lateScopeDelivery?: boolean;
+  /** Whether a checkpoint takes an open signal or condition wait, so that a scope can open behind one. */
+  checkpointWaits?: boolean;
   /** Opens a cancellation scope (`cancellation-scopes/open`) and returns the scope id the Server assigned. */
   openScope(request: {
     sequence: number;

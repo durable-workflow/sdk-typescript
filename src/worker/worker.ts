@@ -1215,6 +1215,7 @@ export class Worker {
   #causeLimits: CauseLimits | null = null;
   /** Whether the Server delivers a scope's cancellation also after the scope's cleanup time. */
   #lateScopeDelivery = false;
+  #checkpointWaits = false;
   #causesWarned = false;
   /** The attempts that have an outcome. */
   readonly #reported = new WeakSet<ActivityTask>();
@@ -1525,6 +1526,7 @@ export class Worker {
     const served = objectBlock(answer['server_capabilities']);
     this.#causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
     this.#lateScopeDelivery = objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
+    this.#checkpointWaits = served?.['checkpoint_waits'] === true;
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
   }
@@ -3137,6 +3139,7 @@ export class Worker {
       error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
     return {
       lateScopeDelivery: this.#lateScopeDelivery,
+      checkpointWaits: this.#checkpointWaits,
       openScope: async (request) => {
         const answer = await route('open cancellation scope', 'cancellation-scopes/open', request);
         const scopeId = answer['scope_id'];

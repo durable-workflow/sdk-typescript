@@ -11,6 +11,10 @@
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
+- **A cancellation scope opens while a wait is open.** A workflow that started a wait for a signal
+  or a condition and then opened a scope, without awaiting the wait first, was refused, and the
+  run stood still. On Server 3.79.0 the scope opens. On an older Server the refusal names the
+  version.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.

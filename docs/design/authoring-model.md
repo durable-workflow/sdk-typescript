@@ -979,10 +979,12 @@ attempts, fires timers and closes children.
 - **Member branches make exactly one durable call.** Multi-step branches are
   refused with `group_member_extra_call`; see
   [Why a member branch makes one durable call](#why-a-member-branch-makes-one-durable-call).
-- **Scopes in the same task as a wait.** A scope cannot open after a signal
-  or condition wait, a local activity or a terminal command in the same task,
-  because Native cannot checkpoint those commands; it is refused with
-  `unsupported_operation`.
+- **Scopes in the same task as a wait.** The commands before a scope go to
+  Native in a checkpoint. From 3.79.0 on, it takes an open signal or condition
+  wait there (`checkpoint_waits` in its `server_capabilities`). On an older
+  Server, a scope that opens after such a wait in the same task is refused with
+  `unsupported_operation`, and the message names the version. A signal to
+  another workflow and a service operation can't be checkpointed on any Server.
 - **A scope opened after `scope.cancel()` in the same task** opens in the next
   one. A checkpoint can't carry `request_scope_cancellation` either, but Native
   creates another task after it. The task ends with the request, and the steps
