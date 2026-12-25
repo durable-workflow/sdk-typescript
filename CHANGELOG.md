@@ -7,7 +7,7 @@
   upgrade, read
   [Workflows that wait for months](https://durable-workflow.com/docs/deployment#long-waits).
 - **Runs that began before 0.7.0 have to finish before the upgrade.** Runs of 0.7.0 on
-  Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded. Runs
+  Server 3.77.1 go on, apart from the case under `ctx.now()` below. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded. Runs
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
@@ -37,6 +37,10 @@
   or a condition and then opened a scope, without awaiting the wait first, was refused, and the
   run stood still. On Server 3.79.0 the scope opens. On an older Server the refusal names the
   version.
+- **A run that is cancelled and gets a signal at the same time keeps its cleanup.** If the
+  signal's handler cancels a scope, and another worker then took the run over, its tasks could
+  fail with a `NondeterminismError` until the cleanup time was over. Runs that 0.7.0 recorded go
+  on.
 - **A run that was cancelled at a group with a child keeps its cleanup.** If a run was cancelled
   at `ctx.all([activity, child])`, or at another group with a child behind another step, and a
   worker then replayed it from the start, its tasks failed with a `NondeterminismError`. The rest
@@ -46,6 +50,19 @@
   signal's handler cancels a scope, and another worker then took the run over, its tasks could
   fail with a `NondeterminismError` until the cleanup time was over. Runs that 0.7.0 recorded go
   on.
+- **A cleanup that used to be broken off runs now, and can stop at a step it never reached
+  before.** This concerns workflows that clean up in `ctx.cancellationShield()` with steps made
+  through a cancellation scope, once the Server is 3.79.0. If the scope was cancelled, 0.7.0 broke
+  off such a cleanup without a word. Now it runs to its end. But four steps can't run in a scope,
+  in 0.7.0 neither: a child workflow in `scope.all()`, `scope.allSettled()` or `scope.race()`,
+  `scope.localActivity()`, `scope.serviceOperation()` and `scope.signalExternalWorkflow()`. If
+  the cleanup reaches one, the run stands still there. After five attempts, about 15 seconds,
+  `dw workflow:describe` and Waterline show the step, the scope, the line in your code and what
+  to write instead. Correct the code and restart the worker: the run goes on at this step, and
+  what has already run doesn't run again. If the run itself was cancelled, that has to happen
+  before the time for its cleanup is over.
+  **Before you upgrade,** look in your code for these calls on the `scope` that
+  `ctx.cancellationScope()` passes. The same calls on `ctx` are fine.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
@@ -72,7 +89,9 @@
   a timer or a child workflow that nobody had awaited ended while a workflow task ran a local
   activity or delivered a cancellation, a replay read that later time, and the first run
   hadn't. A run whose steps depended on it could stop with a `NondeterminismError`. The time
-  moves only with results that the workflow has gone on with now. Runs of 0.7.0 go on.
+  moves only with results that the workflow has gone on with now. If a run of 0.7.0 already
+  went another way because of the later time, it stops with that error. It goes on when a
+  worker with 0.7.0 takes it over.
 - **An update no longer stops a run whose task ended early.** If a workflow task got an update
   and delivered the cancellation of a scope, and then ended before the Server had its
   result, the next attempt left out the update's answer. The Server refused each attempt
@@ -113,8 +132,8 @@
   before it runs, and no attempt is lost any more. While the worker stays frozen, the activity
   can still wait for up to 300 seconds before another one gets it. With an older Server, the
   run can still fail.
-- **The refusal of a local activity in a cancellation scope says what to write instead:** an
-  ordinary activity, `scope.activity(...)`.
+- **The refusal of a step that can't run in a cancellation scope says what to write instead,** and
+  names the scope and the line of the call.
 - **A local activity beside a side effect ends in the same order on replay.** In
   `Promise.all([ctx.localActivity(price), ctx.sideEffect(now)])` the first run saw the local
   activity end first, and a replay the side effect. After a worker restart the run could stop

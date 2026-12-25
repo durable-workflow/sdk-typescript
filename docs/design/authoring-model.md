@@ -892,11 +892,7 @@ the shield is opened without `shield_parent`, so that it is still cancelled
 with its parent. Every scope opened
 during that time counts, also one that concurrent code outside the body opens.
 The cancellation of a scope is held back too while a shield that began in it
-runs, on a Server that advertises `cancellation_scopes.late_delivery` (3.79.0).
-An older Server refuses a delivery after the scope's cleanup time, and the run
-would never end, so there the cancellation arrives in the shield. A replay takes
-a recorded delivery where history has it, also in a shield, whatever the Server
-can do.
+runs. A replay takes a recorded delivery where history has it, also in a shield.
 The shield itself is local to the engine, as in the PHP, Python and Rust SDKs:
 no Server scope is opened for it, so it records nothing and replays the same way. Adding or removing a shield can
 still change where a cancellation is delivered, so it changes the replay of
@@ -980,11 +976,9 @@ attempts, fires timers and closes children.
   refused with `group_member_extra_call`; see
   [Why a member branch makes one durable call](#why-a-member-branch-makes-one-durable-call).
 - **Scopes in the same task as a wait.** The commands before a scope go to
-  Native in a checkpoint. From 3.79.0 on, it takes an open signal or condition
-  wait there (`checkpoint_waits` in its `server_capabilities`). On an older
-  Server, a scope that opens after such a wait in the same task is refused with
-  `unsupported_operation`, and the message names the version. A signal to
-  another workflow and a service operation can't be checkpointed on any Server.
+  Native in a checkpoint. A signal to another workflow and a service operation
+  can't be checkpointed, so a scope that opens after one of them in the same task
+  is refused with `unsupported_operation`.
 - **A scope opened after `scope.cancel()` in the same task** opens in the next
   one. A checkpoint can't carry `request_scope_cancellation` either, but Native
   creates another task after it. The task ends with the request, and the steps

@@ -74,21 +74,8 @@ const delays = {
   'deliver fails': /\/cancellation-scopes\/deliver$/,
 } as const;
 
-let late = false;
-
-before(async () => {
-  if (skip === false) {
-    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    late = /"late_delivery":true/.test(JSON.stringify(info));
-  }
-});
-
 describe('the cancellation of a scope that arrives after the cleanup time', { skip, concurrency: 6 }, () => {
   async function delivered(t: TestContext, wait: string, delay: keyof typeof delays, stickyCacheSize: number): Promise<void> {
-    if (!late) {
-      t.skip('the Server takes no scope delivery after the cleanup time');
-      return;
-    }
     const taskQueue = unique('ts-it-late-delivery');
     let back = Number.POSITIVE_INFINITY;
     let held = 0;

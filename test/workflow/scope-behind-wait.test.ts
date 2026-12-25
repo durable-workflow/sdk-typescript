@@ -23,7 +23,6 @@ async function replaysClean(definition: WorkflowDefinition<readonly unknown[], u
   assert.deepEqual(replayed.steps, []);
 }
 
-const takesWaits = (): WorkflowTaskRoutes & { checkpoints: number } => Object.assign(stubRoutes(), { checkpointWaits: true });
 
 function workflow(wait: (ctx: WorkflowContext) => PromiseLike<unknown>) {
   return defineWorkflow(
@@ -62,7 +61,7 @@ describe('A scope that opens while a wait is open', () => {
     test(`${name}: the checkpoint opens the wait, and the scope goes on`, async () => {
       const definition = workflow(wait);
       for (const mode of ['warm', 'cold'] as const) {
-        const routes = takesWaits();
+        const routes = stubRoutes();
         const { results, history } = await drive(definition, [(h) => h.complete(opens.length + 2, 'ready'), end], options({ routes }), mode);
         const first = results[0]?.steps ?? [];
         assert.deepEqual(names(first), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity'], JSON.stringify(results[0]));
@@ -79,18 +78,11 @@ describe('A scope that opens while a wait is open', () => {
 
     test(`${name}: a repeated task goes on behind the checkpoint of the first`, async () => {
       const definition = workflow(wait);
-      const fresh = (await drive(definition, [], options({ routes: takesWaits() }))).results[0]?.steps ?? [];
+      const fresh = (await drive(definition, [], options({ routes: stubRoutes() }))).results[0]?.steps ?? [];
       for (const sent of [1, 2]) {
-        const again = await drive(definition, [], options({ routes: takesWaits() }), 'cold', (history) => void history.record(fresh.slice(0, sent)));
+        const again = await drive(definition, [], options({ routes: stubRoutes() }), 'cold', (history) => void history.record(fresh.slice(0, sent)));
         assert.deepEqual(again.results[0]?.steps, fresh.slice(sent), `${sent}`);
       }
-    });
-
-    test(`${name}: on an older Server the refusal names the version`, async () => {
-      const { results } = await drive(workflow(wait), [], options({ routes: stubRoutes() }));
-      const [first] = results;
-      assert.ok(first?.outcome === 'refused', JSON.stringify(first));
-      assert.match(first.refusal.message, /a cancellation scope was opened after .*wait.* before Server 3\.79\.0\. Open the scope before it/);
     });
   }
 
@@ -110,7 +102,7 @@ describe('A scope that opens while a wait is open', () => {
       history.complete(1, 'ready');
       before = [...history.events];
     };
-    const { results } = await drive(definition, [goOn], options({ routes: takesWaits() }));
+    const { results } = await drive(definition, [goOn], options({ routes: stubRoutes() }));
     assert.deepEqual(names(results[1]?.steps ?? []), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
     const replayed = await replay(definition, before);
     assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
@@ -131,7 +123,7 @@ describe('A scope that opens while a wait is open', () => {
       { signals: [note] },
     );
     for (const mode of ['warm', 'cold'] as const) {
-      const { results, history } = await drive(definition, [(h) => h.signal('test.note'), (h) => h.complete(3, 'ready')], options({ routes: takesWaits() }), mode);
+      const { results, history } = await drive(definition, [(h) => h.signal('test.note'), (h) => h.complete(3, 'ready')], options({ routes: stubRoutes() }), mode);
       assert.deepEqual(names(results[0]?.steps ?? []), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
       const last = results.at(-1);
       assert.deepEqual(last?.outcome === 'completed' ? last.result : JSON.stringify(last), ['ready', true]);
@@ -146,7 +138,7 @@ describe('A scope that opens while a wait is open', () => {
       await ctx.cancellationScope((scope) => scope.activity(prepare));
       await waiting;
     });
-    const [first] = (await drive(definition, [], options({ routes: takesWaits() }))).results;
+    const [first] = (await drive(definition, [], options({ routes: stubRoutes() }))).results;
     assert.ok(first?.outcome === 'refused' && /after signal_external_workflow .*cannot carry signal_external_workflow\. Open/.test(first.refusal.message), JSON.stringify(first));
   });
 });

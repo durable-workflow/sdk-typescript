@@ -5,7 +5,7 @@ Runs the shared
 with the SDK packed from this checkout and a published Native image:
 
 ```sh
-scripts/conformance/decode_recovery/run.sh ghcr.io/durable-workflow/server:3.78.0 results/decode-recovery
+scripts/conformance/decode_recovery/run.sh ghcr.io/durable-workflow/server:3.79.0 results/decode-recovery
 ```
 
 `run.sh` packs and installs the SDK (or installs `DR_TARBALL`, which may be

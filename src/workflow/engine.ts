@@ -186,12 +186,6 @@ const CALL_KIND: Record<OpKind, string> = {
 /** The fences a run delivery records before `CooperativeCancellationDelivered`. */
 const RUN_DELIVERY_FENCES: ReadonlySet<string> = new Set(['ActivityCancelled', 'TimerCancelled', 'SignalWaitCancelled', 'ConditionWaitCancelled']);
 
-/** The first Server whose checkpoints open a wait. */
-const CHECKPOINT_WAITS_SERVER_VERSION = '3.79.0';
-
-/** Commands that a checkpoint takes from {@link CHECKPOINT_WAITS_SERVER_VERSION} on. */
-const WAIT_COMMANDS: ReadonlySet<string> = new Set(['open_signal_wait', 'open_condition_wait', 'a signal or condition wait']);
-
 /** Commands a scope-prefix checkpoint cannot carry: they close the turn or report an outcome. */
 const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
   'complete_workflow',
@@ -1546,8 +1540,6 @@ class RunCore {
   #namedAtOnce: OpState[] = [];
   /** The recorded ends of conditions by the last event that the task had which found them true. */
   readonly #foundTrue = new Map<number, HistoryEvent[]>();
-  /** Where replay last went on from one. */
-  #foundTrueAt = -1;
   /** Waits that settled as they were created and sent nothing: a condition that already held, or a wait that took a signal applied earlier. */
   #heldWaits = new WeakMap<DurablePromise<unknown>, HeldWait>();
   /** Calls made in a scope that was already cancelled: rejected at once, never sent. */
@@ -1600,19 +1592,13 @@ class RunCore {
   #nondeterminism: NondeterminismError | null = null;
   #signalCleanup: SignalCleanup | null = null;
   readonly rootScope: ScopeState;
-  /** What `ctx.now()` returned in 0.7.0: it also counted results that the workflow had not awaited. */
-  #earlierNow: number | null = null;
-  readonly #earlierClock: boolean;
-  /** Whether workflow code read a time that 0.7.0 would have read differently. */
-  clocksDiffer = false;
 
-  constructor(definition: WorkflowDefinition<readonly unknown[], unknown>, options: WorkflowRunOptions, earlierClock = false) {
+  constructor(definition: WorkflowDefinition<readonly unknown[], unknown>, options: WorkflowRunOptions) {
     if (definition === null || typeof definition !== 'object' || definition.kind !== 'workflow') {
       throw new TypeError('WorkflowRun needs a definition from defineWorkflow(name, run)');
     }
     this.#definition = definition;
     this.#options = options;
-    this.#earlierClock = earlierClock;
     this.#stagedPatches = checkStagedPatchIds('stagedPatchIds', options.stagedPatchIds ?? []);
     this.#scheduler = options.scheduler ?? defaultScheduler();
     this.rootScope = this.#newScope(null, false);
@@ -2145,7 +2131,6 @@ class RunCore {
       return false;
     }
     this.#appliedAhead.add(event.sequence);
-    this.#foundTrueAt = this.#cursor;
     this.#enterTurnOf(event);
     this.#applyConditionSatisfied(event, event.payload['sequence']);
     return true;
@@ -2546,7 +2531,6 @@ class RunCore {
   #start(): void {
     const definition = this.#definition as WorkflowDefinition<readonly unknown[], unknown>;
     this.#now = instant(this.#options.startedAt);
-    this.#earlierNow = this.#now;
     const ctx = new WorkflowContext(this, this.rootScope);
     // The executor turns a synchronous throw from a non-async workflow
     // function into a rejection, so both end in #finish as a failure.
@@ -2706,7 +2690,7 @@ class RunCore {
       return promise;
     }
     if (!scope.root) {
-      this.#admitScopeMember(kind, member !== null, label);
+      this.#admitScopeMember(scope, kind, member !== null, label);
     }
     const op: OpState = {
       kind,
@@ -2754,12 +2738,12 @@ class RunCore {
   }
 
   /** Refuses, before anything is sent, a scope member that the Server does not admit. */
-  #admitScopeMember(kind: OpKind, grouped: boolean, label: string): void {
+  #admitScopeMember(scope: ScopeState, kind: OpKind, grouped: boolean, label: string): void {
     if (kind === 'service') {
-      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot run in a cancellation scope: the Server does not admit a service operation there`));
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} was called through ${nameOf(scope)}, where a service operation can't run. Call it outside the scope: ctx.serviceOperation(...)`));
     }
     if (kind === 'child' && grouped) {
-      throw this.#poison(new WorkflowShapeError('unsupported_group_member', `${label} cannot be grouped in a cancellation scope: the Server does not admit a grouped child workflow there`));
+      throw this.#poison(new WorkflowShapeError('unsupported_group_member', `${label} belongs to ${nameOf(scope)}, where a child workflow can't be in a group. ${GROUPED_CHILD_ADVICE}`));
     }
   }
 
@@ -2995,7 +2979,10 @@ class RunCore {
     }
     if (op.kind === 'child' && !combinator.scope.root) {
       throw this.#poison(
-        new WorkflowShapeError('unsupported_group_member', `${combinator.label} member ${index} (${op.label}) cannot be grouped in a cancellation scope: the Server does not admit a grouped child workflow there`),
+        new WorkflowShapeError(
+          'unsupported_group_member',
+          `${combinator.label} member ${index} (${op.label}) belongs to ${nameOf(combinator.scope)}, where a child workflow can't be in a group${calledAt(callSite(combinator.type === 'selection' ? WorkflowContext.prototype.race : combinator.policy === 'settle' ? WorkflowContext.prototype.allSettled : WorkflowContext.prototype.all))}. ${GROUPED_CHILD_ADVICE}`,
+        ),
       );
     }
     if (op.scope !== combinator.scope) {
@@ -3520,7 +3507,7 @@ class RunCore {
     scope = this.#target(scope);
     const label = `service operation ${String(fields['endpoint_name'])}/${String(fields['service_name'])}/${String(fields['operation_name'])}`;
     if (!scope.root) {
-      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} was called in a cancellation scope; Native does not admit start_service_operation as a scope member. Call it outside the scope`));
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} was called through ${nameOf(scope)}, where a service operation can't run${calledAt(callSite(WorkflowContext.prototype.serviceOperation))}. Call it outside the scope: ctx.serviceOperation(...)`));
     }
     return this.createOp(scope, null, 'service', fields, label);
   }
@@ -3592,7 +3579,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `${label} was sent in a cancellation scope; Native does not admit signal_external_workflow as a scope member. Send it outside the scope`,
+          `${label} was sent through ${nameOf(scope)}, where a signal to another workflow can't be sent${calledAt(callSite(WorkflowContext.prototype.signalExternalWorkflow))}. Send it outside the scope: ctx.signalExternalWorkflow(...)`,
         ),
       );
     }
@@ -3612,7 +3599,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `${label} was called through a cancellation scope, where a local activity can't run. Use an ordinary activity there: scope.activity(...), with the same reference. Or run the local activity outside the scope: ctx.localActivity(...)`,
+          `${label} was called through ${nameOf(scope)}, where a local activity can't run${calledAt(callSite(WorkflowContext.prototype.localActivity))}. Use an ordinary activity there: scope.activity(...), with the same reference. Or run the local activity outside the scope: ctx.localActivity(...)`,
         ),
       );
     }
@@ -4324,7 +4311,6 @@ class RunCore {
    * not have seen it, as history can list it before what the task did.
    */
   #advanceOn(promise: DurablePromise<unknown>, at: number | null): void {
-    this.#earlierNow = later(this.#earlierNow, at);
     if (!inspect(promise).settled) {
       onReceived(promise, () => {
         this.#now = later(this.#now, at);
@@ -4355,8 +4341,7 @@ class RunCore {
 
   /** Reads the replay-safe clock. */
   now(): Date {
-    this.clocksDiffer ||= !Object.is(this.#now, this.#earlierNow);
-    const now = this.#earlierClock ? this.#earlierNow : this.#now;
+    const now = this.#now;
     if (now === null || Number.isNaN(now)) {
       const problem =
         now === null
@@ -4454,11 +4439,9 @@ class RunCore {
    */
   #checkScopeOpenings(): void {
     let closer: string | null = null;
-    // The checkpoint of a task that ended a condition may open other waits.
-    const waits = this.#resolvesCondition() || this.#foundTrueAt === this.#cursor;
     for (const entry of this.#outbox) {
       const type = entry.activation === this.#activation && entry.checkpointed !== true && entry.step.kind === 'command' ? entry.step.command.type : null;
-      if (type !== null && type !== 'request_scope_cancellation' && this.#closesTask(type) && !(type === 'open_condition_wait' && (waits || this.#opensNamed(entry))) && !this.#recordedAhead(entry)) {
+      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type) && !this.#recordedAhead(entry)) {
         closer = type;
       }
     }
@@ -4472,25 +4455,10 @@ class RunCore {
         continue;
       }
       const type = this.#endsAtOnce(slot) ? null : slotCommandType(slot);
-      if (type !== null && type !== 'request_scope_cancellation' && this.#closesTask(type)) {
+      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type)) {
         closer = type;
       }
     }
-  }
-
-  /**
-   * Whether a step of this type can't go to the Server in a checkpoint, only
-   * with the end of the task. A replay without a Server sends nothing, and
-   * doesn't know what the Server takes.
-   */
-  #closesTask(type: string): boolean {
-    return NOT_CHECKPOINTABLE.has(type) || (WAIT_COMMANDS.has(type) && this.#routes !== undefined && this.#routes.checkpointWaits !== true);
-  }
-
-  /** Whether history has the condition that `entry` opens as named by the task that opened it. */
-  #opensNamed({ sequence }: OutboxEntry): boolean {
-    const opening = this.#lookahead('ConditionWaitOpened', sequence);
-    return opening !== undefined && this.#openedAndNamed(opening);
   }
 
   /** Whether `slot` is a condition, or a race with one, that is true at once: its end stands right behind its opening. */
@@ -4512,7 +4480,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}${WAIT_COMMANDS.has(closer) ? ` before Server ${CHECKPOINT_WAITS_SERVER_VERSION}` : ''}. Open the scope before it, or after waiting for an activity or a timer`,
+          `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}. Open the scope before it, or after waiting for an activity or a timer`,
         ),
       );
     }
@@ -5983,12 +5951,11 @@ class RunCore {
 
   /**
    * Whether the scope's cancellation is still to be delivered and no shield
-   * holds it back: one that began in the scope, on a Server that takes the
-   * delivery at any time. A delivery that history records is replayed where it
-   * is, also in a shield.
+   * that began in the scope holds it back. A delivery that history records is
+   * replayed where it is, also in a shield.
    */
   #scopeCancellationWaits(scope: ScopeState): boolean {
-    return this.#scopePending(scope) && !(this.#routes?.lateScopeDelivery === true && [...this.#shields].some((shield) => shield > scope.openedAt));
+    return this.#scopePending(scope) && ![...this.#shields].some((shield) => shield > scope.openedAt);
   }
 
   /** Whether `event`, a cancellation fence, belongs to the run delivery recorded right after it. */
@@ -6043,7 +6010,7 @@ class RunCore {
       if (waiting !== null && waiting.at >= 0) {
         const follow = this.#outbox.length - waiting.at > waiting.boundary.sequence_span;
         const first = this.#outbox.slice(0, follow ? undefined : waiting.at);
-        scope.taskUsed ||= !first.some((entry) => !isSent(entry) && entry.step.kind === 'command' && this.#closesTask(entry.step.command.type));
+        scope.taskUsed ||= !first.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
         return scope.taskUsed;
       }
     }
@@ -6117,7 +6084,7 @@ class RunCore {
       // Steps of the scope that follow the wait would have to go with it, so all are sent.
       // If one of them can only be sent by the end of the task, the delivery comes after the wait.
       if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
-        return this.#outbox.some((entry) => !isSent(entry) && entry.step.kind === 'command' && this.#closesTask(entry.step.command.type)) ? 'none' : this.#deliverStarted(scope);
+        return this.#outbox.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type)) ? 'none' : this.#deliverStarted(scope);
       }
       if (waiting.before > 0) {
         return this.#deliverAfter(scope, waiting);
@@ -6185,9 +6152,7 @@ class RunCore {
 
   /** Sends `before` by themselves. `next` is the sequence after them. */
   async #checkpointBeforeDelivery(next: number, before: readonly OutboxEntry[]): Promise<void> {
-    // The checkpoint of a task that ended a condition may open the wait that it ended.
-    const allowed = this.#resolvesCondition() ? 'open_condition_wait' : null;
-    const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && entry.step.command.type !== allowed && this.#closesTask(entry.step.command.type));
+    const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
     if (closer !== undefined) {
       const { type } = (closer.step as Extract<Step, { kind: 'command' }>).command;
       throw this.#poison(
@@ -6942,6 +6907,13 @@ function forgotten(op: OpState): boolean {
   }
   return op.combinator === null ? !consumed(op.promise) : !op.combinator.nested && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
 }
+
+/** The scope, for a message. It has no ID before the Server has opened it. */
+function nameOf(scope: ScopeState): string {
+  return scope.id === null ? 'a cancellation scope' : `cancellation scope ${scope.id}`;
+}
+
+const GROUPED_CHILD_ADVICE = "Await the child by itself there: await scope.child(...). Or make the whole group outside the scope: call it on ctx, with members made with ctx";
 
 /** Where a step was called, for a message: ` (called at …/order.ts:12:9)`. */
 function calledAt(call: CallSite): string {
@@ -8477,15 +8449,11 @@ export class SelectionHandle<T> extends DurablePromise<SelectionResult<T>> {
  * history so far and returns the steps to send.
  */
 export class WorkflowRun {
-  #core: RunCore;
-  /** Makes a run that reads the time as 0.7.0 did, until the first activation. */
-  #withEarlierClock: (() => RunCore) | null;
+  readonly #core: RunCore;
 
   constructor(definition: WorkflowDefinition<readonly never[], unknown>, options: WorkflowRunOptions = {}) {
     // Any typed definition is accepted, as Worker's `workflows` option does.
-    const core = (earlierClock: boolean): RunCore => new RunCore(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, options, earlierClock);
-    this.#core = core(false);
-    this.#withEarlierClock = () => core(true);
+    this.#core = new RunCore(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, options);
   }
 
   /**
@@ -8497,24 +8465,8 @@ export class WorkflowRun {
    * {@link UnsupportedWorkflowPatchError}, before any workflow code runs,
    * when history records a staged patch `options.stagedPatchIds` lacks.
    */
-  async activate(history: readonly HistoryEvent[], task?: TaskStart, routes?: WorkflowTaskRoutes, turns?: WorkflowTurns): Promise<ActivationResult> {
-    const withEarlierClock = this.#withEarlierClock;
-    this.#withEarlierClock = null;
-    const result = await this.#core.activate(history, task, routes, turns);
-    if (result.outcome !== 'nondeterminism' || withEarlierClock === null || !this.#core.clocksDiffer) {
-      return result;
-    }
-    // A run of 0.7.0 may have gone another way because of the time that it read.
-    this.#core.dispose();
-    const core = this.#core;
-    this.#core = withEarlierClock();
-    const earlier = await this.#core.activate(history, task, routes, turns);
-    if (earlier.outcome === 'nondeterminism') {
-      this.#core.dispose();
-      this.#core = core;
-      return result;
-    }
-    return earlier;
+  activate(history: readonly HistoryEvent[], task?: TaskStart, routes?: WorkflowTaskRoutes, turns?: WorkflowTurns): Promise<ActivationResult> {
+    return this.#core.activate(history, task, routes, turns);
   }
 
   /**

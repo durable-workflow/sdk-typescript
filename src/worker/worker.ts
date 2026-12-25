@@ -640,14 +640,10 @@ function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number
   return Number.isFinite(left) && left > 0 ? sentAt + left : null;
 }
 
-/**
- * Whether the Server only reserves an activity for a worker that confirms it.
- * Servers before 3.79.0 do, but refuse to start a reserved step of a shield in
- * a cancelled run, so the worker doesn't ask them to.
- */
+/** Whether the Server only reserves an activity for a worker that confirms it. */
 function reservesActivities(served: Record<string, unknown> | null): boolean {
   const delivery = objectBlock(served?.[ACTIVITY_DELIVERY]);
-  return delivery?.['supported'] === true && delivery['version'] === 1 && objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
+  return delivery?.['supported'] === true && delivery['version'] === 1;
 }
 
 /** Whether a request about a claimed task is repeated after this failure. */
@@ -1238,10 +1234,7 @@ export class Worker {
   #confirmedStalePolls = 0;
   /** The limits of the failure causes the Server takes, or null when it is set to take none. */
   #causeLimits: CauseLimits | null = null;
-  /** Whether the Server delivers a scope's cancellation also after the scope's cleanup time. */
-  #lateScopeDelivery = false;
   #reservesActivities = false;
-  #checkpointWaits = false;
   #causesWarned = false;
   /** The attempts that have an outcome. */
   readonly #reported = new WeakSet<ActivityTask>();
@@ -1560,9 +1553,7 @@ export class Worker {
     });
     const served = objectBlock(answer['server_capabilities']);
     this.#causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
-    this.#lateScopeDelivery = objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
     this.#reservesActivities = reservesActivities(served);
-    this.#checkpointWaits = served?.['checkpoint_waits'] === true;
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
   }
@@ -3239,8 +3230,6 @@ export class Worker {
     const pending = (error: unknown): boolean =>
       error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
     return {
-      lateScopeDelivery: this.#lateScopeDelivery,
-      checkpointWaits: this.#checkpointWaits,
       openScope: async (request) => {
         const answer = await route('open cancellation scope', 'cancellation-scopes/open', request);
         const scopeId = answer['scope_id'];

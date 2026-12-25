@@ -13,13 +13,6 @@ const approve = defineSignal<[]>('behind.approve');
 const deny = defineSignal<[]>('behind.deny');
 const ready = defineSignal<[]>('behind.ready');
 
-let supported = false;
-before(async () => {
-  if (skip === false) {
-    supported = /"checkpoint_waits":true/.test(JSON.stringify(await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' })));
-  }
-});
-
 const waits: Record<string, (ctx: WorkflowContext, state: { ready: boolean }) => PromiseLike<unknown>> = {
   signal: (ctx) => ctx.waitForSignal(approve),
   'signal with a time limit': (ctx) => ctx.waitForSignal(approve, { timeout: 60 }),
@@ -62,10 +55,6 @@ describe('a scope or a local activity behind an open wait', { skip, concurrency:
       for (const when of ['early', 'late', 'cancelled'] as const) {
         for (const stickyCacheSize of [100, 0]) {
           test(`${wait}, ${then}, ${when}, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async (t) => {
-            if (!supported) {
-              t.skip('the Server opens no wait in a checkpoint');
-              return;
-            }
             const taskQueue = unique('behind');
             await withWorker({ taskQueue, workflows: [flow], activities, stickyCacheSize }, async () => {
               const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [wait, then] });

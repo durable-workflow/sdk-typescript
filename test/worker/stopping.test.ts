@@ -21,7 +21,7 @@ const flow = defineWorkflow(
   { queries: [state], updates: [change], updateValidators: [change] },
 );
 const run = { workflow_id: 'wf-1', run_id: 'one', workflow_type: 'test.flow', lease_owner: 'worker-1', workflow_arguments: encodeArguments([]), history_events: [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }] };
-const RESERVES = { activity_delivery_release_v1: { supported: true, version: 1, receipt_retention_seconds: 600 }, cancellation_scopes: { supported: true, late_delivery: true } };
+const RESERVES = { activity_delivery_release_v1: { supported: true, version: 1, receipt_retention_seconds: 600 } };
 
 const POLLS = ['/worker/workflow-tasks/poll', '/worker/query-tasks/poll', '/worker/update-validation-tasks/poll', '/worker/activity-tasks/poll'];
 

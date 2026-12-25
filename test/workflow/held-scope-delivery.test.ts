@@ -52,7 +52,6 @@ describe('a scope whose delivery waits for a child', () => {
         };
         const routes: WorkflowTaskRoutes = {
           ...stubRoutes(),
-          lateScopeDelivery: true,
           deliverScope: (request) => {
             asked = waits ? request : null;
             if (!waits) {

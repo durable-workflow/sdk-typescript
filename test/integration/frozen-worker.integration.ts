@@ -32,14 +32,6 @@ async function idle(queue: string, kind: 'activity' | 'workflow'): Promise<{ chi
   return { child, log: () => text };
 }
 
-let confirms = false;
-before(async () => {
-  if (skip === false) {
-    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    confirms = /"late_delivery":true/.test(JSON.stringify(info));
-  }
-});
-
 describe('a worker that stands still while it waits for work', { skip, concurrency: true }, () => {
   /** Freezes a worker for `kind`, starts the workflow, and lets the frozen worker get the task. */
   async function frozen(t: TestContext, kind: 'activity' | 'workflow', body: (run: { queue: string; child: ChildProcess; at: number; ends: () => Promise<number> }) => Promise<void>): Promise<void> {
@@ -67,10 +59,6 @@ describe('a worker that stands still while it waits for work', { skip, concurren
   }
 
   test('an activity with a single attempt runs once, soon after the worker goes on', { timeout: 200_000 }, async (t) => {
-    if (!confirms) {
-      t.skip('the worker confirms activities only on Server 3.79.0 and later');
-      return;
-    }
     let starts = 0 as number;
     const activities = [
       implementActivity(step, async () => {
