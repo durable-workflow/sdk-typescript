@@ -295,6 +295,29 @@ describe('cancellation and timeouts', () => {
     await assert.rejects(handle.result(), WorkflowFailedError);
   });
 
+  test('Promise.all over steps: each has its result, and a cancellation stops every child', async () => {
+    const child = defineWorkflow('child', async (ctx, days: number) => {
+      await ctx.sleep(days * DAY);
+      return days;
+    });
+    const parent = defineWorkflow('parent', async (ctx) => await Promise.all([1, 3, 2].map(async (days) => ({ days: await ctx.child(child, { args: [days], cancellationPolicy: 'wait_cancellation_completed' }), greeting: await ctx.activity(greet, String(days)) }))));
+    const start = async () => {
+      const env = new WorkflowTestEnvironment({ workflows: [child] });
+      env.mockActivity(greet, (_ctx, name) => `hello ${name}`);
+      return { env, handle: await env.start(parent) };
+    };
+    const finished = await start();
+    assert.deepEqual(await finished.handle.result(), [1, 3, 2].map((days) => ({ days, greeting: `hello ${days}` })));
+    const { env, handle } = await start();
+    await env.sleep(1.5 * DAY);
+    await handle.cancel('enough');
+    await assert.rejects(handle.result(), /cancel/i);
+    const events = kinds(handle.history());
+    assert.equal(events.filter((kind) => kind === 'ChildRunCompleted').length, 1);
+    assert.equal(events.filter((kind) => kind === 'ChildRunCancelled').length, 2, events.join());
+    assert.equal((await replay(parent, handle.history())).outcome, 'failed');
+  });
+
   test('a signal during a cancellation that waits for a child', async () => {
     const stop = defineSignal<[]>('stop');
     const child = defineWorkflow('child', async (ctx) => {

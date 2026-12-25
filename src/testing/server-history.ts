@@ -449,6 +449,14 @@ export class ServerHistory {
     return this.add(`ServiceCall${outcome}`, { ...this.serviceCall(sequence), status: outcome.toLowerCase(), ...fields });
   }
 
+  /** Records what a task sends through a route while it still runs. */
+  recordRoute(step: Extract<Step, { kind: 'route' }>): this {
+    const claimed = this.#claimed;
+    this.record([step]);
+    this.#claimed = claimed;
+    return this;
+  }
+
   /** Records the steps one task sent, as Native would. */
   record(steps: readonly Step[]): this {
     const claimed = this.#claimed ?? { through: this.events.length, at: this.now };
@@ -488,6 +496,9 @@ export class ServerHistory {
           this.#propagate(step.scope_id);
         } else if (step.route === 'deliver-cancellation') {
           // Native fences the boundary before it records the delivery.
+          for (const other of step.awaited ?? []) {
+            this.#fence({ sequence: other, call_kind: 'awaited', sequence_span: 1 }, null);
+          }
           this.#fence({ sequence: step.sequence, call_kind: step.call_kind, sequence_span: step.sequence_span ?? 1 }, null);
           this.add('CooperativeCancellationDelivered', {
             workflow_command_id: this.runCancellation,
@@ -496,6 +507,7 @@ export class ServerHistory {
             sequence_span: step.sequence_span ?? 1,
             ...(step.operation_sequence === undefined ? {} : { operation_sequence: step.operation_sequence }),
             operation_sequence_span: step.operation_sequence_span ?? 1,
+            ...(step.awaited === undefined ? {} : { awaited: step.awaited }),
           });
           this.#propagate('root');
         }

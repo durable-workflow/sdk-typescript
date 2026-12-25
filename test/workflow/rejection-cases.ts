@@ -119,10 +119,20 @@ const targeted: Array<[string, () => Promise<void>]> = [
     },
   ],
   [
-    'native Promise.race over durable promises is refused without a rejection',
+    'every branch of a native Promise.all fails',
+    async () => {
+      const definition = workflow('rejection.native-all', async (ctx) => {
+        await Promise.all([ctx.activity(a), (async () => ctx.activity(b))()]);
+      });
+      const { results } = await drive(definition, [(history) => history.fail(1, 'first').fail(2, 'second')]);
+      assert.equal(results.at(-1)?.outcome, 'failed');
+    },
+  ],
+  [
+    'native Promise.race over a condition is refused without a rejection',
     async () => {
       const definition = workflow('rejection.native-race', async (ctx) => {
-        await Promise.race([ctx.activity(a), ctx.activity(b)]);
+        await Promise.race([ctx.condition('ready', () => false), ctx.activity(b)]);
       });
       const run = new WorkflowRun(definition, options());
       const result = await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);

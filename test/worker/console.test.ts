@@ -9,7 +9,7 @@ import { defineActivity, defineWorkflow, encodeArguments, implementActivity, Wor
 import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
 
 const charge = defineActivity<[], string>('test.charge');
-const broken = defineWorkflow('test.broken', async (ctx) => Promise.all([ctx.activity(charge), ctx.activity(charge)]));
+const broken = defineWorkflow('test.broken', async (ctx) => Promise.all([ctx.condition('ready', () => false), ctx.activity(charge)]));
 
 async function printed(t: TestContext, options: Partial<WorkerOptions>): Promise<string[]> {
   const lines: string[] = [];

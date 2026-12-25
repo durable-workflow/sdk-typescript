@@ -712,14 +712,14 @@ export class WorkflowTestEnvironment {
   }
 
   /**
-   * Delivers a cancellation at a call: a child or an activity whose policy
-   * says so is asked to stop, and the delivery waits until it has.
+   * Delivers a cancellation at what the workflow awaits: a child or an activity
+   * whose policy says so is asked to stop, and the delivery waits until it has.
    */
-  #deliverCancellation(run: TestRun, request: { sequence: number; sequence_span?: number; operation_sequence?: number | null; operation_sequence_span?: number }): DeliveryAnswer {
+  #deliverCancellation(run: TestRun, request: { sequence: number; sequence_span?: number; operation_sequence?: number | null; operation_sequence_span?: number; awaited?: readonly number[] }): DeliveryAnswer {
     const first = request.operation_sequence ?? request.sequence;
     const span = Math.max(request.operation_sequence_span ?? 1, request.sequence_span ?? 1);
     let delivered = true;
-    for (let sequence = first; sequence < first + span; sequence++) {
+    for (const sequence of new Set([...Array.from({ length: span }, (_, index) => first + index), ...(request.awaited ?? [])])) {
       const child = run.children.get(sequence);
       if (child !== undefined && !child.closed && this.#stopChild(run, sequence, child)) {
         delivered = false;

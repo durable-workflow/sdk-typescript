@@ -1203,6 +1203,8 @@ export class Worker {
   readonly #workflows = new Map<string, WorkflowDefinition<readonly unknown[], unknown>>();
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
   readonly #logger: WorkerLogger;
+  /** Whether the Server cancels every step that a workflow awaits at once. */
+  #awaitsSteps = false;
   readonly #cache: RunCache;
   readonly #sticky = new StickyState({
     onEvict: (runId) => {
@@ -1558,6 +1560,7 @@ export class Worker {
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
     });
     const served = objectBlock(answer['server_capabilities']);
+    this.#awaitsSteps = served?.['cancellation_awaited_steps'] === true;
     this.#causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
     this.#lateScopeDelivery = objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
     this.#reservesActivities = reservesActivities(served);
@@ -1587,7 +1590,7 @@ export class Worker {
 
   /** What workflow code can't use on this worker. */
   #missing(): readonly HostFeature[] {
-    return this.#workerSessionsConfig === null ? ['worker_sessions'] : [];
+    return [...(this.#workerSessionsConfig === null ? (['worker_sessions'] as const) : []), ...(this.#awaitsSteps ? [] : (['awaited_steps'] as const))];
   }
 
   /**

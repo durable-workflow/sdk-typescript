@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **`Promise.all` works over activities, timers, child workflows and signals,** and so do
+  `Promise.allSettled`, `Promise.race` and `Promise.any`. Each branch can have several steps:
+
+  ```ts
+  const ship = async (item: Item) => {
+    const label = await ctx.activity(printLabel, item);
+    return await ctx.activity(handOver, label);
+  };
+  await Promise.all(order.items.map(ship));
+  ```
+
+  If the run is cancelled, every branch gets a `CancelledError`. This needs Server 3.79.0. On
+  an older Server the task is refused as before, and the message names the version. A run
+  that stands still because of that refusal goes on after the upgrade. `ctx.all()` and
+  `ctx.race()` stay the way to wait for conditions, to cancel the other steps when one fails,
+  and to record which step won.
 - **Workflows that wait for months:** an open run goes on after an upgrade to the next minor
   version. A run that began two minor versions earlier may stop with an error. Before you
   upgrade, read

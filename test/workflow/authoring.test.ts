@@ -204,15 +204,15 @@ describe('ordering rules', () => {
 });
 
 describe('refusals before any step', () => {
-  test('native Promise.all, race, any and allSettled over durable promises are refused', async () => {
+  test('native Promise.all, race, any and allSettled over conditions are refused', async () => {
     for (const combine of [
-      (ps: PromiseLike<string>[]) => Promise.all(ps),
-      (ps: PromiseLike<string>[]) => Promise.race(ps),
-      (ps: PromiseLike<string>[]) => Promise.any(ps),
-      (ps: PromiseLike<string>[]) => Promise.allSettled(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.all(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.race(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.any(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.allSettled(ps),
     ]) {
       const result = await firstTask(async (ctx) => {
-        await combine([ctx.activity(a), ctx.activity(b)]);
+        await combine([ctx.condition('ready', () => false), ctx.activity(b)]);
       });
       assert.equal(refusal(result), 'ungrouped_concurrent_await');
     }
@@ -226,14 +226,17 @@ describe('refusals before any step', () => {
       assert.equal(refusal(result), 'ungrouped_concurrent_await');
       return result.outcome === 'refused' ? result.refusal.message : '';
     };
-    assert.match(await say((ctx) => Promise.all([ctx.activity(a), ctx.activity(b)])), /Use ctx\.all, ctx\.allSettled, ctx\.race or ctx\.any/);
+    const older = await firstTask((ctx) => Promise.all([ctx.activity(a), ctx.activity(b)]), { missing: ['awaited_steps'] });
+    assert.equal(refusal(older), 'unsupported_capability');
+    assert.match(older.outcome === 'refused' ? older.refusal.message : '', /Use ctx\.all, ctx\.allSettled, ctx\.race or ctx\.any/);
+    assert.match(await say((ctx) => Promise.all([ctx.activity(a), ctx.condition('ready', () => false)])), /Use ctx\.all, ctx\.allSettled, ctx\.race or ctx\.any for a condition/);
     // The combinators refuse these, so the advice is not to use one.
     const alone: Array<[string, (ctx: WorkflowContext) => PromiseLike<unknown>]> = [
       ['local activity test.local', (ctx) => ctx.localActivity(local)],
       ['signal test.remote to workflow order-1', (ctx) => ctx.signalExternalWorkflow('order-1', remote)],
     ];
     for (const [label, call] of alone) {
-      for (const both of [(ctx: WorkflowContext) => [ctx.activity(a), call(ctx)], (ctx: WorkflowContext) => [call(ctx), ctx.activity(a)]]) {
+      for (const both of [(ctx: WorkflowContext) => [ctx.condition('ready', () => false), call(ctx)], (ctx: WorkflowContext) => [ctx.activity(a), call(ctx)], (ctx: WorkflowContext) => [call(ctx), ctx.activity(a)]]) {
         const message = await say((ctx) => Promise.all(both(ctx)));
         assert.ok(message.includes(`Await ${label} on its own, before or after the other steps`), message);
         assert.doesNotMatch(message, /Use ctx\.all/);
@@ -246,8 +249,8 @@ describe('refusals before any step', () => {
     const waits = await firstTask(async (ctx) => {
       ctx.child(child).catch(() => undefined);
       await ctx.sleep(60);
-    });
-    assert.equal(refusal(waits), 'ungrouped_concurrent_await');
+    }, { missing: ['awaited_steps'] });
+    assert.equal(refusal(waits), 'unsupported_capability');
     assert.match(waits.outcome === 'refused' ? waits.refusal.message : '', /A \.then\(\) or \.catch\(\) on a step counts as waiting for it: .* call \.ignore\(\) instead/);
 
     const unhandled: unknown[] = [];

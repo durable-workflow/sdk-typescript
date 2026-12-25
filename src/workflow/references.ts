@@ -563,9 +563,9 @@ export function defineUpdate<Args extends readonly unknown[] = readonly unknown[
  * - Call other systems from activities.
  * - Wait with `ctx.sleep()` and `ctx.condition()`, not with `setTimeout`.
  * - Take random numbers and IDs from `ctx.sideEffect()`.
- * - Wait for several durable calls with `ctx.all()` or `ctx.race()`. The worker
- *   refuses `Promise.all()` and `Promise.race()` of them
- *   (`ungrouped_concurrent_await`), because their order would depend on timing.
+ * - Run steps at once with `ctx.all()` or `ctx.race()`, or with `Promise.all()`
+ *   if a branch has several steps. Conditions, message streams, local activities
+ *   and service operations take only the `ctx` functions or one `await` each.
  */
 export function defineWorkflow<Args extends readonly unknown[], Result>(
   name: string,
