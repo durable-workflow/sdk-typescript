@@ -5163,18 +5163,10 @@ class RunCore {
    */
   #aheadOfLocals(): boolean {
     const rest = this.#history.slice(this.#cursor);
-    if (this.#runCancellationWaits() || this.#scopes.some((scope) => this.#scopeCancellationWaits(scope)) || rest.some((event) => this.#cancelsAhead(event))) {
-      return false; // a cancellation is delivered at the step that waits for it
+    if (this.#shields.size === 0 && (this.#runCancellationWaits() || rest.some((event) => event.event_type === 'CooperativeCancellationRequested'))) {
+      return false; // delivered at this step; neither a shielded step nor a scope's cancellation ends a local activity early
     }
     return rest.length > 0;
-  }
-
-  /** Whether `event` belongs to a cancellation that the workflow hasn't seen yet. */
-  #cancelsAhead({ event_type: type, payload }: HistoryEvent): boolean {
-    if (type === 'CooperativeCancellationDelivered') {
-      return this.#runRequest?.delivered !== true;
-    }
-    return CANCELLATION_EVENTS.has(type) && this.#scopes.find(({ id }) => id !== null && id === payload['scope_id'])?.delivered !== true;
   }
 
   /**
