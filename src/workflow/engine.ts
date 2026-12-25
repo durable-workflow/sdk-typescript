@@ -1770,6 +1770,7 @@ class RunCore {
         continue;
       }
       if (this.#heldSlots.length > 0) {
+        this.#compareRecorded();
         break;
       }
       if (this.#unreadObserved) {
@@ -1784,7 +1785,7 @@ class RunCore {
       if (step === 'next' && next !== undefined && (isArrival(next) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
         continue;
       }
-      if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead())) {
+      if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead() || (next === undefined ? this.#deliversInPlace() : this.#replacesStep(next)))) {
         const recorded = this.#deliveryBefore(next) ?? next;
         step = this.#deliveryStep(await (this.#deliverOvertaken(next) ?? this.#deliverCancellation(recorded)));
         if (step === 'settle') {
@@ -5550,12 +5551,12 @@ class RunCore {
   }
 
   /**
-   * Whether this is a replay without routes, such as a query's, and history
-   * doesn't have the scope that comes next: either history ends before it, or
-   * it records another step there.
+   * Whether the scope that comes next can't be opened: history records another
+   * step there, or history ends before it and this is a replay without routes,
+   * such as a query's.
    */
   #cannotOpen(): boolean {
-    if (this.#routes !== undefined) {
+    if (this.#routes !== undefined && this.#peekSequence() > this.#recordedThrough()) {
       return false;
     }
     const sequence = this.#peekSequence();
@@ -5566,7 +5567,7 @@ class RunCore {
     if (recorded !== undefined) {
       this.#nondeterministic(`the workflow opened a cancellation scope at sequence ${sequence}, where history records ${recorded.event_type}`, sequence, recorded.event_type);
     }
-    return true;
+    return this.#routes === undefined || recorded !== undefined;
   }
 
   /** The highest sequence of a step that history records, or 0. */
@@ -5725,6 +5726,26 @@ class RunCore {
     }
   }
 
+  /** What history records for a step that isn't matched yet. */
+  #recordOf(entry: OutboxEntry): HistoryEvent | undefined {
+    return entry.sequence === null ? undefined : this.#history.slice(this.#cursor).find((event) => this.#isRecord(event) && event.payload['sequence'] === entry.sequence);
+  }
+
+  /**
+   * Compares the steps that history has further on. A cold replay that holds a
+   * scope back for the next task ends before it reaches them.
+   */
+  #compareRecorded(): void {
+    for (const entry of this.#outbox) {
+      const event = this.#recordOf(entry);
+      const mismatch = event === undefined ? null : entry.match(event);
+      if (event !== undefined && mismatch !== null) {
+        this.#nondeterministic(mismatch, entry.sequence, event.event_type);
+        return;
+      }
+    }
+  }
+
   // ----------------------------------------------------- scope delivery
 
   /**
@@ -5842,6 +5863,28 @@ class RunCore {
     return this.#runCancellationWaits() || this.#scopes.some((scope) => (this.#runRequest !== null || scope.taskUsed) && this.#scopePending(scope));
   }
 
+  /**
+   * Whether the workflow went on in a cancelled scope, for example after a
+   * shield, and waits there for a step that isn't sent yet. The Server offers
+   * no other task for the delivery before that step has ended, so this one
+   * delivers, unless there are steps that can't be sent by themselves before.
+   */
+  #deliversInPlace(): boolean {
+    if (this.#resolvesCondition()) {
+      return false;
+    }
+    for (const scope of this.#scopes) {
+      const waiting = this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
+      if (waiting !== null && waiting.at >= 0) {
+        const follow = this.#outbox.length - waiting.at > waiting.boundary.sequence_span;
+        const first = this.#outbox.slice(0, follow ? undefined : waiting.at);
+        scope.taskUsed ||= !first.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
+        return scope.taskUsed;
+      }
+    }
+    return false;
+  }
+
   /** Where the run's cancellation interrupts the workflow. */
   #runBoundary(): UnsentBoundary | null {
     return this.#unsentBoundary(this.#boundary(this.rootScope, false));
@@ -5906,9 +5949,9 @@ class RunCore {
       if (waiting === null || waiting.at < 0) {
         continue;
       }
-      // Steps of the scope that follow the wait would have to go with it, so they are sent as before.
+      // Steps of the scope that follow the wait would have to go with it, so all are sent.
       if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
-        return 'none';
+        return this.#deliverStarted(scope);
       }
       if (waiting.before > 0) {
         return this.#deliverAfter(scope, waiting);
@@ -6613,7 +6656,9 @@ class RunCore {
    * workflow stream go out at once, because someone is reading along.
    */
   #taskSteps(): Step[] {
-    const entries = answersFirst(this.#outbox).filter((entry) => entry.activation === this.#activation && entry.checkpointed !== true);
+    const entries = answersFirst(this.#outbox).filter(
+      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && (this.#heldSlots.length === 0 || this.#recordOf(entry) === undefined),
+    );
     if (
       this.#completion === null &&
       // The Server has another task for a cancelled run.
