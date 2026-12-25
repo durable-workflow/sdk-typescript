@@ -72,8 +72,9 @@ details, so the receiver could not read the producer's value. It now has
 ### lifecycle: `worker-lifecycle-v1.json`
 
 `scripts/conformance/worker_lifecycle/run-lifecycle.sh` runs each cell
-against a Native started with `DW_ACTIVITY_TASK_TIMEOUT=4`. This worker does
-not negotiate provisional activity delivery, so it runs the base matrix.
+against a Native started with `DW_ACTIVITY_TASK_TIMEOUT=4`. This worker
+negotiates provisional activity delivery only with Server 3.79.0 and later,
+so it runs the base matrix on Native 3.77.1.
 `sigterm_drain`, `terminal_report`, `shutdown_deregistration`,
 `shutdown_expiry`, `fenced_worker_release`, `stale_report` and
 `cancellation_latency` pass. The stale report is refused with HTTP 409

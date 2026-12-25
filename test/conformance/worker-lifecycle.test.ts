@@ -19,6 +19,7 @@ import {
   claimFromPoll,
   drainHistory,
   loadFixture,
+  provisionalHistory,
   PROVISIONAL_CASES,
   RECEIPT_SCHEMA,
   recoveryHistory,
@@ -53,6 +54,7 @@ const claim: Claim = {
   run_id: RUN,
   lease_expires_at: '2026-12-19T00:00:04Z',
   attempt_number: 1,
+  admission_required: false,
 };
 
 function recovered(reason: string): Record<string, unknown> {
@@ -116,6 +118,7 @@ test('a poll answer gives the claim, and an empty poll none', () => {
     }),
     claim,
   );
+  assert.equal(claimFromPoll({ task: { admission_required: true } })?.admission_required, true);
   assert.equal(claimFromPoll({ task: { run_id: 'other' } })?.run_id, 'other');
 });
 
@@ -181,6 +184,29 @@ test('the recovery history is the original, one retry and the replacement comple
   assert.throws(() => recoveryHistory(recovered('lease_expired'), RUN, { ...claim, task_id: 'task-9' }, 'queue-replacement', 'lease_expired'), /recorded task/);
   const failed = exported([started('attempt-1', 1, 'queue-original'), event('ActivityFailed', { activity_attempt_id: 'attempt-1' })]);
   assert.throws(() => recoveryHistory(failed, RUN, claim, 'queue-replacement', 'lease_expired'), /unexpected terminal activity event/);
+});
+
+test('a reserved activity leaves no trace, and the replacement runs it at attempt one', () => {
+  const reserved = { ...claim, admission_required: true };
+  const scheduled = event('ActivityScheduled', { activity: { retry_policy: { max_attempts: 1, non_retryable_error_types: [] } } });
+  const completed = event('ActivityCompleted', { activity_attempt_id: 'attempt-2' });
+  const document = exported([scheduled, started('attempt-2', 1, 'queue-replacement'), completed]);
+  assert.deepEqual(provisionalHistory(document, RUN, reserved, 'queue-replacement'), {
+    run_id: RUN,
+    activity_id: ACTIVITY,
+    original_attempt: { id: 'attempt-1', owner: 'queue-original', number: 1, callbacks: 0 },
+    replacement_attempt: { id: 'attempt-2', owner: 'queue-replacement', number: 1, callbacks: 1 },
+    terminal_outcomes: [{ run_id: RUN, activity_id: ACTIVITY, attempt_id: 'attempt-2', kind: 'completed' }],
+    max_attempts: 1,
+    activity_starts: 1,
+    scheduled_retries: 0,
+  });
+  assert.throws(() => provisionalHistory(document, RUN, claim, 'queue-replacement'), /wrong record/);
+  assert.throws(() => provisionalHistory(document, RUN, reserved, 'queue-original'), /wrong record/);
+  const confirmed = exported([scheduled, started('attempt-1', 1, 'queue-original'), event('ActivityCompleted', { activity_attempt_id: 'attempt-1' })]);
+  assert.throws(() => provisionalHistory(confirmed, RUN, reserved, 'queue-original'), /wrong record/);
+  const retried = exported([scheduled, started('attempt-2', 1, 'queue-replacement'), event('ActivityRetryScheduled', {}), completed]);
+  assert.throws(() => provisionalHistory(retried, RUN, reserved, 'queue-replacement'), /retries=1/);
 });
 
 test('the cancellation history is one start and its cancellation', () => {
