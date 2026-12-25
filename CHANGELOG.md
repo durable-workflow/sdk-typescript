@@ -81,6 +81,13 @@
   cancelled, and only `ctx.activity(refund)` went through. Both finish now, and the
   cancellation arrives at the scope's first wait after the shield. An older Server can't
   deliver it that late, so nothing changes there.
+- **A run no longer fails because a worker stood still, with Server 3.79.0.** If a worker's
+  process was paused or cut off while it waited for work, the Server could still hand it an
+  activity. The activity then waited for up to five minutes, and that counted as an attempt. If
+  it had only one, the run failed although no code had run. The worker now confirms an activity
+  before it runs. Until then it's only reserved: it goes to another worker as soon as the first
+  one is back, or when the reservation ends, and keeps all its attempts. With an older Server,
+  this can still happen.
 - **The refusal of a local activity in a cancellation scope says what to write instead:** an
   ordinary activity, `scope.activity(...)`.
 - **A local activity beside a side effect ends in the same order on replay.** In

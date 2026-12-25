@@ -64,12 +64,13 @@ digest as a service container and retains the checked receipt.
 
 ## Cases
 
-The TypeScript worker does not negotiate provisional activity delivery
-(`activity_delivery_release_v1`): `negotiation` reads the registration and
-prints `{"activity_delivery_release_v1":false}`, which selects the base
-matrix of seven cells. A worker that negotiated it would run
-`shutdown_provisional_delivery` and `shutdown_provisional_expiry` instead of
-the two delivery cells, checked with `--provisional-matrix`.
+Whether the worker negotiates provisional activity delivery
+(`activity_delivery_release_v1`) depends on the Server: it does with Server
+3.79.0 and later. `negotiation` reads the registration and prints
+`{"activity_delivery_release_v1":true}` or `false`. With `false`, the base
+matrix of seven cells runs. With `true`, `shutdown_provisional_delivery` and
+`shutdown_provisional_expiry` replace `shutdown_deregistration` and
+`shutdown_expiry`, and the receipt is checked with `--provisional-matrix`.
 
 | Case | What it proves |
 | --- | --- |
@@ -77,6 +78,8 @@ the two delivery cells, checked with `--provisional-matrix`.
 | `terminal_report` | The fixture's `wrapped_non_retryable_failure`, selected before SIGTERM and reported during the drain, is recorded once with its type and non-retryable flag and not retried, under a retry policy of two attempts and no non-retryable types. |
 | `shutdown_deregistration` | An attempt the Server assigned to a poll whose reply arrives after SIGTERM never runs; the worker deregisters and the Server retries it with `worker_deregistered`; a replacement completes it at attempt two. |
 | `shutdown_expiry` | An attempt held by a killed worker is retried after `lease_expired`; a replacement completes it at attempt two. |
+| `shutdown_provisional_delivery` | A worker that stops as it reads the reply that reserves an activity gives it back and never confirms it. The replacement runs it as attempt one of one, with one `ActivityStarted` and no retry. |
+| `shutdown_provisional_expiry` | A reservation held by a killed worker returns to the queue when it ends. The replacement runs it as attempt one of one, with no retry. |
 | `fenced_worker_release` | A drain bounded at 100 ms aborts the running callback with `worker_shutdown`, and the worker's `worker_lost` report is recorded under the original attempt's fence. |
 | `stale_report` | A completion delayed past the lease and the retry is refused (409, not recorded); the replacement's completion is the only outcome. |
 | `cancellation_latency` | After the Server delivers the run's cancellation, the activity callback stops within the declared budget, and the history records one cancellation of the original attempt. |
@@ -99,7 +102,9 @@ history export.
   until the driver releases it after the drain starts; the child's `fetch`
   then rejects it with the request's abort reason, as a fetch aborted
   before its reply arrives does. The attempt is never run, and deregistration
-  returns it to the Server.
+  returns it to the Server. A reply that only reserves an activity is handed
+  over instead, as one that was read just before the abort: the worker then
+  releases the reservation itself.
 - **The stale report.** The child reaches the Server through a loopback
   relay in the driver process. The relay holds the first activity report,
   the driver kills the child with SIGKILL, waits for the `lease_expired`

@@ -282,9 +282,7 @@ envelopes left are converted.
 ### Left out
 
 - The activity-arguments projection (`avro_json_activity_arguments_v1` and
-  `v2`). Native gives it only to a worker that declares provisional
-  activity delivery (`activity_delivery_release_v1`), which this SDK does
-  not. Activity tasks arrive binary; an Avro JSON envelope in any answer
+  `v2`). Activity tasks arrive binary; an Avro JSON envelope in any answer
   is still read.
 - The start input, query inputs and schedule inputs have no Avro JSON
   route on the Server and stay binary.
