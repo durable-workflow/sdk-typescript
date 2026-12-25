@@ -16,8 +16,8 @@ is what [`install.sh`](../install.sh) printed: the version, the source
 commit (a release's tag commit), the tarball's SHA-256 and a digest of the
 installed files, which `install.sh` checks against the tarball before any
 driver runs, plus `registry` and the SHA-512 `integrity` for a release. `runtime` is Native Server
-3.77.1, image index
-`sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418`.
+3.78.0, image index
+`sha256:95df7d69406e7be12f1dcb9d81ed83ccf9ba9a99fc35be9efc7dec41b695f13f`.
 
 ## Running
 
@@ -59,7 +59,7 @@ case can be run on its own, after `install.sh`, with
 The [Worker lifecycle workflow](../../../.github/workflows/worker-lifecycle.yml)
 runs every case on pull requests that change these drivers, the installer
 or the worker, and on dispatch. It packs the checked-out commit, or with the
-`release` input installs that npm release, runs Native Server 3.77.1 by
+`release` input installs that npm release, runs Native Server 3.78.0 by
 digest as a service container and retains the checked receipt.
 
 ## Cases
