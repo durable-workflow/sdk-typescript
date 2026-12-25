@@ -374,8 +374,19 @@ interface ActivityTask {
   lease_expires_at?: string | null;
   /** The worker session Native admitted this activity attempt into, when present. */
   worker_session?: unknown;
+  /** The activity is only reserved: its attempt starts when the worker confirms it. */
+  admission_required?: boolean;
   /** How the Server retries the activity. */
   retry_policy?: { max_attempts?: number | null; backoff_seconds?: number[] | null; non_retryable_error_types?: string[] | null } | null;
+}
+
+/** An activity from a poll, as the registration `token` got it. */
+interface ActivityDelivery {
+  task: ActivityTask;
+  token: string;
+  /** From `performance.now()`. */
+  receivedAt: number;
+  answer: Record<string, unknown>;
 }
 
 /** The Server took no causes with a failure: a worker of the workflow's type doesn't read them, or it finds the list invalid. */
@@ -548,6 +559,10 @@ const TASK_ROUTE_TIMEOUT_MS = 10_000;
 const MAX_POLL_WAIT_SECONDS = 60;
 /** How much longer than the Server's wait a poll's answer may take. */
 const POLL_ANSWER_MARGIN_MS = 15_000;
+/** How long one request to confirm a reserved activity, or to give it back, may take. */
+const ADMISSION_TIMEOUT_MS = 3_000;
+/** The registration capability of a worker that confirms an activity before it runs it. */
+const ACTIVITY_DELIVERY = 'activity_delivery_release_v1';
 /** How long a report is sent again when the claim names no lease expiry, and for a query or a validation, whose caller is waiting. */
 const UNKNOWN_LEASE_MS = 60_000;
 const CALLER_WAITS_MS = 10_000;
@@ -623,6 +638,16 @@ function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number
   const now = parse(serverTime);
   const left = parse(expires) - (Number.isFinite(now) ? now : Date.now());
   return Number.isFinite(left) && left > 0 ? sentAt + left : null;
+}
+
+/**
+ * Whether the Server only reserves an activity for a worker that confirms it.
+ * Servers before 3.79.0 do, but refuse to start a reserved step of a shield in
+ * a cancelled run, so the worker doesn't ask them to.
+ */
+function reservesActivities(served: Record<string, unknown> | null): boolean {
+  const delivery = objectBlock(served?.[ACTIVITY_DELIVERY]);
+  return delivery?.['supported'] === true && delivery['version'] === 1 && objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
 }
 
 /** Whether a request about a claimed task is repeated after this failure. */
@@ -1217,6 +1242,7 @@ export class Worker {
   #causeLimits: CauseLimits | null = null;
   /** Whether the Server delivers a scope's cancellation also after the scope's cleanup time. */
   #lateScopeDelivery = false;
+  #reservesActivities = false;
   #causesWarned = false;
   /** The attempts that have an outcome. */
   readonly #reported = new WeakSet<ActivityTask>();
@@ -1408,7 +1434,7 @@ export class Worker {
             positiveInteger('maxConcurrentActivityTasks', this.#options.maxConcurrentActivityTasks, 8),
             stop.signal,
             (signal, poll) => this.#pollActivityTask(signal, poll),
-            (task) => this.#handleActivityTask(task),
+            (delivery) => this.#handleActivityDelivery(delivery),
             () => this.#drainActivities(),
           ),
         );
@@ -1528,13 +1554,15 @@ export class Worker {
     this.#awaitsSteps = served?.['cancellation_awaited_steps'] === true;
     this.#causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
     this.#lateScopeDelivery = objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
+    this.#reservesActivities = reservesActivities(served);
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
   }
 
   /**
    * Checks the version that `GET /api/cluster/info` names, once for the whole
-   * worker, before its first registration.
+   * worker, before its first registration, and notes what the registration
+   * itself depends on.
    */
   async #checkServer(signal: AbortSignal): Promise<void> {
     let info: Record<string, unknown> = {};
@@ -1548,6 +1576,7 @@ export class Worker {
       refusal = error;
     }
     checkServerVersion(info['version'], this.#transport.endpoint, refusal);
+    this.#reservesActivities = reservesActivities(objectBlock(objectBlock(info['worker_protocol'])?.['server_capabilities']));
   }
 
   /** What workflow code can't use on this worker. */
@@ -1598,6 +1627,7 @@ export class Worker {
         'activity_cancellation_acknowledgement',
         'memo_upserts',
         'typed_search_attributes',
+        ...(this.#activities.size > 0 && this.#reservesActivities ? [ACTIVITY_DELIVERY] : []),
       ],
       workflow_command_contracts: this.#commandContracts(),
       capability_manifest: {
@@ -1754,6 +1784,10 @@ export class Worker {
    */
   #checkIdInUse(error: unknown, token: string): void {
     if (this.#options.workerId === undefined || this.#idInUse !== null || this.#registration?.registrationToken !== token) {
+      return;
+    }
+    if (token === this.#lostToken) {
+      // This worker is replacing that registration itself. The Server may already have the new one.
       return;
     }
     if (!(error instanceof ServerError) || error.reason !== 'lease_credential_mismatch') {
@@ -2286,7 +2320,7 @@ export class Worker {
     return task !== null && typeof task === 'object' ? this.#leased(task as WorkflowTask, receivedAt, answer) : null;
   }
 
-  async #pollActivityTask(signal: AbortSignal, poll: PollIdentity): Promise<ActivityTask | null> {
+  async #pollActivityTask(signal: AbortSignal, poll: PollIdentity): Promise<ActivityDelivery | null> {
     const token = this.#token();
     const body = this.#pollBody(poll, token);
     if (this.#options.buildId !== undefined) {
@@ -2303,7 +2337,53 @@ export class Worker {
       return null;
     }
     const task = answer['task'];
-    return task !== null && typeof task === 'object' ? this.#leased(task as ActivityTask, receivedAt, answer) : null;
+    return task !== null && typeof task === 'object' ? { task: task as ActivityTask, token, receivedAt, answer } : null;
+  }
+
+  async #handleActivityDelivery(delivery: ActivityDelivery): Promise<void> {
+    const task = delivery.task.admission_required === true ? await this.#confirm(delivery) : delivery.task;
+    if (task !== null) {
+      await this.#handleActivityTask(this.#leased(task, delivery.receivedAt, delivery.answer));
+    }
+  }
+
+  /**
+   * Confirms an activity that the Server only reserved for the registration
+   * that polled. That starts its attempt. Null if it must not run here: another
+   * worker gets it then, and no attempt is used up. A worker that stood still
+   * after its poll was answered finds the reservation gone.
+   */
+  async #confirm({ task, token, receivedAt, answer }: ActivityDelivery): Promise<ActivityTask | null> {
+    const fields = { taskId: task.task_id, activityType: task.activity_type };
+    const fence = { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: token };
+    const send = (operation: string, route: string, signal?: AbortSignal): Promise<Record<string, unknown>> =>
+      this.#transport.request<Record<string, unknown>>(operation, `/worker/activity-tasks/${segment(task.task_id)}/${route}`, {
+        plane: 'worker',
+        body: fence,
+        timeoutMs: ADMISSION_TIMEOUT_MS,
+        ...(signal === undefined ? {} : { signal }),
+      });
+    if (this.#stop?.signal.aborted === true) {
+      // Otherwise it would wait until this worker's activities have finished.
+      await send('give an activity back', 'release').catch((error: unknown) => {
+        this.#logger.info?.('a reserved activity was not given back; the Server offers it again when this worker deregisters', { ...fields, error: String(error) });
+      });
+      return null;
+    }
+    let grant: Record<string, unknown>;
+    try {
+      // An answer that got lost may have started the attempt. The same request again gets that attempt.
+      const ends = leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']) ?? receivedAt + UNKNOWN_LEASE_MS;
+      grant = await this.#deliver('confirm an activity', ends, fields, (signal) => send('confirm an activity', 'admit', signal), unanswered);
+    } catch (error) {
+      this.#logger.info?.('an activity was not confirmed, so this worker does not run it', { ...fields, error: String(error) });
+      return null;
+    }
+    if (grant['outcome'] !== 'admitted' || grant['activity_attempt_id'] !== task.activity_attempt_id || typeof grant['lease_expires_at'] !== 'string') {
+      this.#logger.error?.('the Server did not confirm the start of an activity, so this worker does not run it', fields);
+      return null;
+    }
+    return { ...task, lease_expires_at: grant['lease_expires_at'] };
   }
 
   async #pollQueryTask(signal: AbortSignal, poll: PollIdentity): Promise<QueryTask | null> {

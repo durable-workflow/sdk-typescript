@@ -28,6 +28,8 @@ export const LIFECYCLE_CASES = [
   'sigterm_drain', 'terminal_report', 'shutdown_deregistration', 'shutdown_expiry',
   'fenced_worker_release', 'stale_report', 'cancellation_latency',
 ] as const;
+/** The same for a worker that confirms its activities: from Server 3.79.0 on, two cases stand for two others. */
+const CONFIRMING: Record<string, string> = { shutdown_deregistration: 'shutdown_provisional_delivery', shutdown_expiry: 'shutdown_provisional_expiry' };
 
 type Json = Record<string, unknown>;
 
@@ -88,6 +90,15 @@ export function comparisonProblems(comparison: unknown): string[] {
   return problems;
 }
 
+/** The cases that a lifecycle receipt lacks, of the set that it belongs to. */
+export function lifecycleProblems(receipt: unknown): string[] {
+  const ran = Object.keys(record(record(receipt)['cases']));
+  const confirming = Object.values(CONFIRMING).some((name) => ran.includes(name));
+  return LIFECYCLE_CASES.map((name) => (confirming ? (CONFIRMING[name] ?? name) : name))
+    .filter((name) => !ran.includes(name))
+    .map((name) => `worker lifecycle: ${name} did not run`);
+}
+
 /** Everything the receipts of a published release lack; empty when they are complete and passed. */
 export function releaseReceiptProblems(directory: string, version: string): string[] {
   const decode = join(directory, 'decode-recovery');
@@ -96,7 +107,7 @@ export function releaseReceiptProblems(directory: string, version: string): stri
   const problems = [
     ...decodeRecoveryProblems(decodeRecoveryStatuses(decode)),
     ...comparisonProblems(comparison),
-    ...LIFECYCLE_CASES.filter((name) => record(lifecycle?.['cases'])[name] === undefined).map((name) => `worker lifecycle: ${name} did not run`),
+    ...lifecycleProblems(lifecycle),
   ];
   for (const [check, named] of [
     ['payload decode recovery', readJson(join(decode, 'sdk.json'))?.['version']],

@@ -459,6 +459,58 @@ describe('Worker registration and lifecycle', () => {
     assert.deepEqual([server.calls('/worker/register').length, server.calls('/deregister').length], [1, 0]);
   });
 
+  test('goes on when its own new registration has replaced the one that a heartbeat names', async () => {
+    const server = new FakeServer();
+    const old = server.token;
+    const deadline = Date.now() + 3_000;
+    let refused = 0;
+    server.handlers.set('/worker/heartbeat', (body) => {
+      if (server.token === old || body['registration_token'] === server.token) {
+        return undefined;
+      }
+      refused++;
+      return { status: 409, body: { reason: 'lease_credential_mismatch' } };
+    });
+    // The first poll finds the registration gone. The Server takes the new one,
+    // and its answer needs longer than the next heartbeat of the old one.
+    let lost = false;
+    server.handlers.set('/activity-tasks/poll', () => {
+      if (lost) {
+        return undefined;
+      }
+      lost = true;
+      return { status: 409, body: { reason: 'worker_not_registered' } };
+    });
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      const again = url.endsWith('/worker/register') && server.calls('/worker/register').length === 1;
+      if (again) {
+        server.token = 'b'.repeat(32);
+      }
+      const answer = await server.fetch(url, init);
+      if (again) {
+        while (refused === 0 && Date.now() < deadline) {
+          await settle();
+        }
+      }
+      return answer;
+    };
+    const { activity, finish } = heldActivity(() => undefined);
+    finish();
+    const errors: string[] = [];
+    const subject = worker(server, { activities: [activity], workerId: 'orders-1', fetch, logger: { error: (text: string) => void errors.push(text) } });
+    await running(subject, async () => {
+      await server.until('/worker/register', 2, 5000);
+      while (refused === 0 && Date.now() < deadline) {
+        await settle();
+      }
+      await settle();
+      assert.equal(refused, 1, 'the Server refused a heartbeat of the old registration');
+      const polls = server.calls('/activity-tasks/poll').length;
+      await server.until('/activity-tasks/poll', polls + 2, 2000);
+    });
+    assert.deepEqual(errors, []);
+  });
+
   test('stops an activity at the end of the grace period after that', async () => {
     const server = new FakeServer();
     const { activity, finish, context } = heldActivity(() => {
