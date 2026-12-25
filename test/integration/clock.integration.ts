@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { ApplicationFailure, defineActivity, defineQuery, defineSignal, defineWorkflow, fromEnvelope, implementActivity, replay, WorkflowFailedError } from '../../src/index.ts';
-import { client, registered, skip, unique, withWorker } from './support.ts';
+import { ApplicationFailure, defineActivity, defineQuery, defineSignal, defineWorkflow, fromEnvelope, implementActivity, replay, WorkflowClosedError, WorkflowFailedError } from '../../src/index.ts';
+import { client, eventually, registered, skip, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[string], string>('clock.work', { startToCloseTimeout: 10 });
 const readings = defineQuery<[], string[]>('readings');
@@ -171,6 +171,63 @@ describe('ctx.now() against a real Native Server', { skip }, () => {
         await replay(flow, events);
         assert.deepEqual(replays.at(-1), reads);
       });
+    });
+  }
+
+  for (const wait of ['local activity', 'scope', 'run']) {
+    test(`an activity that nobody has awaited leaves the time, also if it ends while the task runs (${wait})`, async () => {
+      const taskQueue = unique('ts-it-clock-beside');
+      const stop = defineSignal<[]>('clock.stop');
+      const flow = defineWorkflow(
+        'clock.beside',
+        async (ctx) => {
+          ctx.activity(work, 'beside').ignore();
+          await ctx.waitForSignal(stop).catch(() => undefined);
+          if (wait === 'local activity') {
+            await ctx.localActivity(work, 'local');
+          } else if (wait === 'scope') {
+            await ctx.cancellationScope(async (scope) => {
+              const waiting = scope.sleep(600);
+              scope.cancel('stop');
+              await waiting;
+            }).catch(() => undefined);
+          }
+          await ctx.activity(work, ctx.now().toISOString());
+          return null;
+        },
+        { signals: [stop] },
+      );
+      let finish = (): void => undefined;
+      const finished = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const handle = await client().start(flow, { workflowId: unique('clock-beside'), taskQueue });
+      const times = async (type: string): Promise<string[]> => (await handle.history()).filter((event) => event.event_type === type).map((event) => new Date(String(event.recorded_at)).toISOString());
+      // The task goes on once the Server has the activity's result.
+      const ending = async (): Promise<void> => {
+        finish();
+        await eventually(async () => ((await times('ActivityCompleted')).length > 0 ? true : undefined));
+      };
+      const activities = [implementActivity(work, async (_ctx, name) => (await (name === 'beside' ? finished : name === 'local' ? ending() : undefined), name))];
+      const delivering: typeof fetch = async (input, init) => {
+        if (/\/(cancellation-scopes\/prepare|deliver-cancellation)$/.test(String(input))) {
+          await ending();
+        }
+        return await fetch(input, init);
+      };
+      await withWorker({ taskQueue, workflows: [flow], activities, fetch: delivering }, async () => {
+        await eventually(async () => ((await times('ActivityStarted')).length > 0 ? true : undefined));
+        await (wait === 'run' ? handle.cancel('stop') : handle.signal(stop));
+        await handle.result({ signal: AbortSignal.timeout(60_000) }).catch((error: unknown) => assert.ok(error instanceof WorkflowClosedError, String(error)));
+      });
+      const events = await handle.history();
+      const { startedAt } = await handle.describe();
+      const read = events.filter((event) => event.event_type === 'ActivityScheduled').at(-1)?.payload['activity'] as { arguments: unknown };
+      const before = wait === 'run' ? new Date(String(startedAt)).toISOString() : (await times('SignalReceived'))[0];
+      assert.deepEqual(fromEnvelope(read.arguments), [before]);
+      const replayed = await replay(flow, events, { startedAt });
+      assert.notEqual(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
+      assert.deepEqual(replayed.steps, []);
     });
   }
 });

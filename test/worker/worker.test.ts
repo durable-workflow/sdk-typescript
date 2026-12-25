@@ -815,6 +815,7 @@ describe('Workflow tasks', () => {
       assert.equal(failure?.path, '/worker/workflow-tasks/wt-r4-1/fail');
       const report = failure?.body['failure'] as Record<string, unknown>;
       assert.equal(report['type'], 'WorkflowRefusal:ungrouped_concurrent_await');
+      assert.equal(report['reason'], 'ungrouped_concurrent_await');
       assert.equal(server.calls('/complete').length, 0);
     });
   });
@@ -992,7 +993,9 @@ describe('Workflow tasks', () => {
     );
     await running(worker(server, { activities: [] }), async () => {
       const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowTaskWaitingForHistory');
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'WorkflowTaskWaitingForHistory');
+      assert.ok(!('reason' in report));
     });
   });
 
@@ -1001,7 +1004,9 @@ describe('Workflow tasks', () => {
     server.workflowTasks.push(workflowTask({ run: 'r8', type: 'test.unknown', events: [['WorkflowStarted', {}]] }));
     await running(worker(server, { activities: [] }), async () => {
       const [failure] = await server.until('/fail');
-      assert.equal((failure?.body['failure'] as Record<string, unknown>)['type'], 'WorkflowNotRegistered');
+      const report = failure?.body['failure'] as Record<string, unknown>;
+      assert.equal(report['type'], 'WorkflowNotRegistered');
+      assert.equal(report['reason'], 'workflow_not_registered');
     });
   });
 });

@@ -5,12 +5,14 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineQuery, defineSignal, defineUpdate, defineWorkflow, encodeArguments, type HistoryEvent, toEnvelope, WorkflowRun, replay } from '../../src/index.ts';
+import { type ActivationResult, defineActivity, defineQuery, defineSignal, defineUpdate, defineWorkflow, encodeArguments, type HistoryEvent, toEnvelope, WorkflowRun, replay } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { provedStart } from '../../src/workflow/clock.ts';
 import type { WorkflowContext } from '../../src/workflow/index.ts';
+import { OutdatedRunError } from '../../src/workflow/engine.ts';
 import { conformanceFixture } from '../conformance/support.ts';
-import { drive, options } from './support.ts';
+import { stubRoutes } from '../corpus/harness.ts';
+import { drive, History, options } from './support.ts';
 
 type Definition = Parameters<typeof drive>[0];
 
@@ -392,5 +394,118 @@ describe('a condition that a signal or an update makes true', () => {
     assert.deepEqual(end?.outcome === 'completed' ? end.result : end, ['07', '12']);
     const again = await replay(races, history.events, options({ startedAt: '2026-01-01T00:00:00Z' }));
     assert.deepEqual(again.outcome === 'completed' ? again.result : again, ['07', '12']);
+  });
+});
+
+describe('a result that the workflow has not awaited', () => {
+  const work = defineActivity<[string], string>('test.clock.work', { startToCloseTimeout: 5 });
+  const startedAt = '2026-01-01T00:00:00Z';
+  const second = (at: number): string => new Date(Date.parse(startedAt) + at * 1000).toISOString();
+
+  const waits: Array<[string, (ctx: WorkflowContext) => Promise<unknown>, (history: History) => unknown]> = [
+    ['a local activity', async (ctx) => await ctx.localActivity(work, 'local'), () => undefined],
+    ['the cancellation of a scope', async (ctx) => await ctx.cancellationScope(async (scope) => {
+      const waiting = scope.sleep(600);
+      scope.cancel('stop');
+      await waiting;
+    }).catch(() => undefined), () => undefined],
+    ['the cancellation of the run', async (ctx) => await ctx.sleep(600).catch(() => undefined), (history) => history.requestRunCancellation('stop')],
+  ];
+  for (const [name, wait, before] of waits) {
+    for (const meanwhile of [true, false]) {
+      test(`leaves the time after ${name}, recorded ${meanwhile ? 'while the task ran' : 'before'}`, async () => {
+        const reads: string[][] = [];
+        const definition = defineWorkflow('test.clock.beside', async (ctx) => {
+          const times: string[] = [];
+          reads.push(times);
+          const beside = ctx.activity(work, 'beside');
+          await ctx.sleep(1);
+          times.push(ctx.now().toISOString());
+          await wait(ctx);
+          times.push(ctx.now().toISOString());
+          await beside;
+          times.push(ctx.now().toISOString());
+          await ctx.activity(work, 'last');
+        });
+        const history = new History();
+        let open = true;
+        const finish = (): void => {
+          if (open && history.events.some((event) => event.event_type === 'TimerFired')) {
+            open = false;
+            history.now += 1000;
+            history.complete(1, 'done');
+          }
+        };
+        const delivers = (route: 'cancellation-scopes/deliver' | 'deliver-cancellation') => async (at: object) => {
+          finish();
+          history.record([{ kind: 'route', route, ...at } as never]);
+          return { delivered: true };
+        };
+        const routes = {
+          ...stubRoutes(),
+          openScope: async (at: object) => {
+            history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id: 'scope-1', ...at } as never]);
+            return { scope_id: 'scope-1' };
+          },
+          deliverScope: delivers('cancellation-scopes/deliver'),
+          deliverRunCancellation: delivers('deliver-cancellation'),
+          recordedSince: (known: number) => history.events.slice(known),
+          runLocalActivity: async () => {
+            finish();
+            return { outcome: 'completed' as const, attempts: [{ attempt_id: 'a', attempt_number: 1, duration_ms: 1, outcome: 'completed' as const }], result: 'local' };
+          },
+        };
+        for (let task = 0; task < 5 && !history.events.some((event) => event.payload['arguments'] !== undefined && JSON.stringify(event.payload['arguments']).includes('last')); task++) {
+          const start = history.handOut();
+          const run = new WorkflowRun(definition, options({ routes, startedAt }));
+          try {
+            const { steps } = await run.activate([...history.events], start);
+            history.record(steps.filter((step) => step.kind === 'command'));
+          } finally {
+            run.dispose();
+          }
+          if (task === 0) {
+            history.now += 1000;
+            history.fire(2);
+            before(history);
+            if (!meanwhile) {
+              finish();
+            }
+          }
+        }
+        const seen = reads.reduce((longest, times) => (times.length > longest.length ? times : longest), []);
+        assert.deepEqual(seen, [second(1), second(1), second(2)]);
+        for (const times of reads) {
+          assert.deepEqual(times, seen.slice(0, times.length));
+        }
+      });
+    }
+  }
+
+  // In 0.7.0 such a result moved the time, so the cleanup went the other way.
+  test('a run of 0.7.0 whose steps depend on the time goes on', async () => {
+    const cleaning = (moved: (now: Date) => boolean) =>
+      defineWorkflow('test.clock.earlier', async (ctx) => {
+        ctx.activity(work, 'beside').ignore();
+        await ctx.sleep(600).catch(() => undefined);
+        await (moved(ctx.now()) ? ctx.sleep(5) : ctx.activity(work, 'cleanup'));
+      });
+    const recorded = async (moved: (now: Date) => boolean): Promise<readonly HistoryEvent[]> => {
+      const script = [
+        (h: History) => {
+          h.now += 1000;
+          h.complete(1, 'done');
+          h.requestRunCancellation('stop');
+        },
+        () => undefined,
+      ];
+      return (await drive(cleaning(moved), script, options({ startedAt }))).history.events;
+    };
+    const byTime = cleaning((now) => now.getTime() > Date.parse(startedAt));
+    const outcome = async (definition: typeof byTime, events: readonly HistoryEvent[]): Promise<string> => (await replay(definition, events, { startedAt })).outcome;
+    assert.equal(await outcome(byTime, await recorded(() => true)), 'open');
+    assert.equal(await outcome(byTime, await recorded(() => false)), 'open');
+    // Another change of the code is still found.
+    assert.equal(await outcome(cleaning((now) => now.getTime() < 0), await recorded(() => true)), 'nondeterminism');
   });
 });

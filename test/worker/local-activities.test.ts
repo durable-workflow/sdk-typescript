@@ -219,6 +219,7 @@ describe('local activities in workflow tasks', () => {
       const report = failure?.body['failure'] as Record<string, unknown>;
       assert.equal(report['type'], 'WorkflowTaskFailure');
       assert.match(String(report['message']), /not registered on this worker/);
+      assert.equal(report['reason'], 'workflow_task_failure');
       assert.equal(server.calls('/complete').length, 0);
     });
   });
