@@ -88,7 +88,7 @@
   history and no longer with its square. After 5,000 updates or signals it takes about
   0.1 seconds instead of 2 to 5.
 - **A worker with a `workerId` no longer stops after a pause.** If its process stood still for
-  over a minute, it registered again when it went on. If a heartbeat of the old registration
+  half a minute or longer, it could have to register again when it went on. If a heartbeat of the old registration
   was still on its way, the worker took its own new registration for another process and ended
   with a `WorkerIdInUseError`. It goes on now.
 
