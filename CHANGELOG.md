@@ -14,6 +14,9 @@
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
+- **The refusal of `Promise.all` over durable steps gives the right advice.** It named `ctx.all`
+  also for a local activity, a signal to another workflow and a message stream, which `ctx.all`
+  doesn't take. It says to await those on their own now.
 - **An update no longer stops a run whose task ended early.** If a workflow task got an update
   and delivered the cancellation of a scope, and then ended before the Server had its
   result, the next attempt left out the update's answer. The Server refused each attempt

@@ -218,6 +218,29 @@ describe('refusals before any step', () => {
     }
   });
 
+  test('the refusal says what to write instead', async () => {
+    const local = defineActivity<[], string>('test.local', { startToCloseTimeout: 5 });
+    const remote = defineSignal<[]>('test.remote');
+    const say = async (body: (ctx: WorkflowContext) => Promise<unknown>): Promise<string> => {
+      const result = await firstTask(body);
+      assert.equal(refusal(result), 'ungrouped_concurrent_await');
+      return result.outcome === 'refused' ? result.refusal.message : '';
+    };
+    assert.match(await say((ctx) => Promise.all([ctx.activity(a), ctx.activity(b)])), /Use ctx\.all, ctx\.allSettled, ctx\.race or ctx\.any/);
+    // The combinators refuse these, so the advice is not to use one.
+    const alone: Array<[string, (ctx: WorkflowContext) => PromiseLike<unknown>]> = [
+      ['local activity test.local', (ctx) => ctx.localActivity(local)],
+      ['signal test.remote to workflow order-1', (ctx) => ctx.signalExternalWorkflow('order-1', remote)],
+    ];
+    for (const [label, call] of alone) {
+      for (const both of [(ctx: WorkflowContext) => [ctx.activity(a), call(ctx)], (ctx: WorkflowContext) => [call(ctx), ctx.activity(a)]]) {
+        const message = await say((ctx) => Promise.all(both(ctx)));
+        assert.ok(message.includes(`Await ${label} on its own, before or after the other steps`), message);
+        assert.doesNotMatch(message, /Use ctx\.all/);
+      }
+    }
+  });
+
   test('a race outside selection_member_pairs is refused with the capability named', async () => {
     const result = await firstTask(async (ctx) => {
       await ctx.race({ left: ctx.activity(a), right: ctx.activity(b) });
