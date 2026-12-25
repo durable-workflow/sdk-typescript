@@ -6614,12 +6614,13 @@ class RunCore {
     if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#unsentSteps().length > 0 || !this.#endsWait(event)) {
       return null;
     }
-    // This task has delivered it already, and read the history that has it.
-    if (this.#history.slice(this.#cursor).some(({ event_type: type }) => type === 'CooperativeCancellationDelivered')) {
+    const boundary = this.#heldRunBoundary() ?? this.#overtakenRunBoundary();
+    if (boundary === null || !this.#boundaries(this.rootScope, false).some((wait) => this.#ends(wait, event))) {
       return null;
     }
-    const boundary = this.#heldRunBoundary() ?? this.#overtakenRunBoundary();
-    return boundary !== null && this.#boundaries(this.rootScope, false).some((wait) => this.#ends(wait, event)) ? this.#deliverRun(boundary, null) : null;
+    // This task may have delivered it already, and read the history that has it.
+    const delivered = this.#history.slice(this.#cursor).some(({ event_type: type }) => type === 'CooperativeCancellationDelivered');
+    return delivered ? null : this.#deliverRun(boundary, null);
   }
 
   /**
@@ -6654,26 +6655,29 @@ class RunCore {
    * sees the cancellation at that wait, not the outcome that follows.
    */
   #heldRunBoundary(): Boundary | null {
-    const boundaries = this.#runCancellationWaits() ? this.#boundaries(this.rootScope, false) : [];
-    const [boundary = null] = boundaries;
-    const held = boundaries.flatMap(boundaryOps).some((op) => op.fields['cancellation_policy'] === 'wait_cancellation_completed' && this.#askedToStop(op));
-    return held ? boundary : null;
+    return this.#runCancellationWaits() && this.#deliveryHeldFor(this.#runRequest?.requestId) ? (this.#boundaries(this.rootScope, false)[0] ?? null) : null;
   }
 
-  /** Whether history records that the run's cancellation asked the activity or child to stop. */
-  #askedToStop(op: OpState): boolean {
-    const requestId = this.#runRequest?.requestId;
+  /** Whether history records that the run's cancellation `requestId` asked an activity or a child to stop. */
+  #deliveryHeldFor(requestId: unknown): boolean {
     return this.#history.some(
       ({ event_type: type, payload }) =>
-        payload['sequence'] === op.seq &&
-        ((type === 'ActivityCancelled' && payload['workflow_command_id'] === requestId) || (type === 'ChildCancellationRequested' && payload['parent_request_id'] === requestId)),
+        (type === 'ActivityCancelled' && payload['workflow_command_id'] === requestId) || (type === 'ChildCancellationRequested' && payload['parent_request_id'] === requestId),
     );
   }
 
-  /** Whether `event`, just taken from history, fences one of the waits at which Native holds the run's delivery. */
+  /**
+   * Whether `event`, just taken from history, fences a step for the run's
+   * cancellation, while Native holds the delivery. The workflow sees the
+   * cancellation at the delivery, and only then may it start its cleanup.
+   */
   #fencedByHeldDelivery(event: HistoryEvent): boolean {
-    const held = event.payload['cancellation_scope'] === undefined && this.#heldRunBoundary() !== null;
-    return held && this.#boundaries(this.rootScope, false).flatMap(boundaryOps).some((op) => op.seq === event.payload['sequence']);
+    const { payload } = event;
+    if (this.#runRequest === null || this.#runRequest.delivered || payload['cancellation_scope'] !== undefined || payload['parallel_group_cancellation'] !== undefined) {
+      return false;
+    }
+    const { requestId } = this.#runRequest;
+    return event.event_type === 'ActivityCancelled' ? payload['workflow_command_id'] === requestId : this.#runCancellationWaits() && this.#deliveryHeldFor(requestId);
   }
 
   /** The boundary that `delivery` names, if the workflow waits there now with that cancellation pending. */

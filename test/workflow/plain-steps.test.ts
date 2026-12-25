@@ -216,6 +216,83 @@ describe("The run's cancellation while a workflow awaits several steps", () => {
     }
   });
 
+  // A child that has to stop first holds the delivery, and ends while the other branches have further steps.
+  for (const [child, end] of Object.entries({
+    fails: (h: History) => h.childFailed(2, 'no', 'Oops'),
+    completes: (h: History) => h.childCompleted(2, 'done'),
+    'is cancelled': (h: History) => h.add('ChildRunCancelled', { sequence: 2 }),
+  })) {
+    for (const [step, type] of [
+      ['an activity', 'ActivityCancelled'],
+      ['a timer', 'TimerCancelled'],
+    ] as const) {
+      test(`the cleanup runs once when the child ${child} that held the delivery, beside ${step}`, async () => {
+        const definition = workflow(async (ctx) => {
+          const steps = async (...parts: Array<() => PromiseLike<unknown>>): Promise<void> => {
+            for (const part of parts) {
+              await part();
+            }
+          };
+          const kid = async (): Promise<void> => {
+            await Promise.resolve(ctx.child('test.child', { cancellationPolicy: 'wait_cancellation_completed' })).catch((error: unknown) => {
+              assert.ok(!(error instanceof CancelledError) || error.scopeId !== 'root', String(error));
+            });
+            await ctx.activity(work, 'behind the child');
+          };
+          try {
+            await Promise.all([
+              steps(() => ctx.activity(work, 'a'), () => ctx.activity(work, 'behind a')),
+              kid(),
+              steps(() => (type === 'TimerCancelled' ? ctx.sleep(600) : ctx.activity(work, 'b'))),
+            ]);
+          } catch (error) {
+            assert.ok(error instanceof CancelledError && error.scopeId === 'root', String(error));
+            return await ctx.activity(work, 'undo');
+          }
+          return 'not cancelled';
+        });
+        const history = new History();
+        let held = true;
+        const routes: WorkflowTaskRoutes = {
+          ...stubRoutes(),
+          deliverRunCancellation: ({ awaited, sequence, call_kind }) => {
+            const request = history.runCancellation;
+            if (held) {
+              assert.deepEqual(awaited, [2, 3]);
+              history.add('ChildCancellationRequested', { sequence: 2, parent_request_id: request });
+              history.add(type, { sequence: 3, ...(type === 'ActivityCancelled' ? { activity_type: 'test.work', workflow_command_id: request } : {}) });
+              return { delivered: false };
+            }
+            history.add('CooperativeCancellationDelivered', { workflow_command_id: request, sequence, call_kind, sequence_span: 1, operation_sequence_span: 1, ...(awaited === undefined ? {} : { awaited }) });
+            return { delivered: true };
+          },
+          recordedSince: async (length: number) => structuredClone(history.events.slice(length)),
+        };
+        const activate = async (): Promise<ActivationResult> => {
+          const run = new WorkflowRun(definition, options({ routes }));
+          try {
+            const result = await run.activate(structuredClone(history.events), history.handOut());
+            // The routes have recorded theirs.
+            history.record(result.steps.filter(({ kind }) => kind !== 'route'));
+            return result;
+          } finally {
+            run.dispose();
+          }
+        };
+        await activate();
+        history.complete(1, 'a').requestRunCancellation('stop');
+        assert.equal((await activate()).outcome, 'released');
+        held = false;
+        end(history);
+        const result = await activate();
+        const last = result.steps.at(-1);
+        assert.deepEqual([result.outcome, last?.kind === 'command' && last.command['arguments']], ['open', ['undo']], JSON.stringify(result));
+        history.complete(4, 'undone');
+        assert.equal(ends(await activate()), 'undone');
+      });
+    }
+  }
+
   test('a held delivery that succeeds is asked for once, also if the task reads history again', { timeout: 10_000 }, async () => {
     const slow = defineActivity<[], string>('test.slow', { cancellationPolicy: 'wait_cancellation_completed' });
     const definition = workflow(async (ctx) => {
