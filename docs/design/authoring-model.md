@@ -186,6 +186,20 @@ delivery, so the worker reads history again after it and replays it. A step that
 another branch starts after such an outcome takes a number behind the
 delivery's.
 
+**Branches that cancel scopes of their own** have to go on in the same order on
+replay as in the tasks. Two rules keep it so:
+
+- A task that requests a scope's cancellation can't open another scope, so the
+  next task opens it. What other branches reach meanwhile follows the steps
+  that wait with the scope. A replay finds the same place: the request isn't
+  matched with history yet when the workflow reaches the next scope. It goes on
+  from the conditions that the task had found true before it reads any later
+  outcome.
+- If outcomes were recorded while a task delivered a cancellation, history has
+  them before the delivery, and the workflow saw the delivery first. So an
+  outcome that ends a wait in the cancelled scope is passed over, and a scope
+  that another branch opens because of such an outcome opens after the delivery.
+
 A task is refused before anything is sent if one of the waits is
 
 - a condition or a read of a message stream, because history doesn't say between

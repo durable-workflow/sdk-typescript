@@ -148,6 +148,32 @@ describe("The run's cancellation while a workflow awaits several steps", () => {
   });
 });
 
+describe('Branches that cancel scopes of their own', () => {
+  test('each scope opens in a task of its own, and the other branch goes on in the same order on replay', async () => {
+    const branch = (ctx: WorkflowContext, name: string): Promise<string> =>
+      ctx.cancellationScope(async (scope) => {
+        scope.cancel('enough');
+        return await ctx.cancellationShield(() => ctx.activity(work, name));
+      });
+    const steps: Body = async (ctx) => {
+      await ctx.sideEffect(() => 1);
+      await ctx.sideEffect(() => 2);
+      return await ctx.activity(work, 'c');
+    };
+    const body: Body = (ctx) => Promise.all([branch(ctx, 'a'), branch(ctx, 'b'), steps(ctx)]);
+    const finish = [(h: History) => h, (h: History) => h.complete(9, 'c').complete(6, 'b').complete(3, 'a')];
+    for (const mode of ['warm', 'cold'] as const) {
+      const { results, history } = await drive(workflow(body), finish, undefined, mode);
+      assert.deepEqual(results.slice(0, 2).map(sent), [
+        ['cancellation-scopes/open 1', 'request_scope_cancellation 2', 'schedule_activity 3'],
+        ['cancellation-scopes/open 4', 'request_scope_cancellation 5', 'schedule_activity 6', 'record_side_effect 7', 'record_side_effect 8', 'schedule_activity 9'],
+      ]);
+      assert.deepEqual(ends(results.at(-1)), ['a', 'b', 'c'], mode);
+      assert.deepEqual(ends(await replay(workflow(body), history.events)), ['a', 'b', 'c'], mode);
+    }
+  });
+});
+
 /** A step of a random program, or branches that are awaited together. */
 type Part = { is: 'activity' | 'timer' | 'child' | 'signal' | 'race' | 'losing group' | 'true condition' | 'side effect' } | { is: 'branches'; branches: Part[][] } | { is: 'scope'; cleanup: Part[]; rest: Part[] };
 
@@ -210,6 +236,10 @@ async function runParts(root: WorkflowContext, parts: Part[], ctx: WorkflowConte
 
 /** What a workflow can't do in a scope, or in several at once. The random programs with scopes run into it now and then. */
 const REFUSED = new Set(['ungrouped_concurrent_await', 'unsupported_group_member', 'unsupported_operation']);
+const isRefused = (result: ActivationResult): boolean => {
+  const refusal = result.outcome === 'refused' ? result.refusal : result.outcome === 'nondeterminism' ? result.nondeterminism.cause : undefined;
+  return refusal !== undefined && REFUSED.has(refusal.kind);
+};
 
 /** Runs a random program to its end against a Server that goes on while a task runs. Each task must replay to the same steps. */
 async function check(seed: number, scopes = 0): Promise<'completed' | 'cancelled' | 'refused'> {
@@ -306,7 +336,7 @@ async function check(seed: number, scopes = 0): Promise<'completed' | 'cancelled
         run = null;
         result = await activate();
       }
-      if (scopes > 0 && result.outcome === 'refused' && REFUSED.has(result.refusal.kind)) {
+      if (scopes > 0 && isRefused(result)) {
         return 'refused';
       }
       assert.ok(['open', 'completed', 'failed'].includes(result.outcome), `${context()} task ${task}: ${JSON.stringify(result)}`);
@@ -315,7 +345,7 @@ async function check(seed: number, scopes = 0): Promise<'completed' | 'cancelled
       }
       history.record(result.steps.filter((step) => step.kind !== 'route'));
       const again = await replay(definition, history.events);
-      if (scopes > 0 && again.outcome === 'refused' && REFUSED.has(again.refusal.kind)) {
+      if (scopes > 0 && isRefused(again)) {
         return 'refused';
       }
       assert.ok(['open', 'completed', 'failed'].includes(again.outcome), `${context()} replay after task ${task}: ${JSON.stringify(again)}`);
@@ -357,6 +387,14 @@ test(`${PROGRAMS} random programs replay to the same steps, with a cancellation 
   }
   t.diagnostic(JSON.stringify(seen));
   assert.ok(PROGRAMS < 100 || (seen.completed > PROGRAMS / 20 && seen.cancelled > PROGRAMS / 20), JSON.stringify(seen));
+});
+
+/** Programs in which two branches with scopes once replayed to other steps than the tasks had sent. */
+const FOUND = [45, 378, 2465, 3613, 5469, 5489, 6348, 7000, 7735, 9146, 10271, 12925, 13269, 14285, 16391, 16444, 36465, 37911];
+test('programs whose branches cancel scopes of their own replay to the same steps', async () => {
+  for (const seed of FOUND) {
+    await check(seed, 0.3);
+  }
 });
 
 test(`${PROGRAMS} random programs that also cancel scopes of their own replay to the same steps`, async (t) => {
