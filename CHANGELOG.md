@@ -26,6 +26,10 @@
   On Server 3.78.0, a run can stand still if a scope is cancelled whose child is already being
   cancelled by something else, and the child's cleanup takes longer than the scope's. Server
   3.79.0 fixes that.
+- **A run that is cancelled and gets a signal at the same time keeps its cleanup.** If the
+  signal's handler cancels a scope, and another worker then took the run over, its tasks could
+  fail with a `NondeterminismError` until the cleanup time was over. Runs that 0.7.0 recorded go
+  on.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
