@@ -34,7 +34,6 @@ import { promiseHints } from '../codec/hints.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf, utf8Length } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
-import { AWAITED_STEPS_SERVER_VERSION } from '../transport/version.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onReceived, onText, passedSince, settle, watch } from './durable-promise.ts';
@@ -6293,7 +6292,7 @@ class RunCore {
     }
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const next = this.#history[index] as HistoryEvent;
-      if (!this.#isRecord(next) && RUN_DELIVERY_FENCES.has(next.event_type)) {
+      if (!this.#isRecord(next) && (RUN_DELIVERY_FENCES.has(next.event_type) || next.event_type === 'ChildCancellationRequested')) {
         continue;
       }
       if (next.event_type !== 'CooperativeCancellationDelivered') {
@@ -7658,6 +7657,9 @@ function conditionWaitMismatch(op: OpState, payload: Record<string, unknown>): s
  * workflow names its step on `fail_workflow`.
  */
 const failedActivities = new WeakMap<ActivityFailure, { sequence: number; executionId: string }>();
+
+/** The first Server release that takes `awaited` in a delivery. A worker reads it from the capability `cancellation_awaited_steps`. */
+const AWAITED_STEPS_SERVER_VERSION = '3.79.0';
 
 /** How many `cause` links {@link failedActivityBoundary} follows. */
 const MAX_CAUSE_DEPTH = 32;

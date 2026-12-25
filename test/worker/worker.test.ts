@@ -1133,10 +1133,10 @@ describe('Server version', () => {
     });
   }
 
-  for (const [version, sends] of [['3.78.0', false], ['3.79.0-rc.1', false], ['3.79.0', true], ['0.0.0', true]] as const) {
-    test(`Promise.all over steps ${sends ? 'runs' : 'is refused'} on a Server that is ${version}`, async () => {
+  for (const sends of [true, false]) {
+    test(`Promise.all over steps ${sends ? 'runs on a Server that cancels all of them' : 'is refused on an older Server'}`, async () => {
       const server = new FakeServer();
-      server.version = version;
+      server.capabilities = sends ? { cancellation_awaited_steps: true } : {};
       const plain = defineWorkflow('test.plain', async (ctx) => {
         await Promise.all([ctx.activity(greet, 'a'), ctx.activity(greet, 'b')]);
       });

@@ -138,6 +138,22 @@ describe("The run's cancellation while a workflow awaits several steps", () => {
     }
   });
 
+  test('a child whose cancellation the delivery requests stands between the ended steps and the delivery', async () => {
+    const body: Body = async (ctx) => {
+      try {
+        return await Promise.all([ctx.activity(work, 'a'), ctx.sleep(60), ctx.waitForSignal(go), ctx.child(kid, { cancellationPolicy: 'try_cancel' })]);
+      } catch (error) {
+        assert.ok(error instanceof CancelledError);
+        return await ctx.activity(work, 'undo');
+      }
+    };
+    const { history } = await drive(workflow(body), [(h) => h.requestRunCancellation('stop'), (h) => h.complete(5, 'undone')]);
+    const events = history.events.flatMap((event) =>
+      event.event_type === 'CooperativeCancellationDelivered' ? [{ ...event, event_type: 'ChildCancellationRequested', payload: { sequence: 4, policy: 'try_cancel' } }, event] : [event],
+    );
+    assert.deepEqual(ends(await replay(workflow(body), events.map((event, index) => ({ ...event, sequence: index + 1 })))), 'undone');
+  });
+
   test('steps that were never sent are not started to be cancelled', async () => {
     const body: Body = async (ctx) => {
       await ctx.activity(work, 'first');

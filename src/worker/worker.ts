@@ -29,7 +29,7 @@ import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
 import { CAUSE_LIMITS, type CauseLimits, causeLimits, classifyFailure, failureCauses, type FailureReport, failureReport } from '../failure.ts';
 import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
-import { AWAITED_STEPS_SERVER_VERSION, checkServerVersion, serverVersionFits } from '../transport/version.ts';
+import { checkServerVersion } from '../transport/version.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
 import { RunCache } from '../workflow/cache.ts';
 import { provedStart } from '../workflow/clock.ts';
@@ -1525,6 +1525,7 @@ export class Worker {
       heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
     });
     const served = objectBlock(answer['server_capabilities']);
+    this.#awaitsSteps = served?.['cancellation_awaited_steps'] === true;
     this.#causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
     this.#lateScopeDelivery = objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
@@ -1547,7 +1548,6 @@ export class Worker {
       refusal = error;
     }
     checkServerVersion(info['version'], this.#transport.endpoint, refusal);
-    this.#awaitsSteps = serverVersionFits(String(info['version']), AWAITED_STEPS_SERVER_VERSION);
   }
 
   /** What workflow code can't use on this worker. */
