@@ -1502,7 +1502,7 @@ class RunCore {
   /** The run's cooperative cancellation request, from CooperativeCancellationRequested. */
   #runRequest: RunRequest | null = null;
   /** The interruption a root timeout-cleanup delivery gave workflow code; `fail_workflow` marks it when it escapes unchanged. */
-  #timeoutInterruption: CancelledError | null = null;
+  readonly #timeoutInterruptions = new WeakSet<object>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
   /** Where history applied each signal, by its arguments. */
@@ -3003,6 +3003,11 @@ class RunCore {
    * completes, or at the first failure.
    */
   #attachGroupMember(combinator: CombinatorState, state: MemberState, group: CombinatorState): void {
+    if (group.base === null && group.done && group.members.some((member) => member.notStarted)) {
+      // Its scope was already cancelled, so nothing of the group is sent.
+      this.#memberNotStarted(combinator, state, group.handle);
+      return;
+    }
     const slot = this.#slots.findIndex((candidate) => candidate.type === 'combinator' && candidate.combinator === group);
     if (slot < 0 || group.base !== null || group.done) {
       throw this.#poison(
@@ -3663,6 +3668,12 @@ class RunCore {
     const outcome: UpdateOutcome = { settled: false, ok: false, value: undefined };
     if (answer === undefined) {
       this.#slots.push({ type: 'update', updateId, name, outcome });
+    }
+    if (this.#completion?.kind === 'continued' && (answer === undefined || failedUpdate(answer))) {
+      // The next run's arguments are fixed, so what the handler changes would be lost.
+      outcome.settled = true;
+      outcome.value = new ApplicationFailure(`the workflow continued as new before it handled update ${name}; send the update again`, { type: 'UpdateNotHandled', nonRetryable: false });
+      return;
     }
     let args: unknown[];
     try {
@@ -4715,7 +4726,7 @@ class RunCore {
    * other error. Native records any other failure as a failed cleanup.
    */
   #interruption(error: unknown): 'cancellation' | 'timeout_cleanup' | null {
-    if (error !== null && error === this.#timeoutInterruption) {
+    if (typeof error === 'object' && error !== null && this.#timeoutInterruptions.has(error)) {
       return 'timeout_cleanup';
     }
     // A workflow that waits inside a scope gets the run's cancellation there. It
@@ -6292,6 +6303,10 @@ class RunCore {
           : `the workflow delivered the cancellation of scope ${scopeId} at sequence ${sequence}, where history records ${event.event_type}`,
     );
     const reason = new CancelledError(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason);
+    if (this.#runRequest?.rootTimeout === true && !scope.requestSent) {
+      // The run's time limit reached the workflow through the scope that it waits in.
+      this.#timeoutInterruptions.add(reason);
+    }
     const deliver = (current: ScopeState): void => {
       current.delivered = true;
       for (const combinator of current.combinators) {
@@ -6387,7 +6402,7 @@ class RunCore {
       request.recorded,
     );
     if (request.rootTimeout) {
-      this.#timeoutInterruption = reason;
+      this.#timeoutInterruptions.add(reason);
     }
     this.#cancelAtBoundary(boundary, reason, unsent);
     this.rootScope.controller.abort(reason);
@@ -7962,6 +7977,16 @@ export class WorkflowContext {
   /**
    * Closes this run and starts a new run of the workflow with `args`. The
    * returned promise never settles; nothing after it runs.
+   *
+   * Await a step before it, for example `ctx.historyBudget()`. A run handles
+   * the messages of its first task when the workflow gets to its first
+   * `await`. If that is `ctx.continueAsNew()`, `args` are fixed already: what
+   * a signal's handler changes isn't in them, and an update fails with
+   * `UpdateNotHandled`, so that the caller can send it again.
+   *
+   * The next run doesn't get signals that this one received and didn't wait
+   * for. Take them with {@link WorkflowContext.waitForSignal} or a handler
+   * before, and pass on what they said in `args`.
    */
   continueAsNew(args: readonly unknown[] = [], options: ContinueAsNewOptions = {}): DurablePromise<never> {
     if (!Array.isArray(args)) {
