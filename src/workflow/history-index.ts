@@ -21,19 +21,19 @@ const NONE: readonly HistoryEvent[] = [];
 export class HistoryIndex {
   /** The highest sequence of a step in history, or 0. */
   lastStep = 0;
-  /** The last event that delivers a cancellation, or 0. */
-  lastDelivery = 0;
+  /** The last event that a task goes on from without ending: a cancellation that it delivered or a local activity that it ran. Or 0. */
+  lastInTask = 0;
   readonly #events = new Map<string, Map<unknown, HistoryEvent[]>>(Object.keys(KEYS).map((type) => [type, new Map()]));
   readonly #counts = new Map<string, number>();
 
   /** Adds the next event of the history. */
-  add(event: HistoryEvent, { isStep, isDelivery }: { isStep: boolean; isDelivery: boolean }): void {
+  add(event: HistoryEvent, { isStep, isInTask }: { isStep: boolean; isInTask: boolean }): void {
     const { event_type: type, payload, sequence } = event;
     if (isStep && typeof payload['sequence'] === 'number') {
       this.lastStep = Math.max(this.lastStep, payload['sequence']);
     }
-    if (isDelivery) {
-      this.lastDelivery = sequence;
+    if (isInTask) {
+      this.lastInTask = sequence;
     }
     const events = this.#events.get(type);
     if (events !== undefined) {

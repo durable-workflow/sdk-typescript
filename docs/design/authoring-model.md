@@ -764,9 +764,11 @@ task.
 the value replay returns. A failure is built from the fields Native records
 on the terminal event, with the message and type trimmed as Native trims
 them, so the `ActivityFailure` (`message`, `failureType`, `nonRetryable`, `details`,
-`timeoutKind`) is the same live and on replay. The activity runs once workflow
+`timeoutKind`) is the same live and on replay. The call settles once workflow
 code waits: a side effect or version in a branch beside it settles first, as it
-does on replay.
+does on replay. The activity runs at that point too, or earlier if a
+cancellation scope opens behind it: the checkpoint before the scope carries
+its outcome.
 
 **Replay.** A recorded `ActivityScheduled` with the local marker is matched
 at the call's sequence by activity type. A remote activity where history
