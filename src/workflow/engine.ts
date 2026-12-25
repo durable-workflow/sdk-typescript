@@ -6570,10 +6570,15 @@ class RunCore {
       this.#selections.delete(combinator.id);
     }
     // Behind a group that a delivery replaced, other steps can have its numbers again.
-    const withdrawn = new Set(taken);
-    // The end of a condition that was already true goes with its opening.
-    const goes = ({ sequence, step }: OutboxEntry): boolean =>
-      taken.delete(sequence) || (step.kind === 'command' && step.command.type === 'resolve_condition_wait' && withdrawn.has(step.command['sequence']));
+    const gone = new Map<unknown, boolean>();
+    const goes = ({ sequence, step }: OutboxEntry): boolean => {
+      if (sequence !== null) {
+        gone.set(sequence, taken.delete(sequence));
+        return gone.get(sequence) === true;
+      }
+      // The end of a condition that was already true goes with its opening.
+      return step.kind === 'command' && step.command.type === 'resolve_condition_wait' && gone.get(step.command['sequence']) === true;
+    };
     this.#outbox = this.#outbox.filter((entry) => isSent(entry) || !goes(entry));
     if (this.#unsentSteps().every(isSent)) {
       this.#authored = last;
