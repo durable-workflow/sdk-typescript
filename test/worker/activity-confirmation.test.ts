@@ -114,13 +114,15 @@ describe('An activity that the Server only reserved', () => {
     assert.equal(new Set(requests).size, 1);
   });
 
-  test("isn't asked for again once the reservation has ended", async () => {
+  test("isn't asked for again once the reservation has ended", async (t) => {
+    // The pauses are random: 125, 250 and 500 ms now, so the third request would come after the end.
+    t.mock.method(Math, 'random', () => 0.5);
     const server = reserving();
     server.activityTasks.push(reserved({ lease_expires_at: inMs(300) }));
     server.handlers.set('/admit', () => refused('unavailable', 503));
     const { starts } = await during(server, () => settle(1500));
     assert.equal(starts, 0);
-    assert.ok(server.calls('/admit').length <= 3, `${server.calls('/admit').length}`);
+    assert.ok([1, 2].includes(server.calls('/admit').length), `${server.calls('/admit').length}`);
   });
 
   test("doesn't run when the answer confirms something else", async () => {

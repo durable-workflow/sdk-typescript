@@ -16,6 +16,13 @@
   still until the worker had ended, up to 25 seconds by default, although other workers were
   free. The worker does such a task now, or gives it back. It still takes no new work, and an
   idle worker stops as fast as before.
+- **A signal that arrives while a workflow returns no longer stops the run for good.** If a
+  signal came during the run's last workflow task, and that task also recorded a step such as
+  `ctx.sideEffect()`, the signal's handler ran after the return. If it called `scope.cancel()`
+  or started a step, the task failed on every attempt, and the run stayed open. The run ends
+  with its result now. `scope.cancel()` does nothing at that point, and a step throws an
+  `ApplicationFailure` of the type `WorkflowEnded` in the handler. Runs that stand still for
+  this reason go on after the upgrade.
 - **A cancellation now reaches child workflows too.** If a run was cancelled while it waited for
   a child, the child ran on. The same happened to the children of a cancelled scope, and to the
   other children of a group with `cancel_remaining` after a failure. They're cancelled now, as
