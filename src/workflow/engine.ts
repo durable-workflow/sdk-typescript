@@ -6114,7 +6114,7 @@ class RunCore {
       // Steps of the scope that follow the wait would have to go with it, so all are sent.
       // If one of them can only be sent by the end of the task, the delivery comes after the wait.
       if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
-        return this.#outbox.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type)) ? 'none' : this.#deliverStarted(scope);
+        return this.#outbox.some((entry) => !isSent(entry) && entry.step.kind === 'command' && this.#closesTask(entry.step.command.type)) ? 'none' : this.#deliverStarted(scope);
       }
       if (waiting.before > 0) {
         return this.#deliverAfter(scope, waiting);
