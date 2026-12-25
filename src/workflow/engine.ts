@@ -91,7 +91,7 @@ import {
   type CallOptions,
 } from './references.ts';
 import { HistoryIndex, type IndexedEvent } from './history-index.ts';
-import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
+import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, undeclaredPatch, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
 import { snapshot } from './snapshot.ts';
 
@@ -376,7 +376,7 @@ type Slot =
   | { type: 'stream'; directive: Record<string, unknown>; label: string }
   | { type: 'external-signal'; promise: DurablePromise<unknown>; command: Command; label: string }
   | { type: 'local'; promise: DurablePromise<unknown>; activityType: string; args: unknown[]; fields: Record<string, unknown>; label: string }
-  | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number; staged: boolean }
+  | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number; staged: boolean; patch: boolean }
   | {
       type: 'update';
       updateId: string;
@@ -3598,7 +3598,7 @@ class RunCore {
     }
     const promise = this.#track(new DurablePromise<unknown>());
     this.#versions.set(changeId, { promise, staged: declared });
-    this.#slots.push({ type: 'version', promise, changeId, min, max, staged: declared });
+    this.#slots.push({ type: 'version', promise, changeId, min, max, staged: declared, patch });
     return promise;
   }
 
@@ -5208,6 +5208,10 @@ class RunCore {
       // History from before the change: it recorded another step here.
       version = DEFAULT_VERSION;
     } else {
+      if (Object.hasOwn(this.#turns?.patchStates ?? {}, slot.changeId)) {
+        this.#refuse(undeclaredPatch([slot.changeId], slot.patch));
+        return false;
+      }
       version = slot.max;
     }
     if (!Number.isSafeInteger(version) || version < slot.min || version > slot.max) {

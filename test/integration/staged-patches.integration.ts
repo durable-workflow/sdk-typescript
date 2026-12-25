@@ -25,12 +25,13 @@ import {
   segment,
   UnsupportedWorkflowPatchError,
   type WorkflowContext,
+  Worker,
   type WorkerOptions,
   type WorkflowDefinition,
   type WorkflowHandle,
 } from '../../src/index.ts';
 import { CHECKOUT_PATCH, checkoutStep, confirmCheckout, stagedCheckout } from '../workflow/fixtures/replay/workflows.ts';
-import { client, control, enrollsTurns, eventually, skip, unique, withWorker } from './support.ts';
+import { client, control, enrollsTurns, eventually, serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
 
 type AnyDefinition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -263,6 +264,44 @@ describe('staged patches against a real Native Server', { skip }, () => {
     });
     assert.ok(!(await events(handle)).some((event) => event.event_type === 'WorkflowFailed'));
   });
+
+  for (const [name, declares] of [
+    ['with an empty supportedPatchIds', { supportedPatchIds: [] }],
+    ['without supportedPatchIds', {}],
+  ] as const) {
+    test(`a run waits at a patch that a worker ${name} doesn't declare, and goes on with one that does`, async (t) => {
+      if (unserved(t)) {
+        return;
+      }
+      const taskQueue = unique('ts-it-undeclared');
+      const failures: Record<string, unknown>[] = [];
+      const seeing: typeof fetch = async (input, init) => {
+        if (/\/workflow-tasks\/[^/]+\/fail$/.test(String(input))) {
+          failures.push((JSON.parse(String(init?.body)) as Record<string, Record<string, unknown>>)['failure'] ?? {});
+        }
+        return fetch(input, init);
+      };
+      const undeclared: Omit<WorkerOptions, 'endpoint' | 'token'> = { taskQueue, workflows: [stagedCheckout], activities: [step] };
+      await change(taskQueue, CHECKOUT_PATCH, 'stage');
+      const handle = await client().start(stagedCheckout, { workflowId: unique('undeclared'), taskQueue });
+      // `withWorker` gives an empty list when the Server enrolls runs, so the option is taken out here.
+      const worker = new Worker({ endpoint: serverUrl as string, token: serverToken, ...undeclared, ...declares, fetch: seeing });
+      const controller = new AbortController();
+      const done = worker.run({ signal: controller.signal });
+      await eventually(async () => (failures.length > 1 ? true : undefined));
+      controller.abort();
+      await done;
+      for (const { type, message } of failures) {
+        assert.equal(type, 'WorkflowRefusal:staged_patch_undeclared');
+        assert.ok(String(message).includes(`patch ${JSON.stringify(CHECKOUT_PATCH)} is staged`) && String(message).includes('supportedPatchIds'), String(message));
+      }
+      assert.ok(!(await events(handle)).some(({ event_type }) => event_type === 'WorkflowFailed' || event_type === 'VersionMarkerRecorded'));
+      await withWorker({ ...undeclared, supportedPatchIds: [CHECKOUT_PATCH] }, async () => {
+        await handle.signal(confirmCheckout, 'ann');
+        assert.equal(((await handle.result({ signal: AbortSignal.timeout(40_000) })) as { patched: boolean }).patched, false);
+      });
+    });
+  }
 
   for (const stickyCacheSize of [0, 100]) {
     test(`a decision beside an open wait is recorded by its own turn (${stickyCacheSize === 0 ? 'every task cold' : 'warm'})`, async (t) => {
