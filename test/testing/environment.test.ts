@@ -317,6 +317,29 @@ describe('cancellation and timeouts', () => {
     await assert.rejects(handle.result(), /cancel/i);
   });
 
+  test('an activity with the policy `abandon` runs to its end after the cancelled run has closed', async () => {
+    let release: () => void = () => undefined;
+    let stopped = false;
+    const env = new WorkflowTestEnvironment({
+      activities: [
+        implementActivity(defineActivity<[], string>('kept'), (ctx) => new Promise<string>((resolve) => {
+          release = () => {
+            stopped = ctx.signal.aborted;
+            resolve('done');
+          };
+        })),
+      ],
+    });
+    const kept = defineActivity<[], string>('kept', { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 60 });
+    const handle = await env.start(defineWorkflow('test.kept', async (ctx) => ctx.activity(kept)));
+    await handle.cancel('stop');
+    await assert.rejects(handle.result(), { name: 'WorkflowClosedError' });
+    release();
+    await env.sleep(1);
+    assert.equal(stopped, false);
+    assert.deepEqual((await handle.history()).slice(-2).map((event) => event.event_type), ['WorkflowCancelled', 'ActivityCompleted']);
+  });
+
   test('a cancelled service operation ends as cancelled, and its mock comes too late', async () => {
     const charge = defineServiceOperation<[], string>('billing', 'invoices', 'charge');
     let finish: (value: string) => void = () => undefined;

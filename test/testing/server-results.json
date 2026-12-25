@@ -222,8 +222,8 @@
    "ActivityScheduled",
    "TimerScheduled",
    "ActivityStarted",
-   "ActivityCompleted",
    "ActivityStarted",
+   "ActivityCompleted",
    "ActivityCompleted",
    "TimerFired",
    "WorkflowCompleted"
@@ -1126,6 +1126,54 @@
    "ActivityScheduled",
    "ActivityStarted",
    "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled while an activity runs that its policy abandons": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "CooperativeCancellationRequested",
+   "CooperativeCancellationDelivered",
+   "TimerScheduled",
+   "ActivityCompleted",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled while an activity runs in a scope that its policy abandons": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "CooperativeCancellationRequested",
+   "CancellationScopeRequested",
+   "CancellationScopeDeliveryPrepared",
+   "CancellationScopeDelivered",
+   "CooperativeCancellationDelivered",
    "WorkflowCancelled"
   ]
  }

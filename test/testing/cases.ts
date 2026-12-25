@@ -41,6 +41,8 @@ const flaky = defineActivity<[number], string>('env.flaky');
 const reject = defineActivity<[string], string>('env.reject');
 const local = defineActivity<[number], number>('env.local');
 const slow = defineActivity<[], string>('env.slow', { heartbeatTimeout: 30 });
+/** Runs on when the workflow is cancelled, and ends while the cleanup waits. */
+const outlasting = defineActivity<[], string>('env.outlasting', { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 60 });
 const flakyWith = (maxAttempts: number, backoff: number) => defineActivity<[number], string>('env.flaky', { retryPolicy: { maxAttempts, backoffSeconds: [backoff] } });
 
 export const activities: ActivityImplementation<readonly never[], unknown>[] = [
@@ -55,6 +57,7 @@ export const activities: ActivityImplementation<readonly never[], unknown>[] = [
     throw ApplicationFailure.nonRetryable(why, 'Rejected', { why });
   }),
   implementActivity(local, (_ctx, value) => value * 2),
+  implementActivity(outlasting, () => new Promise<string>((resolve) => { setTimeout(() => resolve('done'), 1_000); })),
   implementActivity(slow, (ctx) => new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => resolve('slow'), 20_000);
     ctx.signal.addEventListener('abort', () => {
@@ -547,6 +550,30 @@ cases.push(
     act: async (handle, reached) => {
       await reached('ActivityStarted');
       await reached('ChildRunStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while an activity runs that its policy abandons',
+    workflow: defineWorkflow('env.abandons-activity', async (ctx) => {
+      const first = await attempt(() => ctx.activity(outlasting));
+      await ctx.sleep(3);
+      return [first, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while an activity runs in a scope that its policy abandons',
+    workflow: defineWorkflow('env.abandons-activity-in-scope', async (ctx) => {
+      const first = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.activity(outlasting); }));
+      await ctx.sleep(3);
+      return [first, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
       await handle.cancel('stop');
     },
   },

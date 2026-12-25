@@ -771,10 +771,13 @@ export class WorkflowTestEnvironment {
     if (activity === undefined || activity.closed || activity.command['cancellation_policy'] !== 'wait_cancellation_completed') {
       return false;
     }
+    // The Server records the cancellation at once, and holds the delivery until the activity has stopped.
+    if (run.history.isOpen(sequence)) {
+      this.#at(run).cancelActivity(sequence, run.history.requestBehind(scopeId).id, scopeId === null ? {} : { cancellation_scope: { scope_id: scopeId } });
+    }
     this.#stopExecution(activity);
     const ended = (): void => {
       activity.closed = true;
-      this.#at(run).cancelActivity(sequence, run.history.requestBehind(scopeId).id, scopeId === null ? {} : { cancellation_scope: { scope_id: scopeId } });
       this.#wake(run);
     };
     if (activity.running) {
@@ -834,6 +837,9 @@ export class WorkflowTestEnvironment {
 
   /** The run gets a workflow task for what its history now records. */
   #wake(run: TestRun): void {
+    if (run.closed) {
+      return;
+    }
     run.ready = true;
     this.#react(run);
     this.#arrived();
@@ -1411,8 +1417,11 @@ export class WorkflowTestEnvironment {
     for (const alarm of run.timers.values()) {
       this.#dropAlarm(alarm);
     }
-    for (const execution of run.activities.values()) {
-      this.#closeExecution(execution);
+    for (const [sequence, execution] of run.activities) {
+      // An activity that a cancelled run abandons runs on, and its end is recorded in the closed run.
+      if (execution.command['cancellation_policy'] !== 'abandon' || !run.history.isOpen(sequence)) {
+        this.#closeExecution(execution);
+      }
     }
   }
 }

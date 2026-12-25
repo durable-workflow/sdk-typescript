@@ -248,14 +248,18 @@ export class ServerHistory {
     }
   }
 
-  /** What is still open when the run closes: Native cancels the activities, then the timers. */
-  #closeOpen(): void {
+  /**
+   * What is still open when the run closes: Native cancels the activities, then
+   * the timers. Only the end of a cancelled run (`cooperative`) leaves an
+   * activity open whose policy is `abandon`.
+   */
+  #closeOpen(cooperative = false): void {
     if (!this.#whole) {
       return;
     }
     const open = [...this.#commands].filter(([sequence]) => !this.#settled(sequence));
     for (const [sequence, command] of open) {
-      if (command['type'] === 'schedule_activity') {
+      if (command['type'] === 'schedule_activity' && !(cooperative && command['cancellation_policy'] === 'abandon')) {
         this.cancelActivity(sequence);
       }
     }
@@ -273,8 +277,8 @@ export class ServerHistory {
   }
 
   /** Closes the run as cancelled or terminated. */
-  close(type: 'WorkflowCancelled' | 'WorkflowTerminated', reason: string | null): this {
-    this.#closeOpen();
+  close(type: 'WorkflowCancelled' | 'WorkflowTerminated', reason: string | null, cooperative = false): this {
+    this.#closeOpen(cooperative);
     const word = type === 'WorkflowCancelled' ? 'cancelled' : 'terminated';
     return this.add(type, {
       closed_reason: word,
@@ -291,7 +295,7 @@ export class ServerHistory {
         this.#cleanupFailed({ type: payload['exception_type'] ?? null, message: String(payload['message']) });
         return;
       }
-      this.close('WorkflowCancelled', 'Cooperative cancellation completed.');
+      this.close('WorkflowCancelled', 'Cooperative cancellation completed.', true);
       return;
     }
     this.#closeOpen();
@@ -307,7 +311,7 @@ export class ServerHistory {
 
   /** Closes a cancelled run whose cleanup threw an error. */
   #cleanupFailed(failure: { type: unknown; message: string }): void {
-    this.#closeOpen();
+    this.#closeOpen(true);
     const reason = this.#cancelReason;
     const failed = `The cleanup failed: ${failure.type === null ? '' : `${String(failure.type)}: `}${failure.message.slice(0, 1000)}`;
     this.add('WorkflowCancelled', {
@@ -924,7 +928,8 @@ export class ServerHistory {
         continue;
       }
       const command = this.#commands.get(sequence);
-      if (command === undefined || this.#settled(sequence)) {
+      if (command === undefined || this.#settled(sequence) || (command['type'] === 'schedule_activity' && command['cancellation_policy'] === 'abandon')) {
+        // An activity with the policy `abandon` runs on.
         continue;
       }
       const block = scope === null ? {} : { cancellation_scope: scope };
@@ -956,6 +961,11 @@ export class ServerHistory {
         this.add('TimerCancelled', { sequence, timer_kind: 'signal_timeout', signal_wait_id: signal.waitId });
       }
     }
+  }
+
+  /** Whether history has no outcome of the activity or timer yet. */
+  isOpen(sequence: number): boolean {
+    return !this.#settled(sequence);
   }
 
   #settled(sequence: number): boolean {
