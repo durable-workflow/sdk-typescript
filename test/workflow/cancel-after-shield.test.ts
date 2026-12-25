@@ -127,6 +127,30 @@ test('a worker that takes over sends no step again when the next scope waits for
   }
 });
 
+test('steps behind a scope that waits for the next task wait with it, so a replay finds the same order', async () => {
+  const definition = defineWorkflow('test.scopes-in-branches', async (ctx) => {
+    const branch = async (cleanup: () => PromiseLike<unknown>): Promise<void> => {
+      await ctx.cancellationScope(async (scope) => {
+        scope.cancel('enough');
+        await ctx.cancellationShield(cleanup);
+      });
+    };
+    const first = branch(async () => {
+      await ctx.sideEffect(() => 'noted');
+      await ctx.activity(work, 'refund');
+    });
+    await Promise.all([first, branch(() => ctx.sideEffect(() => 'noted'))]);
+    return 'done';
+  });
+  const { results, history } = await drive(definition, [() => undefined], undefined, 'cold');
+  assert.deepEqual(results.map(sent), [
+    ['cancellation-scopes/open 1', 'request_scope_cancellation 2', 'record_side_effect 3'],
+    ['cancellation-scopes/open 4', 'request_scope_cancellation 5', 'record_side_effect 6', 'schedule_activity 7'],
+  ]);
+  const again = await replay(definition, history.events);
+  assert.deepEqual([again.outcome, again.steps], ['open', []], JSON.stringify(again));
+});
+
 describe('A workflow whose code changed before several cancelled scopes in a row', () => {
   const definition = (first: (ctx: WorkflowContext) => PromiseLike<unknown>) =>
     defineWorkflow('test.scopes-in-a-row', async (ctx) => {

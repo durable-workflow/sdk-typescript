@@ -35,6 +35,9 @@
   wait now.
 - **A workflow can cancel several scopes in a row when another worker takes over.** The new
   worker sent steps again that history already had, and the run never ended.
+- **Parallel branches can cancel a scope each.** The Server opens the second scope only in the next
+  task. Steps that came after it were sent before it, so a replay found another order and
+  stopped with a `NondeterminismError`.
 - **A scope where history has another step is reported as nondeterminism.** After a change of
   the code, the worker asked the Server to open the scope there, was refused, and tried again
   without end.
