@@ -35,6 +35,15 @@
   result, the next attempt left out the update's answer. The Server refused each attempt
   with `update_not_answered`. That could happen if the run was cancelled in between, or if
   the worker stopped.
+- **An update isn't answered as handled if the next run doesn't know of it.** If the first thing a
+  run awaited was `ctx.continueAsNew()`, an update that came with its first task was answered,
+  but the next run's arguments were fixed before its handler ran. It fails with
+  `UpdateNotHandled` now, and the message says to send it again. If the workflow awaits a step
+  before, such as `ctx.historyBudget()`, the update counts.
+- **A race with a group ends with `CancelledError` in a cancelled scope,** as other races do. It was
+  refused with `group_member_already_started`, and the run stood still before its cleanup.
+- **A cleanup after a time limit is recorded as completed** also if the limit was reached in a
+  cancellation scope. The closing event said that the cleanup had failed.
 - **A cancelled scope stops at once after a cleanup in a shield.** If a workflow cancelled its
   own scope, cleaned up in `ctx.cancellationShield()` and then waited for something in the
   scope, the wait still began, and the cancellation arrived only when it had ended. A wait of
@@ -42,6 +51,9 @@
   wait now.
 - **A workflow can cancel several scopes in a row when another worker takes over.** The new
   worker sent steps again that history already had, and the run never ended.
+- **Parallel branches can cancel a scope each.** The Server opens the second scope only in the next
+  task. Steps that came after it were sent before it, so a replay found another order and
+  stopped with a `NondeterminismError`.
 - **A scope where history has another step is reported as nondeterminism.** After a change of
   the code, the worker asked the Server to open the scope there, was refused, and tried again
   without end.

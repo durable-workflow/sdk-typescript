@@ -18,7 +18,7 @@ import {
   type WorkflowTaskRoutes,
 } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History, options } from './support.ts';
+import { drive, History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -280,6 +280,29 @@ describe('timeout cleanup', () => {
       assert.equal((closed.payload['timeout_cleanup'] as Record<string, unknown>)['outcome'], 'completed');
       const replayed = await replaysClean(escapes as Definition, history);
       assert.equal(replayed.outcome, 'failed');
+    }
+  });
+
+  test('the marker is there too when the time limit is reached in a cancellation scope', async () => {
+    const scoped = (escapes: 'same' | 'other') =>
+      defineWorkflow(`test.cleanup-scope-${escapes}`, async (ctx) => {
+        try {
+          await ctx.cancellationScope((scope) => scope.sleep(3600));
+        } catch (error) {
+          await ctx.cancellationShield(() => ctx.activity(cleanup));
+          throw escapes === 'same' ? error : new Error('another error');
+        }
+      });
+    for (const mode of ['warm', 'cold'] as const) {
+      for (const [escapes, marker, outcome] of [['same', { interruption: 'timeout_cleanup' }, 'completed'], ['other', undefined, 'failed']] as const) {
+        const { results, history } = await drive(scoped(escapes) as Definition, [(h) => h.requestTimeoutCleanup(), (h) => h.complete(3, 'released')], options(), mode, undefined, new History({ whole: true }));
+        assert.equal(results[1]?.steps[0]?.kind === 'route' ? results[1].steps[0].route : null, 'cancellation-scopes/deliver', JSON.stringify(results[1]));
+        const closing = commands(results[2]);
+        assert.deepEqual([closing[0]?.type, closing[0]?.['failure']], ['fail_workflow', marker], `${escapes} ${mode}`);
+        const closed = history.events.at(-1) as HistoryEvent;
+        assert.deepEqual([closed.event_type, (closed.payload['timeout_cleanup'] as Record<string, unknown>)['outcome']], ['WorkflowTimedOut', outcome]);
+        await replaysClean(scoped(escapes) as Definition, history);
+      }
     }
   });
 

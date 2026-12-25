@@ -149,7 +149,7 @@ export class ServerHistory {
     this.runCancellation = 'timeout-request-1';
     this.timeoutCleanup = true;
     this.add('WorkflowTimeoutCleanupStarted', { timeout_kind: 'execution', allowance_seconds: 30 });
-    return this.add('CooperativeCancellationRequested', {
+    this.add('CooperativeCancellationRequested', {
       workflow_command_id: this.runCancellation,
       reason: 'Workflow work deadline passed; timeout cleanup requested.',
       cancellation: {
@@ -161,6 +161,8 @@ export class ServerHistory {
         cause: 'timeout',
       },
     });
+    this.#propagate('root');
+    return this;
   }
 
   /** Native propagates a cancellation request to a scope (from the run, or an ancestor's delivery). */
