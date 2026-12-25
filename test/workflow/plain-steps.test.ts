@@ -14,8 +14,9 @@ const work = defineActivity<[string], string>('work');
 const kid = defineWorkflow('kid', async () => 'kid');
 const charge = defineServiceOperation<[], string>('billing', 'invoices', 'charge');
 const go = defineSignal<[number]>('go');
+const note = defineSignal<[number]>('note');
 type Body = (ctx: WorkflowContext) => Promise<unknown>;
-const workflow = (body: Body) => defineWorkflow('test.plain-steps', body, { signals: [go] });
+const workflow = (body: Body) => defineWorkflow('test.plain-steps', body, { signals: [go, note] });
 const both = (ctx: WorkflowContext): [PromiseLike<string>, PromiseLike<string>] => [ctx.activity(work, 'a'), ctx.activity(work, 'b')];
 
 const sent = ({ steps }: ActivationResult): string[] =>
@@ -175,12 +176,13 @@ describe('Branches that cancel scopes of their own', () => {
 });
 
 /** A step of a random program, or branches that are awaited together. */
-type Part = { is: 'activity' | 'timer' | 'child' | 'signal' | 'race' | 'losing group' | 'true condition' | 'side effect' } | { is: 'branches'; branches: Part[][] } | { is: 'scope'; cleanup: Part[]; rest: Part[] };
+type Part = { is: 'activity' | 'timer' | 'child' | 'signal' | 'race' | 'losing group' | 'true condition' | 'side effect' | 'signals in a scope' } | { is: 'branches'; branches: Part[][] } | { is: 'scope'; cleanup: Part[]; rest: Part[] };
 
 /** `scopes` is how often a step is a scope that the workflow cancels itself, cleans up after in a shield, and goes on in. */
-function randomParts(random: () => number, depth: number, scopes = 0): Part[] {
-  const kinds = ['activity', 'timer', 'child', 'signal', 'race', 'losing group', 'true condition', 'side effect'] as const;
-  const some = (): Part[] => randomParts(random, depth - 1, scopes);
+function randomParts(random: () => number, depth: number, scopes = 0, handler = false): Part[] {
+  const all = ['activity', 'timer', 'child', 'signal', 'race', 'losing group', 'true condition', 'side effect', 'signals in a scope'] as const;
+  const kinds = handler ? all : all.slice(0, -1);
+  const some = (): Part[] => randomParts(random, depth - 1, scopes, handler);
   return Array.from({ length: 1 + Math.floor(random() * 3) }, () => {
     if (scopes > 0 && depth > 0 && random() < scopes) {
       return { is: 'scope', cleanup: some(), rest: some() };
@@ -189,7 +191,8 @@ function randomParts(random: () => number, depth: number, scopes = 0): Part[] {
   });
 }
 
-async function runParts(root: WorkflowContext, parts: Part[], ctx: WorkflowContext | ScopeContext = root): Promise<void> {
+/** Runs the parts one after the other. `seen` gets each one that ends. */
+async function runParts(root: WorkflowContext, parts: Part[], seen: string[], ctx: WorkflowContext | ScopeContext = root): Promise<void> {
   for (const part of parts) {
     switch (part.is) {
       case 'activity': await ctx.activity(work, 'a'); break;
@@ -197,6 +200,11 @@ async function runParts(root: WorkflowContext, parts: Part[], ctx: WorkflowConte
       case 'child': await ctx.child(kid); break;
       case 'signal': await ctx.waitForSignal(go); break;
       case 'side effect': await ctx.sideEffect(() => 'noted'); break;
+      case 'signals in a scope': {
+        const { key } = await root.cancellationScope((scope) => scope.race({ one: scope.waitForSignal(go), other: scope.waitForSignal(go) }));
+        seen.push(key);
+        break;
+      }
       case 'race': await ctx.race({ work: ctx.activity(work, 'raced'), timer: ctx.sleep(2) }); break;
       case 'true condition': await ctx.race({ ready: ctx.condition('ready', () => true), timer: ctx.sleep(4) }); break;
       case 'losing group': {
@@ -209,8 +217,8 @@ async function runParts(root: WorkflowContext, parts: Part[], ctx: WorkflowConte
         try {
           await root.cancellationScope(async (scope) => {
             scope.cancel('given up');
-            await root.cancellationShield(() => runParts(root, part.cleanup));
-            await runParts(root, part.rest, scope);
+            await root.cancellationShield(() => runParts(root, part.cleanup, seen));
+            await runParts(root, part.rest, seen, scope);
           });
         } catch (error) {
           if (!(error instanceof CancelledError)) {
@@ -221,7 +229,7 @@ async function runParts(root: WorkflowContext, parts: Part[], ctx: WorkflowConte
       case 'branches':
         await Promise.all(part.branches.map(async (branch) => {
           try {
-            await runParts(root, branch, ctx);
+            await runParts(root, branch, seen, ctx);
           } catch (error) {
             if (!(error instanceof CancelledError)) {
               throw error;
@@ -231,6 +239,7 @@ async function runParts(root: WorkflowContext, parts: Part[], ctx: WorkflowConte
           }
         }));
     }
+    seen.push(part.is);
   }
 }
 
@@ -242,11 +251,22 @@ const isRefused = (result: ActivationResult): boolean => {
 };
 
 /** Runs a random program to its end against a Server that goes on while a task runs. Each task must replay to the same steps. */
-async function check(seed: number, scopes = 0): Promise<'completed' | 'cancelled' | 'refused'> {
+async function check(seed: number, { scopes = 0, handler = false } = {}): Promise<'completed' | 'cancelled' | 'refused'> {
   const random = prng(seed);
   const deep = scopes > 0 ? 2 : 1;
-  const parts: Part[] = [...randomParts(random, 0), { is: 'branches', branches: [randomParts(random, deep, scopes), randomParts(random, deep, scopes)] }, ...randomParts(random, 1, scopes)];
-  const definition = workflow((ctx) => runParts(ctx, parts));
+  const parts: Part[] = [...randomParts(random, 0, 0, handler), { is: 'branches', branches: [randomParts(random, deep, scopes, handler), randomParts(random, deep, scopes, handler)] }, ...randomParts(random, 1, scopes, handler)];
+  const definition = workflow(async (ctx) => {
+    const seen: string[] = [];
+    for (const signal of handler ? [note, go] : [note]) {
+      ctx.setSignalHandler(signal, (count) => {
+        seen.push(`${signal.name} ${count}`);
+      });
+    }
+    await runParts(ctx, parts, seen);
+    return seen;
+  });
+  const notes = prng(seed + 1);
+  let noted = 0;
   const history = new History({ whole: true });
   const cancelAt = Math.floor(random() * 12);
   const open = (): HistoryEvent[] =>
@@ -358,6 +378,9 @@ async function check(seed: number, scopes = 0): Promise<'completed' | 'cancelled
         run?.dispose();
         run = null;
       }
+      if (notes() < 0.3) {
+        history.signal('note', [++noted]);
+      }
       if (task === cancelAt) {
         history.requestRunCancellation('stop');
       }
@@ -391,16 +414,20 @@ test(`${PROGRAMS} random programs replay to the same steps, with a cancellation 
 
 /** Programs in which two branches with scopes once replayed to other steps than the tasks had sent. */
 const FOUND = [45, 378, 2465, 3613, 5469, 5489, 6348, 7000, 7735, 9146, 10271, 12925, 13269, 14285, 16391, 16444, 36465, 37911];
+const FOUND_WITH_HANDLER = [2530, 13690, 16363];
 test('programs whose branches cancel scopes of their own replay to the same steps', async () => {
   for (const seed of FOUND) {
-    await check(seed, 0.3);
+    await check(seed, { scopes: 0.3 });
+  }
+  for (const seed of FOUND_WITH_HANDLER) {
+    await check(seed, { scopes: 0.3, handler: true });
   }
 });
 
 test(`${PROGRAMS} random programs that also cancel scopes of their own replay to the same steps`, async (t) => {
   const seen = { completed: 0, cancelled: 0, refused: 0 };
   for (let seed = FIRST; seed < FIRST + PROGRAMS; seed++) {
-    seen[await check(seed, 0.3)]++;
+    seen[await check(seed, { scopes: 0.3, handler: seed % 2 === 0 })]++;
   }
   t.diagnostic(JSON.stringify(seen));
   assert.ok(PROGRAMS < 100 || (seen.completed > PROGRAMS / 20 && seen.cancelled > PROGRAMS / 20), JSON.stringify(seen));
