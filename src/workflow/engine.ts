@@ -1583,6 +1583,8 @@ class RunCore {
    * effects and versions beside them first too.
    */
   #dueLocals: DueLocal[] = [];
+  /** Local activities of this task that the run's cancellation takes the place of, if it's delivered there. */
+  #replacedLocals: DueLocal[] = [];
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
   /** What to say if text that was made from a step's promise is sent. */
@@ -1744,6 +1746,7 @@ class RunCore {
       this.#trueConditions = [];
     }
     this.#dueLocals = [];
+    this.#replacedLocals = [];
     this.#deliveryHeld = false;
     this.#routes = routes ?? this.#options.routes;
     this.#halt = null;
@@ -1869,6 +1872,9 @@ class RunCore {
         this.#apply(event);
       }
       await this.#settleTurn();
+    }
+    if (!this.#poisoned() && !this.#disposed) {
+      await this.#runSent(this.#outbox.filter(({ activation }) => activation === this.#activation));
     }
   }
 
@@ -5165,7 +5171,7 @@ class RunCore {
       event.event_type === 'ActivityScheduled' && event.payload['sequence'] === sequence && isLocalRecord(event.payload) && event.payload['activity_type'] === slot.activityType
         ? null
         : `the workflow ran ${slot.label} at sequence ${sequence}, where history records ${recordedLabel(event)}`;
-    if (recorded?.event_type === 'CooperativeCancellationDelivered' && recorded.payload['call_kind'] === CALL_KIND.local) {
+    if ((recorded?.event_type === 'CooperativeCancellationDelivered' && recorded.payload['call_kind'] === CALL_KIND.local) || this.#deliveredInstead(slot.promise, recorded)) {
       this.#commitReplaced(slot, base, match);
       return true;
     }
@@ -5214,6 +5220,12 @@ class RunCore {
     return (requested || this.#runCancellationWaits()) && consumed(promise);
   }
 
+  /** Whether history delivers the run's cancellation before `recorded`, its next step, so the local activity didn't run. */
+  #deliveredInstead(promise: DurablePromise<unknown>, recorded: HistoryEvent | undefined): boolean {
+    const delivery = this.#lookahead('CooperativeCancellationDelivered', null);
+    return delivery !== undefined && (recorded === undefined || delivery.sequence < recorded.sequence) && this.#cancelledBefore(promise);
+  }
+
   /** Takes the place of a local activity that doesn't run, because the run's cancellation is delivered there. */
   #commitReplaced(slot: Extract<Slot, { type: 'local' }>, command: Command, match: (sequence: number) => OutboxEntry['match']): void {
     const sequence = this.#allocate();
@@ -5236,7 +5248,16 @@ class RunCore {
     };
     this.#ops.set(sequence, op);
     this.rootScope.ops.add(op);
-    this.#push({ kind: 'command', sequence, command }, sequence, match(sequence));
+    this.#push({ kind: 'command', sequence, command }, sequence, match(sequence), () => {
+      const local = this.#locals.get(sequence);
+      if (local !== undefined) {
+        local.acknowledged = true;
+      }
+    });
+    const run = this.#routes?.runLocalActivity;
+    if (run !== undefined) {
+      this.#replacedLocals.push({ slot, sequence, command, run, end: null });
+    }
   }
 
   /**
@@ -5246,7 +5267,7 @@ class RunCore {
    */
   #aheadOfLocals(): boolean {
     const rest = this.#history.slice(this.#cursor);
-    if (this.#runCancellationWaits() || this.#scopes.some((scope) => this.#scopePending(scope)) || rest.some((event) => this.#cancelsAhead(event))) {
+    if (this.#runCancellationWaits() || rest.some((event) => event.event_type === 'CooperativeCancellationRequested')) {
       return false; // a cancellation is delivered at the step that waits for it
     }
     return rest.length > 0;
@@ -5273,6 +5294,24 @@ class RunCore {
       }
     }
     return true;
+  }
+
+  /**
+   * Runs the local activities among the steps that go to the Server now, also
+   * one that a cancellation would have taken the place of. Workflow code sees
+   * their outcomes when it waits, or in the next task, from history.
+   */
+  #runSent(entries: readonly OutboxEntry[]): Promise<boolean> {
+    const sent = ({ command }: DueLocal): boolean => entries.some(({ step }) => step.kind === 'command' && step.command === command);
+    const replaced = this.#replacedLocals.filter(sent);
+    this.#replacedLocals = this.#replacedLocals.filter((local) => !replaced.includes(local));
+    for (const { slot, sequence } of replaced) {
+      this.rootScope.ops.delete(this.#ops.get(sequence) as OpState);
+      this.#ops.delete(sequence);
+      this.#locals.set(sequence, { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false });
+    }
+    this.#dueLocals = [...this.#dueLocals, ...replaced].sort((left, right) => left.sequence - right.sequence);
+    return this.#runLocals(this.#dueLocals.filter(sent));
   }
 
   /** Runs a local activity in this process. False when its task ends without going on: the worker stops, or the Server cancelled it. */
@@ -6280,7 +6319,9 @@ class RunCore {
     if (this.#goesOnFirst()) {
       return 'recorded';
     }
-    await this.#checkpointBeforeDelivery((this.#live ?? this.#authored) + 1, this.#outbox.slice());
+    if (!(await this.#checkpointBeforeDelivery((this.#live ?? this.#authored) + 1, this.#outbox.slice()))) {
+      return 'none';
+    }
     const boundary = this.#boundary(scope, true);
     return boundary === null ? 'none' : await this.#deliverScope(scope, boundary, null);
   }
@@ -6290,12 +6331,14 @@ class RunCore {
     if (this.#goesOnFirst()) {
       return 'recorded';
     }
-    await this.#checkpointBeforeDelivery(boundary.sequence as number, this.#outbox.slice(0, at));
+    if (!(await this.#checkpointBeforeDelivery(boundary.sequence as number, this.#outbox.slice(0, at)))) {
+      return 'none';
+    }
     return await this.#deliverScope(scope, boundary, null, true);
   }
 
-  /** Sends `before` by themselves. `next` is the sequence after them. */
-  async #checkpointBeforeDelivery(next: number, before: readonly OutboxEntry[]): Promise<void> {
+  /** Sends `before` by themselves. `next` is the sequence after them. False when the task ends at a local activity among them. */
+  async #checkpointBeforeDelivery(next: number, before: readonly OutboxEntry[]): Promise<boolean> {
     // The checkpoint of a task that ended a condition may open the wait that it ended.
     const allowed = this.#resolvesCondition() ? 'open_condition_wait' : null;
     const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && entry.step.command.type !== allowed && NOT_CHECKPOINTABLE.has(entry.step.command.type));
@@ -6308,7 +6351,11 @@ class RunCore {
         ),
       );
     }
+    if (!(await this.#runSent(before))) {
+      return false;
+    }
     await this.#checkpoint(this.#routes as WorkflowTaskRoutes, next, before);
+    return true;
   }
 
   /** Keeps the steps from `at` on for the next task, which delivers in their place. */

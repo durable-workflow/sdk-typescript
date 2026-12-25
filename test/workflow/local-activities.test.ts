@@ -559,6 +559,29 @@ describe('refused local activity shapes', () => {
   });
 });
 
+for (const mode of ['warm', 'cold'] as const) {
+  // A replay applies the signals first. The scope's cancellation doesn't end a local activity, so it is no reason to run it earlier.
+  test(`a local activity after a cancelled scope runs after the signals of its task (${mode})`, async () => {
+    const definition = defineWorkflow('test.local.after-scope', async (ctx) => {
+      const order: string[] = [];
+      await ctx.cancellationScope(async (scope) => {
+        scope.cancel('enough');
+        await ctx.cancellationScope(() => ctx.localActivity(charge, 1));
+        ctx.setSignalHandler(note, (text) => {
+          order.push(text);
+        });
+        order.push('charged');
+        await scope.sleep(5).catch(() => order.push('cancelled'));
+      });
+      return order;
+    });
+    const { results, history } = await drive(definition as Definition, [(h) => h.signal('note', ['noted'])], runOptions(localRoutes((request) => completed(request.arguments[0]))), mode);
+    const live = results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: string[] }).result : results.at(-1);
+    const replay = await replayed(definition as Definition, history);
+    assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, live);
+  });
+}
+
 describe('the cancellation of a run at a local activity', () => {
   /** What a task sends: the types of its steps, with the activity that a step names. */
   const sent = (result: ActivationResult | undefined): string[] =>
