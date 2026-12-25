@@ -71,6 +71,8 @@
   cancelled, and only `ctx.activity(refund)` went through. Both finish now, and the
   cancellation arrives at the scope's first wait after the shield. An older Server can't
   deliver it that late, so nothing changes there.
+- **The refusal of a local activity in a cancellation scope says what to write instead:** an
+  ordinary activity, `scope.activity(...)`.
 - **A local activity beside a side effect ends in the same order on replay.** In
   `Promise.all([ctx.localActivity(price), ctx.sideEffect(now)])` the first run saw the local
   activity end first, and a replay the side effect. After a worker restart the run could stop
