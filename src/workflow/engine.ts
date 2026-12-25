@@ -3574,7 +3574,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `${label} was called in a cancellation scope; Native admits a local activity into a scope only through its prepared local activity routes, which this SDK does not use. Call it outside the scope`,
+          `${label} was called through a cancellation scope, where a local activity can't run. Use an ordinary activity there: scope.activity(...), with the same reference. Or run the local activity outside the scope: ctx.localActivity(...)`,
         ),
       );
     }
@@ -7466,8 +7466,9 @@ export class WorkflowContext {
    *
    * The options may not set a task queue, a schedule-to-start timeout or
    * cancellation policy `abandon`. With no timeout set, each attempt gets a
-   * one-hour start-to-close timeout. A local activity cannot be called in a
-   * cancellation scope or be a combinator member; those shapes are refused.
+   * one-hour start-to-close timeout. A local activity cannot be called through
+   * a cancellation scope or be a combinator member; those shapes are refused.
+   * Use an ordinary activity there.
    *
    * The wait before a retry also holds the workflow task, so use an activity
    * for long retry schedules.
