@@ -90,6 +90,25 @@ describe('The next wait in a cancelled scope after a shield', () => {
     assert.deepEqual(sent(results[1] as ActivationResult), ['signal_external_workflow 4', 'start_timer 5']);
   });
 
+  // `cancel()` can only be sent by the end of a task, so the steps before it can't go by themselves.
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`a scope that is cancelled while its step runs: the step starts, and the cancellation arrives at it, ${mode}`, async () => {
+      const definition = workflow((scope) =>
+        scope.cancellationScope(async (inner) => {
+          const step = inner.activity(work, 'next');
+          inner.cancel('changed our mind');
+          return await step;
+        }),
+      );
+      const { results, history } = await drive(definition, [(h) => h.complete(3, 'refunded'), () => undefined], undefined, mode);
+      assert.deepEqual(results.slice(1).map(sent), [
+        ['cancellation-scopes/open 4', 'schedule_activity 5', 'request_scope_cancellation 6'],
+        ['cancellation-scopes/deliver 5', 'complete_workflow'],
+      ]);
+      await replays(definition, history.events, 1);
+    });
+  }
+
   test('a history where the wait began replays as before', async () => {
     const definition = workflow((scope) => scope.sleep(3600));
     const { history } = await drive(definition, []);

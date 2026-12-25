@@ -23,7 +23,7 @@ import {
   withActivityOptions,
 } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History, options } from './support.ts';
+import { drive, History, options } from './support.ts';
 
 const a = defineActivity<[], string>('test.a');
 const b = defineActivity<[], string>('test.b');
@@ -236,6 +236,43 @@ describe('cancellation scopes', () => {
     const held = results[2] as ActivationResult;
     assert.equal(held.outcome, 'open');
     assert.deepEqual(held.steps, []);
+  });
+
+  test("a replay behind a run's delivery that overtook another outcome doesn't ask for it again", async () => {
+    const waited = withActivityOptions(a, { cancellationPolicy: 'wait_cancellation_completed' });
+    let asked = 0;
+    const definition = workflow(async (ctx) => {
+      try {
+        return await ctx.all([ctx.activity(waited), ctx.activity(b)]);
+      } catch (error) {
+        assert.ok(error instanceof CancelledError, String(error));
+        return await ctx.activity(b);
+      }
+    });
+    const history = new History({ whole: true });
+    const routes: WorkflowTaskRoutes = {
+      ...stubRoutes(),
+      deliverRunCancellation: () => {
+        asked++;
+        return { delivered: asked > 1 };
+      },
+    };
+    const script = [
+      (h: History) => {
+        h.requestRunCancellation('stop').fail(2, 'no');
+      },
+      // The Server fenced the activity when it held the delivery, and its worker has stopped.
+      (h: History) => {
+        h.add('ActivityCancelled', { sequence: 1, activity_type: 'test.a', workflow_command_id: h.runCancellation }).add('ActivityCancellationAcknowledged', { sequence: 1 });
+      },
+      (h: History) => {
+        h.complete(3, 'cleaned');
+      },
+    ];
+    const { results } = await drive(definition, script, options({ routes }), 'cold', undefined, history);
+    const last = results.at(-1);
+    assert.deepEqual([last?.outcome, last?.outcome === 'completed' && last.result], ['completed', 'cleaned'], JSON.stringify(results));
+    assert.equal(asked, 2); // held once, then delivered
   });
 
   test('activity cancellation policies are sent with the call, and abandon needs a schedule-to-close timeout', async () => {
