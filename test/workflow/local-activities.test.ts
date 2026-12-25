@@ -493,6 +493,56 @@ for (const cancelled of ['run', 'scope'] as const) {
   });
 }
 
+for (const mode of ['warm', 'cold'] as const) {
+  // The shield keeps the run's cancellation away, so it is no reason either.
+  test(`a local activity in a shield runs after the signals of its task, also when the run was cancelled (${mode})`, async () => {
+    const definition = defineWorkflow('test.local.shielded', async (ctx) => {
+      const order: string[] = [];
+      ctx.setSignalHandler(note, (text) => void order.push(text));
+      await ctx
+        .cancellationScope(async (outer) => {
+          await outer.activity(ship, 1);
+          outer.cancel('enough');
+          await ctx.cancellationShield(() =>
+            ctx.cancellationScope(async (inner) => {
+              inner.cancel('enough');
+              await ctx.cancellationShield(() => ctx.localActivity(charge, 1));
+              order.push('charged');
+            }),
+          );
+        })
+        .catch(() => undefined);
+      return order;
+    });
+    const script = [(h: History) => h.complete(2, 'shipped'), (h: History) => void h.requestRunCancellation().signal('note', ['noted'])];
+    const { results, history } = await drive(definition as Definition, script, runOptions(localRoutes((request) => completed(request.arguments[0]))), mode);
+    for (const result of [results.at(-1), await replayed(definition as Definition, history)]) {
+      assert.deepEqual((result as { result?: string[] }).result, ['noted', 'charged']);
+    }
+  });
+
+  // A replay applies the signals first. The scope's cancellation doesn't end a local activity, so it is no reason to run it earlier.
+  test(`a local activity after a cancelled scope runs after the signals of its task (${mode})`, async () => {
+    const definition = defineWorkflow('test.local.after-scope', async (ctx) => {
+      const order: string[] = [];
+      await ctx.cancellationScope(async (scope) => {
+        scope.cancel('enough');
+        await ctx.cancellationScope(() => ctx.localActivity(charge, 1));
+        ctx.setSignalHandler(note, (text) => {
+          order.push(text);
+        });
+        order.push('charged');
+        await scope.sleep(5).catch(() => order.push('cancelled'));
+      });
+      return order;
+    });
+    const { results, history } = await drive(definition as Definition, [(h) => h.signal('note', ['noted'])], runOptions(localRoutes((request) => completed(request.arguments[0]))), mode);
+    const live = results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: string[] }).result : results.at(-1);
+    const replay = await replayed(definition as Definition, history);
+    assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, live);
+  });
+}
+
 describe('refused local activity shapes', () => {
   const cases: Array<[string, (ctx: Parameters<Parameters<typeof defineWorkflow>[1]>[0]) => Promise<unknown>, string, RegExp]> = [
     ['in a cancellation scope', (ctx) => ctx.cancellationScope((scope) => scope.localActivity(charge, 1)), 'unsupported_operation', /cancellation scope.*ordinary activity there: scope\.activity\(/],
