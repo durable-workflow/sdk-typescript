@@ -19,6 +19,10 @@
   doesn't take. It says to await those on their own now. It also says that `.then()` or
   `.catch()` on a step counts as waiting for it, and names `.ignore()` for a step that nobody
   waits for, such as a child workflow that is only started.
+- **A cancelled run whose cleanup gave up no longer says that the cleanup is completed.** If a
+  cleanup cancelled a scope of its own and the workflow ended with that cancellation, history
+  said `completed`. It says `failed` now, and `cleanupFailure` of the `WorkflowClosedError` has
+  the error. The same goes for a `CancelledError` that the workflow made itself.
 - **A staged patch that a worker doesn't declare is named.** If workflow code reached
   `ctx.patched()` with an ID that is staged on the task queue and not in the worker's
   `supportedPatchIds`, the Server refused each attempt with `staged_workflow_patch_unready`,
