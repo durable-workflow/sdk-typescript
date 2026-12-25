@@ -806,7 +806,7 @@ describe('Workflow tasks', () => {
 
   test('a refused shape fails the task, not the run, and names the refusal', async () => {
     const refused = defineWorkflow('test.refused', async (ctx) => {
-      await Promise.all([ctx.activity(greet, 'a'), ctx.activity(greet, 'b')]);
+      await Promise.all([ctx.condition('ready', () => false), ctx.activity(greet, 'b')]);
     });
     const server = new FakeServer();
     server.workflowTasks.push(workflowTask({ run: 'r4', type: 'test.refused', events: [['WorkflowStarted', {}]] }));
@@ -1124,6 +1124,27 @@ describe('Server version', () => {
       server.version = version;
       await running(worker(server), async () => {
         await server.until('/worker/register');
+      });
+    });
+  }
+
+  for (const [version, sends] of [['3.78.0', false], ['3.79.0-rc.1', false], ['3.79.0', true], ['0.0.0', true]] as const) {
+    test(`Promise.all over steps ${sends ? 'runs' : 'is refused'} on a Server that is ${version}`, async () => {
+      const server = new FakeServer();
+      server.version = version;
+      const plain = defineWorkflow('test.plain', async (ctx) => {
+        await Promise.all([ctx.activity(greet, 'a'), ctx.activity(greet, 'b')]);
+      });
+      server.workflowTasks.push(workflowTask({ run: 'r6', type: 'test.plain', events: [['WorkflowStarted', {}]] }));
+      await running(worker(server, { workflows: [plain], activities: [] }), async () => {
+        const [answer] = await server.until(sends ? '/complete' : '/fail');
+        if (sends) {
+          assert.deepEqual((answer?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['schedule_activity', 'schedule_activity']);
+        } else {
+          const { type, message } = answer?.body['failure'] as Record<string, string>;
+          assert.equal(type, 'WorkflowRefusal:unsupported_capability');
+          assert.match(String(message), /needs Server 3\.79\.0 or later/);
+        }
       });
     });
   }

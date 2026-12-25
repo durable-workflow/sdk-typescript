@@ -1,0 +1,312 @@
+// Steps that a workflow awaits at once without a combinator of the SDK, for
+// example with Promise.all. Each is recorded by itself, and the workflow sees
+// their outcomes one by one in the order of history.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import { type ActivationResult, CancelledError, defineActivity, defineServiceOperation, defineSignal, defineWorkflow, type HistoryEvent, replay, type Step, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { OutdatedRunError } from '../../src/workflow/engine.ts';
+import { prng, stubRoutes } from '../corpus/harness.ts';
+import { drive, History, options } from './support.ts';
+
+const work = defineActivity<[string], string>('work');
+const kid = defineWorkflow('kid', async () => 'kid');
+const charge = defineServiceOperation<[], string>('billing', 'invoices', 'charge');
+const go = defineSignal<[number]>('go');
+type Body = (ctx: WorkflowContext) => Promise<unknown>;
+const workflow = (body: Body) => defineWorkflow('test.plain-steps', body, { signals: [go] });
+const both = (ctx: WorkflowContext): [PromiseLike<string>, PromiseLike<string>] => [ctx.activity(work, 'a'), ctx.activity(work, 'b')];
+
+const sent = ({ steps }: ActivationResult): string[] =>
+  steps.map((step) => (step.kind === 'route' ? `${step.route} ${'sequence' in step ? step.sequence : ''}` : step.kind === 'command' ? `${step.command.type} ${step.sequence ?? step.command['sequence'] ?? ''}`.trim() : 'other'));
+const ends = (result: ActivationResult | undefined): unknown => (result?.outcome === 'completed' ? result.result : result);
+
+describe('Steps that a workflow awaits at once', () => {
+  const combined: Array<[name: string, body: Body, inOrder: unknown, reversed: unknown]> = [
+    ['Promise.all', (ctx) => Promise.all(both(ctx)), ['A', 'B'], ['A', 'B']],
+    ['Promise.allSettled', async (ctx) => (await Promise.allSettled(both(ctx))).map(({ status }) => status), ['fulfilled', 'fulfilled'], ['fulfilled', 'fulfilled']],
+    ['Promise.race', async (ctx) => { const steps = both(ctx); return [await Promise.race(steps), await steps[0], await steps[1]]; }, ['A', 'A', 'B'], ['B', 'A', 'B']],
+    ['Promise.any', async (ctx) => { const steps = both(ctx); return [await Promise.any(steps), await steps[0], await steps[1]]; }, ['A', 'A', 'B'], ['B', 'A', 'B']],
+  ];
+  for (const [name, body, inOrder, reversed] of combined) {
+    for (const mode of ['warm', 'cold'] as const) {
+      test(`${name}, ${mode}: the result follows the order of history`, async () => {
+        for (const [first, second, expected] of [[1, 2, inOrder], [2, 1, reversed]] as const) {
+          const outcome = (sequence: number) => (history: History) => history.complete(sequence, sequence === 1 ? 'A' : 'B');
+          const { results, history } = await drive(workflow(body), [outcome(first), outcome(second)], undefined, mode);
+          assert.deepEqual(sent(results[0] as ActivationResult), ['schedule_activity 1', 'schedule_activity 2']);
+          assert.equal(results[0]?.steps.some((step) => step.kind === 'command' && 'parallel_group_id' in step.command), false);
+          assert.deepEqual(ends(results.at(-1)), expected);
+          assert.deepEqual(ends(await replay(workflow(body), history.events)), expected);
+        }
+      });
+    }
+  }
+
+  test('each branch goes on by itself, and its next step takes the next number', async () => {
+    const body: Body = async (ctx) => {
+      const branch = async (name: string): Promise<string> => `${await ctx.activity(work, name)} then ${await ctx.activity(work, `${name}2`)}`;
+      return await Promise.all([branch('a'), branch('b')]);
+    };
+    const { results, history } = await drive(workflow(body), [(h) => h.complete(2, 'B'), (h) => h.complete(1, 'A'), (h) => h.complete(3, 'B2').complete(4, 'A2')]);
+    assert.deepEqual(results.map(sent), [['schedule_activity 1', 'schedule_activity 2'], ['schedule_activity 3'], ['schedule_activity 4'], ['complete_workflow']]);
+    assert.deepEqual(ends(await replay(workflow(body), history.events)), ['A then A2', 'B then B2']);
+  });
+
+  test('timers, children, signals, groups and races can be awaited beside each other', async () => {
+    const body: Body = async (ctx) => {
+      const [, child, signal, group, race] = await Promise.all([
+        ctx.sleep(5),
+        ctx.child(kid),
+        ctx.waitForSignal(go),
+        ctx.all([ctx.activity(work, 'a'), ctx.activity(work, 'b')]),
+        ctx.race({ work: ctx.activity(work, 'c'), timeout: ctx.sleep(60) }),
+      ]);
+      return [child, signal, group, race.key];
+    };
+    const { results, history } = await drive(workflow(body), [
+      (h) => h.fire(1).childCompleted(2, 'kid').complete(4, 'A'),
+      (h) => h.signal('go', [7]),
+      (h) => h.complete(5, 'B').complete(6, 'C').resolve(6),
+    ]);
+    assert.deepEqual(ends(results.at(-1)), ['kid', [7], ['A', 'B'], 'work']);
+    assert.deepEqual(ends(await replay(workflow(body), history.events)), ['kid', [7], ['A', 'B'], 'work']);
+  });
+
+  test('a run that a worker with 0.7.0 refused goes on', async () => {
+    const body: Body = async (ctx) => {
+      await ctx.activity(work, 'first');
+      return await Promise.all(both(ctx));
+    };
+    const events: HistoryEvent[] = new History().record((await drive(workflow(body), [])).results[0]?.steps as Step[]).complete(1, 'first').events;
+    assert.deepEqual(sent(await replay(workflow(body), events)), ['schedule_activity 2', 'schedule_activity 3']);
+  });
+
+  test('a Server without the cancellation of every wait gets no such steps', async () => {
+    const run = new WorkflowRun(workflow((ctx) => Promise.all(both(ctx))), options({ missing: ['awaited_steps'] }));
+    const result = await run.activate(new History().events);
+    run.dispose();
+    assert.equal(result.outcome, 'refused');
+    assert.deepEqual(result.steps, []);
+    const { kind, message, capability } = (result as Extract<ActivationResult, { outcome: 'refused' }>).refusal;
+    assert.deepEqual([kind, capability], ['unsupported_capability', 'awaited_steps']);
+    assert.match(message, /Promise\.all.*needs Server 3\.79\.0 or later.*ctx\.all/);
+  });
+
+  const alone: Array<[name: string, body: Body, instead: RegExp]> = [
+    ['conditions', (ctx) => Promise.all([ctx.condition('k', () => false), ctx.activity(work, 'a')]), /Use ctx\.all, ctx\.allSettled, ctx\.race or ctx\.any for a condition/],
+    ['waits in two scopes', (ctx) => Promise.all([ctx.cancellationScope((scope) => scope.sleep(1)), ctx.cancellationScope((scope) => scope.sleep(2))]), /one cancellation scope at a time/],
+    ['service operations', (ctx) => Promise.all([1, 2].map(() => ctx.serviceOperation(charge))), /Await each service operation on its own/],
+  ];
+  for (const [name, body, instead] of alone) {
+    test(`${name} can't, and the refusal says what to write instead`, async () => {
+      const { results } = await drive(workflow(body), []);
+      const [result] = results;
+      assert.equal(result?.outcome, 'refused', JSON.stringify(result));
+      const { kind, message } = (result as Extract<ActivationResult, { outcome: 'refused' }>).refusal;
+      assert.equal(kind, 'ungrouped_concurrent_await');
+      assert.match(message, instead);
+    });
+  }
+});
+
+describe("The run's cancellation while a workflow awaits several steps", () => {
+  const cleansUp: Body = async (ctx) => {
+    const branch = async (name: string, seconds: number): Promise<unknown> => {
+      try {
+        return await (seconds > 0 ? ctx.sleep(seconds) : ctx.activity(work, name));
+      } catch (error) {
+        assert.ok(error instanceof CancelledError);
+        return await ctx.activity(work, `undo ${name}`);
+      }
+    };
+    return await Promise.all([branch('a', 0), branch('b', 60), branch('c', 0)]);
+  };
+
+  test('every branch sees it, and the delivery names every step', async () => {
+    for (const mode of ['warm', 'cold'] as const) {
+      const { results, history } = await drive(workflow(cleansUp), [(h) => h.requestRunCancellation('stop'), (h) => h.complete(4, 'x').complete(5, 'y').complete(6, 'z')], undefined, mode);
+      assert.deepEqual(results.map(sent), [
+        ['schedule_activity 1', 'start_timer 2', 'schedule_activity 3'],
+        ['deliver-cancellation 1', 'schedule_activity 4', 'schedule_activity 5', 'schedule_activity 6'],
+        ['complete_workflow'],
+      ]);
+      assert.deepEqual((results[1]?.steps[0] as { awaited?: unknown }).awaited, [1, 2, 3]);
+      assert.deepEqual(ends(await replay(workflow(cleansUp), history.events)), ['x', 'y', 'z']);
+    }
+  });
+
+  test('steps that were never sent are not started to be cancelled', async () => {
+    const body: Body = async (ctx) => {
+      await ctx.activity(work, 'first');
+      return await cleansUp(ctx);
+    };
+    const { results, history } = await drive(workflow(body), [(h) => h.complete(1, 'first').requestRunCancellation('stop'), (h) => h.complete(3, 'x').complete(4, 'y').complete(5, 'z')]);
+    assert.deepEqual(sent(results[1] as ActivationResult), ['deliver-cancellation 2', 'schedule_activity 3', 'schedule_activity 4', 'schedule_activity 5']);
+    assert.deepEqual(ends(await replay(workflow(body), history.events)), ['x', 'y', 'z']);
+  });
+});
+
+/** A step of a random program, or branches that are awaited together. */
+type Part = { is: 'activity' | 'timer' | 'child' | 'signal' | 'race' | 'losing group' | 'true condition' | 'side effect' } | { is: 'branches'; branches: Part[][] };
+
+function randomParts(random: () => number, depth: number): Part[] {
+  const kinds = ['activity', 'timer', 'child', 'signal', 'race', 'losing group', 'true condition', 'side effect'] as const;
+  return Array.from({ length: 1 + Math.floor(random() * 3) }, () =>
+    depth > 0 && random() < 0.3 ? { is: 'branches', branches: Array.from({ length: 2 + Math.floor(random() * 2) }, () => randomParts(random, depth - 1)) } : { is: kinds[Math.floor(random() * kinds.length)] as (typeof kinds)[number] },
+  );
+}
+
+async function runParts(ctx: WorkflowContext, parts: Part[]): Promise<void> {
+  for (const part of parts) {
+    switch (part.is) {
+      case 'activity': await ctx.activity(work, 'a'); break;
+      case 'timer': await ctx.sleep(1); break;
+      case 'child': await ctx.child(kid); break;
+      case 'signal': await ctx.waitForSignal(go); break;
+      case 'side effect': await ctx.sideEffect(() => 'noted'); break;
+      case 'race': await ctx.race({ work: ctx.activity(work, 'raced'), timer: ctx.sleep(2) }); break;
+      case 'true condition': await ctx.race({ ready: ctx.condition('ready', () => true), timer: ctx.sleep(4) }); break;
+      case 'losing group': {
+        const group = ctx.all([ctx.child(kid), ctx.child(kid)]);
+        await ctx.race({ timer: ctx.sleep(3), group });
+        await group;
+        break;
+      }
+      case 'branches':
+        await Promise.all(part.branches.map(async (branch) => {
+          try {
+            await runParts(ctx, branch);
+          } catch (error) {
+            if (!(error instanceof CancelledError)) {
+              throw error;
+            }
+            await ctx.sideEffect(() => 'undoing');
+            await ctx.activity(work, 'undo');
+          }
+        }));
+    }
+  }
+}
+
+/** Runs a random program to its end against a Server that goes on while a task runs. Each task must replay to the same steps. */
+async function check(seed: number): Promise<'completed' | 'cancelled'> {
+  const random = prng(seed);
+  const parts: Part[] = [...randomParts(random, 0), { is: 'branches', branches: [randomParts(random, 1), randomParts(random, 1)] }, ...randomParts(random, 1)];
+  const definition = workflow((ctx) => runParts(ctx, parts));
+  const history = new History({ whole: true });
+  const cancelAt = Math.floor(random() * 12);
+  const open = (): HistoryEvent[] =>
+    history.events.filter(
+      ({ event_type: type, payload }) =>
+        ['ActivityScheduled', 'TimerScheduled', 'ChildWorkflowScheduled'].includes(type) &&
+        !history.events.some((event) => event.payload['sequence'] === payload['sequence'] && /^(Activity|Timer|ChildRun)(Completed|Fired|Cancelled)$/.test(event.event_type)),
+    );
+  const finish = ({ event_type: type, payload }: HistoryEvent): void => {
+    const sequence = payload['sequence'] as number;
+    if (type === 'ActivityScheduled') {
+      history.complete(sequence, 'done');
+    } else if (type === 'TimerScheduled') {
+      history.fire(sequence);
+    } else {
+      history.childCompleted(sequence, 'kid');
+    }
+    const path = payload['parallel_group_path'] as Array<Record<string, unknown>> | undefined;
+    const race = path?.[0] ?? payload;
+    if (race['parallel_group_mode'] === 'select' && !history.resolved(String(race['parallel_group_id']))) {
+      const same = (event: HistoryEvent): boolean => {
+        const other = (event.payload['parallel_group_path'] as Array<Record<string, unknown>> | undefined)?.[0] ?? event.payload;
+        return other['parallel_group_id'] === race['parallel_group_id'] && other['selection_member_key'] === race['selection_member_key'];
+      };
+      if (!open().some(same)) {
+        history.resolve(sequence);
+      }
+    }
+  };
+  let signals = 0;
+  const happen = (chance: number): void => {
+    while (random() < chance) {
+      const steps = open();
+      if (steps.length > 0 && random() < 0.8) {
+        finish(steps[Math.floor(random() * steps.length)] as HistoryEvent);
+      } else if (signals < 6) {
+        history.signal('go', [++signals]);
+      }
+    }
+  };
+  const context = (): string => `seed ${seed}: ${JSON.stringify(parts)}`;
+  let run = null as WorkflowRun | null;
+  try {
+    for (let task = 0; task < 150; task++) {
+      let delivered = false;
+      const routes: WorkflowTaskRoutes = {
+        ...stubRoutes(),
+        deliverRunCancellation: ({ sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, awaited }) => {
+          happen(0.5);
+          history.recordDelivery({ kind: 'route', route: 'deliver-cancellation', sequence, call_kind, sequence_span, ...(operation_sequence === null ? {} : { operation_sequence, operation_sequence_span }), ...(awaited === undefined ? {} : { awaited }) });
+          delivered = true;
+          return { delivered: true };
+        },
+        recordedSince: (known) => history.events.slice(known),
+      };
+      const start = history.handOut();
+      const activate = async (): Promise<ActivationResult> => {
+        run ??= new WorkflowRun(definition, options());
+        return await run.activate(history.events.slice(), start, routes);
+      };
+      let result: ActivationResult;
+      try {
+        result = await activate();
+      } catch (error) {
+        assert.ok(error instanceof OutdatedRunError, `${context()} ${String(error)}`);
+        run?.dispose();
+        run = null;
+        result = await activate();
+      }
+      assert.ok(['open', 'completed', 'failed'].includes(result.outcome), `${context()} task ${task}: ${JSON.stringify(result)}`);
+      if (random() < 0.4) {
+        happen(0.5);
+      }
+      history.record(result.steps.filter((step) => !(delivered && step.kind === 'route' && step.route === 'deliver-cancellation')));
+      const again = await replay(definition, history.events);
+      assert.ok(['open', 'completed', 'failed'].includes(again.outcome), `${context()} replay after task ${task}: ${JSON.stringify(again)}`);
+      if (result.outcome !== 'open') {
+        assert.equal(again.outcome, result.outcome, context());
+        assert.ok(sent(again).every((step) => /^(complete|fail)_workflow$/.test(step)), `${context()} ${sent(again).join()}`);
+        return result.outcome === 'completed' ? 'completed' : 'cancelled';
+      }
+      if (random() < 0.4) {
+        run?.dispose();
+        run = null;
+      }
+      if (task === cancelAt) {
+        history.requestRunCancellation('stop');
+      }
+      const before = history.events.length;
+      happen(0.6);
+      if (history.events.length === before) {
+        const [next] = open();
+        if (next === undefined) {
+          history.signal('go', [++signals]);
+        } else {
+          finish(next);
+        }
+      }
+    }
+  } finally {
+    run?.dispose();
+  }
+  assert.fail(`${context()} doesn't end`);
+}
+
+const PROGRAMS = Number(process.env['DW_PLAIN_STEPS_PROGRAMS'] ?? 400);
+const FIRST = Number(process.env['DW_PLAIN_STEPS_SEED'] ?? 1);
+test(`${PROGRAMS} random programs replay to the same steps, with a cancellation at any time`, async (t) => {
+  const seen = { completed: 0, cancelled: 0 };
+  for (let seed = FIRST; seed < FIRST + PROGRAMS; seed++) {
+    seen[await check(seed)]++;
+  }
+  t.diagnostic(JSON.stringify(seen));
+  assert.ok(PROGRAMS < 100 || (seen.completed > PROGRAMS / 20 && seen.cancelled > PROGRAMS / 20), JSON.stringify(seen));
+});

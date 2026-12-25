@@ -204,15 +204,15 @@ describe('ordering rules', () => {
 });
 
 describe('refusals before any step', () => {
-  test('native Promise.all, race, any and allSettled over durable promises are refused', async () => {
+  test('native Promise.all, race, any and allSettled over conditions are refused', async () => {
     for (const combine of [
-      (ps: PromiseLike<string>[]) => Promise.all(ps),
-      (ps: PromiseLike<string>[]) => Promise.race(ps),
-      (ps: PromiseLike<string>[]) => Promise.any(ps),
-      (ps: PromiseLike<string>[]) => Promise.allSettled(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.all(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.race(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.any(ps),
+      (ps: PromiseLike<unknown>[]) => Promise.allSettled(ps),
     ]) {
       const result = await firstTask(async (ctx) => {
-        await combine([ctx.activity(a), ctx.activity(b)]);
+        await combine([ctx.condition('ready', () => false), ctx.activity(b)]);
       });
       assert.equal(refusal(result), 'ungrouped_concurrent_await');
     }

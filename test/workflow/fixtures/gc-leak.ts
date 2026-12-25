@@ -129,9 +129,14 @@ const cases: Record<string, Body> = {
     await new Promise(() => {});
     hold();
   },
-  // A workflow the SDK refused (ungrouped concurrent await).
-  refused: async (ctx, hold) => {
+  // Steps awaited at once without a combinator of the SDK.
+  'plain-steps': async (ctx, hold) => {
     await Promise.all([ctx.activity(work), ctx.activity(other)]);
+    hold();
+  },
+  // A workflow the SDK refused (a condition awaited beside another step).
+  refused: async (ctx, hold) => {
+    await Promise.all([ctx.condition('ready', () => false), ctx.activity(other)]);
     hold();
   },
 };

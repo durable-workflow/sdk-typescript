@@ -436,6 +436,14 @@ export class ServerHistory {
     return this.add(`ServiceCall${outcome}`, { ...this.serviceCall(sequence), status: outcome.toLowerCase(), ...fields });
   }
 
+  /** Records a cancellation that a task delivers while it still runs. */
+  recordDelivery(step: Extract<Step, { route: 'deliver-cancellation' }>): this {
+    const claimed = this.#claimed;
+    this.record([step]);
+    this.#claimed = claimed;
+    return this;
+  }
+
   /** Records the steps one task sent, as Native would. */
   record(steps: readonly Step[]): this {
     const claimed = this.#claimed ?? { through: this.events.length, at: this.now };

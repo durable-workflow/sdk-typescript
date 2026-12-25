@@ -1164,9 +1164,9 @@ export class Worker {
   readonly #workflows = new Map<string, WorkflowDefinition<readonly unknown[], unknown>>();
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
   readonly #logger: WorkerLogger;
-/** Whether the Server cancels every step that a workflow awaits at once. */
+  /** Whether the Server cancels every step that a workflow awaits at once. */
   #awaitsSteps = false;
-    readonly #cache: RunCache;
+  readonly #cache: RunCache;
   readonly #sticky = new StickyState({
     onEvict: (runId) => {
       this.#cache.evict(runId);

@@ -1576,6 +1576,8 @@ class RunCore {
   #groupsByHandle = new WeakMap<DurablePromise<unknown>, CombinatorState>();
   /** Whether this task leaves the run's cancellation to the next one, after the steps that come before it. */
   #deliveryHeld = false;
+  /** The recorded delivery whose group {@link #passReplacedGroup} has counted as one step. */
+  #replacedGroup: HistoryEvent | null = null;
   #versions = new Map<string, { promise: DurablePromise<unknown>; staged: boolean }>();
   /** The staged patches this code supports. */
   readonly #stagedPatches: ReadonlySet<string>;
@@ -3787,11 +3789,11 @@ class RunCore {
         return undefined;
       }
       if (this.#deliveredAhead(event) && !this.#namesNextStep(event)) {
-        // It stands for the step that it was delivered at, if that was never sent.
+        // It stands for the steps that it was delivered at, if they were never sent.
         const { sequence, sequence_span: span } = event.payload;
         const sent = this.#history.slice(this.#cursor, index).some((record) => this.#isRecord(record) && record.payload['sequence'] === sequence);
-        if (!sent && (span ?? 1) === 1 && this.#outbox.some((entry) => !isSent(entry) && entry.auto !== true && entry.sequence === sequence)) {
-          pending--;
+        if (!sent && this.#outbox.some((entry) => !isSent(entry) && entry.auto !== true && entry.sequence === sequence)) {
+          pending -= typeof span === 'number' ? span : 1;
         }
         continue;
       }
@@ -3828,6 +3830,7 @@ class RunCore {
    */
   #allocate(): number {
     this.#notStartedSteps = 0;
+    this.#passReplacedGroup();
     let sequence: number;
     const at = this.#nextRecord()?.payload['sequence'];
     if (typeof at === 'number') {
@@ -3844,13 +3847,35 @@ class RunCore {
   }
 
   /**
+   * A recorded run delivery that this run hasn't replayed yet can stand for a
+   * group or race that was never sent. Native counts it as one step, so a step
+   * that another branch starts before it takes the number after the first one.
+   */
+  #passReplacedGroup(): void {
+    const event = this.#deliveryAhead();
+    const { sequence, sequence_span: span, operation_sequence: operation } = event?.payload ?? {};
+    if (event === undefined || this.#replacedGroup === event || typeof sequence !== 'number' || typeof span !== 'number' || span === 1 || typeof operation === 'number') {
+      return;
+    }
+    if (this.#authored === sequence + span - 1 && this.#outbox.some((entry) => !isSent(entry) && entry.auto !== true && entry.sequence === sequence)) {
+      this.#replacedGroup = event;
+      this.#authored = sequence;
+      this.#live = null;
+    }
+  }
+
+  /** The run delivery that history has and this run hasn't replayed yet. */
+  #deliveryAhead(): HistoryEvent | undefined {
+    return this.#runRequest === null || this.#runRequest.delivered ? undefined : this.#history.slice(this.#cursor).find((event) => event.event_type === 'CooperativeCancellationDelivered');
+  }
+
+  /**
    * The number that a recorded run delivery has for itself, if this run hasn't
    * replayed it yet. An outcome recorded before the delivery can let another
    * branch go on, and the branch's new steps come after the delivery.
    */
   #takenAhead(): number | null {
-    const event = this.#runRequest === null || this.#runRequest.delivered ? undefined : this.#history.slice(this.#cursor).find((each) => each.event_type === 'CooperativeCancellationDelivered');
-    const { sequence, operation_sequence: operation } = event?.payload ?? {};
+    const { sequence, operation_sequence: operation } = this.#deliveryAhead()?.payload ?? {};
     return typeof sequence === 'number' && typeof operation === 'number' ? sequence : null;
   }
 
@@ -6568,9 +6593,11 @@ class RunCore {
     if (combinator !== null && combinator.id !== null) {
       this.#selections.delete(combinator.id);
     }
+    // Behind a group that a delivery replaced, other steps can have its numbers again.
+    const withdrawn = new Set(taken);
     // The end of a condition that was already true goes with its opening.
     const goes = ({ sequence, step }: OutboxEntry): boolean =>
-      taken.has(sequence) || (step.kind === 'command' && step.command.type === 'resolve_condition_wait' && taken.has(step.command['sequence']));
+      taken.delete(sequence) || (step.kind === 'command' && step.command.type === 'resolve_condition_wait' && withdrawn.has(step.command['sequence']));
     this.#outbox = this.#outbox.filter((entry) => isSent(entry) || !goes(entry));
     if (this.#unsentSteps().every(isSent)) {
       this.#authored = last;
