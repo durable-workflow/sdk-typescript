@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineServiceOperation, defineSignal, defineWorkflow, type HistoryEvent, replay, type Step, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineServiceOperation, defineSignal, defineWorkflow, type HistoryEvent, replay, type ScopeContext, type Step, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { OutdatedRunError } from '../../src/workflow/engine.ts';
 import { prng, stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
@@ -149,16 +149,21 @@ describe("The run's cancellation while a workflow awaits several steps", () => {
 });
 
 /** A step of a random program, or branches that are awaited together. */
-type Part = { is: 'activity' | 'timer' | 'child' | 'signal' | 'race' | 'losing group' | 'true condition' | 'side effect' } | { is: 'branches'; branches: Part[][] };
+type Part = { is: 'activity' | 'timer' | 'child' | 'signal' | 'race' | 'losing group' | 'true condition' | 'side effect' } | { is: 'branches'; branches: Part[][] } | { is: 'scope'; cleanup: Part[]; rest: Part[] };
 
-function randomParts(random: () => number, depth: number): Part[] {
+/** `scopes` is how often a step is a scope that the workflow cancels itself, cleans up after in a shield, and goes on in. */
+function randomParts(random: () => number, depth: number, scopes = 0): Part[] {
   const kinds = ['activity', 'timer', 'child', 'signal', 'race', 'losing group', 'true condition', 'side effect'] as const;
-  return Array.from({ length: 1 + Math.floor(random() * 3) }, () =>
-    depth > 0 && random() < 0.3 ? { is: 'branches', branches: Array.from({ length: 2 + Math.floor(random() * 2) }, () => randomParts(random, depth - 1)) } : { is: kinds[Math.floor(random() * kinds.length)] as (typeof kinds)[number] },
-  );
+  const some = (): Part[] => randomParts(random, depth - 1, scopes);
+  return Array.from({ length: 1 + Math.floor(random() * 3) }, () => {
+    if (scopes > 0 && depth > 0 && random() < scopes) {
+      return { is: 'scope', cleanup: some(), rest: some() };
+    }
+    return depth > 0 && random() < 0.3 ? { is: 'branches', branches: Array.from({ length: 2 + Math.floor(random() * 2) }, some) } : { is: kinds[Math.floor(random() * kinds.length)] as (typeof kinds)[number] };
+  });
 }
 
-async function runParts(ctx: WorkflowContext, parts: Part[]): Promise<void> {
+async function runParts(root: WorkflowContext, parts: Part[], ctx: WorkflowContext | ScopeContext = root): Promise<void> {
   for (const part of parts) {
     switch (part.is) {
       case 'activity': await ctx.activity(work, 'a'); break;
@@ -174,10 +179,23 @@ async function runParts(ctx: WorkflowContext, parts: Part[]): Promise<void> {
         await group;
         break;
       }
+      case 'scope':
+        try {
+          await root.cancellationScope(async (scope) => {
+            scope.cancel('given up');
+            await root.cancellationShield(() => runParts(root, part.cleanup));
+            await runParts(root, part.rest, scope);
+          });
+        } catch (error) {
+          if (!(error instanceof CancelledError)) {
+            throw error;
+          }
+        }
+        break;
       case 'branches':
         await Promise.all(part.branches.map(async (branch) => {
           try {
-            await runParts(ctx, branch);
+            await runParts(root, branch, ctx);
           } catch (error) {
             if (!(error instanceof CancelledError)) {
               throw error;
@@ -190,10 +208,14 @@ async function runParts(ctx: WorkflowContext, parts: Part[]): Promise<void> {
   }
 }
 
+/** What a workflow can't do in a scope, or in several at once. The random programs with scopes run into it now and then. */
+const REFUSED = new Set(['ungrouped_concurrent_await', 'unsupported_group_member', 'unsupported_operation']);
+
 /** Runs a random program to its end against a Server that goes on while a task runs. Each task must replay to the same steps. */
-async function check(seed: number): Promise<'completed' | 'cancelled'> {
+async function check(seed: number, scopes = 0): Promise<'completed' | 'cancelled' | 'refused'> {
   const random = prng(seed);
-  const parts: Part[] = [...randomParts(random, 0), { is: 'branches', branches: [randomParts(random, 1), randomParts(random, 1)] }, ...randomParts(random, 1)];
+  const deep = scopes > 0 ? 2 : 1;
+  const parts: Part[] = [...randomParts(random, 0), { is: 'branches', branches: [randomParts(random, deep, scopes), randomParts(random, deep, scopes)] }, ...randomParts(random, 1, scopes)];
   const definition = workflow((ctx) => runParts(ctx, parts));
   const history = new History({ whole: true });
   const cancelAt = Math.floor(random() * 12);
@@ -225,6 +247,7 @@ async function check(seed: number): Promise<'completed' | 'cancelled'> {
     }
   };
   let signals = 0;
+  let opened = 0;
   const happen = (chance: number): void => {
     while (random() < chance) {
       const steps = open();
@@ -239,13 +262,32 @@ async function check(seed: number): Promise<'completed' | 'cancelled'> {
   let run = null as WorkflowRun | null;
   try {
     for (let task = 0; task < 150; task++) {
-      let delivered = false;
+      // The Server has a route's step when the call returns, and the others when the task ends.
+      const boundary = (request: Parameters<WorkflowTaskRoutes['deliverScope']>[0] | Parameters<NonNullable<WorkflowTaskRoutes['deliverRunCancellation']>>[0]) => ({
+        sequence: request.sequence,
+        call_kind: request.call_kind,
+        sequence_span: request.sequence_span,
+        ...(request.operation_sequence === null ? {} : { operation_sequence: request.operation_sequence, operation_sequence_span: request.operation_sequence_span }),
+      });
       const routes: WorkflowTaskRoutes = {
         ...stubRoutes(),
-        deliverRunCancellation: ({ sequence, call_kind, sequence_span, operation_sequence, operation_sequence_span, awaited }) => {
+        openScope: (request) => {
+          const scope = `scope-${++opened}`;
+          history.recordRoute({ kind: 'route', route: 'cancellation-scopes/open', scope_id: scope, ...request });
+          return { scope_id: scope };
+        },
+        checkpoint: ({ checkpoint_id, start_sequence, commands }) => {
+          let next = start_sequence;
+          history.recordRoute({ kind: 'route', route: 'cancellation-scopes/checkpoint', checkpoint_id, start_sequence, commands: commands.map((command) => ({ sequence: command.type === 'resolve_condition_wait' ? null : next++, command })) });
+        },
+        deliverScope: (request) => {
+          happen(0.4);
+          history.recordRoute({ kind: 'route', route: 'cancellation-scopes/deliver', scope_id: request.scope_id, ...boundary(request) });
+          return { delivered: true };
+        },
+        deliverRunCancellation: (request) => {
           happen(0.5);
-          history.recordDelivery({ kind: 'route', route: 'deliver-cancellation', sequence, call_kind, sequence_span, ...(operation_sequence === null ? {} : { operation_sequence, operation_sequence_span }), ...(awaited === undefined ? {} : { awaited }) });
-          delivered = true;
+          history.recordRoute({ kind: 'route', route: 'deliver-cancellation', ...boundary(request), ...(request.awaited === undefined ? {} : { awaited: request.awaited }) });
           return { delivered: true };
         },
         recordedSince: (known) => history.events.slice(known),
@@ -264,12 +306,18 @@ async function check(seed: number): Promise<'completed' | 'cancelled'> {
         run = null;
         result = await activate();
       }
+      if (scopes > 0 && result.outcome === 'refused' && REFUSED.has(result.refusal.kind)) {
+        return 'refused';
+      }
       assert.ok(['open', 'completed', 'failed'].includes(result.outcome), `${context()} task ${task}: ${JSON.stringify(result)}`);
       if (random() < 0.4) {
         happen(0.5);
       }
-      history.record(result.steps.filter((step) => !(delivered && step.kind === 'route' && step.route === 'deliver-cancellation')));
+      history.record(result.steps.filter((step) => step.kind !== 'route'));
       const again = await replay(definition, history.events);
+      if (scopes > 0 && again.outcome === 'refused' && REFUSED.has(again.refusal.kind)) {
+        return 'refused';
+      }
       assert.ok(['open', 'completed', 'failed'].includes(again.outcome), `${context()} replay after task ${task}: ${JSON.stringify(again)}`);
       if (result.outcome !== 'open') {
         assert.equal(again.outcome, result.outcome, context());
@@ -303,9 +351,18 @@ async function check(seed: number): Promise<'completed' | 'cancelled'> {
 const PROGRAMS = Number(process.env['DW_PLAIN_STEPS_PROGRAMS'] ?? 400);
 const FIRST = Number(process.env['DW_PLAIN_STEPS_SEED'] ?? 1);
 test(`${PROGRAMS} random programs replay to the same steps, with a cancellation at any time`, async (t) => {
-  const seen = { completed: 0, cancelled: 0 };
+  const seen = { completed: 0, cancelled: 0, refused: 0 };
   for (let seed = FIRST; seed < FIRST + PROGRAMS; seed++) {
     seen[await check(seed)]++;
+  }
+  t.diagnostic(JSON.stringify(seen));
+  assert.ok(PROGRAMS < 100 || (seen.completed > PROGRAMS / 20 && seen.cancelled > PROGRAMS / 20), JSON.stringify(seen));
+});
+
+test(`${PROGRAMS} random programs that also cancel scopes of their own replay to the same steps`, async (t) => {
+  const seen = { completed: 0, cancelled: 0, refused: 0 };
+  for (let seed = FIRST; seed < FIRST + PROGRAMS; seed++) {
+    seen[await check(seed, 0.3)]++;
   }
   t.diagnostic(JSON.stringify(seen));
   assert.ok(PROGRAMS < 100 || (seen.completed > PROGRAMS / 20 && seen.cancelled > PROGRAMS / 20), JSON.stringify(seen));

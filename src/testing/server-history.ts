@@ -438,8 +438,8 @@ export class ServerHistory {
     return this.add(`ServiceCall${outcome}`, { ...this.serviceCall(sequence), status: outcome.toLowerCase(), ...fields });
   }
 
-  /** Records a cancellation that a task delivers while it still runs. */
-  recordDelivery(step: Extract<Step, { route: 'deliver-cancellation' }>): this {
+  /** Records what a task sends through a route while it still runs. */
+  recordRoute(step: Extract<Step, { kind: 'route' }>): this {
     const claimed = this.#claimed;
     this.record([step]);
     this.#claimed = claimed;

@@ -391,6 +391,8 @@ interface OutboxEntry {
   readonly step: Step;
   /** The task that sends the step. Non-blocking steps a task cannot send alone move to the next task. */
   activation: number;
+  /** Where the workflow was in history when it reached the step. */
+  readonly at: number;
   /** A reply (update outcome, condition resolution) history confirms by other events; never matched. */
   readonly auto?: boolean;
   /** Sent ahead of the completion by a scope-prefix checkpoint; matched, but not sent again. */
@@ -1544,6 +1546,10 @@ class RunCore {
   readonly #foundTrue = new Map<number, HistoryEvent[]>();
   /** Where replay last went on from one. */
   #foundTrueAt = -1;
+  /** Where a replay is while the task it replays ended early, because the next scope had to open in another task. */
+  #scopeHeldAt = -1;
+  /** The number of that scope, the first step of the other task. */
+  #heldScope = 0;
   /** Waits that settled as they were created and sent nothing: a condition that already held, or a wait that took a signal applied earlier. */
   #heldWaits = new WeakMap<DurablePromise<unknown>, HeldWait>();
   /** Calls made in a scope that was already cancelled: rejected at once, never sent. */
@@ -1585,6 +1591,8 @@ class RunCore {
   #notStartedSteps = 0;
   /** Steps that start with a scope which can't open in this task, because it requests another scope's cancellation first, or because it is a query's replay. */
   #heldSlots: Slot[] = [];
+  /** The steps that other branches reached while `#heldSlots` waited. A replay commits them after those. */
+  #behindHeld: Slot[] = [];
   #opened = 0;
   #closed = false;
   /** The run was cancelled while a local activity ran, so this task ends in front of it, or behind its outcome. The next one replays cold. */
@@ -1718,7 +1726,9 @@ class RunCore {
     this.#taskStart = instant(task?.startedAt) ?? recordedTime(this.#history.at(-1) as HistoryEvent);
     this.#readOnly = task?.readOnly === true;
     this.#fresh = false;
-    this.#trueConditions = [];
+    if (this.#heldSlots.length === 0) {
+      this.#trueConditions = [];
+    }
     this.#dueLocals = [];
     this.#deliveryHeld = false;
     this.#routes = routes ?? this.#options.routes;
@@ -1753,6 +1763,8 @@ class RunCore {
 
   /** Starts the workflow on its first task, then replays history and settles until the task has nothing left to do. */
   async #runTask(): Promise<void> {
+    // Where a task ended early for a delivery, a replay goes on from its true conditions first.
+    this.#trueConditions.push(...this.#namedAtOnce.splice(0));
     if (!this.#started) {
       this.#started = true;
       this.#cursor = this.#startIndex + 1;
@@ -1764,14 +1776,19 @@ class RunCore {
       }
     } else if (this.#heldSlots.length > 0) {
       // Before anything that history gained since: a replay opens the scope at this point too.
-      this.#slots = [...this.#heldSlots, ...this.#slots];
+      const behind = [...this.#behindHeld, ...this.#slots];
+      this.#slots = this.#heldSlots;
       this.#heldSlots = [];
+      this.#behindHeld = [];
+      await this.#commit(behind);
       await this.#settleTurn();
     }
-    // Where a task ended early for a delivery, a replay goes on from its true conditions first.
-    this.#trueConditions.push(...this.#namedAtOnce.splice(0));
     for (;;) {
-      if (this.#trueConditions.length > 0 && !this.#poisoned()) {
+      if (this.#scopeHeldAt === this.#cursor && this.#heldSlots.length === 0 && !this.#poisoned() && this.#goOnFromRecordedCondition()) {
+        await this.#settleTurn();
+        continue;
+      }
+      if (this.#trueConditions.length > 0 && this.#heldSlots.length === 0 && !this.#poisoned()) {
         this.#goOnFromCondition(this.#trueConditions.shift() as OpState);
         await this.#settleTurn();
         continue;
@@ -1800,7 +1817,7 @@ class RunCore {
       if (step === 'next' && next !== undefined && (isArrival(next) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
         continue;
       }
-      if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead() || (next === undefined ? this.#deliversInPlace() : this.#replacesStep(next)))) {
+      if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead() || (next === undefined ? this.#deliversInPlace() : this.#replacesStep(next) || this.#deliversBetween(next)))) {
         const recorded = this.#deliveryBefore(next) ?? next;
         step = this.#deliveryStep(await (this.#deliverOvertaken(next) ?? this.#deliverCancellation(recorded)));
         if (step === 'settle') {
@@ -2122,8 +2139,8 @@ class RunCore {
    * the next condition it found true, before it saw what ended while it ran.
    */
   #goOnFromRecordedCondition(): boolean {
-    const event = this.#foundTrue.get(this.#cursor)?.find(({ sequence }) => !this.#appliedAhead.has(sequence));
-    if (event === undefined || this.#ops.get(event.payload['sequence'] as number)?.condition == null) {
+    const event = this.#nextFoundTrue();
+    if (event === undefined) {
       return false;
     }
     this.#appliedAhead.add(event.sequence);
@@ -2131,6 +2148,24 @@ class RunCore {
     this.#enterTurnOf(event);
     this.#applyConditionSatisfied(event, event.payload['sequence']);
     return true;
+  }
+
+  /** The next open condition that a task found true with the history up to here. Behind that, history first has the scopes that the task opened. */
+  #nextFoundTrue(): HistoryEvent | undefined {
+    for (const [had, events] of this.#foundTrue) {
+      if (had > this.#cursor) {
+        continue;
+      }
+      const left = events.filter(({ sequence }) => sequence > this.#cursor && !this.#appliedAhead.has(sequence));
+      if (left.length === 0) {
+        this.#foundTrue.delete(had);
+      }
+      const next = left.find(({ payload }) => this.#ops.get(payload['sequence'] as number)?.condition?.done === false);
+      if (next !== undefined) {
+        return next;
+      }
+    }
+    return undefined;
   }
 
   /** Ends a condition wait: true for its condition, false for its time limit. */
@@ -3772,7 +3807,7 @@ class RunCore {
     }
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
-      if (this.#replacesStep(event)) {
+      if (this.#replacesStep(event) && this.#authored < Number(event.payload['sequence']) + Number(event.payload['sequence_span'] ?? 1) - 1) {
         // The next step is a later member of the group that was never sent.
         return undefined;
       }
@@ -3785,11 +3820,25 @@ class RunCore {
         }
         continue;
       }
+      if (this.#deliversBetween(event)) {
+        continue;
+      }
       if (this.#isRecord(event) && pending-- === 0) {
         return event;
       }
     }
     return undefined;
+  }
+
+  /** Whether `event` records a scope delivery that is still to come at a step the Server has. Another branch may go on before it. */
+  #deliversBetween(event: HistoryEvent): boolean {
+    const { scope_id: id, sequence, sequence_span: span } = event.payload;
+    return (
+      event.event_type === 'CancellationScopeDeliveryPrepared' &&
+      this.#scopes.some((scope) => scope.id === id && this.#scopePending(scope)) &&
+      Number(sequence) + (typeof span === 'number' ? span : 1) - 1 <= this.#authored &&
+      !this.#outbox.some((entry) => !isSent(entry) && entry.auto !== true && entry.sequence === sequence)
+    );
   }
 
   /**
@@ -3823,6 +3872,10 @@ class RunCore {
     const at = this.#nextRecord()?.payload['sequence'];
     if (typeof at === 'number') {
       sequence = at;
+      if (this.#live !== null) {
+        // The task has read what it recorded so far: new steps come after that.
+        this.#live = Math.max(this.#live, sequence);
+      }
     } else {
       sequence = (this.#live ?? this.#authored) + 1;
       if (this.#takenAhead() === sequence) {
@@ -4512,17 +4565,50 @@ class RunCore {
    * Keeps a scope that opens in the next task, and every step behind it: a
    * replay opens the scope first. Only the answers to updates go out now.
    */
-  #hold(slots: readonly Slot[]): void {
+  #hold(slots: readonly Slot[], held = this.#heldSlots): void {
     for (const slot of slots) {
       if (slot.type !== 'update') {
-        this.#heldSlots.push(slot);
+        held.push(slot);
       } else if (!this.#commitUpdate(slot)) {
         return;
       }
     }
   }
 
-  async #commit(): Promise<void> {
+  /**
+   * Before a replay opens a scope: a recorded task that requested another
+   * scope's cancellation had ended there, without the history that follows.
+   * The next one opened the scope, then went on from the conditions that the
+   * first had found true.
+   */
+  #findHeldScope(): void {
+    const sequence = this.#peekSequence();
+    const opened = this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence);
+    // An outcome behind a recorded step came while the task ran, so the workflow saw it in a later one.
+    const later = (at: number): boolean => {
+      const read = this.#history.slice(at, this.#cursor);
+      const step = read.findIndex((event) => this.#isRecord(event) && Number(event.payload['sequence']) >= this.#heldScope);
+      return step >= 0 && read.slice(step).some((event) => !this.#recordedByTask(event));
+    };
+    if (!this.#outbox.some(({ step, at }) => step.kind === 'command' && step.command.type === 'request_scope_cancellation' && !later(at))) {
+      return;
+    }
+    this.#scopeHeldAt = this.#cursor;
+    this.#heldScope = sequence;
+    const found = [...this.#foundTrue].flatMap(([had, events]) => {
+      const early = had > this.#cursor ? events.filter((event) => opened === undefined || event.sequence < opened.sequence) : [];
+      if (early.length > 0) {
+        this.#foundTrue.set(had, events.filter((event) => !early.includes(event)));
+      }
+      return early;
+    });
+    if (found.length > 0) {
+      this.#foundTrue.set(this.#cursor, [...(this.#foundTrue.get(this.#cursor) ?? []), ...found]);
+    }
+  }
+
+  /** Commits what the workflow reached. `behind` comes with the next commit, before what this one leads to. */
+  async #commit(behind: Slot[] = []): Promise<void> {
     if (this.#poisoned() || this.#disposed) {
       this.#slots = [];
       return;
@@ -4531,9 +4617,9 @@ class RunCore {
       return;
     }
     const slots = this.#slots;
-    this.#slots = [];
+    this.#slots = behind;
     if (this.#heldSlots.length > 0) {
-      this.#hold(slots);
+      this.#hold(slots, this.#behindHeld);
       return;
     }
     for (const [index, slot] of slots.entries()) {
@@ -4542,6 +4628,12 @@ class RunCore {
           this.#hold(slots.slice(index));
           return;
         }
+        // Other branches go on while the Server opens the scope. A replay doesn't wait for it, so they go on first.
+        await this.#drain();
+        if (this.#poisoned() || this.#disposed) {
+          return;
+        }
+        this.#findHeldScope();
         await this.#commitScope(slot.scope);
         continue;
       }
@@ -5627,6 +5719,7 @@ class RunCore {
       },
       sequence: null,
       activation: this.#activation,
+      at: this.#cursor,
       auto: true,
       match: () => null,
     });
@@ -5788,6 +5881,7 @@ class RunCore {
       step,
       sequence,
       activation: this.#activation,
+      at: this.#cursor,
       match,
       ...(onAck === undefined ? {} : { onAck }),
       ...(unrecorded === undefined ? {} : { unrecorded }),
@@ -5796,7 +5890,7 @@ class RunCore {
 
   /** The answer to an update, or a condition that is true. Neither takes a sequence, and replay doesn't match them. */
   #pushReply(command: Command): void {
-    this.#outbox.push({ step: { kind: 'command', sequence: null, command }, sequence: null, activation: this.#activation, auto: true, match: () => null });
+    this.#outbox.push({ step: { kind: 'command', sequence: null, command }, sequence: null, activation: this.#activation, at: this.#cursor, auto: true, match: () => null });
   }
 
   /** Whether this task ended a condition wait, which the Server has open until it gets the task's commands. */
@@ -5819,7 +5913,7 @@ class RunCore {
     while (this.#cursor < this.#history.length) {
       const event = this.#history[this.#cursor] as HistoryEvent;
       const at = this.#outbox.findIndex(({ auto }) => auto !== true);
-      if (at < 0 || !this.#isRecord(event) || this.#deliveredAhead(event)) {
+      if (at < 0 || !this.#isRecord(event) || this.#deliveredAhead(event) || this.#deliversBetween(event)) {
         return;
       }
       const entry = this.#outbox[at] as OutboxEntry;
@@ -6067,11 +6161,7 @@ class RunCore {
       if (waiting === null || waiting.at < 0) {
         continue;
       }
-      // Steps of the scope that follow the wait would have to go with it, so all are sent.
-      if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
-        return this.#deliverStarted(scope);
-      }
-      if (waiting.before > 0) {
+      if (waiting.before > 0 || this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
         return this.#deliverAfter(scope, waiting);
       }
       return this.#deliverScope(scope, waiting.boundary, null, true);
@@ -6116,13 +6206,25 @@ class RunCore {
 
   /** Sends the steps before the scope's wait first. The next task delivers, or this one if Native won't offer another. */
   #deliverAfter(scope: ScopeState, waiting: UnsentBoundary): 'none' | Promise<Delivery> {
+    if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
+      return this.#deliverStarted(scope); // the scope's steps behind the wait go with it
+    }
     return scope.taskUsed && this.#runRequest === null ? this.#deliverAfterCheckpoint(scope, waiting) : this.#holdFrom(waiting.at);
+  }
+
+  /** Whether a branch goes on from a condition that was true at once, before this task delivers. A replay finds that order in history. */
+  #goesOnFirst(): boolean {
+    this.#trueConditions.push(...this.#namedAtOnce.splice(0));
+    return this.#trueConditions.length > 0;
   }
 
   /** Sends every step of the task. The next one delivers at the wait, or this one if Native won't offer another. */
   async #deliverStarted(scope: ScopeState): Promise<Delivery> {
     if (!scope.taskUsed || this.#runRequest !== null) {
       return 'none';
+    }
+    if (this.#goesOnFirst()) {
+      return 'recorded';
     }
     await this.#checkpointBeforeDelivery((this.#live ?? this.#authored) + 1, this.#outbox.slice());
     const boundary = this.#boundary(scope, true);
@@ -6131,6 +6233,9 @@ class RunCore {
 
   /** Sends the steps before the wait by themselves and delivers in this task, because Native won't offer another one. */
   async #deliverAfterCheckpoint(scope: ScopeState, { boundary, at }: UnsentBoundary): Promise<Delivery> {
+    if (this.#goesOnFirst()) {
+      return 'recorded';
+    }
     await this.#checkpointBeforeDelivery(boundary.sequence as number, this.#outbox.slice(0, at));
     return await this.#deliverScope(scope, boundary, null, true);
   }
@@ -6178,18 +6283,37 @@ class RunCore {
     }
     // The run's delivery stands before the steps that its task sent, but behind a scope that the task opened.
     let unsent = this.#unsentSteps().length;
-    const runOnly = unsent > 0;
+    let passed = false;
     for (let index = this.#cursor + 1; index < this.#history.length; index++) {
       const later = this.#history[index] as HistoryEvent;
       if (DELIVERY_EVENTS.has(later.event_type)) {
-        const boundary = runOnly && later.event_type !== 'CooperativeCancellationDelivered' ? null : this.#awaitedDelivery(later);
-        return boundary !== null && this.#ends(boundary, event) ? later : null;
+        // A task sends its steps before it delivers a scope's cancellation.
+        const boundary = passed && later.event_type !== 'CooperativeCancellationDelivered' ? null : this.#awaitedDelivery(later);
+        if (boundary === null) {
+          return null;
+        }
+        // It took the next number, so the step that follows this outcome came later.
+        const numbered = later.event_type !== 'CooperativeCancellationDelivered' && boundary.sequence === null && unsent === 0 && later.payload['sequence'] === this.#authored + 1;
+        return numbered || [boundary, ...this.#waitsBeside(later)].some((wait) => this.#ends(wait, event)) ? later : null;
       }
-      if (this.#isRecord(later) && unsent-- <= 0) {
-        return null;
+      if (this.#isRecord(later)) {
+        passed = true;
+        if (unsent-- <= 0) {
+          return null;
+        }
       }
     }
     return null;
+  }
+
+  /** The waits of other branches that `delivery` ended too: every one in its scope, or those that the run's delivery names. */
+  #waitsBeside(delivery: HistoryEvent): Boundary[] {
+    const { awaited, scope_id: id } = delivery.payload;
+    if (delivery.event_type !== 'CooperativeCancellationDelivered') {
+      const scope = this.#scopes.find((candidate) => candidate.id === id);
+      return scope === undefined ? [] : this.#boundaries(scope, true);
+    }
+    return Array.isArray(awaited) ? this.#boundaries(this.rootScope, false).filter((wait) => boundaryOps(wait).every(({ seq }) => awaited.includes(seq))) : [];
   }
 
   /**
@@ -6204,7 +6328,7 @@ class RunCore {
     }
     for (const scope of this.#scopes) {
       const boundary = this.#scopePending(scope) ? this.#boundary(scope, true) : null;
-      if (boundary !== null && this.#ends(boundary, event)) {
+      if (boundary !== null && this.#boundaries(scope, true).some((wait) => this.#ends(wait, event))) {
         const continued = this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later));
         return continued ? null : { scope, boundary };
       }
@@ -6356,7 +6480,18 @@ class RunCore {
   #deliverRecordedUnsent(event: HistoryEvent): 'none' | Promise<Delivery> {
     const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
     const waiting = scope !== undefined && this.#scopePending(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
-    return scope === undefined || waiting === null || waiting.at < 0 || waiting.before > 0 ? 'none' : this.#deliverScope(scope, waiting.boundary, event, true);
+    if (scope === undefined || waiting === null) {
+      return 'none';
+    }
+    if (waiting.at < 0) {
+      // The unsent steps belong to a branch that went on from an outcome recorded while the task delivered. They follow the delivery.
+      if (!this.#boundaryMatches(event.payload, waiting.boundary, waiting.boundary.sequence ?? Number(event.payload['sequence']))) {
+        return 'none';
+      }
+      this.#withdrawAtEnd(this.#boundaries(scope, true), 0);
+      return this.#deliverScope(scope, waiting.boundary, event);
+    }
+    return waiting.before > 0 ? 'none' : this.#deliverScope(scope, waiting.boundary, event, true);
   }
 
   /** Replays a recorded run delivery, which must find the run's pending cancellation waiting. */
@@ -6433,7 +6568,7 @@ class RunCore {
       if (answer !== undefined && answer.delivered === false) {
         return 'waiting';
       }
-      if (recorded === null && !unsent && (await this.#readRecorded(uncertainOperations(scope, boundary, answer?.cancelled)))) {
+      if (recorded === null && (await this.#readRecorded([...uncertainOperations(scope, boundary, answer?.cancelled), ...this.#awaitedOutside(scope)]))) {
         return 'recorded';
       }
     }
@@ -6445,6 +6580,8 @@ class RunCore {
       // Native counts every member of a group that a scope's delivery replaces.
       this.#withdraw(boundary, sequence + boundary.sequence_span - 1);
     }
+    // Before a step that another branch started behind the wait.
+    const following = unsent ? this.#outbox.splice(this.#outbox.findLastIndex(isSent) + 1) : recorded !== null ? this.#outbox.splice(0) : [];
     this.#push(
       { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: scopeId, ...this.#boundaryFields(boundary, sequence) },
       sequence,
@@ -6453,6 +6590,7 @@ class RunCore {
           ? null
           : `the workflow delivered the cancellation of scope ${scopeId} at sequence ${sequence}, where history records ${event.event_type}`,
     );
+    this.#outbox.push(...following);
     const reason = new CancelledError(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason);
     if (this.#runRequest?.rootTimeout === true && !scope.requestSent) {
       // The run's time limit reached the workflow through the scope that it waits in.
@@ -6489,6 +6627,15 @@ class RunCore {
     abort(scope);
     this.#passSignalsOn();
     return 'delivered';
+  }
+
+  /** What other branches wait for outside `scope`. Its outcome may stand before the scope's delivery. */
+  #awaitedOutside(scope: ScopeState): DurablePromise<unknown>[] {
+    const inside = new Set(this.#boundaries(scope, true).flatMap(boundaryOps));
+    return this.#boundaries(this.rootScope, true)
+      .flatMap(boundaryOps)
+      .filter((op) => op.seq !== null && !inside.has(op) && !inspect(op.promise).settled)
+      .map((op) => op.combinator?.handle ?? op.promise);
   }
 
   /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */
@@ -6673,14 +6820,13 @@ class RunCore {
   }
 
   /**
-   * Every branch that waits sees the run's cancellation. Their steps that
-   * weren't sent yet would only be started to be cancelled, so they aren't
-   * sent, unless another step follows them, whose number would change. The
+   * Takes back the steps of `waits` that weren't sent yet, because a delivery
+   * ends the waits and would only start the steps to cancel them. A step that
+   * another one follows stays, as the number of that one would change. The
    * delivery itself took the number `taken`, or none.
    */
-  #cancelOtherWaits(boundary: Boundary, reason: CancelledError, taken: number): void {
-    const others = this.#otherWaits(boundary);
-    for (const other of [...others].reverse()) {
+  #withdrawAtEnd(waits: readonly Boundary[], taken: number): void {
+    for (const other of [...waits].reverse()) {
       const sequences = boundaryOps(other).flatMap(({ seq }) => seq ?? []);
       const steps = this.#unsentSteps().filter((entry) => !isSent(entry) && entry.sequence !== null);
       const last = steps.slice(-sequences.length).map(({ sequence }) => sequence);
@@ -6691,6 +6837,12 @@ class RunCore {
         this.#live = null;
       }
     }
+  }
+
+  /** Every branch that waits sees the run's cancellation, which took the number `taken`, or none. */
+  #cancelOtherWaits(boundary: Boundary, reason: CancelledError, taken: number): void {
+    const others = this.#otherWaits(boundary);
+    this.#withdrawAtEnd(others, taken);
     for (const other of others) {
       this.#cancelAtBoundary(other, reason, true);
     }
