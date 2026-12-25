@@ -241,6 +241,38 @@ describe('refusals before any step', () => {
     }
   });
 
+  test('a child workflow that nobody waits for: .catch() is a wait, .ignore() is not', async () => {
+    const child = defineWorkflow('test.child', async () => 'done') as WorkflowDefinition<readonly unknown[], unknown>;
+    const waits = await firstTask(async (ctx) => {
+      ctx.child(child).catch(() => undefined);
+      await ctx.sleep(60);
+    });
+    assert.equal(refusal(waits), 'ungrouped_concurrent_await');
+    assert.match(waits.outcome === 'refused' ? waits.refusal.message : '', /A \.then\(\) or \.catch\(\) on a step counts as waiting for it: .* call \.ignore\(\) instead/);
+
+    const unhandled: unknown[] = [];
+    const note = (reason: unknown): void => void unhandled.push(reason);
+    process.on('unhandledRejection', note);
+    try {
+      for (const mode of ['warm', 'cold'] as const) {
+        const started = workflow(async (ctx) => {
+          ctx.child(child).ignore();
+          await ctx.sleep(60);
+          return 'slept';
+        }, 'test.starts-child');
+        const { results, history } = await drive(started, [(h) => h.childFailed(1, 'no', 'Refused'), (h) => h.fire(2)], options(), mode);
+        assert.deepEqual(results[0]?.steps.map((step) => step.kind === 'command' && step.command.type), ['start_child_workflow', 'start_timer']);
+        const last = results.at(-1);
+        assert.equal(last?.outcome === 'completed' && last.result, 'slept');
+        assert.equal(((await replay(started, history.events)) as { result?: unknown }).result, 'slept');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      process.off('unhandledRejection', note);
+    }
+    assert.deepEqual(unhandled, []);
+  });
+
   test('a race outside selection_member_pairs is refused with the capability named', async () => {
     const result = await firstTask(async (ctx) => {
       await ctx.race({ left: ctx.activity(a), right: ctx.activity(b) });

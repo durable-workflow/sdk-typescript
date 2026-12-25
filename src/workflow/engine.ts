@@ -4375,7 +4375,7 @@ class RunCore {
               : waiting.some(({ label }) => label.startsWith('condition message-stream:'))
                 ? 'Read a message stream on its own, before or after the other steps'
                 : 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any'
-          }`,
+          }. A .then() or .catch() on a step counts as waiting for it: for a step that the workflow doesn't wait for, call .ignore() instead`,
         ),
       );
     }
