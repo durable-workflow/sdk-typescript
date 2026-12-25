@@ -1,5 +1,5 @@
 // The replay-safe clock behind `ctx.now()`. The rules are the ones every SDK
-// follows (https://github.com/durable-workflow/.github/tree/main/conformance/replay-clock).
+// follows; `fixtures/replay-clock` has their cases.
 // A JavaScript date counts milliseconds, which is what the rules compare too.
 
 import type { HistoryEvent } from './protocol.ts';
