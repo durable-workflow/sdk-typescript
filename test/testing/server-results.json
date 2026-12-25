@@ -987,6 +987,66 @@
    "WorkflowCompleted"
   ]
  },
+ "a scope is cancelled by the workflow while its steps run and the workflow waits outside of it": {
+  "end": {
+   "result": "hello after"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ActivityScheduled",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "ActivityStarted",
+   "TimerFired",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "TimerScheduled",
+   "CancellationScopeDeliveryPrepared",
+   "ActivityCancelled",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "ChildRunCancelled",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "a scope is cancelled by a signal while its steps run and the workflow waits outside of it": {
+  "end": {
+   "result": "hello after"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ActivityScheduled",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "ActivityStarted",
+   "SignalReceived",
+   "SignalApplied",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "CancellationScopeDeliveryPrepared",
+   "ActivityCancelled",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "ChildRunCancelled",
+   "TimerFired",
+   "TimerScheduled",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
  "a cleanup cancels a scope of its own and gives up": {
   "end": {
    "error": {

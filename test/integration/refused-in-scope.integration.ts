@@ -4,7 +4,7 @@
 // that delivers a scope's cancellation late.
 
 import assert from 'node:assert/strict';
-import { before, describe, type TestContext, test } from 'node:test';
+import { describe, type TestContext, test } from 'node:test';
 
 import {
   type ActivityImplementation,
@@ -18,7 +18,7 @@ import {
   type ScopeContext,
   type WorkflowContext,
 } from '../../src/index.ts';
-import { client, control, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
+import { client, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
 
 const undo = defineActivity<[string], string>('it.refused-in-scope.undo');
 const note = defineSignal<[]>('it.refused-in-scope.note');

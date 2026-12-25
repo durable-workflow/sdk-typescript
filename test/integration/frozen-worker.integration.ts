@@ -5,11 +5,11 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { before, describe, test, type TestContext } from 'node:test';
+import { describe, test, type TestContext } from 'node:test';
 
 import { implementActivity } from '../../src/index.ts';
 import { flow, step } from './frozen-worker.child.ts';
-import { closed, control, history, skip, start, unique, withWorker } from './support.ts';
+import { closed, history, skip, start, unique, withWorker } from './support.ts';
 
 /** Longer than the worker's poll and its registration last without it. */
 const FROZEN_MS = 85_000;

@@ -4,7 +4,7 @@
 // cleanup time (durable-workflow/server#2054).
 
 import assert from 'node:assert/strict';
-import { before, describe, type TestContext, test } from 'node:test';
+import { describe, type TestContext, test } from 'node:test';
 
 import {
   CancelledError,
@@ -19,7 +19,7 @@ import {
   withActivityOptions,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { client, control, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
+import { client, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
 
 const CLEANUP_SECONDS = 2;
 const AWAY_MS = 4_000;

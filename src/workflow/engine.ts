@@ -244,6 +244,8 @@ interface ScopeState {
   requestId: string | null;
   accepted: boolean;
   delivered: boolean;
+  /** Where its cancellation was delivered while a step of it still had to stop, and the workflow waited elsewhere. */
+  owed: Boundary | null;
 }
 
 interface OpState {
@@ -1804,7 +1806,7 @@ class RunCore {
       if (step === 'next' && next !== undefined && (isArrival(next) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
         continue;
       }
-      if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead() || (next === undefined ? this.#deliversInPlace() : this.#replacesStep(next)))) {
+      if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead() || (next === undefined ? this.#deliversInPlace() || this.#leftRunning() !== null : this.#replacesStep(next) || this.#preparedElsewhere(next) !== null))) {
         const recorded = this.#deliveryBefore(next) ?? next;
         step = this.#deliveryStep(await (this.#deliverOvertaken(next) ?? this.#deliverCancellation(recorded)));
         if (step === 'settle') {
@@ -1834,6 +1836,9 @@ class RunCore {
         this.#apply(event);
       }
       await this.#settleTurn();
+    }
+    if (this.#routes !== undefined && this.#halt === null && this.#completion === null && !this.#poisoned() && !this.#disposed) {
+      await this.#deliverOwed();
     }
   }
 
@@ -3197,6 +3202,7 @@ class RunCore {
       requestId: null,
       accepted: false,
       delivered: false,
+      owed: null,
     };
     if (parent !== null) {
       parent.children.add(scope);
@@ -3833,7 +3839,7 @@ class RunCore {
    * place of the step the scope waits on.
    */
   #deliveredAhead(event: HistoryEvent): boolean {
-    return (event.event_type === 'CooperativeCancellationDelivered' && this.#runRequest?.delivered !== true) || this.#replacesStep(event);
+    return (event.event_type === 'CooperativeCancellationDelivered' && this.#runRequest?.delivered !== true) || this.#replacesStep(event) || this.#preparedElsewhere(event) !== null;
   }
 
   /** Whether `event` records a scope delivery at a step of the outbox, which was then never sent. */
@@ -5878,7 +5884,7 @@ class RunCore {
    * outside combinators, so there is at most one candidate; the lowest
    * sequence wins if a side-effect `.then` adds another.
    */
-  #boundary(scope: ScopeState, descend: boolean): Boundary | null {
+  #boundary(scope: ScopeState, descend: boolean, awaited = true): Boundary | null {
     let best: Boundary | null = null;
     let order = Number.POSITIVE_INFINITY;
     const consider = (at: number, boundary: Boundary): void => {
@@ -5889,14 +5895,14 @@ class RunCore {
     };
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        const boundary = op.condition?.done === true ? null : opBoundary(op);
+        const boundary = op.condition?.done === true ? null : opBoundary(op, awaited);
         if (boundary !== null) {
           consider(op.seq as number, boundary);
         }
       }
       for (const combinator of current.combinators) {
         // A race that began with a true condition has ended with it.
-        const boundary = combinator.alone?.condition?.done === true ? null : combinatorBoundary(combinator);
+        const boundary = combinator.alone?.condition?.done === true ? null : combinatorBoundary(combinator, awaited);
         if (boundary !== null) {
           consider(combinator.base as number, boundary);
         }
@@ -6017,6 +6023,97 @@ class RunCore {
     return false;
   }
 
+  /**
+   * A cancelled scope with steps that still run, while the workflow waits
+   * somewhere else or for nothing in it. Its cancellation is delivered at the
+   * first of these steps, so that the Server stops them. One whose steps all
+   * have the policy `abandon` has nothing to stop.
+   */
+  #leftRunning(): { scope: ScopeState; boundary: Boundary } | null {
+    for (const scope of this.#scopes) {
+      if (!this.#scopeCancellationWaits(scope) || this.#boundary(scope, true) !== null) {
+        continue;
+      }
+      const boundary = this.#boundary(scope, true, false);
+      if (boundary !== null && openOps(scope).some((op) => op.fields['cancellation_policy'] !== 'abandon')) {
+        return { scope, boundary };
+      }
+    }
+    return null;
+  }
+
+  /** The scope whose cancellation `event` prepares at a step that the workflow doesn't wait for. */
+  #preparedElsewhere(event: HistoryEvent): ScopeState | null {
+    if (event.event_type !== 'CancellationScopeDeliveryPrepared' || !this.#atEarlierStep(event)) {
+      return null;
+    }
+    const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
+    return scope !== undefined && this.#scopePending(scope) && this.#boundary(scope, true) === null ? scope : null;
+  }
+
+  /** Whether a recorded preparation is at a step that the workflow made before it. */
+  #atEarlierStep({ payload }: HistoryEvent): boolean {
+    return typeof payload['sequence'] === 'number' && payload['sequence'] <= this.#authored && payload['call_kind'] !== 'selection_handle';
+  }
+
+  /** Delivers the cancellation of a scope whose steps run on, behind every step of this task. */
+  async #deliverLeftRunning(): Promise<Delivery> {
+    const left = this.#leftRunning();
+    if (left === null || this.#resolvesCondition() || this.#dueLocals.length > 0) {
+      return 'none';
+    }
+    const unsent = this.#outbox.filter((entry) => !isSent(entry));
+    if (unsent.length > 0) {
+      if (unsent.some((entry) => entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type))) {
+        return 'none';
+      }
+      await this.#checkpointBeforeDelivery((this.#live ?? this.#authored) + 1, this.#outbox.slice());
+    }
+    return await this.#deliverElsewhere(left.scope, left.boundary, null);
+  }
+
+  /**
+   * Delivers a scope's cancellation at a step that the workflow doesn't wait
+   * for. The workflow goes on meanwhile, so it sees the cancellation where
+   * history has the preparation, also if a step takes its time to stop. Then
+   * a later task delivers again, until the Server records that all have.
+   */
+  async #deliverElsewhere(scope: ScopeState, boundary: Boundary, recorded: HistoryEvent | null): Promise<Delivery> {
+    if (recorded === null) {
+      const answer = await this.#askForDelivery(scope, boundary);
+      const read = this.#routes?.recordedSince;
+      if (read !== undefined) {
+        // The step that the workflow waits for may have ended just before. A replay goes on from it first, so this task does too.
+        await this.#appendRecorded(read);
+        return 'recorded';
+      }
+      scope.owed = answer?.delivered === false ? boundary : null;
+    } else {
+      scope.owed = this.#deliveryRecorded(scope) ? null : boundary;
+    }
+    const following = this.#outbox.splice(this.#outbox.findLastIndex(isSent) + 1);
+    this.#cancelScope(scope, boundary, boundary.sequence as number);
+    this.#outbox.push(...following);
+    return 'delivered';
+  }
+
+  #deliveryRecorded({ id, requestId }: ScopeState): boolean {
+    return this.#index.all('CancellationScopeDelivered', id as string).some(({ payload }) => payload['request_id'] === requestId);
+  }
+
+  /** Asks again for the deliveries that waited for a step to stop. The answer changes nothing for the workflow. */
+  async #deliverOwed(): Promise<void> {
+    for (const scope of this.#scopes) {
+      const { owed } = scope;
+      if (owed !== null) {
+        scope.owed = null;
+        if (!this.#deliveryRecorded(scope) && (await this.#askForDelivery(scope, owed))?.delivered === false) {
+          scope.owed = owed;
+        }
+      }
+    }
+  }
+
   /** Where the run's cancellation interrupts the workflow. */
   #runBoundary(): UnsentBoundary | null {
     return this.#unsentBoundary(this.#boundary(this.rootScope, false));
@@ -6065,7 +6162,13 @@ class RunCore {
     if (this.#resolvesCondition()) {
       return this.#deliverAfterCondition();
     }
-    return this.#unsentSteps().length > 0 ? this.#deliverBeforeSteps() : this.#deliverPending();
+    return this.#afterDelivery(this.#unsentSteps().length > 0 ? this.#deliverBeforeSteps() : this.#deliverPending());
+  }
+
+  /** What `delivery` comes to, or else the delivery of a scope that the workflow doesn't wait in. */
+  async #afterDelivery(delivery: 'none' | Promise<Delivery>): Promise<Delivery> {
+    const outcome = await delivery;
+    return outcome === 'none' && !this.#deliveryHeld && !this.#runCancellationWaits() ? this.#deliverLeftRunning() : outcome;
   }
 
   /**
@@ -6167,13 +6270,18 @@ class RunCore {
 
   /** Keeps the steps from `at` on for the next task, which delivers in their place. */
   #holdFrom(at: number): 'none' {
+    this.#holdSteps(this.#outbox.slice(at));
+    return 'none';
+  }
+
+  /** Keeps `entries` for the next task, except for answers. */
+  #holdSteps(entries: readonly OutboxEntry[]): void {
     this.#deliveryHeld = true;
-    for (const entry of this.#outbox.slice(at)) {
+    for (const entry of entries) {
       if (!isAnswer(entry)) {
         entry.activation = this.#activation + 1;
       }
     }
-    return 'none';
   }
 
   /**
@@ -6346,6 +6454,10 @@ class RunCore {
   /** Replays the cancellation delivery that `event` records, if it records one. */
   #deliverRecorded(event: HistoryEvent): 'none' | Promise<Delivery> {
     if (event.event_type === 'CancellationScopeDeliveryPrepared') {
+      const elsewhere = this.#preparedElsewhere(event);
+      if (elsewhere !== null) {
+        return this.#deliverElsewhere(elsewhere, recordedBoundary(event.payload), event);
+      }
       return this.#unsentSteps().length === 0 ? this.#deliverRecordedScope(event) : this.#deliverRecordedUnsent(event);
     }
     if (event.event_type === 'CooperativeCancellationDelivered') {
@@ -6432,25 +6544,16 @@ class RunCore {
       if (recorded !== null && this.#cursor + 1 < this.#history.length && this.#resolvesCondition()) {
         return 'none';
       }
-      const routes = this.#routes;
-      if (routes === undefined) {
+      if (this.#routes === undefined) {
         // A query, an update check or an offline replay stops where the
         // workflow task stops while the scope's work comes to an end.
         return 'waiting';
       }
-      const answer = await routes.deliverScope({
-        sequence,
-        scope_id: scopeId,
-        request_id: requestId,
-        call_kind: boundary.call_kind,
-        sequence_span: boundary.sequence_span,
-        operation_sequence: boundary.operation_sequence,
-        operation_sequence_span: boundary.operation_sequence_span,
-      });
+      const answer = await this.#askForDelivery(scope, boundary);
       if (answer !== undefined && answer.delivered === false) {
         if (unsent) {
           // The Server admits no step to a scope whose delivery waits, and would refuse the task.
-          this.#holdFrom(this.#outbox.findLastIndex(isSent) + 1);
+          this.#holdSteps(this.#outbox.filter((entry) => !isSent(entry)));
         }
         return 'waiting';
       }
@@ -6458,6 +6561,26 @@ class RunCore {
         return 'recorded';
       }
     }
+    this.#cancelScope(scope, boundary, sequence, unsent);
+    return 'delivered';
+  }
+
+  /** Asks the Server to stop the scope's steps and to record the delivery at `boundary`. */
+  async #askForDelivery(scope: ScopeState, boundary: Boundary): Promise<Awaited<ReturnType<WorkflowTaskRoutes['deliverScope']>>> {
+    return await (this.#routes as WorkflowTaskRoutes).deliverScope({
+      sequence: boundary.sequence ?? this.#peekSequence(),
+      scope_id: scope.id as string,
+      request_id: scope.requestId as string,
+      call_kind: boundary.call_kind,
+      sequence_span: boundary.sequence_span,
+      operation_sequence: boundary.operation_sequence,
+      operation_sequence_span: boundary.operation_sequence_span,
+    });
+  }
+
+  /** Lets the workflow see the scope's cancellation, delivered at `boundary`. */
+  #cancelScope(scope: ScopeState, boundary: Boundary, sequence: number, unsent = false): void {
+    const scopeId = scope.id as string;
     if (boundary.sequence === null) {
       // A selection-handle boundary takes the next authored sequence.
       this.#allocate();
@@ -6505,7 +6628,6 @@ class RunCore {
     };
     abort(scope);
     this.#passSignalsOn();
-    return 'delivered';
   }
 
   /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */
@@ -6600,6 +6722,12 @@ class RunCore {
       }
       return false;
     }
+    await this.#appendRecorded(read);
+    return true;
+  }
+
+  /** Adds what the Server recorded since this task's history, the delivery that the task made included. */
+  async #appendRecorded(read: NonNullable<WorkflowTaskRoutes['recordedSince']>): Promise<void> {
     const events = await read.call(this.#routes, this.#history.length);
     for (const event of events) {
       if (event.sequence !== this.#history.length + 1 || typeof event.event_type !== 'string') {
@@ -6611,7 +6739,6 @@ class RunCore {
     if (!events.some((event) => DELIVERY_EVENTS.has(event.event_type))) {
       throw new Error('history does not record the cancellation that this task delivered');
     }
-    return true;
   }
 
   /** Workflow code looks at an operation whose outcome may come before a delivery: replays cold if one does. */
@@ -7040,12 +7167,12 @@ function isSent(entry: OutboxEntry): boolean {
   return entry.step.kind !== 'command' || entry.checkpointed === true;
 }
 
-/** The boundary at an op workflow code awaits: a standalone call, or a losing member awaited after its selection resolved. */
-function opBoundary(op: OpState): Boundary | null {
-  if (op.seq === null || op.replaced || inspect(op.promise).settled || !consumed(op.promise)) {
+/** The boundary at an op workflow code awaits: a standalone call, or a losing member awaited after its selection resolved. Without `awaited`, also at one that it only started. */
+function opBoundary(op: OpState, awaited = true): Boundary | null {
+  if (op.seq === null || op.replaced || inspect(op.promise).settled || (awaited && !consumed(op.promise))) {
     return null;
   }
-  if (op.role === 'standalone') {
+  if (op.role === 'standalone' || (!awaited && op.combinator?.type === 'selection')) {
     return { call_kind: CALL_KIND[op.kind], sequence: op.seq, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1, op, combinator: null };
   }
   if (op.combinator?.type === 'selection' && op.combinator.winner !== null) {
@@ -7069,17 +7196,40 @@ function selectionOutcome(combinator: CombinatorState, winner: MemberState, fulf
 }
 
 /** The boundary at a committed combinator workflow code awaits. */
-function combinatorBoundary(combinator: CombinatorState): Boundary | null {
-  if (combinator.base === null || combinator.done || !consumed(combinator.handle)) {
+function combinatorBoundary(combinator: CombinatorState, awaited = true): Boundary | null {
+  if (combinator.base === null || combinator.done || (awaited && !consumed(combinator.handle))) {
     return null;
   }
   if (combinator.alone !== null) {
     return { call_kind: 'condition', sequence: combinator.base, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1, op: combinator.alone, combinator };
   }
+  if (!awaited && combinator.type === 'selection') {
+    return null; // its members are looked at by themselves
+  }
   const { span } = combinator;
   return combinator.type === 'group'
     ? { call_kind: 'parallel', sequence: combinator.base, sequence_span: span, operation_sequence: null, operation_sequence_span: 1, op: null, combinator }
     : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: combinator.base, operation_sequence_span: span, op: null, combinator };
+}
+
+/** The boundary that a recorded preparation names, without the step: it may have ended since the workflow last saw it. */
+function recordedBoundary(payload: Record<string, unknown>): Boundary {
+  const span = payload['sequence_span'];
+  return {
+    call_kind: String(payload['call_kind']),
+    sequence: payload['sequence'] as number,
+    sequence_span: typeof span === 'number' ? span : 1,
+    operation_sequence: null,
+    operation_sequence_span: 1,
+    op: null,
+    combinator: null,
+  };
+}
+
+/** The open steps of a scope and of the scopes in it that are cancelled with it. */
+function openOps(scope: ScopeState): OpState[] {
+  const own = [...scope.ops].filter((op) => op.seq !== null && !inspect(op.promise).settled);
+  return [...scope.children].reduce((all, child) => (child.shieldParent ? all : [...all, ...openOps(child)]), own);
 }
 
 /** The calls that `boundary` waits for, those of nested groups included. */

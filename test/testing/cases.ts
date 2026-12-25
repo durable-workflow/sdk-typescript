@@ -12,6 +12,7 @@ import {
   defineWorkflow,
   implementActivity,
   type WorkflowDefinition,
+  type ScopeContext,
 } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 
@@ -89,6 +90,7 @@ const attempt = async (call: () => PromiseLike<unknown>): Promise<unknown> => {
 };
 
 const add = defineSignal<[number]>('add');
+const go = defineSignal<[]>('go');
 const total = defineQuery<[], number>('total');
 const raise = defineUpdate<[number], number>('raise');
 const strict = defineUpdate<[number], number>('strict');
@@ -496,6 +498,30 @@ cases.push(
       return [inScope, await ctx.activity(greet, 'after')];
     }),
   },
+  ...(['the workflow', 'a signal']).map((by): Case => ({
+    name: `a scope is cancelled by ${by} while its steps run and the workflow waits outside of it`,
+    children: [waitingChild],
+    workflow: defineWorkflow('env.steps-left', async (ctx) => {
+      let scope: ScopeContext | undefined;
+      ctx.setSignalHandler(go, () => scope?.cancel('enough'));
+      await ctx.cancellationScope(async (inner) => {
+        scope = inner;
+        void inner.activity(slow).ignore();
+        void inner.child(waitingChild).ignore();
+        await ctx.sleep(3);
+        if (by === 'the workflow') {
+          inner.cancel('enough');
+        }
+      });
+      await ctx.sleep(3);
+      return await ctx.activity(greet, 'after');
+    }, { signals: [go] }),
+    ...(by === 'a signal' ? { act: async (handle, reached) => {
+      await reached('ChildRunStarted');
+      await reached('ActivityStarted');
+      await handle.signal('go');
+    } } : {}),
+  })),
   ...([false, true]).map((shield): Case => ({
     name: `a cleanup ${shield ? 'in a shield ' : ''}cancels a scope of its own and gives up`,
     workflow: defineWorkflow(`env.gives-up-${shield}`, async (ctx) => {

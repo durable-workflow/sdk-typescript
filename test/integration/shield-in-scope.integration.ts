@@ -3,7 +3,7 @@
 // the scope's cleanup time. The cancellation arrives after the shield.
 
 import assert from 'node:assert/strict';
-import { before, describe, type TestContext, test } from 'node:test';
+import { describe, type TestContext, test } from 'node:test';
 
 import {
   CancelledError,
@@ -18,7 +18,7 @@ import {
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { client, control, eventually, history, registered, skip, unique, withWorker } from './support.ts';
+import { client, eventually, history, registered, skip, unique, withWorker } from './support.ts';
 
 const step = defineActivity<[string], string>('it.shield-in-scope.step', { retryPolicy: { maxAttempts: 1 } });
 const stop = defineSignal<[]>('it.shield-in-scope.stop');

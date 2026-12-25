@@ -1,10 +1,10 @@
 // Runs the test environment's cases on a real Server and in the environment,
 // and compares their ends and histories. `DW_ENV_RECORD=<file>` writes what the
 // Server did, for test/testing/server-results.json, and the whole histories
-// beside it, for test/testing/server-histories.json.
+// beside it, for test/testing/server-histories.json. `DW_ENV_SDK` names the SDK
+// in it: `$(git describe --tags --match 'v*')`.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 
@@ -36,7 +36,8 @@ describe('the test environment does what a real Native Server does', { skip, con
         if (process.env['DW_ENV_RECORD'] !== undefined) {
           writeFileSync(process.env['DW_ENV_RECORD'], `${JSON.stringify(inOrder(recorded), null, 1)}\n`);
           // Between two releases the version alone would name the older one.
-          const sdkVersion = execFileSync('git', ['describe', '--tags', '--match', 'v*'], { encoding: 'utf8' }).trim();
+          const sdkVersion = process.env['DW_ENV_SDK'];
+          assert.ok(sdkVersion, 'DW_ENV_SDK names the SDK that made the histories');
           const { version: server } = await control().request<{ version?: string }>('cluster info', '/cluster/info', { plane: 'control' });
           writeFileSync(process.env['DW_ENV_RECORD'].replace(/results\.json$/, 'histories.json'), `${JSON.stringify({ server, sdk: `@durable-workflow/sdk ${sdkVersion}`, cases: inOrder(histories) })}\n`);
         }

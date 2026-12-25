@@ -453,6 +453,15 @@ only while the run has no other open one, so the task that brings the outcome
 may be the last (#130). Once history records a later step, a task has already
 gone on from the outcome, and the delivery waits for the next awaited call.
 
+If the workflow waits for nothing in the scope, but steps of the scope still
+run, the engine delivers the cancellation at the first of these steps, also if
+workflow code doesn't await it (#245). It first records the task's other steps
+in a checkpoint. The workflow goes on where it waits. It sees the cancellation
+where history has `CancellationScopeDeliveryPrepared`, also when the Server
+still waits for a step to stop. A later task then delivers again, so that the
+Server can record `CancellationScopeDelivered`. Steps with the policy `abandon`
+run on, and a scope that has no others open is left alone.
+
 When the run itself is being cancelled, a scope starts no new step either. A
 scope's delivery then takes the place of a wait that was never sent,
 as the run's delivery does (see "A cancellation that arrives before the next

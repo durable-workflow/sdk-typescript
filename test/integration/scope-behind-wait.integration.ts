@@ -2,10 +2,10 @@
 // the wait is open (sdk-typescript#224, sdk-rust#728).
 
 import assert from 'node:assert/strict';
-import { before, describe, test } from 'node:test';
+import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, implementActivity, replay, type WorkflowContext } from '../../src/index.ts';
-import { client, control, eventTypes, eventually, history, skip, unique, withWorker } from './support.ts';
+import { client, eventTypes, eventually, history, skip, unique, withWorker } from './support.ts';
 
 const prepare = defineActivity<[], string>('behind.prepare');
 const slow = defineActivity<[], string>('behind.slow');

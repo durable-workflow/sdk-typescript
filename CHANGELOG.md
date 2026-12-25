@@ -33,6 +33,11 @@
   On Server 3.78.0, a run can stand still if a scope is cancelled whose child is already being
   cancelled by something else, and the child's cleanup takes longer than the scope's. Server
   3.79.0 fixes that.
+- **`scope.cancel()` stops the steps that the workflow doesn't wait for.** If steps ran in a scope
+  while the workflow waited outside of it, for example because a signal's handler or an update
+  cancelled the scope, they ran to their end, or until the workflow waited for something in the
+  scope again. They're cancelled right away now, and the workflow goes on where it is. A step
+  with the policy `abandon` still runs on.
 - **A cancellation scope opens while a wait is open.** A workflow that started a wait for a signal
   or a condition and then opened a scope, without awaiting the wait first, was refused, and the
   run stood still. On Server 3.79.0 the scope opens. On an older Server the refusal names the
