@@ -58,6 +58,7 @@ export interface RecordedEvent {
   sequence: number;
   event_type: string;
   payload: Record<string, unknown>;
+  timestamp?: string;
 }
 
 /** The run's history through the control plane. */

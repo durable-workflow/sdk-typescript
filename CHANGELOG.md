@@ -133,6 +133,17 @@
   half a minute or longer, it could have to register again when it went on. If a heartbeat of the old registration
   was still on its way, the worker took its own new registration for another process and ended
   with a `WorkerIdInUseError`. It goes on now.
+- **`WorkflowTestEnvironment` treats a cancellation as a Server does.** Some workflows passed a
+  test and then behaved differently on a Server. Three things changed:
+  - A scope that a cancelled workflow opens before it has got the cancellation is cancelled as
+    well, unless it's shielded.
+  - When a scope is cancelled, all its open steps are cancelled, also those that nobody waits
+    for.
+  - The histories have the fields that a Server records, such as the reason of a scope's
+    cancellation and a child's `cancellationPolicy`. A test now compares each kind of event with
+    recordings from Server 3.78.0.
+  If a test of yours fails after the upgrade at one of these points, the workflow does the same
+  on a Server.
 
 ## 0.7.0 - 2026-12-24
 
