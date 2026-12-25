@@ -36,7 +36,7 @@ import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onText, passedSince, settle, watch } from './durable-promise.ts';
+import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onReceived, onText, passedSince, settle, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   type CancellationRequest,
@@ -303,6 +303,8 @@ interface HeldWait {
   name: string;
   label: string;
   timed: boolean;
+  /** When its signal arrived. */
+  at: number | null;
 }
 
 interface MemberState {
@@ -313,6 +315,8 @@ interface MemberState {
   held: boolean;
   /** The kind of a wait that already held. */
   heldKind: HeldWait['kind'];
+  /** When the signal of a wait that already held arrived. */
+  heldAt: number | null;
   /** A call in a scope that was already cancelled. */
   notStarted: boolean;
   /** A selection member that is a child all-group. */
@@ -1589,13 +1593,19 @@ class RunCore {
   #nondeterminism: NondeterminismError | null = null;
   #signalCleanup: SignalCleanup | null = null;
   readonly rootScope: ScopeState;
+  /** What `ctx.now()` returned in 0.7.0: it also counted results that the workflow had not awaited. */
+  #earlierNow: number | null = null;
+  readonly #earlierClock: boolean;
+  /** Whether workflow code read a time that 0.7.0 would have read differently. */
+  clocksDiffer = false;
 
-  constructor(definition: WorkflowDefinition<readonly unknown[], unknown>, options: WorkflowRunOptions) {
+  constructor(definition: WorkflowDefinition<readonly unknown[], unknown>, options: WorkflowRunOptions, earlierClock = false) {
     if (definition === null || typeof definition !== 'object' || definition.kind !== 'workflow') {
       throw new TypeError('WorkflowRun needs a definition from defineWorkflow(name, run)');
     }
     this.#definition = definition;
     this.#options = options;
+    this.#earlierClock = earlierClock;
     this.#stagedPatches = checkStagedPatchIds('stagedPatchIds', options.stagedPatchIds ?? []);
     this.#scheduler = options.scheduler ?? defaultScheduler();
     this.rootScope = this.#newScope(null, false);
@@ -2140,7 +2150,7 @@ class RunCore {
     this.#messageWaits.delete(op);
     op.at = at;
     if (op.combinator === null) {
-      this.#advance(at);
+      this.#advanceOn(op.promise, at);
     }
     settle(op.promise, true, holds);
   }
@@ -2529,6 +2539,7 @@ class RunCore {
   #start(): void {
     const definition = this.#definition as WorkflowDefinition<readonly unknown[], unknown>;
     this.#now = instant(this.#options.startedAt);
+    this.#earlierNow = this.#now;
     const ctx = new WorkflowContext(this, this.rootScope);
     // The executor turns a synchronous throw from a non-async workflow
     // function into a rejection, so both end in #finish as a failure.
@@ -2852,7 +2863,7 @@ class RunCore {
   }
 
   #attachMember(combinator: CombinatorState, index: number, key: string | null, member: unknown): void {
-    const state: MemberState = { index, key, op: null, held: false, heldKind: 'condition', notStarted: false, group: null, settled: false, fulfilled: false, value: undefined };
+    const state: MemberState = { index, key, op: null, held: false, heldKind: 'condition', heldAt: null, notStarted: false, group: null, settled: false, fulfilled: false, value: undefined };
     combinator.members.push(state);
     if (member instanceof DurablePromise) {
       this.#attachPromiseMember(combinator, state, member as DurablePromise<unknown>);
@@ -2910,6 +2921,7 @@ class RunCore {
       }
       state.held = true;
       state.heldKind = held.kind;
+      state.heldAt = held.at;
       if (held.kind === 'signal' && combinator.winner !== null) {
         // The loser of two waits: its signal goes to the next wait.
         const args = inspect(member).value as unknown[];
@@ -3235,9 +3247,10 @@ class RunCore {
       // Native already applied this signal while no wait could take it.
       const promise = existing ?? this.#track(new DurablePromise<unknown>());
       const args = buffered.shift() as unknown[];
-      this.#advance(this.#signalTimes.get(args) ?? null);
+      const at = this.#signalTimes.get(args) ?? null;
+      this.#advanceOn(promise, at);
       settle(promise, true, args);
-      this.#heldWaits.set(promise, { kind: 'signal', name, label: `the wait for signal ${name}`, timed: timeout !== null });
+      this.#heldWaits.set(promise, { kind: 'signal', name, label: `the wait for signal ${name}`, timed: timeout !== null, at });
       return promise;
     }
     const fields: Record<string, unknown> = timeout === null ? { signal_name: name } : { signal_name: name, timeout_seconds: timeout };
@@ -3308,7 +3321,7 @@ class RunCore {
   #receive(op: OpState, args: unknown[]): void {
     op.at = this.#signalTimes.get(args) ?? null;
     if (op.role === 'standalone') {
-      this.#advance(op.at);
+      this.#advanceOn(op.promise, op.at);
     }
     settle(op.promise, true, args);
   }
@@ -3413,7 +3426,7 @@ class RunCore {
       // A cancelled scope starts nothing, and a condition that is true waits for nothing.
       const promise = existing ?? this.#track(new DurablePromise<unknown>());
       settle(promise, true, true);
-      this.#heldWaits.set(promise, { kind: 'condition', name: key, label, timed: false });
+      this.#heldWaits.set(promise, { kind: 'condition', name: key, label, timed: false, at: null });
       return promise;
     }
     const fields: Record<string, unknown> = {
@@ -3848,7 +3861,7 @@ class RunCore {
       if (event.event_type === 'TimerFired' && !inspect(op.promise).settled) {
         op.at = outcomeInstant(event);
         if (op.role === 'standalone') {
-          this.#advance(op.at);
+          this.#advanceOn(op.promise, op.at);
         }
         settle(op.promise, true, null);
       }
@@ -4264,24 +4277,33 @@ class RunCore {
     }
   }
 
-  /** The clock moves on to a result's time, never back. */
-  #advance(at: number | null): void {
-    this.#now = later(this.#now, at);
+  /**
+   * The clock moves on to a result's time, never back, once the workflow goes
+   * on with the result. One that nobody has awaited yet leaves it: the task may
+   * not have seen it, as history can list it before what the task did.
+   */
+  #advanceOn(promise: DurablePromise<unknown>, at: number | null): void {
+    this.#earlierNow = later(this.#earlierNow, at);
+    if (!inspect(promise).settled) {
+      onReceived(promise, () => {
+        this.#now = later(this.#now, at);
+      });
+    }
   }
 
   /**
-   * The clock moves on when a group or selection settles, not with each member:
+   * The clock moves on with a group or selection, not with each member:
    * a group to its latest member, a selection to the time it was decided. The
    * losing member's result doesn't count.
    */
   #advanceTo(combinator: CombinatorState): void {
     if (!combinator.nested) {
-      this.#advance(this.#settledAt(combinator));
+      this.#advanceOn(combinator.handle, this.#settledAt(combinator));
     }
   }
 
   #settledAt(combinator: CombinatorState): number | null {
-    const memberAt = (member: MemberState | undefined): number | null => (member?.group ? this.#settledAt(member.group) : (member?.op?.at ?? null));
+    const memberAt = (member: MemberState | undefined): number | null => (member?.group ? this.#settledAt(member.group) : (member?.op?.at ?? member?.heldAt ?? null));
     if (combinator.type === 'group') {
       return combinator.members.map(memberAt).reduce((latest, at) => later(latest, at), null);
     }
@@ -4292,14 +4314,16 @@ class RunCore {
 
   /** Reads the replay-safe clock. */
   now(): Date {
-    if (this.#now === null || Number.isNaN(this.#now)) {
+    this.clocksDiffer ||= !Object.is(this.#now, this.#earlierNow);
+    const now = this.#earlierClock ? this.#earlierNow : this.#now;
+    if (now === null || Number.isNaN(now)) {
       const problem =
-        this.#now === null
+        now === null
           ? "ctx.now() has no time yet: nothing says when the run started. In a worker, the Server didn't prove it: read the time after the first result, or pass it in as an argument. In replay(), pass startedAt"
           : 'ctx.now() has no time: an event of this history has no recorded_at';
       throw this.#poison(new WorkflowShapeError('replay_clock_unavailable', problem));
     }
-    return new Date(this.#now);
+    return new Date(now);
   }
 
   /** Settles an activity, child or timer at the outcome its event records. */
@@ -4309,7 +4333,7 @@ class RunCore {
     if (CLOCK_EVENTS.has(type)) {
       op.at = outcomeInstant(event);
       if (op.role === 'standalone') {
-        this.#advance(op.at);
+        this.#advanceOn(op.promise, op.at);
       }
     }
     switch (type) {
@@ -8028,9 +8052,10 @@ export class WorkflowContext {
    * a service operation's or a timeout's. `ctx.waitForSignal()` moves it to
    * when the signal arrived, unless that was earlier. After a group it is the
    * latest member's time, and after a race the time it was decided. It doesn't
-   * move while the code runs. A condition that became true, a signal's handler,
-   * a side effect, a local activity and a cancellation leave it unchanged. To
-   * record the time after one of those, use `ctx.sideEffect(() => Date.now())`.
+   * move while the code runs. After a condition it is when the condition became
+   * true. A result that nobody has awaited yet, a signal's handler, a side
+   * effect, a local activity and a cancellation leave it unchanged. To record
+   * the time after one of those, use `ctx.sideEffect(() => Date.now())`.
    */
   now(): Date {
     return core(this).now();
@@ -8388,11 +8413,15 @@ export class SelectionHandle<T> extends DurablePromise<SelectionResult<T>> {
  * history so far and returns the steps to send.
  */
 export class WorkflowRun {
-  readonly #core: RunCore;
+  #core: RunCore;
+  /** Makes a run that reads the time as 0.7.0 did, until the first activation. */
+  #withEarlierClock: (() => RunCore) | null;
 
   constructor(definition: WorkflowDefinition<readonly never[], unknown>, options: WorkflowRunOptions = {}) {
     // Any typed definition is accepted, as Worker's `workflows` option does.
-    this.#core = new RunCore(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, options);
+    const core = (earlierClock: boolean): RunCore => new RunCore(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, options, earlierClock);
+    this.#core = core(false);
+    this.#withEarlierClock = () => core(true);
   }
 
   /**
@@ -8404,8 +8433,24 @@ export class WorkflowRun {
    * {@link UnsupportedWorkflowPatchError}, before any workflow code runs,
    * when history records a staged patch `options.stagedPatchIds` lacks.
    */
-  activate(history: readonly HistoryEvent[], task?: TaskStart, routes?: WorkflowTaskRoutes, turns?: WorkflowTurns): Promise<ActivationResult> {
-    return this.#core.activate(history, task, routes, turns);
+  async activate(history: readonly HistoryEvent[], task?: TaskStart, routes?: WorkflowTaskRoutes, turns?: WorkflowTurns): Promise<ActivationResult> {
+    const withEarlierClock = this.#withEarlierClock;
+    this.#withEarlierClock = null;
+    const result = await this.#core.activate(history, task, routes, turns);
+    if (result.outcome !== 'nondeterminism' || withEarlierClock === null || !this.#core.clocksDiffer) {
+      return result;
+    }
+    // A run of 0.7.0 may have gone another way because of the time that it read.
+    this.#core.dispose();
+    const core = this.#core;
+    this.#core = withEarlierClock();
+    const earlier = await this.#core.activate(history, task, routes, turns);
+    if (earlier.outcome === 'nondeterminism') {
+      this.#core.dispose();
+      this.#core = core;
+      return result;
+    }
+    return earlier;
   }
 
   /**
