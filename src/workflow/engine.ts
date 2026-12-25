@@ -5980,7 +5980,7 @@ class RunCore {
     }
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const next = this.#history[index] as HistoryEvent;
-      if (!this.#isRecord(next) && RUN_DELIVERY_FENCES.has(next.event_type)) {
+      if (!this.#isRecord(next) && (RUN_DELIVERY_FENCES.has(next.event_type) || next.event_type === 'ChildCancellationRequested')) {
         continue;
       }
       if (next.event_type !== 'CooperativeCancellationDelivered') {
