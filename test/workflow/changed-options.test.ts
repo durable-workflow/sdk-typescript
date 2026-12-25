@@ -75,6 +75,7 @@ describe('a step that is in history', () => {
     'a condition that no longer has a time limit': [(ctx) => ctx.condition('c', never, { timeout: 60 }), (ctx) => ctx.condition('c', never)],
     'a group whose failure now cancels the other members': [(ctx) => ctx.all([ctx.sleep(5), ctx.sleep(6)]), (ctx) => ctx.all([ctx.sleep(5), ctx.sleep(6)], { onFailure: 'cancel_remaining' })],
     'a race with other durations': [(ctx) => ctx.race({ a: ctx.sleep(5), b: ctx.activity(work, 1) }), (ctx) => ctx.race({ a: ctx.sleep(50), b: ctx.activity(work, 1) })],
+    'a child with another cancellation policy': [(ctx) => ctx.child(child, { cancellationPolicy: 'abandon' }), (ctx) => ctx.child(child)],
     'a scope that is now shielded': [(ctx) => ctx.cancellationScope((scope) => scope.sleep(5)), (ctx) => ctx.cancellationScope((scope) => scope.sleep(5), { shieldParent: true })],
   };
   for (const [name, [before, after]] of Object.entries(same)) {

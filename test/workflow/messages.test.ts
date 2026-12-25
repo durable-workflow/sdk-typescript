@@ -304,7 +304,7 @@ for (const mode of ['warm', 'cold'] as const) {
         mode,
       );
       assert.deepEqual(commands(results[0]), [
-        { type: 'start_child_workflow', workflow_type: 'test.child', arguments: [1], workflow_id: 'child-a', queue: 'kids', parent_close_policy: 'terminate' },
+        { type: 'start_child_workflow', workflow_type: 'test.child', arguments: [1], workflow_id: 'child-a', queue: 'kids', parent_close_policy: 'terminate', cancellation_policy: 'try_cancel' },
       ]);
       assert.deepEqual(results[2]?.outcome === 'completed' ? results[2].result : null, { value: 7, failed: 'Boom:boom:child-2' });
       await replayed(definition as Definition, history);

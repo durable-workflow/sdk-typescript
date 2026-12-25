@@ -11,6 +11,16 @@
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
+- **A cancellation now reaches child workflows too.** If a run was cancelled while it waited for
+  a child, the child ran on. The same happened to the children of a cancelled scope, and to the
+  other children of a group with `cancel_remaining` after a failure. They're cancelled now, as
+  activities are, and can clean up. **To keep a child running, set
+  `cancellationPolicy: 'abandon'` in `ctx.child()`.** A child that was started before the
+  upgrade runs on, as before. So does a child that nobody waits for, unless it was started in
+  the scope that is cancelled.
+  On Server 3.78.0, a run can stand still if a scope is cancelled whose child is already being
+  cancelled by something else, and the child's cleanup takes longer than the scope's. Server
+  3.79.0 fixes that.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
