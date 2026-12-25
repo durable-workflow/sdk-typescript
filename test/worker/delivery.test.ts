@@ -560,7 +560,7 @@ describe('A local activity that blocks the event loop for longer than the lease'
 
 describe('A request that a workflow task needs before it goes on', () => {
   const opened = (id: string) => ({ status: 200, body: { opened: true, scope_id: id, sequence: 2 } });
-  const cases: Record<string, { path: string; answer: Answer; events?: Array<[string, Record<string, unknown>]>; withoutLocal?: boolean; run: (ctx: WorkflowContext) => Promise<unknown> }> = {
+  const cases: Record<string, { path: string; answer: Answer; events?: Array<[string, Record<string, unknown>]>; withoutLocal?: boolean; sends?: Record<string, unknown>; run: (ctx: WorkflowContext) => Promise<unknown> }> = {
     'the checkpoint before a scope': {
       path: '/cancellation-scopes/checkpoint',
       answer: { status: 200, body: { checkpointed: true, next_sequence: 2 } },
@@ -575,8 +575,30 @@ describe('A request that a workflow task needs before it goes on', () => {
       events: [['CooperativeCancellationRequested', { workflow_command_id: 'c1', reason: 'stop' }]],
       run: async (ctx) => ctx.sleep(600),
     },
+    "the preparation of a scope's delivery": {
+      path: '/cancellation-scopes/prepare',
+      answer: { status: 200, body: { prepared: true, delivered: false } },
+      withoutLocal: true,
+      events: [
+        ['CancellationScopeOpened', { scope_id: 's1', parent_scope_id: 'root', sequence: 1 }],
+        ['CancellationScopeRequested', { scope_id: 's1', parent_scope_id: 'root', request_id: 'c1', reason: 'stop' }],
+      ],
+      sends: { accepts_cleanup_ends_at: true },
+      run: async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(600)).catch(() => 'stopped'),
+    },
+    "the delivery of a scope's cancellation": {
+      path: '/cancellation-scopes/deliver',
+      answer: { status: 200, body: { prepared: true, delivered: true } },
+      withoutLocal: true,
+      events: [
+        ['CancellationScopeOpened', { scope_id: 's1', parent_scope_id: 'root', sequence: 1 }],
+        ['CancellationScopeRequested', { scope_id: 's1', parent_scope_id: 'root', request_id: 'c1', reason: 'stop' }],
+      ],
+      sends: { accepts_cleanup_ends_at: true },
+      run: async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(600)).catch(() => 'stopped'),
+    },
   };
-  for (const [name, { path, answer, events = [], withoutLocal = false, run }] of Object.entries(cases)) {
+  for (const [name, { path, answer, events = [], withoutLocal = false, sends = {}, run }] of Object.entries(cases)) {
     test(`${name}: is sent again after a 503 and a lost connection${withoutLocal ? '' : ', and the local activity before it runs once'}`, async () => {
       const server = new FakeServer();
       server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
@@ -598,6 +620,7 @@ describe('A request that a workflow task needs before it goes on', () => {
       const sent = server.calls(path);
       assert.equal(sent.length, 3);
       assert.deepEqual(sent[2]?.body, sent[0]?.body);
+      assert.deepEqual({ ...sent[0]?.body, ...sends }, sent[0]?.body);
       assert.deepEqual([starts(), server.calls('/fail').length], [withoutLocal ? 0 : 1, 0]);
       assert.deepEqual(lines.map(({ level }) => level), ['warn']);
     });
@@ -822,6 +845,8 @@ describe('An activity while the Server gives no answer', () => {
 
   for (const [title, left, confirmations] of [
     ['is repeated for as long as the cleanup time lasts', 60_000, 4],
+    // A JavaScript timer that long fires at once.
+    ['is repeated if the cleanup time ends in a year', 31_536_000_000, 4],
     ['is given up when the cleanup time is over', -60_000, 2],
   ] as const) {
     test(`the confirmation that it stopped ${title}`, async (t) => {

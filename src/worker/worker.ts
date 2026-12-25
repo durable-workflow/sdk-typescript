@@ -3153,12 +3153,14 @@ export class Worker {
         }
       },
       deliverScope: async (request) => {
+        // The Server then also records when the cleanup time really ends. The deadline in history can be a year away.
+        const body = { ...request, accepts_cleanup_ends_at: true };
         try {
-          await route('prepare scope delivery', 'cancellation-scopes/prepare', request);
+          await route('prepare scope delivery', 'cancellation-scopes/prepare', body);
           const expires = task.lease_expires_at === undefined || task.lease_expires_at === null ? Number.NaN : Date.parse(task.lease_expires_at);
           const deadline = Number.isFinite(expires) ? expires - STOP_PENDING_LEASE_MARGIN_MS : Date.now() + STOP_PENDING_BUDGET_MS;
           for (let attempt = 0; ; attempt++) {
-            const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', request);
+            const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', body);
             if (answer['delivered'] === true) {
               return { delivered: true, cancelled: cancelledOperations(answer) };
             }

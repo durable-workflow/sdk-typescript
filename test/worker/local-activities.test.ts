@@ -210,6 +210,23 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
+  test('timeouts of a year, longer than a JavaScript timer can wait, leave the activity alone', async () => {
+    const server = new FakeServer();
+    const year = 31_536_000;
+    const bounded = withActivityOptions(charge, { startToCloseTimeout: year, scheduleToCloseTimeout: year, heartbeatTimeout: year });
+    const definition = defineWorkflow('test.local.year', async (ctx) => ctx.localActivity(bounded, 'x'));
+    const implementation = implementActivity(charge, async (ctx, _name) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return ctx.signal.aborted ? 'stopped' : 'done';
+    });
+    server.workflowTasks.push(startTask('r5', 'test.local.year'));
+    await running(worker(server, { workflows: [definition], activities: [implementation] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [record] = commandsOf(completion?.body);
+      assert.deepEqual([record?.['outcome'], record?.['result']], ['completed', toEnvelope('done')]);
+    });
+  });
+
   test('an activity this worker does not register fails the workflow task, so a fixed deployment resumes the run', async () => {
     const server = new FakeServer();
     const definition = defineWorkflow('test.local.missing', async (ctx) => ctx.localActivity(charge, 'x'));
