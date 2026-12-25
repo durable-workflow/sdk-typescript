@@ -481,31 +481,4 @@ describe('a result that the workflow has not awaited', () => {
       });
     }
   }
-
-  // In 0.7.0 such a result moved the time, so the cleanup went the other way.
-  test('a run of 0.7.0 whose steps depend on the time goes on', async () => {
-    const cleaning = (moved: (now: Date) => boolean) =>
-      defineWorkflow('test.clock.earlier', async (ctx) => {
-        ctx.activity(work, 'beside').ignore();
-        await ctx.sleep(600).catch(() => undefined);
-        await (moved(ctx.now()) ? ctx.sleep(5) : ctx.activity(work, 'cleanup'));
-      });
-    const recorded = async (moved: (now: Date) => boolean): Promise<readonly HistoryEvent[]> => {
-      const script = [
-        (h: History) => {
-          h.now += 1000;
-          h.complete(1, 'done');
-          h.requestRunCancellation('stop');
-        },
-        () => undefined,
-      ];
-      return (await drive(cleaning(moved), script, options({ startedAt }))).history.events;
-    };
-    const byTime = cleaning((now) => now.getTime() > Date.parse(startedAt));
-    const outcome = async (definition: typeof byTime, events: readonly HistoryEvent[]): Promise<string> => (await replay(definition, events, { startedAt })).outcome;
-    assert.equal(await outcome(byTime, await recorded(() => true)), 'open');
-    assert.equal(await outcome(byTime, await recorded(() => false)), 'open');
-    // Another change of the code is still found.
-    assert.equal(await outcome(cleaning((now) => now.getTime() < 0), await recorded(() => true)), 'nondeterminism');
-  });
 });

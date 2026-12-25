@@ -1596,19 +1596,13 @@ class RunCore {
   #nondeterminism: NondeterminismError | null = null;
   #signalCleanup: SignalCleanup | null = null;
   readonly rootScope: ScopeState;
-  /** What `ctx.now()` returned in 0.7.0: it also counted results that the workflow had not awaited. */
-  #earlierNow: number | null = null;
-  readonly #earlierClock: boolean;
-  /** Whether workflow code read a time that 0.7.0 would have read differently. */
-  clocksDiffer = false;
 
-  constructor(definition: WorkflowDefinition<readonly unknown[], unknown>, options: WorkflowRunOptions, earlierClock = false) {
+  constructor(definition: WorkflowDefinition<readonly unknown[], unknown>, options: WorkflowRunOptions) {
     if (definition === null || typeof definition !== 'object' || definition.kind !== 'workflow') {
       throw new TypeError('WorkflowRun needs a definition from defineWorkflow(name, run)');
     }
     this.#definition = definition;
     this.#options = options;
-    this.#earlierClock = earlierClock;
     this.#stagedPatches = checkStagedPatchIds('stagedPatchIds', options.stagedPatchIds ?? []);
     this.#scheduler = options.scheduler ?? defaultScheduler();
     this.rootScope = this.#newScope(null, false);
@@ -2542,7 +2536,6 @@ class RunCore {
   #start(): void {
     const definition = this.#definition as WorkflowDefinition<readonly unknown[], unknown>;
     this.#now = instant(this.#options.startedAt);
-    this.#earlierNow = this.#now;
     const ctx = new WorkflowContext(this, this.rootScope);
     // The executor turns a synchronous throw from a non-async workflow
     // function into a rejection, so both end in #finish as a failure.
@@ -4317,7 +4310,6 @@ class RunCore {
    * not have seen it, as history can list it before what the task did.
    */
   #advanceOn(promise: DurablePromise<unknown>, at: number | null): void {
-    this.#earlierNow = later(this.#earlierNow, at);
     if (!inspect(promise).settled) {
       onReceived(promise, () => {
         this.#now = later(this.#now, at);
@@ -4348,8 +4340,7 @@ class RunCore {
 
   /** Reads the replay-safe clock. */
   now(): Date {
-    this.clocksDiffer ||= !Object.is(this.#now, this.#earlierNow);
-    const now = this.#earlierClock ? this.#earlierNow : this.#now;
+    const now = this.#now;
     if (now === null || Number.isNaN(now)) {
       const problem =
         now === null
@@ -8465,15 +8456,11 @@ export class SelectionHandle<T> extends DurablePromise<SelectionResult<T>> {
  * history so far and returns the steps to send.
  */
 export class WorkflowRun {
-  #core: RunCore;
-  /** Makes a run that reads the time as 0.7.0 did, until the first activation. */
-  #withEarlierClock: (() => RunCore) | null;
+  readonly #core: RunCore;
 
   constructor(definition: WorkflowDefinition<readonly never[], unknown>, options: WorkflowRunOptions = {}) {
     // Any typed definition is accepted, as Worker's `workflows` option does.
-    const core = (earlierClock: boolean): RunCore => new RunCore(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, options, earlierClock);
-    this.#core = core(false);
-    this.#withEarlierClock = () => core(true);
+    this.#core = new RunCore(definition as unknown as WorkflowDefinition<readonly unknown[], unknown>, options);
   }
 
   /**
@@ -8485,24 +8472,8 @@ export class WorkflowRun {
    * {@link UnsupportedWorkflowPatchError}, before any workflow code runs,
    * when history records a staged patch `options.stagedPatchIds` lacks.
    */
-  async activate(history: readonly HistoryEvent[], task?: TaskStart, routes?: WorkflowTaskRoutes, turns?: WorkflowTurns): Promise<ActivationResult> {
-    const withEarlierClock = this.#withEarlierClock;
-    this.#withEarlierClock = null;
-    const result = await this.#core.activate(history, task, routes, turns);
-    if (result.outcome !== 'nondeterminism' || withEarlierClock === null || !this.#core.clocksDiffer) {
-      return result;
-    }
-    // A run of 0.7.0 may have gone another way because of the time that it read.
-    this.#core.dispose();
-    const core = this.#core;
-    this.#core = withEarlierClock();
-    const earlier = await this.#core.activate(history, task, routes, turns);
-    if (earlier.outcome === 'nondeterminism') {
-      this.#core.dispose();
-      this.#core = core;
-      return result;
-    }
-    return earlier;
+  activate(history: readonly HistoryEvent[], task?: TaskStart, routes?: WorkflowTaskRoutes, turns?: WorkflowTurns): Promise<ActivationResult> {
+    return this.#core.activate(history, task, routes, turns);
   }
 
   /**

@@ -7,7 +7,7 @@
   upgrade, read
   [Workflows that wait for months](https://durable-workflow.com/docs/deployment#long-waits).
 - **Runs that began before 0.7.0 have to finish before the upgrade.** Runs of 0.7.0 on
-  Server 3.77.1 go on. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded. Runs
+  Server 3.77.1 go on, apart from the case under `ctx.now()` below. The SDK no longer reads what 0.6.2 and Server 3.76.0 recorded. Runs
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
@@ -68,7 +68,9 @@
   a timer or a child workflow that nobody had awaited ended while a workflow task ran a local
   activity or delivered a cancellation, a replay read that later time, and the first run
   hadn't. A run whose steps depended on it could stop with a `NondeterminismError`. The time
-  moves only with results that the workflow has gone on with now. Runs of 0.7.0 go on.
+  moves only with results that the workflow has gone on with now. If a run of 0.7.0 already
+  went another way because of the later time, it stops with that error. It goes on when a
+  worker with 0.7.0 takes it over.
 - **An update no longer stops a run whose task ended early.** If a workflow task got an update
   and delivered the cancellation of a scope, and then ended before the Server had its
   result, the next attempt left out the update's answer. The Server refused each attempt
