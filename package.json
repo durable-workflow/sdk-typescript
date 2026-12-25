@@ -1,6 +1,6 @@
 {
   "name": "@durable-workflow/sdk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": false,
   "description": "Write long-running processes as ordinary TypeScript code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server.",
   "keywords": [
