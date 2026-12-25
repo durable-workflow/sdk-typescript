@@ -9,7 +9,7 @@ import { defineActivity, defineWorkflow, encodeArguments, implementActivity, Wor
 import { activityTask, FakeServer } from './fake-server.ts';
 
 const charge = defineActivity<[], string>('test.charge');
-const RESERVES = { activity_delivery_release_v1: { supported: true, version: 1, receipt_retention_seconds: 600 }, cancellation_scopes: { supported: true, late_delivery: true } };
+const RESERVES = { activity_delivery_release_v1: { supported: true, version: 1, receipt_retention_seconds: 600 } };
 const inMs = (ms: number): string => new Date(Date.now() + ms).toISOString();
 
 type Answer = { status: number; body: unknown } | undefined;
@@ -163,10 +163,9 @@ describe('An activity that the Server only reserved', () => {
   });
 });
 
-describe('A Server that refuses to start a reserved step of a shield', () => {
+describe('A Server that reserves no activities', () => {
   for (const [name, capabilities] of Object.entries({
-    '3.78.0': { ...RESERVES, cancellation_scopes: { supported: true } },
-    'without the contract': { cancellation_scopes: { supported: true, late_delivery: true } },
+    'without the contract': {},
     'with another version of it': { ...RESERVES, activity_delivery_release_v1: { supported: true, version: 2 } },
   })) {
     test(`${name}: the worker doesn't ask for reservations, and runs what it gets`, async () => {

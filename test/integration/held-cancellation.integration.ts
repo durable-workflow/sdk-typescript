@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineWorkflow, implementActivity, withActivityOptions, type WorkflowContext } from '../../src/index.ts';
+import { CancelledError, defineActivity, defineWorkflow, implementActivity, type ScopeContext, withActivityOptions, type WorkflowContext } from '../../src/index.ts';
 import { client, eventTypes, history, skip, unique, withWorker } from './support.ts';
 
 const clean = defineActivity<[], string>('it.held.clean');
@@ -96,6 +96,51 @@ describe('a run cancelled while it waits for work that has to stop first', { ski
           assert.equal(types.filter((type) => type === 'CooperativeCancellationDelivered').length, 1, types.join(' '));
           assert.equal(cleanups, 1, types.join(' '));
         });
+      });
+    }
+  }
+});
+
+/** The next step after `scope.cancel()`, called in a task that also opens a scope or runs behind a shield. */
+const nextSteps: Record<string, (ctx: WorkflowContext, scope: ScopeContext) => Promise<unknown>> = {
+  'an activity': (_ctx, scope) => scope.cancellationScope(async (inner) => inner.activity(quick)),
+  'a timer': (_ctx, scope) => scope.cancellationScope(async (inner) => inner.sleep(600)),
+  'a child': (_ctx, scope) => scope.cancellationScope(async (inner) => inner.child(child, { args: ['returns'] })),
+  'an activity behind a shield': async (ctx, scope) => {
+    await ctx.cancellationShield(async () => {
+      await ctx.activity(clean);
+    });
+    return scope.activity(quick);
+  },
+};
+
+const inScope = defineWorkflow('it.held.scope', async (ctx, kind: string) => {
+  try {
+    await ctx.cancellationScope(async (scope) => {
+      void waited(scope).ignore();
+      await scope.sleep(1);
+      scope.cancel('enough');
+      await (nextSteps[kind] as (typeof nextSteps)[string])(ctx, scope);
+    });
+  } catch (error) {
+    return [(error as Error).name, await ctx.activity(quick)];
+  }
+  return 'went on';
+});
+
+describe('a scope is cancelled while a child in it has to stop first, and the workflow calls a next step', { skip }, () => {
+  for (const kind of Object.keys(nextSteps)) {
+    for (const cache of [true, false]) {
+      test(`${kind}${cache ? '' : ', replayed in every task'}: the step isn't sent, and no task fails`, { timeout: 60_000 }, async () => {
+        const taskQueue = unique('held-scope');
+        const failed: unknown[] = [];
+        const logger = { warn: (message: string, fields?: unknown) => failed.push([message, fields]), error: (message: string, fields?: unknown) => failed.push([message, fields]) };
+        const activities = [implementActivity(clean, async () => 'clean'), implementActivity(quick, async () => 'quick')];
+        await withWorker({ taskQueue, workflows: [inScope, child], activities, logger, ...(cache ? {} : { stickyCacheSize: 0 }) }, async () => {
+          const handle = await client().start(inScope, { workflowId: taskQueue, taskQueue, args: [kind] });
+          assert.deepEqual(await handle.result({ timeoutMs: 40_000 }), ['CancelledError', 'quick']);
+        });
+        assert.deepEqual(failed, []);
       });
     }
   }

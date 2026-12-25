@@ -174,22 +174,6 @@ describe('cancellation scopes', () => {
     assert.deepEqual(names(opened.steps), ['start_timer']);
   });
 
-  test('a scope after a signal wait in the same task is refused', async () => {
-    const { results } = await drive(
-      workflow(async (ctx) => {
-        const waiting = ctx.waitForSignal(stop);
-        await ctx.cancellationScope(async (scope) => scope.activity(a));
-        await waiting;
-      }),
-      [],
-    );
-    const first = results[0] as ActivationResult;
-    assert.equal(first.outcome, 'refused');
-    if (first.outcome === 'refused') {
-      assert.equal(first.refusal.kind, 'unsupported_operation');
-    }
-  });
-
   test('a scope cancelled while the workflow awaits a race is delivered at the selection handle', async () => {
     const definition = cancelledBySignal((scope) => scope.race({ work: scope.activity(a), tick: scope.sleep(60) }).then(() => 'finished', outcome));
     const { results, history } = await drive(definition, [(h) => h.signal('test.stop'), () => undefined, (h) => h.complete(6, 'B')]);

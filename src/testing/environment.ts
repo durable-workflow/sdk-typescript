@@ -11,7 +11,7 @@ import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../wor
 import { NondeterminismError, ServiceOperationFailure, WorkflowShapeError } from '../workflow/errors.ts';
 import type { Command, DeliveryAnswer, HistoryEvent, HostFeature, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, Step, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import type { ActivityReference, CallOptions, QueryReference, ServiceOperationReference, SignalReference, UpdateReference, WorkflowDefinition } from '../workflow/references.ts';
-import { ServerHistory } from './server-history.ts';
+import { type DeliveryBoundary, ServerHistory } from './server-history.ts';
 
 /** The options of a {@link WorkflowTestEnvironment}. */
 export interface WorkflowTestEnvironmentOptions {
@@ -103,6 +103,8 @@ interface ChildCall {
   attempt: number;
   closed: boolean;
   requested: boolean;
+  /** How it ended, until a delivery has recorded that. */
+  ended: string | null;
 }
 
 type Outcome =
@@ -113,6 +115,8 @@ type Outcome =
 /** One run of a workflow and what is open in it. */
 class TestRun {
   readonly history: ServerHistory;
+  /** The delivery that waits for a child or an activity to stop. */
+  held: { readonly scopeId: string | null; readonly boundary: DeliveryBoundary } | null = null;
   readonly commands = new Map<number, Command>();
   readonly activities = new Map<number, Execution>();
   readonly children = new Map<number, ChildCall>();
@@ -131,7 +135,7 @@ class TestRun {
   readonly args: readonly unknown[];
   readonly parent: { run: TestRun; sequence: number } | null;
 
-  constructor(workflowId: string, runId: string, definition: AnyDefinition, args: readonly unknown[], parent: TestRun['parent'], now: number) {
+  constructor(workflowId: string, runId: string, definition: AnyDefinition, args: readonly unknown[], parent: TestRun['parent'], started: boolean, now: number) {
     this.workflowId = workflowId;
     this.runId = runId;
     this.definition = definition;
@@ -145,7 +149,8 @@ class TestRun {
         workflow_instance_id: workflowId,
         workflow_run_id: runId,
         workflow_type: definition.name,
-        ...(parent === null ? { command: { type: 'start', payload: encodeArguments(args), accepted_at: new Date(now).toISOString() } } : { arguments: encodeArguments(args) }),
+        // Only a client's start records the input: a child's and a continued run's is not in their history.
+        ...(started ? { command: { type: 'start', payload: encodeArguments(args), accepted_at: new Date(now).toISOString() } } : {}),
       },
     });
   }
@@ -297,7 +302,7 @@ export class WorkflowTestEnvironment {
     if (this.#current.has(workflowId)) {
       throw new Error(`workflow id ${JSON.stringify(workflowId)} was used in this environment already`);
     }
-    const run = this.#open(workflowId, workflow as unknown as AnyDefinition, decodeArguments(encodeArguments(options.args ?? [])), null);
+    const run = this.#open(workflowId, workflow as unknown as AnyDefinition, decodeArguments(encodeArguments(options.args ?? [])), null, true);
     await this.#settle();
     return new WorkflowTestHandle<Result>(this.#control, run);
   }
@@ -635,10 +640,11 @@ export class WorkflowTestEnvironment {
 
   // -------------------------------------------------------- workflow tasks
 
-  #open(workflowId: string, definition: AnyDefinition, args: readonly unknown[], parent: TestRun['parent']): TestRun {
-    const run = new TestRun(workflowId, `run-${++this.#ids}`, definition, args, parent, this.#now);
+  #open(workflowId: string, definition: AnyDefinition, args: readonly unknown[], parent: TestRun['parent'], started = false): TestRun {
+    const run = new TestRun(workflowId, `run-${++this.#ids}`, definition, args, parent, started, this.#now);
     run.history.externalSignal = (command) => this.#externalSignal(run, command);
     run.history.refusesService = () => false;
+    run.history.reaches = (sequence, scopeId) => this.#reachStep(run, sequence, scopeId);
     run.history.childScheduled = (sequence) => {
       this.#child(run, sequence);
     };
@@ -666,14 +672,17 @@ export class WorkflowTestEnvironment {
       engine.dispose();
     }
     accept(result);
+    this.#at(run);
     if (result.outcome === 'released') {
+      this.#prepareHeld(run);
+      this.#react(run);
       return;
     }
-    this.#at(run);
     history.nextRunId = `run-${this.#ids + 1}`;
     // A signal that arrived meanwhile gets a task before the workflow ends.
     const goesOn = history.signalWaits;
     history.record(result.steps.filter((step) => !(goesOn && step.kind === 'command' && ENDS.has(step.command.type))).map((step) => this.#wire(run, step)));
+    this.#prepareHeld(run);
     this.#react(run);
   }
 
@@ -702,63 +711,109 @@ export class WorkflowTestEnvironment {
     const opened = run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length;
     let scopes = opened;
     return {
-      lateScopeDelivery: true,
       openScope: () => ({ scope_id: `scope-${++scopes}` }),
       checkpoint: () => undefined,
-      deliverScope: (request) => this.#deliverCancellation(run, request),
-      deliverRunCancellation: (request) => this.#deliverCancellation(run, request),
+      deliverScope: (request) => this.#deliverCancellation(run, request.scope_id, request),
+      deliverRunCancellation: (request) => this.#deliverCancellation(run, null, request),
       runLocalActivity: (request) => this.#localActivity(run, request),
     };
   }
 
   /**
-   * Delivers a cancellation at a call: a child or an activity whose policy
-   * says so is asked to stop, and the delivery waits until it has.
+   * Answers whether a cancellation can be delivered now. A child or an
+   * activity whose policy says so is asked to stop, and the delivery waits
+   * until it has. What history gets for it is recorded after the task's steps.
    */
-  #deliverCancellation(run: TestRun, request: { sequence: number; sequence_span?: number; operation_sequence?: number | null; operation_sequence_span?: number }): DeliveryAnswer {
-    const first = request.operation_sequence ?? request.sequence;
-    const span = Math.max(request.operation_sequence_span ?? 1, request.sequence_span ?? 1);
-    let delivered = true;
-    for (let sequence = first; sequence < first + span; sequence++) {
+  #deliverCancellation(run: TestRun, scopeId: string | null, boundary: DeliveryBoundary): DeliveryAnswer {
+    const waits = (command: Command): boolean => command['cancellation_policy'] === 'wait_cancellation_completed';
+    for (const sequence of run.history.reachedBy(scopeId, boundary)) {
       const child = run.children.get(sequence);
-      if (child !== undefined && !child.closed && this.#stopChild(run, sequence, child)) {
-        delivered = false;
-      }
-      if (run.services.delete(sequence)) {
-        // A mock has no workflow to ask: the call ends as cancelled at once.
-        this.#at(run).serviceCallEnded(sequence, 'Cancelled');
-      }
       const activity = run.activities.get(sequence);
-      if (activity !== undefined && !activity.closed && activity.command['cancellation_policy'] === 'wait_cancellation_completed') {
-        this.#stopExecution(activity);
-        const ended = (): void => {
-          activity.closed = true;
-          this.#at(run).cancelActivity(sequence);
-          this.#wake(run);
-        };
-        if (activity.running) {
-          activity.stopped = ended;
-          delivered = false;
-        } else {
-          ended();
-        }
+      if ((child !== undefined && !child.closed && child.run !== null && waits(child.command)) || (activity !== undefined && !activity.closed && activity.running && waits(activity.command))) {
+        run.held = { scopeId, boundary };
+        return { delivered: false };
       }
     }
-    return { delivered };
+    if (scopeId !== null && this.#at(run).deliverPrepared(scopeId)) {
+      this.#react(run);
+    }
+    return { delivered: true };
   }
 
-  /** Asks a child to cancel, if its policy says so. True when the caller waits for its end. */
-  #stopChild(run: TestRun, sequence: number, child: ChildCall): boolean {
-    const policy = child.command['cancellation_policy'];
-    if (policy === undefined || policy === 'abandon' || child.run === null) {
+  /** Records what the delivery that this task had to leave did so far. */
+  #prepareHeld(run: TestRun): void {
+    if (run.held !== null) {
+      const { scopeId, boundary } = run.held;
+      run.held = null;
+      this.#at(run).prepareDelivery(scopeId, boundary);
+    }
+  }
+
+  /** What a delivery does to one step in its boundary. True if nothing is left to record for it. */
+  #reachStep(run: TestRun, sequence: number, scopeId: string | null): boolean {
+    const child = run.children.get(sequence);
+    if (child !== undefined) {
+      if (child.closed) {
+        this.#resolveChild(run, sequence, child);
+      } else {
+        this.#stopChild(run, sequence, child, scopeId);
+      }
+      return true;
+    }
+    if (run.services.delete(sequence)) {
+      // A mock has no workflow to ask: the call ends as cancelled at once.
+      this.#at(run).serviceCallEnded(sequence, 'Cancelled');
+      return true;
+    }
+    const activity = run.activities.get(sequence);
+    if (activity === undefined || activity.closed || activity.command['cancellation_policy'] !== 'wait_cancellation_completed') {
       return false;
     }
-    if (!child.requested) {
-      child.requested = true;
-      this.#at(run).add('ChildCancellationRequested', { sequence, policy, child_workflow_instance_id: child.workflowId });
-      this.#requestCancellation(child.run, null);
+    // The Server records the cancellation at once, and holds the delivery until the activity has stopped.
+    if (run.history.isOpen(sequence)) {
+      this.#at(run).cancelActivity(sequence, run.history.requestBehind(scopeId).id, scopeId === null ? {} : { cancellation_scope: { scope_id: scopeId } });
     }
-    return policy === 'wait_cancellation_completed';
+    this.#stopExecution(activity);
+    const ended = (): void => {
+      activity.closed = true;
+      this.#wake(run);
+    };
+    if (activity.running) {
+      activity.stopped = ended;
+    } else {
+      ended();
+    }
+    return true;
+  }
+
+  /** Asks a child to cancel, if its policy says so. */
+  #stopChild(run: TestRun, sequence: number, child: ChildCall, scopeId: string | null): void {
+    const policy = child.command['cancellation_policy'] ?? 'abandon';
+    if (child.requested || child.run === null || (policy === 'abandon' && scopeId === null)) {
+      return;
+    }
+    child.requested = true;
+    const request = run.history.requestBehind(scopeId);
+    // A scope's delivery also records the children that it leaves alone.
+    this.#at(run).add('ChildCancellationRequested', {
+      sequence,
+      policy,
+      ...(request.id === null ? {} : { parent_request_id: request.id }),
+      ...(scopeId === null ? {} : { cancellation_scope: { scope_id: scopeId, request_id: request.id } }),
+      child_workflow_instance_id: child.workflowId,
+      child_workflow_run_id: child.run.runId,
+    });
+    if (policy !== 'abandon') {
+      this.#requestCancellation(child.run, request.reason);
+    }
+  }
+
+  /** A delivery that waited for a child records the child's end when it is made again. */
+  #resolveChild(run: TestRun, sequence: number, child: ChildCall): void {
+    if (child.requested && child.ended !== null && (child.command['cancellation_policy'] ?? 'abandon') !== 'abandon') {
+      this.#at(run).add('ChildCancellationResolved', { sequence, child_workflow_instance_id: child.workflowId, child_workflow_run_id: child.run?.runId ?? null, child_status: child.ended });
+      child.ended = null;
+    }
   }
 
   #requestCancellation(run: TestRun, reason: string | null | undefined): void {
@@ -768,7 +823,7 @@ export class WorkflowTestEnvironment {
         schema: 'durable-workflow.cancellation-context/v1',
         request_id: 'run-request-1',
         reason: reason ?? null,
-        requester: { type: 'test' },
+        requester: { type: 'test', id: 'test', label: 'Test environment' },
         source: 'control_plane',
         requested_at: at.toISOString(),
         cleanup_deadline_at: new Date(at.getTime() + CLEANUP_MS).toISOString(),
@@ -780,6 +835,9 @@ export class WorkflowTestEnvironment {
 
   /** The run gets a workflow task for what its history now records. */
   #wake(run: TestRun): void {
+    if (run.closed) {
+      return;
+    }
     run.ready = true;
     this.#react(run);
     this.#arrived();
@@ -816,7 +874,7 @@ export class WorkflowTestEnvironment {
       case 'SelectionOperationCancelled': {
         const lost = run.children.get(Number(payload['member_base_sequence']));
         if (lost !== undefined && !lost.closed) {
-          this.#stopChild(run, Number(payload['member_base_sequence']), lost);
+          this.#stopChild(run, Number(payload['member_base_sequence']), lost, null);
         }
         break;
       }
@@ -907,7 +965,7 @@ export class WorkflowTestEnvironment {
       run.history.cancelActivity(sequence);
       this.#closeExecution(activity);
     } else if (child !== undefined && !child.closed) {
-      this.#stopChild(run, sequence, child);
+      this.#stopChild(run, sequence, child, null);
     } else if (timer !== undefined && this.#alarms.includes(timer)) {
       run.history.cancelTimer(sequence);
       this.#dropAlarm(timer);
@@ -1074,11 +1132,16 @@ export class WorkflowTestEnvironment {
         timeout_kind: failed.timeoutKind,
         message: `Activity ${type} ${failed.timeoutKind.replaceAll('_', '-')} deadline expired at ${new Date(deadline ?? this.#now).toISOString().replace(/\.\d+Z$/, '+00:00')}.`,
         exception_type: 'activity_timed_out',
+        activity_execution_id: `activity-${sequence}`,
+        activity: { exception: null },
       });
       return;
     }
     const exception = { type: failed.type, message: failed.message, non_retryable: failed.nonRetryable, ...(failed.failure.details === undefined ? {} : { details: failed.failure.details }), ...(failed.failure.causes === undefined ? {} : { causes: failed.failure.causes }) };
-    history.fail(sequence, failed.message, { activity_execution_id: `activity-${sequence}`, exception_type: failed.type, non_retryable: failed.nonRetryable, exception });
+    // The Server repeats the exception on the activity, with the details as they came from the worker.
+    const { details } = exception as { details?: { codec: string; blob: string } };
+    const repeated = details === undefined ? exception : { ...exception, details: details.blob, details_payload_codec: details.codec };
+    history.fail(sequence, failed.message, { activity_execution_id: `activity-${sequence}`, exception_type: failed.type, non_retryable: failed.nonRetryable, exception, activity: { exception: repeated } });
   }
 
   #stopExecution(execution: Execution): void {
@@ -1176,7 +1239,7 @@ export class WorkflowTestEnvironment {
 
   #child(run: TestRun, sequence: number): void {
     const command = run.commands.get(sequence) as Command;
-    const child: ChildCall = { command, workflowId: String(command['workflow_id']), run: null, attempt: 0, closed: false, requested: false };
+    const child: ChildCall = { command, workflowId: String(command['workflow_id']), run: null, attempt: 0, closed: false, requested: false, ended: null };
     run.children.set(sequence, child);
     this.#startChild(run, sequence, child);
   }
@@ -1233,15 +1296,13 @@ export class WorkflowTestEnvironment {
         history.add('ChildRunCompleted', { sequence, ...ids, output: outcome.result });
         break;
       case 'failed':
-        history.add('ChildRunFailed', { sequence, ...ids, message: outcome.message, exception_type: outcome.type, non_retryable: outcome.nonRetryable, exception: outcome.exception });
+        history.add('ChildRunFailed', { sequence, ...ids, message: outcome.message, exception_type: outcome.type, exception: { ...(outcome.exception as object | null), non_retryable: outcome.nonRetryable } });
         break;
       default:
-        history.add(outcome.status === 'cancelled' ? 'ChildRunCancelled' : 'ChildRunTerminated', { sequence, ...ids, closed_reason: outcome.closedReason, message: outcome.message });
+        history.add(outcome.status === 'cancelled' ? 'ChildRunCancelled' : 'ChildRunTerminated', { sequence, ...ids, closed_reason: outcome.closedReason, exception_type: `workflow_${outcome.status}`, message: outcome.message });
         break;
     }
-    if (child.requested) {
-      history.add('ChildCancellationResolved', { sequence, ...ids, child_status: outcome.status });
-    }
+    child.ended = outcome.status;
     this.#settled(run, sequence, outcome.status === 'completed');
     this.#wake(run);
   }
@@ -1335,7 +1396,7 @@ export class WorkflowTestEnvironment {
       }
       const reason = `Parent workflow closed (${outcome.status}); parent-close policy: ${String(policy)}.`;
       if (policy === 'request_cancellation') {
-        this.#at(run).add('ParentCloseCancellationRequested', { reason });
+        this.#at(run).add('ParentCloseCancellationRequested', { cancellation: { reason } });
         this.#requestCancellation(child.run, reason);
       } else {
         this.#at(child.run).closeByCommand('WorkflowTerminated', reason);
@@ -1354,8 +1415,11 @@ export class WorkflowTestEnvironment {
     for (const alarm of run.timers.values()) {
       this.#dropAlarm(alarm);
     }
-    for (const execution of run.activities.values()) {
-      this.#closeExecution(execution);
+    for (const [sequence, execution] of run.activities) {
+      // An activity that a cancelled run abandons runs on, and its end is recorded in the closed run.
+      if (execution.command['cancellation_policy'] !== 'abandon' || !run.history.isOpen(sequence)) {
+        this.#closeExecution(execution);
+      }
     }
   }
 }

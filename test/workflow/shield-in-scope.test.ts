@@ -1,6 +1,5 @@
 // A shield that began in a cancellation scope holds the scope's cancellation
-// back, also for the steps that are made through the scope. That takes a
-// Server that delivers the cancellation after the scope's cleanup time.
+// back, also for the steps that are made through the scope.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -12,7 +11,7 @@ import { drive, type History, options } from './support.ts';
 const work = defineActivity<[string], string>('work');
 const go = defineSignal('go');
 const kid = defineWorkflow('kid', async () => 'kid');
-const routes = (late: boolean) => options({ routes: { ...stubRoutes(), lateScopeDelivery: late } });
+const routes = () => options({ routes: stubRoutes() });
 
 type Wait = { start: (scope: ScopeContext) => PromiseLike<unknown>; end: (history: History) => unknown };
 const waits: Record<string, Wait> = {
@@ -62,7 +61,7 @@ describe('A shield in a scope that is cancelled', () => {
               history.requestRunCancellation('stop').propagateScopeRequest('scope-1', 'root');
             }
           };
-          const { results, history } = await drive(definition, [cancelled, (h) => void wait.end(h)], routes(true), mode);
+          const { results, history } = await drive(definition, [cancelled, (h) => void wait.end(h)], routes(), mode);
           assert.equal(results[1]?.outcome, 'open', JSON.stringify(results[1]));
           const events = history.events;
           const delivered = events.findIndex(({ event_type }) => event_type === 'CancellationScopeDelivered');
@@ -72,26 +71,13 @@ describe('A shield in a scope that is cancelled', () => {
           }
           assert.ok(delivered > 0, 'the cancellation was delivered');
           assert.equal(events.filter(({ event_type, payload }) => event_type === 'ActivityScheduled' && JSON.stringify(payload).includes('next')).length, 0);
-          // Whatever the Server can do, a replay follows history.
-          for (const late of [true, false]) {
-            const run = new WorkflowRun(definition, routes(late));
-            const replayed = await run.activate(events);
-            run.dispose();
-            assert.equal(replayed.outcome, last?.outcome, JSON.stringify(replayed));
-            assert.deepEqual(own ? resultOf(replayed) : null, own ? resultOf(last) : null);
-          }
+          const run = new WorkflowRun(definition, routes());
+          const replayed = await run.activate(events);
+          run.dispose();
+          assert.equal(replayed.outcome, last?.outcome, JSON.stringify(replayed));
+          assert.deepEqual(own ? resultOf(replayed) : null, own ? resultOf(last) : null);
         });
       }
-
-      test(`${name} is cancelled in the shield on a Server that takes no late delivery, and such a run goes on, ${mode}`, async () => {
-        const definition = flow(wait, true);
-        const { results, history } = await drive(definition, [() => undefined], routes(false), mode);
-        assert.deepEqual(resultOf(results.at(-1)), ['cancelled']);
-        const run = new WorkflowRun(definition, routes(true));
-        const replayed = await run.activate(history.events);
-        run.dispose();
-        assert.deepEqual(resultOf(replayed), ['cancelled']);
-      });
     }
   }
 });

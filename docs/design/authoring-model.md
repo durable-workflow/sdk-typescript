@@ -453,6 +453,32 @@ only while the run has no other open one, so the task that brings the outcome
 may be the last (#130). Once history records a later step, a task has already
 gone on from the outcome, and the delivery waits for the next awaited call.
 
+`any` exists only in the SDK. For Native a selection is decided by the first
+member that ends, also by a failure. A signal for the other member still
+arrives, but a condition's wait is over, so the engine opens the condition
+again as a wait of its own, right after the failure.
+
+A scope that opens behind `scope.cancel()` opens in the next task. A task that
+ends there first handles the updates it got, because Native refuses a
+completion that leaves one without an answer. History then has the answer
+before the scope's opening, and a replay handles the update at the same point.
+
+Native takes a group or selection as decided once a member has failed. The
+workflow still waits at an `allSettled` and at an `any`, and a delivery there
+would be refused each time. The engine then names the first member that is still
+open: a step by itself, or a selection's group as `parallel`. A run's delivery
+stops only that member, and the others go on until the run ends. Replay takes
+the place that history names, because a member can fail while the task delivers.
+
+If the workflow waits for nothing in the scope, but steps of the scope still
+run, the engine delivers the cancellation at the first of these steps, also if
+workflow code doesn't await it (#245). It first records the task's other steps
+in a checkpoint. The workflow goes on where it waits. It sees the cancellation
+where history has `CancellationScopeDeliveryPrepared`, also when the Server
+still waits for a step to stop. A later task then delivers again, so that the
+Server can record `CancellationScopeDelivered`. Steps with the policy `abandon`
+run on, and a scope that has no others open is left alone.
+
 When the run itself is being cancelled, a scope starts no new step either. A
 scope's delivery then takes the place of a wait that was never sent,
 as the run's delivery does (see "A cancellation that arrives before the next
@@ -892,11 +918,7 @@ the shield is opened without `shield_parent`, so that it is still cancelled
 with its parent. Every scope opened
 during that time counts, also one that concurrent code outside the body opens.
 The cancellation of a scope is held back too while a shield that began in it
-runs, on a Server that advertises `cancellation_scopes.late_delivery` (3.79.0).
-An older Server refuses a delivery after the scope's cleanup time, and the run
-would never end, so there the cancellation arrives in the shield. A replay takes
-a recorded delivery where history has it, also in a shield, whatever the Server
-can do.
+runs. A replay takes a recorded delivery where history has it, also in a shield.
 The shield itself is local to the engine, as in the PHP, Python and Rust SDKs:
 no Server scope is opened for it, so it records nothing and replays the same way. Adding or removing a shield can
 still change where a cancellation is delivered, so it changes the replay of
@@ -979,10 +1001,10 @@ attempts, fires timers and closes children.
 - **Member branches make exactly one durable call.** Multi-step branches are
   refused with `group_member_extra_call`; see
   [Why a member branch makes one durable call](#why-a-member-branch-makes-one-durable-call).
-- **Scopes in the same task as a wait.** A scope cannot open after a signal
-  or condition wait, a local activity or a terminal command in the same task,
-  because Native cannot checkpoint those commands; it is refused with
-  `unsupported_operation`.
+- **Scopes in the same task as a wait.** The commands before a scope go to
+  Native in a checkpoint. A signal to another workflow and a service operation
+  can't be checkpointed, so a scope that opens after one of them in the same task
+  is refused with `unsupported_operation`.
 - **A scope opened after `scope.cancel()` in the same task** opens in the next
   one. A checkpoint can't carry `request_scope_cancellation` either, but Native
   creates another task after it. The task ends with the request, and the steps

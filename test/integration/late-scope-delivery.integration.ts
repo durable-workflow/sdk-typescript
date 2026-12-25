@@ -4,7 +4,7 @@
 // cleanup time (durable-workflow/server#2054).
 
 import assert from 'node:assert/strict';
-import { before, describe, type TestContext, test } from 'node:test';
+import { describe, type TestContext, test } from 'node:test';
 
 import {
   CancelledError,
@@ -19,7 +19,7 @@ import {
   withActivityOptions,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { client, control, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
+import { client, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
 
 const CLEANUP_SECONDS = 2;
 const AWAY_MS = 4_000;
@@ -74,21 +74,8 @@ const delays = {
   'deliver fails': /\/cancellation-scopes\/deliver$/,
 } as const;
 
-let late = false;
-
-before(async () => {
-  if (skip === false) {
-    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    late = /"late_delivery":true/.test(JSON.stringify(info));
-  }
-});
-
 describe('the cancellation of a scope that arrives after the cleanup time', { skip, concurrency: 6 }, () => {
   async function delivered(t: TestContext, wait: string, delay: keyof typeof delays, stickyCacheSize: number): Promise<void> {
-    if (!late) {
-      t.skip('the Server takes no scope delivery after the cleanup time');
-      return;
-    }
     const taskQueue = unique('ts-it-late-delivery');
     let back = Number.POSITIVE_INFINITY;
     let held = 0;

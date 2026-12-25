@@ -81,10 +81,11 @@ function cancelRun(history: History): void {
   }
 }
 
+// The Server leaves the span of a single step out of the run's delivery.
 const deliveries = (history: History): unknown[] =>
   history.events
     .filter((event) => ['CancellationScopeDelivered', 'CooperativeCancellationDelivered'].includes(event.event_type))
-    .map((event) => [event.event_type === 'CancellationScopeDelivered' ? 'scope' : 'root', event.payload['call_kind'], event.payload['sequence'], event.payload['sequence_span']]);
+    .map((event) => [event.event_type === 'CancellationScopeDelivered' ? 'scope' : 'root', event.payload['call_kind'], event.payload['sequence'], event.payload['sequence_span'] ?? 1]);
 
 const cleanups = (history: History): unknown[] =>
   history.events.filter((event) => event.event_type === 'ActivityScheduled' && event.payload['activity_type'] === 'test.cleanup').map((event) => event.payload['sequence']);

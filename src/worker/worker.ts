@@ -640,14 +640,10 @@ function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number
   return Number.isFinite(left) && left > 0 ? sentAt + left : null;
 }
 
-/**
- * Whether the Server only reserves an activity for a worker that confirms it.
- * Servers before 3.79.0 do, but refuse to start a reserved step of a shield in
- * a cancelled run, so the worker doesn't ask them to.
- */
+/** Whether the Server only reserves an activity for a worker that confirms it. */
 function reservesActivities(served: Record<string, unknown> | null): boolean {
   const delivery = objectBlock(served?.[ACTIVITY_DELIVERY]);
-  return delivery?.['supported'] === true && delivery['version'] === 1 && objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
+  return delivery?.['supported'] === true && delivery['version'] === 1;
 }
 
 /** Whether a request about a claimed task is repeated after this failure. */
@@ -1094,6 +1090,12 @@ async function renewOrStop(renew: () => Promise<void>, controller: AbortControll
   }
 }
 
+/**
+ * Asks for the first history page as it is now. Without a token, a Server with
+ * workflow turns answers with the history as it was when the task was claimed.
+ */
+const HISTORY_START_TOKEN = 'MA==';
+
 /** The delivery-pending reasons after which a scope delivery is retried within the claim. */
 const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
 /**
@@ -1238,8 +1240,6 @@ export class Worker {
   #confirmedStalePolls = 0;
   /** The limits of the failure causes the Server takes, or null when it is set to take none. */
   #causeLimits: CauseLimits | null = null;
-  /** Whether the Server delivers a scope's cancellation also after the scope's cleanup time. */
-  #lateScopeDelivery = false;
   #reservesActivities = false;
   #causesWarned = false;
   /** The attempts that have an outcome. */
@@ -1559,7 +1559,6 @@ export class Worker {
     });
     const served = objectBlock(answer['server_capabilities']);
     this.#causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
-    this.#lateScopeDelivery = objectBlock(served?.['cancellation_scopes'])?.['late_delivery'] === true;
     this.#reservesActivities = reservesActivities(served);
     this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
     return this.#registration;
@@ -3059,7 +3058,11 @@ export class Worker {
    * those after the first `known`.
    */
   async #recordedSince(task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[], known: number): Promise<HistoryEvent[]> {
-    const added = (await this.#refetchFullHistory(task, [], null)).slice(rawHistory.length);
+    const events = await this.#pageHistory(task, [], [], HISTORY_START_TOKEN);
+    if (!isContiguousHistory(events)) {
+      throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
+    }
+    const added = events.slice(rawHistory.length);
     const resolved = await this.#payloads.resolve(structuredClone(added));
     rawHistory.push(...added);
     history.push(...resolved);
@@ -3237,7 +3240,6 @@ export class Worker {
     const pending = (error: unknown): boolean =>
       error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
     return {
-      lateScopeDelivery: this.#lateScopeDelivery,
       openScope: async (request) => {
         const answer = await route('open cancellation scope', 'cancellation-scopes/open', request);
         const scopeId = answer['scope_id'];

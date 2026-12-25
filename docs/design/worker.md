@@ -697,9 +697,7 @@ So a worker that stands still when its poll is answered uses up no attempt
 arrive without the field and have started.
 
 The worker declares it only if discovery (`GET /api/cluster/info`) has
-`activity_delivery_release_v1` version 1 and `cancellation_scopes.late_delivery`. Earlier
-Servers refuse to start a reserved step of a shield in a cancelled run
-(https://github.com/durable-workflow/server/issues/2227), and that step would never run.
+`activity_delivery_release_v1` version 1.
 
 Outcomes:
 
@@ -909,7 +907,7 @@ their work here:
   run, failed for a child, and the refused start), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
-  3.78.0 (SQLite, pinned by digest) as a service container on every pull
+  3.79.0 (SQLite, pinned by digest) as a service container on every pull
   request and push to `main`. A second leg, `(staged patches)`,
   runs the suite with `DW_STAGED_PATCHES=1` against a Server with
   `DW_WORKFLOW_TURN_ENROLLMENT=true`: every worker opts in, so workflow

@@ -3,7 +3,7 @@
 // the scope's cleanup time. The cancellation arrives after the shield.
 
 import assert from 'node:assert/strict';
-import { before, describe, type TestContext, test } from 'node:test';
+import { describe, type TestContext, test } from 'node:test';
 
 import {
   CancelledError,
@@ -18,7 +18,7 @@ import {
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { client, control, eventually, history, registered, skip, unique, withWorker } from './support.ts';
+import { client, eventually, history, registered, skip, unique, withWorker } from './support.ts';
 
 const step = defineActivity<[string], string>('it.shield-in-scope.step', { retryPolicy: { maxAttempts: 1 } });
 const stop = defineSignal<[]>('it.shield-in-scope.stop');
@@ -72,20 +72,8 @@ const flow = defineWorkflow(
 );
 const expected = ['waited', 'shielded', 'scope cancelled', 'cleaned'];
 
-let late = false;
-
-before(async () => {
-  if (skip === false) {
-    late = /"late_delivery":true/.test(JSON.stringify(await control().request('cluster info', '/cluster/info', { plane: 'control' })));
-  }
-});
-
 describe('a shield in a scope that is cancelled', { skip, concurrency: 6 }, () => {
   async function held(t: TestContext, wait: string, by: 'its own request' | 'the run', stickyCacheSize: number): Promise<void> {
-    if (!late) {
-      t.skip('the Server takes no scope delivery after the cleanup time');
-      return;
-    }
     const taskQueue = unique('ts-it-shield-in-scope');
     const ran: string[] = [];
     const activities = [

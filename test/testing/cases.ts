@@ -11,7 +11,9 @@ import {
   defineUpdate,
   defineWorkflow,
   implementActivity,
+  type WorkflowContext,
   type WorkflowDefinition,
+  type ScopeContext,
 } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
 
@@ -41,6 +43,8 @@ const flaky = defineActivity<[number], string>('env.flaky');
 const reject = defineActivity<[string], string>('env.reject');
 const local = defineActivity<[number], number>('env.local');
 const slow = defineActivity<[], string>('env.slow', { heartbeatTimeout: 30 });
+/** Runs on when the workflow is cancelled, and ends while the cleanup waits. */
+const outlasting = defineActivity<[], string>('env.outlasting', { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 60 });
 const flakyWith = (maxAttempts: number, backoff: number) => defineActivity<[number], string>('env.flaky', { retryPolicy: { maxAttempts, backoffSeconds: [backoff] } });
 
 export const activities: ActivityImplementation<readonly never[], unknown>[] = [
@@ -55,6 +59,7 @@ export const activities: ActivityImplementation<readonly never[], unknown>[] = [
     throw ApplicationFailure.nonRetryable(why, 'Rejected', { why });
   }),
   implementActivity(local, (_ctx, value) => value * 2),
+  implementActivity(outlasting, () => new Promise<string>((resolve) => { setTimeout(() => resolve('done'), 1_000); })),
   implementActivity(slow, (ctx) => new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => resolve('slow'), 20_000);
     ctx.signal.addEventListener('abort', () => {
@@ -86,6 +91,7 @@ const attempt = async (call: () => PromiseLike<unknown>): Promise<unknown> => {
 };
 
 const add = defineSignal<[number]>('add');
+const go = defineSignal<[]>('go');
 const total = defineQuery<[], number>('total');
 const raise = defineUpdate<[number], number>('raise');
 const strict = defineUpdate<[number], number>('strict');
@@ -432,6 +438,207 @@ cases.push(
   })),
 );
 
+cases.push(
+  {
+    name: 'the run is cancelled while a scope waits for a signal',
+    workflow: defineWorkflow('env.signal-in-scope', async (ctx) => {
+      const inScope = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.waitForSignal(add, { timeout: 600 }); }));
+      return [inScope, await ctx.activity(greet, 'after')];
+    }, { signals: [add] }),
+    act: async (handle, reached) => {
+      await reached('SignalWaitOpened');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while a scope waits for a condition',
+    workflow: defineWorkflow('env.condition-in-scope', async (ctx) => {
+      const inScope = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.condition('never', () => false, { timeout: 600 }); }));
+      return [inScope, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ConditionWaitOpened');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while an activity and a child run in a scope',
+    children: [waitingChild],
+    workflow: defineWorkflow('env.activity-in-scope', async (ctx) => {
+      const activity = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.activity(slow); }));
+      const child = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.child(waitingChild, { cancellationPolicy: 'wait_cancellation_completed' }); }));
+      return [activity, child];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while an activity runs that has to stop first',
+    workflow: defineWorkflow('env.waits-for-activity', async (ctx) => {
+      const waiting = defineActivity<[], string>('env.slow', { heartbeatTimeout: 30, cancellationPolicy: 'wait_cancellation_completed' });
+      return [await attempt(() => ctx.activity(waiting)), await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'a scope with an abandoned child and a step nobody waits for is cancelled',
+    children: [waitingChild],
+    workflow: defineWorkflow('env.scope-with-rest', async (ctx) => {
+      const inScope = await attempt(() => ctx.cancellationScope(async (scope) => {
+        void scope.activity(slow).ignore();
+        void scope.child(waitingChild, { cancellationPolicy: 'abandon' }).ignore();
+        await scope.sleep(1);
+        scope.cancel('enough');
+        await scope.sleep(600);
+      }));
+      return [inScope, await ctx.activity(greet, 'after')];
+    }),
+  },
+  ...(['the workflow', 'a signal']).map((by): Case => ({
+    name: `a scope is cancelled by ${by} while its steps run and the workflow waits outside of it`,
+    children: [waitingChild],
+    workflow: defineWorkflow('env.steps-left', async (ctx) => {
+      let scope: ScopeContext | undefined;
+      ctx.setSignalHandler(go, () => scope?.cancel('enough'));
+      await ctx.cancellationScope(async (inner) => {
+        scope = inner;
+        void inner.activity(slow).ignore();
+        void inner.child(waitingChild).ignore();
+        await ctx.sleep(3);
+        if (by === 'the workflow') {
+          inner.cancel('enough');
+        }
+      });
+      await ctx.sleep(3);
+      return await ctx.activity(greet, 'after');
+    }, { signals: [go] }),
+    ...(by === 'a signal' ? { act: async (handle, reached) => {
+      await reached('ChildRunStarted');
+      await reached('ActivityStarted');
+      await handle.signal('go');
+    } } : {}),
+  })),
+  ...(['run', 'scope']).map((whom): Case => ({
+    name: `the ${whom} is cancelled at an allSettled in which an activity has failed`,
+    workflow: defineWorkflow('env.after-failure', async (ctx) => {
+      let scope: ScopeContext | undefined;
+      ctx.setSignalHandler(go, () => scope?.cancel('enough'));
+      const work = (inner: WorkflowContext | ScopeContext) => inner.allSettled([inner.activity(reject, 'no'), inner.activity(slow), inner.sleep(600)]);
+      return [await attempt(async () => (whom === 'run' ? work(ctx) : ctx.cancellationScope((inner) => work((scope = inner))))), await ctx.activity(greet, 'after')];
+    }, { signals: [go] }),
+    act: async (handle, reached) => {
+      await reached('ActivityFailed');
+      await reached('ActivityStarted', 2);
+      await (whom === 'run' ? handle.cancel('stop') : handle.signal('go'));
+    },
+  })),
+  ...(['signal', 'condition', 'condition with a time limit']).map((open): Case => ({
+    name: `any goes on with its ${open} after a child workflow has failed`,
+    children: [failingChild],
+    workflow: defineWorkflow('env.any-after-failure', async (ctx) => {
+      let arrived = false;
+      if (open !== 'signal') {
+        ctx.setSignalHandler(go, () => {
+          arrived = true;
+        });
+      }
+      const failed = ctx.child(failingChild);
+      const won = await (open === 'signal' ? ctx.any({ failed, open: ctx.waitForSignal(go) }) : ctx.any({ failed, open: ctx.condition('arrived', () => arrived, open === 'condition' ? {} : { timeout: 600 }) }));
+      return [won.key, won.value];
+    }, { signals: [go] }),
+    act: async (handle, reached) => {
+      await reached('SelectionResolved');
+      await handle.signal('go');
+    },
+  })),
+  ...([false, true]).map((shield): Case => ({
+    name: `a cleanup ${shield ? 'in a shield ' : ''}cancels a scope of its own and gives up`,
+    workflow: defineWorkflow(`env.gives-up-${shield}`, async (ctx) => {
+      const giveUp = async (): Promise<void> => ctx.cancellationScope(async (scope) => {
+        scope.cancel('too much');
+        await scope.sleep(600);
+      });
+      await ctx.cancellationScope(async (scope) => {
+        try {
+          await scope.sleep(600);
+        } catch {
+          await (shield ? ctx.cancellationShield(giveUp) : giveUp());
+        }
+      });
+    }),
+    act: async (handle, reached) => {
+      await reached('TimerScheduled');
+      await handle.cancel('stop');
+    },
+  })),
+  {
+    name: 'the run is cancelled at a race in a scope',
+    workflow: defineWorkflow('env.race-in-scope', async (ctx) => {
+      const inScope = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.race({ work: scope.activity(slow), limit: scope.sleep(600) }); }));
+      return [inScope, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled at a race of its own steps',
+    workflow: defineWorkflow('env.race-cancelled', async (ctx) => {
+      const race = await attempt(() => ctx.race({ work: ctx.activity(slow), limit: ctx.sleep(600) }));
+      return [race, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while an activity and a child run in a group',
+    children: [waitingChild],
+    workflow: defineWorkflow('env.group-with-child', async (ctx) => {
+      const group = await attempt(() => ctx.all([ctx.activity(slow), ctx.child(waitingChild, { cancellationPolicy: 'try_cancel' })]));
+      // Without it, the child's end and the activity's would come in either order.
+      await ctx.sleep(1);
+      return [group, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await reached('ChildRunStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while an activity runs that its policy abandons',
+    workflow: defineWorkflow('env.abandons-activity', async (ctx) => {
+      const first = await attempt(() => ctx.activity(outlasting));
+      await ctx.sleep(3);
+      return [first, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await handle.cancel('stop');
+    },
+  },
+  {
+    name: 'the run is cancelled while an activity runs in a scope that its policy abandons',
+    workflow: defineWorkflow('env.abandons-activity-in-scope', async (ctx) => {
+      const first = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.activity(outlasting); }));
+      await ctx.sleep(3);
+      return [first, await ctx.activity(greet, 'after')];
+    }),
+    act: async (handle, reached) => {
+      await reached('ActivityStarted');
+      await handle.cancel('stop');
+    },
+  },
+);
+
 /** What a case comes to: the run's end, what its client saw, and the types of the recorded events. */
 export interface CaseResult {
   end: Record<string, unknown>;
@@ -440,7 +647,10 @@ export interface CaseResult {
   child?: { end: Record<string, unknown>; events: string[] };
 }
 
-type EventList = ReadonlyArray<{ readonly event_type: string }>;
+type EventList = ReadonlyArray<{ readonly event_type: string; readonly payload: Readonly<Record<string, unknown>> }>;
+
+/** Takes the whole history of a case's run, and of its child if that is watched. */
+export type Keep = (whose: 'run' | 'child', events: EventList) => void;
 
 /** Events that only one of the two records: the Server's bookkeeping. */
 const BOOKKEEPING: ReadonlySet<string> = new Set(['ActivityCancellationAcknowledged', 'ActivityHeartbeatRecorded', 'MessageCursorAdvanced', 'StartAccepted', 'WorkflowTaskStarted']);
@@ -453,8 +663,8 @@ async function endOf(handle: Pick<CaseHandle, 'result'>): Promise<Record<string,
   try {
     end = { result: (await handle.result()) ?? null };
   } catch (error) {
-    const { name, message, failureType, status, closedReason } = error as Error & { failureType?: unknown; status?: unknown; closedReason?: unknown };
-    end = { error: { name, message, failureType, status, closedReason } };
+    const { name, message, failureType, status, closedReason, cleanupFailure } = error as Error & { failureType?: unknown; status?: unknown; closedReason?: unknown; cleanupFailure?: unknown };
+    end = { error: { name, message, failureType, status, closedReason, cleanupFailure: cleanupFailure ?? undefined } };
   }
   const text = JSON.stringify(end)
     .replaceAll(/workflow [\w-]*\d[\w-]*/g, 'workflow ID')
@@ -464,21 +674,25 @@ async function endOf(handle: Pick<CaseHandle, 'result'>): Promise<Record<string,
 }
 
 /** Runs a case's client side. `events` reads the history of the workflow with this id. */
-export async function play(entry: Case, handle: CaseHandle, childOf: (id: string) => Pick<CaseHandle, 'result'>, reached: (type: string, count?: number) => Promise<void>, events: (id: string | null) => Promise<EventList>): Promise<CaseResult> {
+export async function play(entry: Case, handle: CaseHandle, childOf: (id: string) => Pick<CaseHandle, 'result'>, reached: (type: string, count?: number) => Promise<void>, events: (id: string | null) => Promise<EventList>, keep?: Keep): Promise<CaseResult> {
   const seen = (await entry.act?.(handle, reached)) ?? null;
   const end = await endOf(handle);
   const history = await events(null);
+  keep?.('run', history);
   const result: CaseResult = { end, seen, events: typesOf(history) };
   if (entry.watch === 'child') {
     const started = history.find((event) => event.event_type === 'ChildRunStarted') as unknown as { payload: { child_workflow_instance_id: string } };
     const id = started.payload.child_workflow_instance_id;
-    result.child = { end: await endOf(childOf(id)), events: typesOf(await events(id)) };
+    const end = await endOf(childOf(id));
+    const childHistory = await events(id);
+    keep?.('child', childHistory);
+    result.child = { end, events: typesOf(childHistory) };
   }
   return JSON.parse(JSON.stringify(result)) as CaseResult;
 }
 
 /** Runs a case in the test environment. */
-export async function playHere(entry: Case): Promise<CaseResult> {
+export async function playHere(entry: Case, keep?: Keep): Promise<CaseResult> {
   const env = new WorkflowTestEnvironment({ workflows: [entry.workflow, ...(entry.children ?? [])] as never, activities: activities as never });
   env.mockActivity(slow, () => 'slow', { takesSeconds: 20 });
   const handle = await env.start(entry.workflow as never, { workflowId: 'env-1', args: (entry.args ?? []) as never });
@@ -490,7 +704,7 @@ export async function playHere(entry: Case): Promise<CaseResult> {
       throw new Error(`no ${type} in ${types.join(', ')}`);
     }
   };
-  return await play(entry, handle as unknown as CaseHandle, (id) => env.handle(id), reached, events);
+  return await play(entry, handle as unknown as CaseHandle, (id) => env.handle(id), reached, events, keep);
 }
 
 /**

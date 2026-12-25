@@ -5,11 +5,11 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { before, describe, test, type TestContext } from 'node:test';
+import { describe, test, type TestContext } from 'node:test';
 
 import { implementActivity } from '../../src/index.ts';
 import { flow, step } from './frozen-worker.child.ts';
-import { closed, control, history, skip, start, unique, withWorker } from './support.ts';
+import { closed, history, skip, start, unique, withWorker } from './support.ts';
 
 /** Longer than the worker's poll and its registration last without it. */
 const FROZEN_MS = 85_000;
@@ -31,14 +31,6 @@ async function idle(queue: string, kind: 'activity' | 'workflow'): Promise<{ chi
   await sleep(1_000);
   return { child, log: () => text };
 }
-
-let confirms = false;
-before(async () => {
-  if (skip === false) {
-    const info = await control().request<Record<string, unknown>>('cluster info', '/cluster/info', { plane: 'control' });
-    confirms = /"late_delivery":true/.test(JSON.stringify(info));
-  }
-});
 
 describe('a worker that stands still while it waits for work', { skip, concurrency: true }, () => {
   /** Freezes a worker for `kind`, starts the workflow, and lets the frozen worker get the task. */
@@ -67,10 +59,6 @@ describe('a worker that stands still while it waits for work', { skip, concurren
   }
 
   test('an activity with a single attempt runs once, soon after the worker goes on', { timeout: 200_000 }, async (t) => {
-    if (!confirms) {
-      t.skip('the worker confirms activities only on Server 3.79.0 and later');
-      return;
-    }
     let starts = 0 as number;
     const activities = [
       implementActivity(step, async () => {

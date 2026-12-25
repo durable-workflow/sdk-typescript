@@ -601,7 +601,8 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
         const handle = await client().start(overtaken, { workflowId: unique('waits'), taskQueue, args: [kind, scoped] });
         const options = { taskQueue, workflows: [overtaken, child], activities, stickyCacheSize: 0, fetch: deliveringAfter(handle, settles) };
         await withWorker(options, async () => {
-          await eventually(async () => ((await count(handle, 'ActivityScheduled')) + (await count(handle, 'TimerScheduled')) + (await count(handle, 'ChildWorkflowScheduled')) > 0 ? true : undefined));
+          // An activity that hasn't started when the cancellation is requested never runs.
+          await opened(handle, { timer: 'TimerScheduled', child: 'ChildRunStarted' }[kind] ?? 'ActivityStarted', 1);
           await (scoped ? handle.signal(poke) : handle.cancel('stop'));
           await eventually(async () => ((await count(handle, 'WorkflowCompleted')) + (await count(handle, 'WorkflowCancelled')) > 0 ? true : undefined), 60_000).catch(() =>
             assert.fail(`${name} did not close`),
