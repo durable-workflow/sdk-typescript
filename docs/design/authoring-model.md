@@ -889,6 +889,15 @@ and a call without a shield ends at once with the scope's cancellation. A call
 in a shield that began in the cancelled scope goes to the nearest scope around
 it that isn't cancelled, or to the run.
 
+**The wait after a shield in a cancelled scope.** Native offers one task for the
+delivery of a scope's cancellation. If the workflow waits in a shield then, that
+task delivers nothing. So the engine doesn't start the next step that the
+workflow waits for in the scope: the task that reaches it sends the steps before
+it in a checkpoint and delivers the cancellation in its place. If a checkpoint
+can't carry one of them, for example a signal to another workflow, all are sent,
+and the cancellation arrives when the wait ends. A history of 0.7.0 has the step
+first and then the delivery, and replays that way.
+
 A loop that catches the cancellation and goes on in the scope would never give
 the task back. After 2,000 calls in a row that ended at once, the engine refuses
 the next one as `cancelled_scope_loop`.
