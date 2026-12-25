@@ -90,6 +90,7 @@ import {
   wireName,
   type CallOptions,
 } from './references.ts';
+import { HistoryIndex, type IndexedEvent } from './history-index.ts';
 import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
 import { snapshot } from './snapshot.ts';
@@ -1450,6 +1451,7 @@ class RunCore {
   readonly #scheduler: MacrotaskScheduler;
   #definition: WorkflowDefinition<readonly unknown[], unknown> | null;
   #history: HistoryEvent[] = [];
+  #index = new HistoryIndex();
   #cursor = 0;
   #startIndex = 0;
   /** What `ctx.now()` returns: the latest time of a result the workflow has received, or null while no time is known. */
@@ -2248,6 +2250,7 @@ class RunCore {
     this.#scopes = [];
     this.#outbox = [];
     this.#history = [];
+    this.#index = new HistoryIndex();
     this.#definition = null;
     this.#signalBuffer.clear();
     this.#signalHandlers.clear();
@@ -2292,17 +2295,16 @@ class RunCore {
       if (index > start && reusedFrom(event) !== null) {
         this.#checkReused(event, index, redrivenFrom, events);
       }
-      this.#history.push(event);
       if (this.#settlesAtAdmission(event)) {
         this.#reusedResults.add(event.sequence);
       }
+      this.#append(event);
       if (!isArrival(event) && (writtenByTask(event) || this.#reusedResults.has(event.sequence))) {
         this.#horizon = index + 1;
       }
       if (event.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] === 'number') {
         // Its task may have delivered a cancellation before it looked at the conditions.
-        const before = this.#history.findLast(({ event_type: type }) => DELIVERY_EVENTS.has(type));
-        const seen = Math.max(event.payload['history_sequence'], before?.sequence ?? 0);
+        const seen = Math.max(event.payload['history_sequence'], this.#index.lastDelivery);
         this.#foundTrue.set(seen, [...(this.#foundTrue.get(seen) ?? []), event]);
       }
       if (event.event_type === 'UpdateCompleted') {
@@ -2311,6 +2313,11 @@ class RunCore {
       this.#seedStreamCheckpoint(event);
     }
     this.#observable = observableEvents(events);
+  }
+
+  #append(event: HistoryEvent): void {
+    this.#history.push(event);
+    this.#index.add(event, { isStep: this.#isRecord(event), isDelivery: DELIVERY_EVENTS.has(event.event_type) });
   }
 
   /**
@@ -3665,7 +3672,7 @@ class RunCore {
     const updateId = String(event.payload['update_id']);
     const name = String(event.payload['update_name']);
     const handler = this.#updateHandlers.get(name) as HandlerFunction;
-    const accepted = this.#findEvent('UpdateAccepted', (payload) => payload['update_id'] === updateId);
+    const accepted = this.#index.all('UpdateAccepted', updateId)[0];
     const outcome: UpdateOutcome = { settled: false, ok: false, value: undefined };
     if (answer === undefined) {
       this.#slots.push({ type: 'update', updateId, name, outcome });
@@ -3731,10 +3738,6 @@ class RunCore {
       outcome.ok ? { type: 'complete_update', update_id: slot.updateId, result: outcome.value === undefined ? null : outcome.value } : failUpdateCommand(slot.updateId, outcome.value),
     );
     return true;
-  }
-
-  #findEvent(eventType: string, matches: (payload: Record<string, unknown>) => boolean): HistoryEvent | undefined {
-    return this.#history.find((event) => event.event_type === eventType && matches(event.payload));
   }
 
   /**
@@ -3817,7 +3820,7 @@ class RunCore {
   }
 
   #receivedSignal(signalId: string): HistoryEvent | undefined {
-    return this.#findEvent('SignalReceived', (candidate) => candidate['signal_id'] === signalId);
+    return this.#index.all('SignalReceived', signalId)[0];
   }
 
   #applyWaitTimer(event: HistoryEvent): void {
@@ -3845,10 +3848,9 @@ class RunCore {
 
   /** Whether one task opened the wait and named it as true. */
   #openedAndNamed(opening: HistoryEvent): boolean {
-    return this.#history.some(
-      ({ event_type: type, payload }) =>
-        type === 'ConditionWaitSatisfied' && payload['sequence'] === opening.payload['sequence'] && typeof payload['history_sequence'] === 'number' && payload['history_sequence'] < opening.sequence,
-    );
+    return this.#index
+      .all('ConditionWaitSatisfied', opening.payload['sequence'])
+      .some(({ payload }) => typeof payload['history_sequence'] === 'number' && payload['history_sequence'] < opening.sequence);
   }
 
   /** Whether nothing holds `waitable` up: its condition was true at once, alone or as a member that decides its race. */
@@ -4374,7 +4376,7 @@ class RunCore {
       }
     }
     // Scopes that history has were opened by an earlier task.
-    let recorded = this.#history.filter((event) => event.event_type === 'CancellationScopeOpened').length - this.#scopes.filter((scope) => scope.seq !== null).length;
+    let recorded = this.#index.count('CancellationScopeOpened') - this.#scopes.filter((scope) => scope.seq !== null).length;
     for (const slot of this.#slots) {
       if (slot.type === 'scope') {
         if (recorded-- <= 0) {
@@ -4391,7 +4393,7 @@ class RunCore {
 
   /** Whether history has the condition that `entry` opens as named by the task that opened it. */
   #opensNamed({ sequence }: OutboxEntry): boolean {
-    const opening = this.#lookahead('ConditionWaitOpened', (payload) => payload['sequence'] === sequence);
+    const opening = this.#lookahead('ConditionWaitOpened', sequence);
     return opening !== undefined && this.#openedAndNamed(opening);
   }
 
@@ -5439,7 +5441,7 @@ class RunCore {
       op = conditions.find((candidate) => (candidate.condition as ConditionState).held || predicateHolds(candidate.condition as ConditionState));
     } else {
       // A cancellation that comes next was delivered at an earlier step, or at the one behind this condition.
-      const opening = DELIVERY_EVENTS.has(recorded.event_type) ? this.#lookahead('ConditionWaitOpened', ({ sequence }) => sequence === this.#peekSequence()) : recorded;
+      const opening = DELIVERY_EVENTS.has(recorded.event_type) ? this.#lookahead('ConditionWaitOpened', this.#peekSequence()) : recorded;
       if (opening?.event_type === 'ConditionWaitOpened' && opening.payload['parallel_group_path'] === undefined && this.#openedAndNamed(opening)) {
         op = conditions.find((candidate) => conditionWaitMismatch(candidate, opening.payload) === null);
       }
@@ -5455,14 +5457,8 @@ class RunCore {
     return true;
   }
 
-  #lookahead(eventType: string, matches: (payload: Record<string, unknown>) => boolean): HistoryEvent | undefined {
-    for (let index = this.#cursor; index < this.#history.length; index++) {
-      const event = this.#history[index] as HistoryEvent;
-      if (event.event_type === eventType && matches(event.payload)) {
-        return event;
-      }
-    }
-    return undefined;
+  #lookahead(type: IndexedEvent, key: unknown, matches: (payload: Record<string, unknown>) => boolean = () => true): HistoryEvent | undefined {
+    return this.#index.all(type, key).find((event) => event.sequence > this.#cursor && matches(event.payload));
   }
 
   async #commitScope(scope: ScopeState): Promise<void> {
@@ -5473,7 +5469,7 @@ class RunCore {
     scope.seq = sequence;
     const parent = scope.parent as ScopeState;
     const parentId = parent.root ? 'root' : (parent.id as string);
-    const recorded = this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence);
+    const recorded = this.#lookahead('CancellationScopeOpened', sequence);
     if (recorded !== undefined) {
       scope.id = String(recorded.payload['scope_id']);
       scope.shieldParent = recorded.payload['shield_parent'] === true;
@@ -5546,7 +5542,7 @@ class RunCore {
 
   /** This task's commands that neither history nor a checkpoint has yet. */
   #unrecordedCommands(): OutboxEntry[] {
-    const recorded = this.#recordedThrough();
+    const recorded = this.#index.lastStep;
     return answersFirst(this.#outbox).filter(
       (entry) =>
         entry.activation === this.#activation &&
@@ -5568,7 +5564,7 @@ class RunCore {
       return false;
     }
     const scopeId = (request.step as Extract<Step, { kind: 'command' }>).command['scope_id'];
-    if (this.#history.some((event) => event.event_type === 'CancellationScopeRequested' && event.payload['scope_id'] === scopeId)) {
+    if (this.#index.all('CancellationScopeRequested', scopeId).length > 0) {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
@@ -5585,11 +5581,11 @@ class RunCore {
    * such as a query's.
    */
   #cannotOpen(): boolean {
-    if (this.#routes !== undefined && this.#peekSequence() > this.#recordedThrough()) {
+    if (this.#routes !== undefined && this.#peekSequence() > this.#index.lastStep) {
       return false;
     }
     const sequence = this.#peekSequence();
-    if (this.#lookahead('CancellationScopeOpened', (payload) => payload['sequence'] === sequence) !== undefined) {
+    if (this.#lookahead('CancellationScopeOpened', sequence) !== undefined) {
       return false;
     }
     const recorded = this.#nextRecord();
@@ -5597,18 +5593,6 @@ class RunCore {
       this.#nondeterministic(`the workflow opened a cancellation scope at sequence ${sequence}, where history records ${recorded.event_type}`, sequence, recorded.event_type);
     }
     return this.#routes === undefined || recorded !== undefined;
-  }
-
-  /** The highest sequence of a step that history records, or 0. */
-  #recordedThrough(): number {
-    let last = 0;
-    for (const event of this.#history) {
-      const sequence = event.payload['sequence'];
-      if (typeof sequence === 'number' && sequence > last && this.#isRecord(event)) {
-        last = sequence;
-      }
-    }
-    return last;
   }
 
   /**
@@ -5619,7 +5603,7 @@ class RunCore {
    */
   #requestRecorded(scope: ScopeState): boolean {
     const sequence = this.#peekSequence();
-    return this.#lookahead('ScopeCancellationRequested', (payload) => payload['sequence'] === sequence && payload['scope_id'] === scope.id) !== undefined;
+    return this.#lookahead('ScopeCancellationRequested', sequence, (payload) => payload['scope_id'] === scope.id) !== undefined;
   }
 
   #commitRequest(scope: ScopeState): void {
@@ -6318,7 +6302,7 @@ class RunCore {
     const requestId = scope.requestId as string;
     const delivered =
       recorded !== null &&
-      this.#lookahead('CancellationScopeDelivered', (payload) => payload['scope_id'] === scopeId && payload['request_id'] === requestId) !== undefined;
+      this.#lookahead('CancellationScopeDelivered', scopeId, (payload) => payload['request_id'] === requestId) !== undefined;
     if (!delivered) {
       // A preparation history recorded without its delivery waits for a
       // child; delivering again reuses it.
@@ -6498,7 +6482,7 @@ class RunCore {
       if (event.sequence !== this.#history.length + 1 || typeof event.event_type !== 'string') {
         throw new Error(`history event ${this.#history.length + 1} is malformed or out of order`);
       }
-      this.#history.push(event);
+      this.#append(event);
     }
     this.#observable = observableEvents(this.#history);
     if (!events.some((event) => DELIVERY_EVENTS.has(event.event_type))) {

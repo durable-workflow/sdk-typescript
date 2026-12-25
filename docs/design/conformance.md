@@ -5,7 +5,8 @@ The Durable Workflow SDKs share conformance suites in
 This SDK vendors the offline fixtures it runs into `fixtures/`, each pinned
 to a commit with its SHA-256 in `fixtures/manifest.json`
 (`npm run fixtures:verify` checks them; `scripts/refresh-fixtures.ts` moves
-them). `npm test` runs every suite marked `pass` below. Suites that need a
+them). The files in `fixtures/replay-clock` belong to this repository, so the
+manifest doesn't name them. `npm test` runs every suite marked `pass` below. Suites that need a
 running Server are run against one elsewhere, as noted. The live suites run
 the newest npm release, installed with `scripts/conformance/install.sh`, and
 [`conformance/receipts`](../../conformance/receipts) holds that release's
@@ -26,7 +27,7 @@ receipts. Those of earlier releases are in the history of this repository.
 | `payload-protection` | refused | This SDK sends no protected frames and has no protection reader ([payloads.md](payloads.md)). A frame with the ProtectedValue fingerprint `0ba70c3fd6c311ca` is refused with `CodecError` `payload_envelope_unsupported` and never decoded as a plain value: `test/conformance/payload-protection.test.ts`. |
 | `payloads` | pass, and not supported | `go-php-map-echo-v1.json`, `php-rust-empty-collections-v1.json` and `avro-json-value-v1.json`: `test/conformance/payloads.test.ts`; `avro-json-value-v2.json`: `test/codec/avro-json.test.ts`. `payload-decode-recovery-v1.json` runs against Native 3.77.1 with `scripts/conformance/decode_recovery/`: `update_input` and `external_payload` pass, and the three map-payload cases are not supported, because TypeScript binds no payload type; see [below](#payloads-payload-decode-recovery-v1json). |
 | `polyglot` | pass | Cross-SDK workflows on a standalone Server, run in `.github` `conformance/polyglot` with the npm release the tuple pins: all 12 TypeScript directions pass on Native 3.73.0 with Go, PHP, Python and Rust. |
-| `replay-clock` | pass | All six vector files, read with `ctx.now()` at a date's milliseconds: `test/workflow/clock.test.ts`. After a signal wait it reads the signal's `SignalReceived`, as [.github#957](https://github.com/durable-workflow/.github/issues/957) decided; `vectors-signal-v1.json` still names the time before the wait. One case of `vectors-condition-v1.json` isn't applicable, a `ConditionWaitTimedOut` after its timer: Native records it only for workers that decide condition timeouts themselves, which this SDK doesn't. `test/integration/clock.integration.ts` compares tasks, queries, replays and a redriven run with a Native Server's times. |
+| `replay-clock` | pass | All six vector files in [`fixtures/replay-clock`](../../fixtures/replay-clock), read with `ctx.now()` at a date's milliseconds: `test/workflow/clock.test.ts`. After a signal wait it reads the signal's `SignalReceived`, as [.github#957](https://github.com/durable-workflow/.github/issues/957) decided; `vectors-signal-v1.json` still names the time before the wait. One case of `vectors-condition-v1.json` isn't applicable, a `ConditionWaitTimedOut` after its timer: Native records it only for workers that decide condition timeouts themselves, which this SDK doesn't. `test/integration/clock.integration.ts` compares tasks, queries, replays and a redriven run with a Native Server's times. |
 
 ## Case by case
 
