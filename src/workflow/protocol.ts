@@ -131,8 +131,9 @@ export interface DeliverRunCancellationStep {
 export type Step = CommandStep | OpenScopeStep | DeliverScopeStep | CheckpointStep | DeliverRunCancellationStep;
 
 /**
- * Something that not every host of a run has: `worker_sessions` needs the
- * worker option `workerSessions`, and the test environment has none of them.
+ * Something that not every host of a run has: `awaited_steps` needs Server
+ * 3.79.0 and `worker_sessions` the worker option `workerSessions`. The test
+ * environment has only `awaited_steps`.
  */
 export type HostFeature = 'awaited_steps' | 'worker_sessions' | 'timeout_cleanup' | 'workflow_streams' | 'target_build';
 
