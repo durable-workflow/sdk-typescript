@@ -687,30 +687,6 @@ function sendableAttribute(value: unknown, type: string | undefined): unknown {
   return date || limits.some((limit) => utf8Length(value) > limit && utf8Length(trimmed) <= limit) ? trimmed : value;
 }
 
-const isText = (value: unknown): boolean => typeof value === 'string';
-
-/** What each declared type of a search attribute takes. The attribute's registered type and the limits are the Server's to check. */
-const ATTRIBUTE_VALUES: Readonly<Record<SearchAttributeType, readonly [takes: (value: unknown) => boolean, what: string]>> = {
-  string: [isText, 'a text'],
-  keyword: [isText, 'a text'],
-  datetime: [isText, 'an RFC 3339 time as a text'],
-  keyword_list: [(value) => Array.isArray(value) && value.every(isText), 'a list of texts'],
-  int: [(value) => typeof value === 'bigint' || Number.isSafeInteger(value), 'a whole number'],
-  float: [(value) => typeof value === 'bigint' || typeof value === 'number', 'a number'],
-  bool: [(value) => typeof value === 'boolean', 'true or false'],
-};
-
-/** Refuses a value that the Server refuses in every case, which would repeat the task without end. */
-function checkAttribute(name: string, value: unknown, type: SearchAttributeType | undefined): void {
-  if (value === null) {
-    return;
-  }
-  const [takes, what] = type === undefined ? [(other: unknown): boolean => typeof other !== 'object' || (Array.isArray(other) && other.every(isText)), 'a text, a number, a boolean or a list of texts'] : ATTRIBUTE_VALUES[type];
-  if (!takes(value)) {
-    throw new TypeError(`upsertSearchAttributes() ${name} must be ${what}${type === undefined ? '' : `, as its type is ${type}`}, or null to clear it`);
-  }
-}
-
 const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
 
 function namedValues(label: string, values: Record<string, unknown>): Record<string, unknown> {
@@ -2828,8 +2804,8 @@ class RunCore {
     }
     const [first, second] = entries as [readonly [string, unknown], readonly [string, unknown]];
     for (const [key] of entries) {
-      if (typeof key !== 'string' || key === '' || key.trim() !== key) {
-        throw new TypeError(`${label} member key ${JSON.stringify(key)} must not be empty or have spaces at its ends`);
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new TypeError(`${label} member keys must be non-empty strings`);
       }
     }
     if (first[0] === second[0]) {
@@ -6820,11 +6796,11 @@ function externalTarget(target: unknown): { workflowId: string; runId: string | 
   const record = target !== null && typeof target === 'object' ? (target as Record<string, unknown>) : null;
   const workflowId = typeof target === 'string' ? target : record?.['workflowId'];
   const runId = record?.['runId'] ?? null;
-  if (typeof workflowId !== 'string' || workflowId === '' || workflowId.trim() !== workflowId || !workflowId.isWellFormed() || [...workflowId].length > 191) {
-    throw new TypeError('ctx.signalExternalWorkflow() takes a target workflow id of 1 to 191 characters without spaces at its ends, or { workflowId, runId }');
+  if (typeof workflowId !== 'string' || workflowId.trim() === '' || !workflowId.isWellFormed() || [...workflowId].length > 191) {
+    throw new TypeError('ctx.signalExternalWorkflow() takes a target workflow id of 1 to 191 characters, or { workflowId, runId }');
   }
-  if (runId !== null && (typeof runId !== 'string' || runId === '' || runId.trim() !== runId || !runId.isWellFormed() || [...runId].length > 191)) {
-    throw new TypeError('a signalExternalWorkflow() target runId has 1 to 191 characters and no spaces at its ends');
+  if (runId !== null && (typeof runId !== 'string' || runId.trim() === '' || !runId.isWellFormed() || [...runId].length > 191)) {
+    throw new TypeError('a signalExternalWorkflow() target runId is a non-blank string of at most 191 characters');
   }
   return { workflowId, runId };
 }
@@ -7951,9 +7927,7 @@ export class WorkflowContext {
       command['attribute_types'] = declared;
     }
     for (const [name, value] of Object.entries(checked)) {
-      const sent = sendableAttribute(value, types?.[name]);
-      checkAttribute(name, sent, types?.[name]);
-      checked[name] = sent;
+      checked[name] = sendableAttribute(value, types?.[name]);
     }
     const run = core(this);
     guarded(run, () => run.upsert('search attributes', command), () => undefined);

@@ -1,6 +1,6 @@
-// Values that no Server can accept are refused in the line where the workflow
-// writes them, with the name of the option. Sent, they would repeat the
-// workflow task without end.
+// A mistake in a value must not end a run: the Server refuses the task, and the
+// run goes on when the code is corrected. So the SDK sends such a value. An error
+// that the workflow itself can cause, a side effect that throws, is recorded.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -20,42 +20,37 @@ async function failure(body: Body): Promise<string | null> {
   return step?.kind === 'command' && step.command['type'] === 'fail_workflow' ? `${String(step.command['exception_type'])}: ${String(step.command['message'])}` : null;
 }
 
-describe('a value that no Server accepts', () => {
-  const refused: Array<[name: string, body: Body, message: RegExp]> = [
-    ['a race member key with spaces at its ends', (ctx) => ctx.race({ ' a ': ctx.activity(work), b: ctx.sleep(1) }), /TypeError: ctx\.race\(\).* member key " a " must not be empty or have spaces at its ends/],
-    ['a blank member key', (ctx) => ctx.any({ '  ': ctx.activity(work), b: ctx.sleep(1) }), /member key "  " must not/],
-    ['a workflow ID with spaces at its ends', (ctx) => ctx.signalExternalWorkflow(' order-1', go), /TypeError: ctx\.signalExternalWorkflow\(\) takes a target workflow id/],
-    ['a run ID with spaces at its ends', (ctx) => ctx.signalExternalWorkflow({ workflowId: 'order-1', runId: 'run ' }, go), /TypeError: a signalExternalWorkflow\(\) target runId/],
-    ['a blank error type in a retry policy', (ctx) => ctx.activity(withActivityOptions(work, { retryPolicy: { nonRetryableErrorTypes: ['  '] } })), /TypeError: retryPolicy\.nonRetryableErrorTypes/],
-    ['a blank reason of a failed stream', (ctx) => ctx.failWorkflowStream('out', '  '), /TypeError: a workflow stream's error reason must not be blank/],
-    ['a map as a search attribute', (ctx) => ctx.upsertSearchAttributes({ A: {} }), /TypeError: upsertSearchAttributes\(\) A must be a text, a number, a boolean or a list of texts, or null to clear it/],
-    ['a list of numbers as a search attribute', (ctx) => ctx.upsertSearchAttributes({ A: [1] }), /A must be a text, a number/],
-    ['a text for a number', (ctx) => ctx.upsertSearchAttributes({ A: '2' }, { A: 'int' }), /A must be a whole number, as its type is int/],
-    ['a fraction for a whole number', (ctx) => ctx.upsertSearchAttributes({ A: 1.5 }, { A: 'int' }), /A must be a whole number/],
-    ['a text for a boolean', (ctx) => ctx.upsertSearchAttributes({ A: 'true' }, { A: 'bool' }), /A must be true or false/],
-    ['a number for a keyword', (ctx) => ctx.upsertSearchAttributes({ A: 2 }, { A: 'keyword' }), /A must be a text, as its type is keyword/],
-    ['a text for a list', (ctx) => ctx.upsertSearchAttributes({ A: 'x' }, { A: 'keyword_list' }), /A must be a list of texts/],
+describe('a mistaken value that only the Server refuses or changes', () => {
+  const values: Array<[name: string, write: (ctx: WorkflowContext, mistaken: boolean) => unknown]> = [
+    ['the key of a race member', (ctx, mistaken) => ctx.race({ [mistaken ? 'a ' : 'a']: ctx.activity(work), b: ctx.sleep(1) })],
+    ['the key of a member that is decided at once', (ctx, mistaken) => ctx.race({ [mistaken ? 'a ' : 'a']: ctx.condition('k', () => true), b: ctx.sleep(1) })],
+    ['a workflow ID', (ctx, mistaken) => ctx.signalExternalWorkflow(mistaken ? 'order-1 ' : 'order-1', go)],
+    ['a run ID', (ctx, mistaken) => ctx.signalExternalWorkflow({ workflowId: 'order-1', runId: mistaken ? 'run ' : 'run' }, go)],
+    ['an error type of a retry policy', (ctx, mistaken) => ctx.activity(withActivityOptions(work, { retryPolicy: { nonRetryableErrorTypes: [mistaken ? ' ' : 'NoCredit'] } }))],
+    ['the reason of a failed stream', (ctx, mistaken) => ctx.failWorkflowStream('out', mistaken ? ' ' : 'broken')],
+    ['a map as a search attribute', (ctx, mistaken) => ctx.upsertSearchAttributes({ A: mistaken ? {} : 'x' })],
+    ['a search attribute of another type', (ctx, mistaken) => ctx.upsertSearchAttributes({ A: mistaken ? 'x' : 2 }, { A: 'int' })],
   ];
-  for (const [name, body, message] of refused) {
-    test(`${name} fails the run at once`, async () => {
-      assert.match(String(await failure(body)), message);
+  const workflow = (write: (typeof values)[number][1], mistaken: boolean) =>
+    defineWorkflow('test.mistaken', async (ctx) => {
+      await ctx.activity(work);
+      await write(ctx, mistaken);
+      await ctx.sleep(9);
+    });
+  const fails = (steps: readonly { kind: string; command?: Record<string, unknown> }[]) => steps.some((step) => step.command?.['type'] === 'fail_workflow');
+
+  for (const [name, write] of values) {
+    test(`${name}: the run stays open, and goes on with the corrected code`, async () => {
+      const { history } = await drive(workflow(write, false), [(h) => h.complete(1, 'ok')]);
+      const before = history.events.findIndex((event) => event.event_type === 'ActivityCompleted') + 1;
+      for (const events of [history.events.slice(0, before), history.events]) {
+        const mistaken = await replay(workflow(write, true), events);
+        assert.notEqual(mistaken.outcome, 'failed', JSON.stringify(mistaken));
+        assert.equal('steps' in mistaken && fails(mistaken.steps as never), false);
+        assert.equal((await replay(workflow(write, false), events)).outcome, 'open');
+      }
     });
   }
-
-  test('every value that fits its declared type is sent', async () => {
-    const fits = { string: 'x', keyword: ' ', keyword_list: ['a', ''], int: 2, float: 2.5, bool: false, datetime: '2026-12-24T10:00:00Z' } as const;
-    for (const [type, value] of Object.entries(fits)) {
-      const { results } = await drive(
-        defineWorkflow('test.fits', async (ctx) => {
-          ctx.upsertSearchAttributes({ A: value }, { A: type as keyof typeof fits });
-          ctx.upsertSearchAttributes({ A: value });
-          ctx.upsertSearchAttributes({ A: null }, { A: type as keyof typeof fits });
-        }),
-        [],
-      );
-      assert.deepEqual(results[0]?.steps.map((step) => (step.kind === 'command' ? step.command['attributes'] ?? step.command['type'] : step.kind)), [{ A: value }, { A: value }, { A: null }, 'complete_workflow']);
-    }
-  });
 });
 
 test('an error type with spaces at its ends still ends the attempts of a local activity', () => {

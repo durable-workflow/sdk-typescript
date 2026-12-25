@@ -329,10 +329,6 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   const retry = options.retryPolicy;
   if (retry !== undefined) {
     checkRetryPolicy(retry, 'activity option retryPolicy');
-    // The Server refuses a blank one for an activity. A child workflow's policy may have one, which matches nothing.
-    if (retry.nonRetryableErrorTypes?.some((type) => type.trim() === '') === true) {
-      throw new TypeError('retryPolicy.nonRetryableErrorTypes must not have a blank failure type');
-    }
   }
   if (options.cancellationPolicy !== undefined && !POLICIES.has(options.cancellationPolicy)) {
     throw new TypeError("activity option cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
@@ -567,9 +563,9 @@ export function defineUpdate<Args extends readonly unknown[] = readonly unknown[
  * - Call other systems from activities.
  * - Wait with `ctx.sleep()` and `ctx.condition()`, not with `setTimeout`.
  * - Take random numbers and IDs from `ctx.sideEffect()`.
- * - Wait for several durable calls with `ctx.all()` or `ctx.race()`. The worker
- *   refuses `Promise.all()` and `Promise.race()` of them
- *   (`ungrouped_concurrent_await`), because their order would depend on timing.
+ * - Run steps at once with `ctx.all()` or `ctx.race()`, or with `Promise.all()`
+ *   if a branch has several steps. Conditions, message streams, local activities
+ *   and service operations take only the `ctx` functions or one `await` each.
  */
 export function defineWorkflow<Args extends readonly unknown[], Result>(
   name: string,

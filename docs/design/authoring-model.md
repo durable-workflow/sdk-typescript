@@ -159,19 +159,44 @@ been sent yet, or a **member branch** `(m) => ...` that makes exactly one
 durable call through `m` and may await non-durable helpers first. The branch's
 result is the member's result.
 
-### Why only SDK combinators group
+### Steps awaited without an SDK combinator
 
 `Promise.all([ctx.activity(a), ctx.activity(b)])` reaches the SDK only as two
 `then` calls. JavaScript gives no way to tell that from
-`const x = ctx.activity(a); const y = ctx.activity(b); await x; await y;`. To
-record a group from native combinators, the SDK would have to guess from
-timing, and that would break rule 2. So the engine refuses the native form:
-at quiescence, if workflow code is waiting on two or more unsettled durable
-promises outside a combinator, the task is refused with
-`ungrouped_concurrent_await`, and the message names `ctx.all`, `ctx.race` and
-the others. Awaiting promises created earlier one at a time stays allowed and
-ungrouped. The corpus bindings were updated to record this
-(durable-workflow/.github#814).
+`const x = ctx.activity(a); const y = ctx.activity(b); await x; await y;`. So
+native combinators record no group: each step is recorded by itself, with the
+next number in the order of the calls.
+
+That is deterministic because workflow code never sees two outcomes at once. The
+engine applies them one by one in the order of history and waits until the code
+is quiet before the next one. Which branch goes on first, and so which number
+its next step gets, is the same on every replay.
+
+What a group records and plain steps don't: the policy `cancel_remaining`, and
+the winner of a race. `Promise.race()` settles with the outcome that history has
+first, and the other steps go on.
+
+**The run's cancellation** ends every wait at once. The delivery names one
+boundary as before, and `awaited` names the sequences of all recorded steps that
+the workflow awaits, so Native cancels each of them (Server 3.79.0,
+https://github.com/durable-workflow/server/issues/2215). Every branch gets a
+`CancelledError`. Steps at the end of the task that were never sent aren't sent.
+What the Server recorded while the task ran may have ended a wait before the
+delivery, so the worker reads history again after it and replays it. A step that
+another branch starts after such an outcome takes a number behind the
+delivery's.
+
+A task is refused before anything is sent if one of the waits is
+
+- a condition or a read of a message stream, because history doesn't say between
+  which outcomes it became true,
+- a local activity or a service operation,
+- in another cancellation scope than the others, because Native delivers a
+  scope's cancellation at one boundary.
+
+The refusal is `ungrouped_concurrent_await`, and its message says what to write
+instead. On an older Server the refusal of plain steps is
+`unsupported_capability`, with the version they need.
 
 ### Why a member branch makes one durable call
 
@@ -193,9 +218,10 @@ offers it. The protocol has no sound place for the second call:
   once its leaves were, while the branch was still running. Replay could not tell it apart from code that awaited
   the same calls one after another.
 
-A branch can await non-durable helpers before its one call. For more steps,
-use a child workflow as the member (`m.child(...)`), or sequence the steps
-after the combinator settles.
+A branch can await non-durable helpers before its one call. For branches of
+several steps, use `Promise.all`, which records no group. If the other branches
+have to be cancelled when one fails, use a child workflow as the member
+(`m.child(...)`).
 
 ## Refusal before send
 
@@ -216,7 +242,7 @@ The refusal kinds are:
 - `operation_outside_activation`
 - `operation_after_completion`
 - `unsupported_capability`: a session activity on a worker without
-  `workerSessions`, or something the test environment doesn't have
+  `workerSessions`, several plain steps awaited at once on a Server before 3.79.0, or something the test environment doesn't have
 - `unsupported_operation`
 - `unsupported_history_event`
 

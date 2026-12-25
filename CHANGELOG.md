@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **`Promise.all` works over activities, timers, child workflows and signals,** and so do
+  `Promise.allSettled`, `Promise.race` and `Promise.any`. Each branch can have several steps:
+
+  ```ts
+  const ship = async (item: Item) => {
+    const label = await ctx.activity(printLabel, item);
+    return await ctx.activity(handOver, label);
+  };
+  await Promise.all(order.items.map(ship));
+  ```
+
+  If the run is cancelled, every branch gets a `CancelledError`. This needs Server 3.79.0. On
+  an older Server the task is refused as before, and the message names the version. A run
+  that stands still because of that refusal goes on after the upgrade. `ctx.all()` and
+  `ctx.race()` stay the way to wait for conditions, to cancel the other steps when one fails,
+  and to record which step won.
 - **Workflows that wait for months:** an open run goes on after an upgrade to the next minor
   version. A run that began two minor versions earlier may stop with an error. Before you
   upgrade, read
@@ -11,15 +27,6 @@
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
-- **A value that no Server accepts fails the run at once, in the line that sets it.** Until
-  now the Server refused the task, or a replay found another value, and the task repeated
-  without end. A run that stands still for one of these reasons fails after the upgrade,
-  with the name of the option. It concerns:
-  - the key of a member of `ctx.race()` or `ctx.any()`, and the workflow ID in
-    `ctx.signalExternalWorkflow()`, with spaces at the ends
-  - an entry of `nonRetryableErrorTypes` or the reason of `ctx.failWorkflowStream()` that is
-    only spaces
-  - a search attribute that is a map or doesn't fit the type you declare for it
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
