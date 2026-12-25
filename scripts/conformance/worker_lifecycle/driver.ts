@@ -4,8 +4,9 @@
 //   node scripts/conformance/worker_lifecycle/driver.ts CASE
 //
 // CASE is negotiation, sigterm_drain, terminal_report,
-// shutdown_deregistration, shutdown_expiry, fenced_worker_release,
-// stale_report or cancellation_latency. DW_ENDPOINT names the Server and
+// shutdown_deregistration, shutdown_expiry, shutdown_provisional_delivery,
+// shutdown_provisional_expiry, fenced_worker_release, stale_report or
+// cancellation_latency. DW_ENDPOINT names the Server and
 // DW_AUTH_TOKEN (or DW_AUTH_TOKEN_FILE) its token; DW_LIFECYCLE_FIXTURE
 // names the pinned worker-lifecycle-v1.json for the two SIGTERM cells.
 //
@@ -44,6 +45,7 @@ import {
   claimFromPoll,
   drainHistory,
   loadFixture,
+  provisionalHistory,
   record,
   recoveryHistory,
   retryRecorded,
@@ -99,6 +101,9 @@ function terminalDefinitions(fixture: LifecycleFixture) {
 
 const recoveryActivity = defineActivity<[], string>('lifecycle.shutdown-recovery.activity', { retryPolicy: { maxAttempts: 2 } });
 const recoveryWorkflow = defineWorkflow('lifecycle.shutdown-recovery', async (ctx) => ctx.activity(recoveryActivity));
+
+const reservedActivity = defineActivity<[], string>('lifecycle.shutdown-recovery.activity', { retryPolicy: { maxAttempts: 1 } });
+const reservedWorkflow = defineWorkflow('lifecycle.shutdown-provisional', async (ctx) => ctx.activity(reservedActivity));
 
 const cancelActivity = defineActivity<[], string>('lifecycle.cancellation-latency.activity', {
   startToCloseTimeout: 60,
@@ -227,6 +232,7 @@ interface WorkerEvent {
   callbacks?: number;
   recorded?: boolean;
   attempt_id?: string;
+  release?: { attempt_id: string; owner: string; outcome: string };
 }
 
 function emit(event: WorkerEvent): void {
@@ -294,7 +300,8 @@ async function runChild(mode: ChildMode, queue: string): Promise<void> {
           await release;
           emit({ kind: 'reply_released' });
           // An aborted fetch discards a reply that arrives after the abort.
-          if (init.signal?.aborted === true) {
+          // A reservation stands for the reply that had just been read.
+          if (init.signal?.aborted === true && !claim.admission_required) {
             throw init.signal.reason;
           }
         }
@@ -307,6 +314,13 @@ async function runChild(mode: ChildMode, queue: string): Promise<void> {
     }
     if (response.ok && (failure || completion) && (mode === 'worker' || mode === 'terminal-worker')) {
       emit({ kind: 'outcome_recorded' });
+    }
+    if (response.ok && activityRoute && path.endsWith('/release')) {
+      const answer = parseJson(bytes);
+      emit({
+        kind: 'release_acknowledged',
+        release: { attempt_id: String(answer['activity_attempt_id'] ?? ''), owner: String(answer['lease_owner'] ?? ''), outcome: String(answer['outcome'] ?? '') },
+      });
     }
     if (failure && mode === 'release-worker') {
       const answer = parseJson(bytes);
@@ -808,6 +822,88 @@ async function recoveryCell(mode: RecoveryMode): Promise<Record<string, unknown>
   }
 }
 
+// ------------------------------------------------- reserved activity cells
+
+/**
+ * The worker is stopped (or killed, with `expiry`) while it holds the reply
+ * that reserves an activity with a single attempt. The activity must run
+ * elsewhere at attempt one.
+ */
+async function provisionalCell(expiry: boolean): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + 60_000;
+  const elapsed = monotonicClock();
+  const timeline: Record<string, number> = {};
+  const queue = queueName('provisional');
+  const workflows = workflowWorker(queue, reservedWorkflow as WorkflowDefinition<readonly never[], unknown>);
+  let child: ChildWorker | null = null;
+  let replacement: ReturnType<typeof background> | null = null;
+  try {
+    const handle = await client().start(reservedWorkflow, { workflowId: queue, taskQueue: queue });
+    const runId = handle.runId as string;
+    await scheduled(queue, runId, deadline);
+    child = new ChildWorker('hold-worker', queue);
+    const read = async (kind: string): Promise<WorkerEvent> => {
+      const event = await child!.next(kind);
+      timeline[kind] = elapsed();
+      return event;
+    };
+    const claim = (await read('claim')).claim as Claim;
+    let release: WorkerEvent['release'];
+    if (expiry) {
+      child.kill();
+      await child.exited;
+      await child.ended();
+      timeline['process_stopped'] = elapsed();
+    } else {
+      timeline['sigterm'] = elapsed();
+      child.process.kill('SIGTERM');
+      await read('drain_started');
+      child.releaseOne();
+      await read('reply_released');
+      release = (await read('release_acknowledged')).release;
+      await child.next('deregistered');
+      const stopped = await child.next('worker_stopped');
+      const exit = await child.exited;
+      timeline['exit'] = elapsed();
+      if (stopped.callbacks !== 0 || exit.code !== 0) {
+        throw new Error(`the original worker ran ${String(stopped.callbacks)} callbacks and exited with ${String(exit.code ?? exit.signal)}`);
+      }
+    }
+    let calls = 0;
+    const owner = `${queue}-replacement`;
+    timeline['replacement_started'] = elapsed();
+    replacement = background({
+      endpoint,
+      token,
+      taskQueue: queue,
+      workerId: owner,
+      pollTimeoutSeconds: 5,
+      activities: [
+        implementActivity(reservedActivity, async () => {
+          calls++;
+          return REPLACEMENT_RESULT;
+        }) as ActivityImplementation<readonly never[], unknown>,
+      ],
+    });
+    const output = await handle.result({ signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
+    timeline['outcome_recorded'] = elapsed();
+    if (output !== REPLACEMENT_RESULT || calls !== 1) {
+      throw new Error('the replacement did not produce the one expected result');
+    }
+    const cell: Record<string, unknown> = { ...provisionalHistory(await exportHistory(queue, runId), runId, claim, owner) };
+    if (!expiry) {
+      cell['release'] = release;
+      cell['exit_status'] = 0;
+    }
+    cell['timeline_ms'] = timeline;
+    return cell;
+  } finally {
+    child?.kill();
+    await replacement?.stop();
+    await workflows.stop();
+  }
+}
+
 // ---------------------------------------------- cancellation latency cell
 
 async function cancellationCell(): Promise<Record<string, unknown>> {
@@ -935,7 +1031,7 @@ async function cancellationCell(): Promise<Record<string, unknown>> {
 /**
  * Whether a registration offered provisional activity delivery
  * (`activity_delivery_release_v1`) and the Server confirmed it. This worker
- * does not offer it, so the answer selects the base matrix.
+ * offers it to Server 3.79.0 and later. The answer selects the matrix.
  */
 async function negotiation(): Promise<Record<string, boolean>> {
   const queue = queueName('negotiation');
@@ -951,8 +1047,8 @@ async function negotiation(): Promise<Record<string, boolean>> {
       const capabilities = requestBody(init)['capabilities'];
       offered = Array.isArray(capabilities) && capabilities.includes('activity_delivery_release_v1');
       const answer = parseJson(bytes);
-      const accepted = answer['accepted_capabilities'] ?? answer['negotiated_capabilities'];
-      confirmed = Array.isArray(accepted) && accepted.includes('activity_delivery_release_v1');
+      const delivery = record(record(answer['server_capabilities'])?.['activity_delivery_release_v1']);
+      confirmed = delivery?.['supported'] === true && delivery['version'] === 1;
       registered();
     }
     return rebuild(response, bytes);
@@ -1011,12 +1107,16 @@ async function main(argv: readonly string[]): Promise<void> {
     case 'stale_report':
       cell = await recoveryCell(command as RecoveryMode);
       break;
+    case 'shutdown_provisional_delivery':
+    case 'shutdown_provisional_expiry':
+      cell = await provisionalCell(command === 'shutdown_provisional_expiry');
+      break;
     case 'cancellation_latency':
       cell = await cancellationCell();
       break;
     default:
       throw new Error(
-        'usage: driver.ts negotiation | sigterm_drain | terminal_report | shutdown_deregistration | shutdown_expiry | fenced_worker_release | stale_report | cancellation_latency',
+        'usage: driver.ts negotiation | sigterm_drain | terminal_report | shutdown_deregistration | shutdown_expiry | shutdown_provisional_delivery | shutdown_provisional_expiry | fenced_worker_release | stale_report | cancellation_latency',
       );
   }
   process.stdout.write(`${JSON.stringify(cell)}\n`);

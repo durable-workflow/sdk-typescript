@@ -19,7 +19,7 @@ import {
   ReleaseRefused,
 } from '../scripts/check-release.ts';
 import { candidateEvidence } from '../scripts/release-candidate.ts';
-import { DECODE_CASES, receiptVersions, releaseReceiptProblems, REPLAY_CASES } from '../scripts/receipts.ts';
+import { DECODE_CASES, LIFECYCLE_CASES, lifecycleProblems, receiptVersions, releaseReceiptProblems, REPLAY_CASES } from '../scripts/receipts.ts';
 
 const root = join(import.meta.dirname, '..');
 const released = { name: '@durable-workflow/sdk', version: '1.2.3', private: false };
@@ -313,6 +313,15 @@ test('the last release has complete receipts, and no older one has any', () => {
   assert.ok(earlier.length <= 1, `receipts of ${earlier.join(', ')}`);
   const problems = earlier.flatMap((version) => releaseReceiptProblems(join(root, 'conformance', 'receipts', version), version).map((problem) => `${version}: ${problem}`));
   assert.deepEqual(problems, []);
+});
+
+test('a lifecycle receipt has every case of the worker that confirms its activities, or of the one that does not', () => {
+  const receipt = (names: readonly string[]) => ({ cases: Object.fromEntries(names.map((name) => [name, {}])) });
+  const confirming = LIFECYCLE_CASES.map((name) => name.replace('shutdown_deregistration', 'shutdown_provisional_delivery').replace('shutdown_expiry', 'shutdown_provisional_expiry'));
+  assert.deepEqual(lifecycleProblems(receipt(LIFECYCLE_CASES)), []);
+  assert.deepEqual(lifecycleProblems(receipt(confirming)), []);
+  assert.deepEqual(lifecycleProblems(receipt(confirming.filter((name) => name !== 'shutdown_provisional_expiry'))), ['worker lifecycle: shutdown_provisional_expiry did not run']);
+  assert.equal(lifecycleProblems(undefined).length, LIFECYCLE_CASES.length);
 });
 
 test('the evidence command exits 1 and names the missing receipt', async () => {

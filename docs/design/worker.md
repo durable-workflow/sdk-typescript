@@ -84,8 +84,8 @@ advertises that descriptor, and receives workflow-task payloads as Avro
 JSON; the transport turns them back into binary before the worker reads
 them. Activity results, failure and heartbeat details, workflow command
 payloads and query results go out as Avro JSON where the Server advertises
-the worker routes. The activity-arguments projection needs provisional
-activity delivery, which this worker does not declare.
+the worker routes. Activity arguments arrive binary: this worker does not
+declare the activity-arguments projection.
 [Payloads](payloads.md#avro-json-payloads) has the rules.
 
 Decoding failures:
@@ -262,6 +262,7 @@ SDKs share these rules.
 
 | Request | Sent again until |
 | --- | --- |
+| Confirmation that a reserved activity starts | The reservation ends. |
 | Activity result or failure | The attempt's lease ends. The end is the time between two times of the Server's clock, counted from when the request was sent, and each accepted heartbeat moves it. |
 | Workflow task completion or failure, history page | The task's lease ends. |
 | Status of a cancelled attempt | The attempt's lease ends, and for at least a minute. |
@@ -662,6 +663,27 @@ implementation. The function receives an `ActivityContext`:
   session), before reporting the attempt's outcome; see
   [Worker sessions](#worker-sessions).
 
+### Confirmation
+
+On Server 3.79.0 and later, a worker with activities declares
+`activity_delivery_release_v1`. A poll's answer with `admission_required: true`
+only reserves the activity: no attempt has started. The worker posts `admit` with
+the attempt, its `lease_owner` and the registration token that polled, and runs the
+activity only after the answer `admitted`, with the lease that the answer names. It
+sends the same request again while an answer is missing or decides nothing, until the
+reservation ends; the Server answers a repeated one with the same attempt. After a
+refusal (409) nothing runs here, and the Server offers the activity again as the same
+attempt number. A worker that is stopping posts `release` instead.
+
+So a worker that stands still when its poll is answered uses up no attempt
+(https://github.com/durable-workflow/sdk-typescript/issues/236). Session activities
+arrive without the field and have started.
+
+The worker declares it only if discovery (`GET /api/cluster/info`) has
+`activity_delivery_release_v1` version 1 and `cancellation_scopes.late_delivery`. Earlier
+Servers refuse to start a reserved step of a shield in a cancelled run
+(https://github.com/durable-workflow/server/issues/2227), and that step would never run.
+
 Outcomes:
 
 - a returned value is encoded and sent to `complete`;
@@ -772,8 +794,7 @@ their work here:
   capabilities, which a scoped or grouped local activity needs; those
   shapes are refused instead (see
   [authoring-model.md](authoring-model.md#local-activities));
-- provisional activity delivery (`activity_delivery_release_v1`), and with
-  it the Avro JSON activity-arguments projection;
+- the Avro JSON activity-arguments projection;
 - activity-workflow continuations and carried polls.
 
 ## Tests
@@ -834,6 +855,9 @@ their work here:
   details, a start-to-close timeout, an unregistered activity, and the
   claims abandoned on a refused renewal, a
   run cancellation and shutdown.
+- `test/worker/activity-confirmation.test.ts` and
+  `test/integration/frozen-worker.integration.ts`: the confirmation of reserved
+  activities, and a worker process that is frozen while it polls.
 - `test/worker/heartbeat-resume.test.ts`: the declared
   `activity_heartbeat_resume`, the checkpoint a retry reads, `null` on a
   first attempt, a claim without the fields, and the inconsistent claims
