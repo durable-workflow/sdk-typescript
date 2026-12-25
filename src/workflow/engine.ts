@@ -3225,13 +3225,24 @@ class RunCore {
       return;
     }
     scope.cancelCalled = true;
-    const alreadyRequested = scope.requested;
+    const alreadyRequested = scope.requested || this.#requestedAhead(scope);
     if (!alreadyRequested) {
       scope.requested = true;
       scope.reason = reason ?? null;
       scope.cleanupTimeoutSeconds = seconds ?? null;
     }
     this.#slots.push({ type: 'request-cancel', scope, alreadyRequested });
+  }
+
+  /**
+   * Whether history requests the scope's cancellation ahead of the cursor, but
+   * before a message that the workflow has seen already. A replay applies the
+   * messages of tasks without a step together. The run that got them one by
+   * one knew of the request, so its `cancel()` was no step.
+   */
+  #requestedAhead(scope: ScopeState): boolean {
+    const request = this.#index.all('CancellationScopeRequested', scope.id).find(({ sequence }) => sequence > this.#cursor);
+    return request !== undefined && [...this.#appliedAhead].some((sequence) => sequence > request.sequence);
   }
 
   refuseOperation(message: string): never {
