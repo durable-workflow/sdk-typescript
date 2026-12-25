@@ -16,6 +16,13 @@
   still until the worker had ended, up to 25 seconds by default, although other workers were
   free. The worker does such a task now, or gives it back. It still takes no new work, and an
   idle worker stops as fast as before.
+- **A signal that arrives while a workflow returns no longer stops the run for good.** If a
+  signal came during the run's last workflow task, and that task also recorded a step such as
+  `ctx.sideEffect()`, the signal's handler ran after the return. If it called `scope.cancel()`
+  or started a step, the task failed on every attempt, and the run stayed open. The run ends
+  with its result now. `scope.cancel()` does nothing at that point, and a step throws an
+  `ApplicationFailure` of the type `WorkflowEnded` in the handler. Runs that stand still for
+  this reason go on after the upgrade.
 - **A cancellation now reaches child workflows too.** If a run was cancelled while it waited for
   a child, the child ran on. The same happened to the children of a cancelled scope, and to the
   other children of a group with `cancel_remaining` after a failure. They're cancelled now, as
@@ -30,6 +37,11 @@
   signal's handler cancels a scope, and another worker then took the run over, its tasks could
   fail with a `NondeterminismError` until the cleanup time was over. Runs that 0.7.0 recorded go
   on.
+- **A run that was cancelled at a group with a child keeps its cleanup.** If a run was cancelled
+  at `ctx.all([activity, child])`, or at another group with a child behind another step, and a
+  worker then replayed it from the start, its tasks failed with a `NondeterminismError`. The rest
+  of the cleanup never ran. In 0.7.0 that took a child with the policy `try_cancel`. Runs that
+  0.7.0 recorded go on.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
