@@ -41,6 +41,11 @@
 - **A scope where history has another step is reported as nondeterminism.** After a change of
   the code, the worker asked the Server to open the scope there, was refused, and tried again
   without end.
+- **A local activity beside a side effect ends in the same order on replay.** In
+  `Promise.all([ctx.localActivity(price), ctx.sideEffect(now)])` the first run saw the local
+  activity end first, and a replay the side effect. After a worker restart the run could stop
+  with a `NondeterminismError`. The side effect ends first now. If its branch then starts
+  another step while the local activity is open, the task is refused with the reason.
 - **`nonRetryableErrorTypes` of a local activity ignores spaces at the ends of a type,** as it
   does for other activities.
 - **A long run replays faster.** The time of a cold replay now grows with the length of the

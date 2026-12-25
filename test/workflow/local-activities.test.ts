@@ -217,6 +217,40 @@ for (const mode of ['warm', 'cold'] as const) {
       await replayed(definition as Definition, history);
     });
 
+    // A replay settles a side effect at its call and a local activity at its
+    // recorded end, so the first run has to do the same.
+    for (const [name, both, expected] of [
+      ['in Promise.all', (branches) => Promise.all(branches.map((branch) => branch())), ['side effect', 'version', 'charged']],
+      ['in Promise.race', async ([charged, other]) => void (await Promise.race([charged(), other()])), ['side effect']],
+    ] as Array<[string, (branches: [() => Promise<unknown>, () => Promise<unknown>]) => Promise<unknown>, string[]]>) {
+      test(`a local activity beside a side effect ends after it: ${name}`, async () => {
+        const definition = defineWorkflow('test.local.beside', async (ctx) => {
+          const order: string[] = [];
+          await both([
+            async () => {
+              await ctx.localActivity(charge, 1);
+              order.push('charged');
+            },
+            async () => {
+              await ctx.sideEffect(() => 1);
+              order.push('side effect');
+              if (name === 'in Promise.all') {
+                await ctx.getVersion('later', 0, 1);
+                order.push('version');
+              }
+            },
+          ]);
+          return order.slice();
+        });
+        const routes = localRoutes((request) => completed(request.arguments[0]));
+        const { results, history } = await drive(definition as Definition, [], runOptions(routes), mode);
+        assert.equal(routes.requests.length, 1);
+        assert.deepEqual(results[0]?.outcome === 'completed' ? results[0].result : results[0], expected);
+        const replay = await replayed(definition as Definition, history);
+        assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, expected);
+      });
+    }
+
     test('a local activity runs after the update of its task', async () => {
       const definition = defineWorkflow('test.local.update', async (ctx) => {
         const order: string[] = [];
