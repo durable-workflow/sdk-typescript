@@ -37,7 +37,7 @@ Server. Start one with SQLite and point the suite at it:
 ```bash
 docker run -d --rm --name dw-server -p 127.0.0.1:8080:8080 \
   -e DW_AUTH_DRIVER=token -e DW_AUTH_TOKEN=dev-token \
-  ghcr.io/durable-workflow/server:3.77.1
+  ghcr.io/durable-workflow/server:3.78.0
 DW_SERVER_URL=http://127.0.0.1:8080 DW_SERVER_TOKEN=dev-token npm run test:integration
 ```
 
