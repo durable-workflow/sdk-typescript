@@ -45,7 +45,11 @@
   `Promise.all([ctx.localActivity(price), ctx.sideEffect(now)])` the first run saw the local
   activity end first, and a replay the side effect. After a worker restart the run could stop
   with a `NondeterminismError`. The side effect ends first now. If its branch then starts
-  another step while the local activity is open, the task is refused with the reason.
+  another step while the local activity is open, the task is refused with the reason. The same
+  goes for a condition that was already true when it was called before the local activity.
+- **A local activity has run when a scope opens behind it.** If a workflow called a local
+  activity and opened a cancellation scope before it awaited the activity, and a signal came
+  with that task, the worker sent the activity without a result.
 - **`nonRetryableErrorTypes` of a local activity ignores spaces at the ends of a type,** as it
   does for other activities.
 - **A long run replays faster.** The time of a cold replay now grows with the length of the

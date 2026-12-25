@@ -251,6 +251,54 @@ for (const mode of ['warm', 'cold'] as const) {
       });
     }
 
+    for (const first of ['charged', 'ready'] as const) {
+      test(`a local activity and a condition that is already true end in the order they were called: ${first} first`, async () => {
+        const definition = defineWorkflow('test.local.true', async (ctx) => {
+          const order: string[] = [];
+          const branches = {
+            charged: () => ctx.localActivity(charge, 1).then(() => order.push('charged')),
+            ready: () => ctx.condition('ready', () => true).then(() => order.push('ready')),
+          };
+          await Promise.all([branches[first](), branches[first === 'ready' ? 'charged' : 'ready']()]);
+          return order;
+        });
+        const routes = localRoutes((request) => completed(request.arguments[0]));
+        const { results, history } = await drive(definition as Definition, [], runOptions(routes), mode);
+        const expected = first === 'ready' ? ['ready', 'charged'] : ['charged', 'ready'];
+        assert.deepEqual(results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: unknown }).result : results.at(-1), expected);
+        const replay = await replayed(definition as Definition, history);
+        assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, expected);
+      });
+    }
+
+    test('a local activity has run before the checkpoint of a scope that opens behind it, also with a signal on hand', async () => {
+      const definition = defineWorkflow('test.local.checkpoint', async (ctx) => {
+        const order: string[] = [];
+        ctx.setSignalHandler(note, (text) => {
+          order.push(text);
+        });
+        await ctx.activity(ship, 1);
+        const charged = ctx.localActivity(charge, 1);
+        await ctx.cancellationScope((scope) => scope.sideEffect(() => 1));
+        order.push('scope');
+        order.push(`charged ${await charged}`);
+        return order;
+      });
+      const routes = localRoutes((request) => completed(request.arguments[0]));
+      const sent: unknown[] = [];
+      const { checkpoint } = routes;
+      routes.checkpoint = async (request) => {
+        sent.push(...request.commands.map((command) => [command.type, command['outcome']]));
+        return checkpoint?.(request) as never;
+      };
+      const { results, history } = await drive(definition as Definition, [(h) => h.complete(1, 'one').signal('note', ['noted'])], runOptions(routes), mode);
+      assert.deepEqual(sent, [['record_local_activity', 'completed']]);
+      const live = results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: string[] }).result : results.at(-1);
+      assert.deepEqual(live, ['noted', 'scope', 'charged 1']);
+      const replay = await replayed(definition as Definition, history);
+      assert.deepEqual(replay.outcome === 'completed' ? replay.result : null, live);
+    });
+
     test('a local activity runs after the update of its task', async () => {
       const definition = defineWorkflow('test.local.update', async (ctx) => {
         const order: string[] = [];

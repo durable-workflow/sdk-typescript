@@ -276,6 +276,8 @@ interface DueLocal {
   readonly sequence: number;
   readonly command: Command;
   readonly run: NonNullable<WorkflowTaskRoutes['runLocalActivity']>;
+  /** Hands its outcome to workflow code, once it has run. */
+  end: (() => void) | null;
 }
 
 interface ConditionState {
@@ -1554,9 +1556,9 @@ class RunCore {
   /** The messages applied before the history cursor reached them. */
   readonly #appliedAhead = new Set<number>();
   /**
-   * Local activities that this task called and hasn't run yet. They run when
-   * workflow code waits, because a replay settles the side effects and
-   * versions beside them first too.
+   * Local activities that this task called and workflow code hasn't seen the
+   * end of. It sees them when it waits, because a replay settles the side
+   * effects and versions beside them first too.
    */
   #dueLocals: DueLocal[] = [];
   /** Local activities by sequence, until history's terminal event for them is applied. */
@@ -1768,10 +1770,18 @@ class RunCore {
         continue;
       }
       if (this.#dueLocals.length > 0 && !this.#poisoned() && (this.#heldSlots.length > 0 || !this.#aheadOfLocals())) {
+        if (this.#nameTrueConditions((this.#dueLocals[0] as DueLocal).sequence)) {
+          await this.#settleTurn();
+          continue;
+        }
         this.#enterTurnOf(undefined);
-        if (!(await this.#runDueLocal())) {
+        const due = this.#dueLocals[0] as DueLocal;
+        if (!(await this.#runLocals([due]))) {
           break;
         }
+        this.#dueLocals.shift();
+        due.end?.();
+        this.#resettle = true;
         await this.#settleTurn();
         continue;
       }
@@ -2013,14 +2023,16 @@ class RunCore {
   /**
    * At the end of history: names each open condition that is true, and in a
    * race only the first one in member order. The workflow goes on from them in
-   * this task. Returns whether it goes on.
+   * this task. Before a local activity runs, that's only the conditions opened
+   * `before` it: a replay goes by history. Returns whether it goes on.
    */
-  #nameTrueConditions(): boolean {
+  #nameTrueConditions(before = Infinity): boolean {
     if (this.#readOnly || this.#completion !== null || this.#closed || this.#deliveryHeld) {
       return false;
     }
-    this.#trueConditions.push(...this.#namedAtOnce.splice(0));
-    const open = [...this.#messageWaits].filter((op) => op.condition !== null && op.seq !== null && !op.condition.done).sort((left, right) => (left.seq as number) - (right.seq as number));
+    this.#trueConditions.push(...this.#namedAtOnce.filter(({ seq }) => (seq as number) < before));
+    this.#namedAtOnce = this.#namedAtOnce.filter(({ seq }) => (seq as number) >= before);
+    const open = [...this.#messageWaits].filter((op) => op.condition !== null && op.seq !== null && op.seq < before && !op.condition.done).sort((left, right) => (left.seq as number) - (right.seq as number));
     const decided = new Set<CombinatorState>();
     const thrown: Array<{ op: OpState; error: unknown }> = [];
     for (const op of open) {
@@ -4460,6 +4472,10 @@ class RunCore {
           this.#hold(slots.slice(index));
           return;
         }
+        if (!(await this.#runLocals(this.#dueLocals))) {
+          this.#dueLocals = [];
+          return;
+        }
         await this.#commitScope(slot.scope);
         continue;
       }
@@ -4997,7 +5013,7 @@ class RunCore {
     this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), () => {
       local.acknowledged = true;
     });
-    this.#dueLocals.push({ slot, sequence, command: base, run });
+    this.#dueLocals.push({ slot, sequence, command: base, run, end: null });
     return true;
   }
 
@@ -5053,9 +5069,24 @@ class RunCore {
     return CANCELLATION_EVENTS.has(type) && this.#scopes.find(({ id }) => id !== null && id === payload['scope_id'])?.delivered !== true;
   }
 
-  /** Runs the local activity that was called first, and settles it; false when the run was disposed or cancelled meanwhile. */
-  async #runDueLocal(): Promise<boolean> {
-    const { slot, sequence, command, run } = this.#dueLocals.shift() as DueLocal;
+  /**
+   * Runs the local activities that workflow code has called. A scope that
+   * opens behind them needs it: the checkpoint before it carries their
+   * outcomes. Workflow code sees them when it waits, as on replay. False when
+   * the task ends at one of them.
+   */
+  async #runLocals(locals: readonly DueLocal[]): Promise<boolean> {
+    for (const due of locals) {
+      if (due.end === null && !(await this.#runLocal(due))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Runs a local activity in this process. False when its task ends without going on: the worker stops, or the Server cancelled it. */
+  async #runLocal(due: DueLocal): Promise<boolean> {
+    const { slot, sequence, command, run } = due;
     const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) });
     if (this.#disposed) {
       return false;
@@ -5070,12 +5101,11 @@ class RunCore {
       return false;
     }
     if (fields['outcome'] === 'completed') {
-      settle(slot.promise, true, this.#recordedValue(fields['result']));
+      due.end = () => settle(slot.promise, true, this.#recordedValue(fields['result']));
     } else {
       const eventType = fields['outcome'] === 'timed_out' ? 'ActivityTimedOut' : 'ActivityFailed';
-      settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType, (value) => this.#recordedValue(value)));
+      due.end = () => settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType, (value) => this.#recordedValue(value)));
     }
-    this.#resettle = true;
     return true;
   }
 
