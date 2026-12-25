@@ -37,6 +37,11 @@
   or a condition and then opened a scope, without awaiting the wait first, was refused, and the
   run stood still. On Server 3.79.0 the scope opens. On an older Server the refusal names the
   version.
+- **A run that was cancelled at a group with a child keeps its cleanup.** If a run was cancelled
+  at `ctx.all([activity, child])`, or at another group with a child behind another step, and a
+  worker then replayed it from the start, its tasks failed with a `NondeterminismError`. The rest
+  of the cleanup never ran. In 0.7.0 that took a child with the policy `try_cancel`. Runs that
+  0.7.0 recorded go on.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
