@@ -55,6 +55,7 @@ let listenInternal: (promise: DurablePromise<unknown>, listener: Listener) => vo
 let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
 let watchInternal: (promise: DurablePromise<unknown>, onObserved: (() => void) | null) => void;
+let onReceivedInternal: (promise: DurablePromise<unknown>, listener: () => void) => void;
 let abandonInternal: (promise: DurablePromise<unknown>) => void;
 let orderInternal: (promise: DurablePromise<unknown>) => { made: number; passed: number };
 /** Counts promises made and awaits passed, to tell which came first. */
@@ -75,6 +76,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
   #listeners: Listener[] | null = [];
   #consumed = false;
   #onObserved: (() => void) | null = null;
+  #onReceived: (() => void) | null = null;
   readonly #made = ++clock;
   #passed = 0;
   #ignored = false;
@@ -125,7 +127,20 @@ export class DurablePromise<T> implements PromiseLike<T> {
       }
       // An abandoned promise (its run was disposed) never settles.
     });
-    return inner.then(onFulfilled, onRejected);
+    // The listener runs right before the code that goes on with the outcome.
+    return inner.then(
+      (value) => {
+        this.#onReceived?.();
+        return typeof onFulfilled === 'function' ? onFulfilled(value) : (value as unknown as R1);
+      },
+      (reason: unknown) => {
+        this.#onReceived?.();
+        if (typeof onRejected === 'function') {
+          return onRejected(reason);
+        }
+        throw reason;
+      },
+    );
   }
 
   /** Attaches a rejection handler, like a native promise's `catch`. */
@@ -182,6 +197,9 @@ export class DurablePromise<T> implements PromiseLike<T> {
     });
     watchInternal = (promise, onObserved) => {
       promise.#onObserved = onObserved;
+    };
+    onReceivedInternal = (promise, listener) => {
+      promise.#onReceived = listener;
     };
     abandonInternal = (promise) => {
       promise.#reactions = null;
@@ -245,6 +263,11 @@ export function onText(promise: DurablePromise<unknown>, listener: () => void): 
 /** Calls `onObserved` whenever workflow code or a combinator starts to observe the promise; null stops that. */
 export function watch(promise: DurablePromise<unknown>, onObserved: (() => void) | null): void {
   watchInternal(promise, onObserved);
+}
+
+/** Calls `listener` each time workflow code goes on with the promise's outcome. */
+export function onReceived(promise: DurablePromise<unknown>, listener: () => void): void {
+  onReceivedInternal(promise, listener);
 }
 
 export function inspect(promise: DurablePromise<unknown>): { settled: boolean; fulfilled: boolean; value: unknown } {

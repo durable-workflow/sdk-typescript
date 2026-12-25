@@ -33,6 +33,11 @@
   name of a workflow or activity. It showed such a run as `workflow_replay_blocked` and
   waited up to five minutes between attempts instead of one. The worker sends a `reason` with
   each failed task now, and the Server goes by that.
+- **`ctx.now()` reads the same time on replay if something else ended meanwhile.** If an activity,
+  a timer or a child workflow that nobody had awaited ended while a workflow task ran a local
+  activity or delivered a cancellation, a replay read that later time, and the first run
+  hadn't. A run whose steps depended on it could stop with a `NondeterminismError`. The time
+  moves only with results that the workflow has gone on with now. Runs of 0.7.0 go on.
 - **An update no longer stops a run whose task ended early.** If a workflow task got an update
   and delivered the cancellation of a scope, and then ended before the Server had its
   result, the next attempt left out the update's answer. The Server refused each attempt
