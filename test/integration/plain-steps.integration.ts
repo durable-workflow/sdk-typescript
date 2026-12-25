@@ -4,11 +4,13 @@
 import assert from 'node:assert/strict';
 import { before, describe, test } from 'node:test';
 
-import { ApplicationFailure, defineActivity, defineSignal, defineWorkflow, fromEnvelope, implementActivity, replay, type WorkflowContext } from '../../src/index.ts';
+import { ApplicationFailure, defineActivity, defineSignal, defineWorkflow, fromEnvelope, implementActivity, replay, withActivityOptions, type WorkflowContext } from '../../src/index.ts';
 import { client, control, eventTypes, eventually, history, skip, unique, withWorker } from './support.ts';
 
 const quick = defineActivity<[string], string>('plain.quick');
 const long = defineActivity<[], string>('plain.long', { startToCloseTimeout: 120 });
+/** The Server delivers the cancellation only when this activity has stopped. */
+const stopsFirst = withActivityOptions(long, { cancellationPolicy: 'wait_cancellation_completed' });
 const go = defineSignal<[]>('plain.go');
 const child = defineWorkflow('plain.child', async (ctx) => ctx.sleep(120));
 
@@ -52,6 +54,21 @@ const waiting: Record<string, Shape> = {
     ends: { ActivityCancelled: 2 },
   },
   'Promise.race': { run: (ctx) => Promise.race([ctx.activity(long), ctx.sleep(120)]), after: { ActivityStarted: 1 }, ends: { ActivityCancelled: 1, TimerCancelled: 1 } },
+  'an activity that has to stop first, and a timer': {
+    run: (ctx) => Promise.all([ctx.activity(stopsFirst), ctx.sleep(120)]),
+    after: { ActivityStarted: 1 },
+    ends: { ActivityCancelled: 1, TimerCancelled: 1 },
+  },
+  'a timer, a signal and an activity that has to stop first': {
+    run: (ctx) => Promise.race([ctx.sleep(120), ctx.waitForSignal(go), ctx.activity(stopsFirst)]),
+    after: { ActivityStarted: 1, SignalWaitOpened: 1 },
+    ends: { ActivityCancelled: 1, TimerCancelled: 1 },
+  },
+  'two activities that have to stop first': {
+    run: (ctx) => Promise.all([ctx.activity(stopsFirst), ctx.activity(stopsFirst)]),
+    after: { ActivityStarted: 2 },
+    ends: { ActivityCancelled: 2 },
+  },
   'a group beside a step': {
     run: (ctx) => Promise.all([ctx.all([ctx.activity(long), ctx.sleep(120)]), ctx.activity(long)]),
     after: { ActivityStarted: 2 },

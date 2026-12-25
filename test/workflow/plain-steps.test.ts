@@ -154,6 +154,111 @@ describe("The run's cancellation while a workflow awaits several steps", () => {
     assert.deepEqual(ends(await replay(workflow(body), events.map((event, index) => ({ ...event, sequence: index + 1 })))), 'undone');
   });
 
+  describe('while the Server waits for an activity to stop', () => {
+    const slow = defineActivity<[], string>('test.slow', { cancellationPolicy: 'wait_cancellation_completed' });
+    const orders: Record<string, (ctx: WorkflowContext) => Array<PromiseLike<unknown>>> = {
+      'the activity first': (ctx) => [ctx.activity(slow), ctx.sleep(60), ctx.waitForSignal(go)],
+      'the activity last': (ctx) => [ctx.sleep(60), ctx.waitForSignal(go), ctx.activity(slow)],
+    };
+    const combinators: Record<string, (steps: Array<PromiseLike<unknown>>) => Promise<unknown>> = {
+      all: (steps) => Promise.all(steps),
+      race: (steps) => Promise.race(steps),
+      allSettled: async (steps) => {
+        const [first] = await Promise.allSettled(steps);
+        throw first?.status === 'rejected' ? first.reason : new Error('not cancelled');
+      },
+    };
+    for (const [order, steps] of Object.entries(orders)) {
+      for (const [name, combine] of Object.entries(combinators)) {
+        for (const stops of ['is cancelled', 'finishes']) {
+          test(`${name}, ${order}, which ${stops}: the workflow sees the delivery, and its cleanup runs`, async () => {
+            const definition = workflow(async (ctx) => {
+              try {
+                await combine(steps(ctx));
+                return 'not cancelled';
+              } catch (error) {
+                assert.ok(error instanceof CancelledError, String(error));
+                return await ctx.activity(work, 'undo');
+              }
+            });
+            for (const mode of ['warm', 'cold'] as const) {
+              let held = true;
+              const base = stubRoutes();
+              const routes: WorkflowTaskRoutes = { ...base, deliverRunCancellation: (request) => (held ? { delivered: false } : (base.deliverRunCancellation as NonNullable<WorkflowTaskRoutes['deliverRunCancellation']>)(request)) };
+              const sequence = order === 'the activity first' ? 1 : 3;
+              const timer = order === 'the activity first' ? 2 : 1;
+              const { results, history } = await drive(
+                definition,
+                [
+                  (h) => h.requestRunCancellation('stop'),
+                  (h) => {
+                    held = false;
+                    h.add('ActivityCancelled', { sequence, activity_type: 'test.slow', workflow_command_id: h.runCancellation });
+                    h.add('TimerCancelled', { sequence: timer, delay_seconds: 60, workflow_command_id: h.runCancellation });
+                    if (stops === 'finishes') {
+                      h.complete(sequence, 'finished after all');
+                    }
+                    h.add('ActivityCancellationAcknowledged', { sequence });
+                  },
+                  (h) => h.complete(4, 'undone'),
+                ],
+                options({ routes }),
+                mode,
+              );
+              assert.deepEqual(sent(results[1] as ActivationResult), []);
+              assert.deepEqual(sent(results[2] as ActivationResult), ['deliver-cancellation 1', 'schedule_activity 4'], `${mode} ${JSON.stringify(results[2])}`);
+              assert.deepEqual(ends(results[3]), 'undone');
+              assert.deepEqual(ends(await replay(definition, history.events)), 'undone');
+            }
+          });
+        }
+      }
+    }
+  });
+
+  test('a held delivery that succeeds is asked for once, also if the task reads history again', { timeout: 10_000 }, async () => {
+    const slow = defineActivity<[], string>('test.slow', { cancellationPolicy: 'wait_cancellation_completed' });
+    const definition = workflow(async (ctx) => {
+      const branch = async (step: PromiseLike<unknown>): Promise<unknown> => {
+        try {
+          return await step;
+        } catch (error) {
+          assert.ok(error instanceof CancelledError, String(error));
+          return await ctx.activity(work, 'undo');
+        }
+      };
+      return await Promise.all([branch(ctx.activity(slow)), branch(ctx.activity(slow))]);
+    });
+    let held = true;
+    let asked = 0;
+    const history = new History();
+    const base = stubRoutes();
+    const routes: WorkflowTaskRoutes = {
+      ...base,
+      deliverRunCancellation: ({ awaited, sequence, call_kind }) => {
+        if (held) {
+          return { delivered: false };
+        }
+        if (++asked === 1) {
+          history.add('CooperativeCancellationDelivered', { workflow_command_id: history.runCancellation, sequence, call_kind, sequence_span: 1, operation_sequence_span: 1, awaited });
+        }
+        return asked < 5 ? { delivered: true } : { delivered: false };
+      },
+      recordedSince: async (length: number) => structuredClone(history.events.slice(length)),
+    };
+    const stop = (h: History): void => {
+      held = false;
+      for (const sequence of [1, 2]) {
+        h.add('ActivityCancelled', { sequence, activity_type: 'test.slow', workflow_command_id: h.runCancellation });
+      }
+      h.complete(1, 'finished after all');
+      h.add('ActivityCancellationAcknowledged', { sequence: 1 }).add('ActivityCancellationAcknowledged', { sequence: 2 });
+    };
+    const { results } = await drive(definition, [(h) => h.requestRunCancellation('stop'), stop], options({ routes }), 'warm', undefined, history);
+    assert.equal(asked, 1);
+    assert.deepEqual(sent(results[2] as ActivationResult).slice(-2), ['schedule_activity 3', 'schedule_activity 4'], JSON.stringify(results[2]));
+  });
+
   test('steps that were never sent are not started to be cancelled', async () => {
     const body: Body = async (ctx) => {
       await ctx.activity(work, 'first');

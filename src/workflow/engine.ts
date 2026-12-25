@@ -6614,8 +6614,12 @@ class RunCore {
     if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#unsentSteps().length > 0 || !this.#endsWait(event)) {
       return null;
     }
+    // This task has delivered it already, and read the history that has it.
+    if (this.#history.slice(this.#cursor).some(({ event_type: type }) => type === 'CooperativeCancellationDelivered')) {
+      return null;
+    }
     const boundary = this.#heldRunBoundary() ?? this.#overtakenRunBoundary();
-    return boundary !== null && this.#ends(boundary, event) ? this.#deliverRun(boundary, null) : null;
+    return boundary !== null && this.#boundaries(this.rootScope, false).some((wait) => this.#ends(wait, event)) ? this.#deliverRun(boundary, null) : null;
   }
 
   /**
@@ -6666,10 +6670,10 @@ class RunCore {
     );
   }
 
-  /** Whether `event`, just taken from history, fences the wait at which Native holds the run's delivery. */
+  /** Whether `event`, just taken from history, fences one of the waits at which Native holds the run's delivery. */
   #fencedByHeldDelivery(event: HistoryEvent): boolean {
-    const held = event.payload['cancellation_scope'] === undefined ? this.#heldRunBoundary() : null;
-    return held !== null && boundaryOps(held).some((op) => op.seq === event.payload['sequence']);
+    const held = event.payload['cancellation_scope'] === undefined && this.#heldRunBoundary() !== null;
+    return held && this.#boundaries(this.rootScope, false).flatMap(boundaryOps).some((op) => op.seq === event.payload['sequence']);
   }
 
   /** The boundary that `delivery` names, if the workflow waits there now with that cancellation pending. */
