@@ -92,7 +92,7 @@ import {
   type CallOptions,
 } from './references.ts';
 import { HistoryIndex, type IndexedEvent } from './history-index.ts';
-import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
+import { checkStagedPatchIds, refuseUndeclaredPatches, TurnCursor, turnListProblem, undeclaredPatch, type WorkflowTaskTurn, type WorkflowTurns } from './turns.ts';
 import { newSaga, type Saga } from './saga.ts';
 import { snapshot } from './snapshot.ts';
 
@@ -381,7 +381,7 @@ type Slot =
   | { type: 'stream'; directive: Record<string, unknown>; label: string }
   | { type: 'external-signal'; promise: DurablePromise<unknown>; command: Command; label: string }
   | { type: 'local'; promise: DurablePromise<unknown>; activityType: string; args: unknown[]; fields: Record<string, unknown>; label: string }
-  | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number; staged: boolean }
+  | { type: 'version'; promise: DurablePromise<unknown>; changeId: string; min: number; max: number; staged: boolean; patch: boolean }
   | {
       type: 'update';
       updateId: string;
@@ -666,6 +666,9 @@ export type UpdateValidation =
 export type SearchAttributeType = 'string' | 'keyword' | 'keyword_list' | 'int' | 'float' | 'bool' | 'datetime';
 
 const SEARCH_ATTRIBUTE_TYPES: ReadonlySet<string> = new Set(['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime']);
+
+/** Ends every refusal of steps that are awaited at once. */
+const IGNORE_ADVICE = "A .then() or .catch() on a step counts as waiting for it: for a step that the workflow doesn't wait for, call .ignore() instead";
 
 /** The steps that a workflow can await beside others without `ctx.all()`. */
 const PLAIN_KINDS: ReadonlySet<OpKind> = new Set(['activity', 'timer', 'child', 'signal']);
@@ -3698,7 +3701,7 @@ class RunCore {
     }
     const promise = this.#track(new DurablePromise<unknown>());
     this.#versions.set(changeId, { promise, staged: declared });
-    this.#slots.push({ type: 'version', promise, changeId, min, max, staged: declared });
+    this.#slots.push({ type: 'version', promise, changeId, min, max, staged: declared, patch });
     return promise;
   }
 
@@ -4527,15 +4530,15 @@ class RunCore {
     if (waiting.length < 2 || (scopes.size === 1 && this.#runCancellationWaits())) {
       return; // the run's cancellation ends every wait of a scope, so none of them is recorded beside another
     }
-    const alone = waiting.map((waitable) => this.#waitsAlone(waitable)).find((advice) => advice !== null) ?? (scopes.size > 1 ? 'Wait in one cancellation scope at a time, or start a child workflow for each' : null);
-    if (alone === null && !this.#lacks('awaited_steps')) {
+    const advice = this.#adviceFor(waiting) ?? (scopes.size > 1 ? 'Wait in one cancellation scope at a time, or start a child workflow for each' : null);
+    if (advice === null && !this.#lacks('awaited_steps')) {
       return;
     }
     const names = waiting.map(({ label }) => label).join(' and ');
     throw this.#poison(
-      alone === null
-        ? new WorkflowShapeError('unsupported_capability', `workflow code is waiting on ${names} at once, for example with Promise.all. That needs Server ${AWAITED_STEPS_SERVER_VERSION} or later. Use ctx.all, ctx.allSettled, ctx.race or ctx.any, which this Server takes`, 'awaited_steps')
-        : new WorkflowShapeError('ungrouped_concurrent_await', `workflow code is waiting on ${names} at once outside an SDK combinator. ${alone}`),
+      advice === null
+        ? new WorkflowShapeError('unsupported_capability', `workflow code is waiting on ${names} at once, for example with Promise.all. That needs Server ${AWAITED_STEPS_SERVER_VERSION} or later. Use ctx.all, ctx.allSettled, ctx.race or ctx.any, which this Server takes. ${IGNORE_ADVICE}`, 'awaited_steps')
+        : new WorkflowShapeError('ungrouped_concurrent_await', `workflow code is waiting on ${names} at once outside an SDK combinator. ${advice}. ${IGNORE_ADVICE}`),
     );
   }
 
@@ -4545,19 +4548,21 @@ class RunCore {
   }
 
   /**
-   * What to write instead when `waitable` can't be awaited beside another
-   * wait, or null for one that can: an activity, a timer, a child workflow, a
-   * signal, or a group or race of them.
+   * What to write instead when `waiting` has something that can't be awaited
+   * beside another wait, or null when it has only what can: activities,
+   * timers, child workflows, signals, and groups and races of them.
    */
-  #waitsAlone({ promise, label, waitsFor }: Waitable): string | null {
-    const kinds = new Set<OpKind | undefined>(waitsFor === undefined ? [this.#opsByPromise.get(promise)?.kind] : combinatorOps(waitsFor).map(({ kind }) => kind));
-    if (kinds.has('condition')) {
-      return 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any for a condition, and read message streams one after the other';
+  #adviceFor(waiting: readonly Waitable[]): string | null {
+    const kinds = ({ promise, waitsFor }: Waitable): Array<OpKind | undefined> => (waitsFor === undefined ? [this.#opsByPromise.get(promise)?.kind] : combinatorOps(waitsFor).map(({ kind }) => kind));
+    const readsStream = ({ label }: Waitable): boolean => label.startsWith('condition message-stream:');
+    const alone = waiting.find((waitable) => !readsStream(waitable) && kinds(waitable).some((kind) => kind === undefined || (kind !== 'condition' && !PLAIN_KINDS.has(kind))));
+    if (alone !== undefined) {
+      return `Await ${alone.label} on its own, before or after the other steps: ctx.all and the other combinators don't take it`;
     }
-    if (label.startsWith('service operation ')) {
-      return 'Await each service operation on its own: ctx.all and the other combinators take none';
+    if (waiting.some(readsStream)) {
+      return 'Read a message stream on its own, before or after the other steps';
     }
-    return [...kinds].every((kind) => kind !== undefined && PLAIN_KINDS.has(kind)) ? null : `Await ${label} on its own, before or after the other steps`;
+    return waiting.some((waitable) => kinds(waitable).includes('condition')) ? 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any for a condition' : null;
   }
 
   /**
@@ -5507,6 +5512,10 @@ class RunCore {
       // History from before the change: it recorded another step here.
       version = DEFAULT_VERSION;
     } else {
+      if (Object.hasOwn(this.#turns?.patchStates ?? {}, slot.changeId)) {
+        this.#refuse(undeclaredPatch([slot.changeId], slot.patch));
+        return false;
+      }
       version = slot.max;
     }
     if (!Number.isSafeInteger(version) || version < slot.min || version > slot.max) {

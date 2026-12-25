@@ -14,6 +14,7 @@ import {
   replay,
   type StagedPatchState,
   UnsupportedWorkflowPatchError,
+  type WorkflowContext,
   type WorkflowDefinition,
   WorkflowRun,
   type WorkflowRunOptions,
@@ -284,6 +285,49 @@ describe('a declared staged patch', () => {
       assert.equal(result.outcome === 'refused' && result.refusal.kind, 'staged_patch_version_conflict');
       run.dispose();
     }
+  });
+});
+
+describe('a patch that is staged on the task queue and not declared', () => {
+  const undeclared = (): WorkflowRunOptions => staged(['other']);
+
+  for (const [name, call, says] of [
+    ['patched()', (ctx: WorkflowContext) => ctx.patched('change'), /^patch "change" is staged on the task queue, .* Add "change" to supportedPatchIds and deploy the worker again/],
+    ['deprecatePatch()', (ctx: WorkflowContext) => ctx.deprecatePatch('change'), /Add "change" to supportedPatchIds/],
+    ['getVersion()', (ctx: WorkflowContext) => ctx.getVersion('change', 1, 3), /Use ctx\.patched\(\) instead of ctx\.getVersion\(\) for it\. Add "change" to supportedPatchIds/],
+  ] as const) {
+    test(`${name} stops the task before a step is sent, and the run goes on where the id is declared`, async () => {
+      const definition = defineWorkflow('test.staged-undeclared', async (ctx) => {
+        const decided = await call(ctx).then(String, () => 'caught');
+        return [decided, await ctx.activity(work, 'a')];
+      });
+      const run = new Turns(definition, undeclared());
+      const result = await run.task({ change: 'unready', other: 'unready' });
+      assert.equal(result.outcome, 'refused');
+      assert.deepEqual(result.steps, []);
+      assert.equal(result.outcome === 'refused' && result.refusal.kind, 'staged_patch_undeclared');
+      assert.match(result.outcome === 'refused' ? result.refusal.message : '', says);
+      run.dispose();
+
+      // The next attempt of the same turn, on a worker that declares it.
+      if (name !== 'getVersion()') {
+        const declaring = new Turns(definition);
+        const [step] = commands(await declaring.task({ change: 'unready' }));
+        assert.equal(step?.type, 'schedule_activity');
+        declaring.dispose();
+      }
+    });
+  }
+
+  test('an id that is not staged keeps the ordinary marker', async () => {
+    const definition = defineWorkflow('test.staged-ordinary', async (ctx) => [await ctx.patched('constructor'), await ctx.patched('change'), await ctx.activity(work, 'a')]);
+    const run = new Turns(definition, undeclared());
+    const sent = commands(await run.task({ other: 'unready' }));
+    assert.deepEqual(
+      sent.map((command) => [command.type, command['version']]),
+      [['record_version_marker', 1], ['record_version_marker', 1], ['schedule_activity', undefined]],
+    );
+    run.dispose();
   });
 });
 

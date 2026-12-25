@@ -486,6 +486,15 @@ even when it is the only command, because the decision belongs to that turn.
 `ctx.getVersion` with a declared id is refused
 (`staged_patch_version_conflict`).
 
+Workflow code that reaches a staged id the worker does not declare is refused
+with `staged_patch_undeclared`: the task fails, and the message names the id
+and `supportedPatchIds`. The run waits, and goes on when a worker that
+declares the id gets the task. A worker with `supportedPatchIds` finds the id
+in the claim's `staged_workflow_patch_state`. A worker without the option gets
+no states: the Server refuses its marker with `staged_workflow_patch_unready`,
+and the worker then fails the task with the same message. The registration
+answer does not list the staged ids, so the worker cannot tell at the start.
+
 A history whose marker has `staged_workflow_patch: true` and an id the worker
 does not declare is not replayed. The worker releases the task with failure
 type `worker_incompatibility`, reason `unsupported_workflow_patch`,

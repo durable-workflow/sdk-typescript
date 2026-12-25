@@ -249,6 +249,7 @@ describe('message streams', () => {
     const { results } = await drive(definition, [], runOptions());
     assert.equal(results[0]?.outcome, 'refused');
     assert.equal((results[0] as { refusal?: { kind: string } }).refusal?.kind, 'ungrouped_concurrent_await');
+    assert.match((results[0] as { refusal?: { message: string } }).refusal?.message ?? '', /Read a message stream on its own/);
   });
 
   test('a delivery that is not a message or a checkpoint is ignored', async () => {

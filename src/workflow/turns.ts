@@ -7,7 +7,7 @@
 // Native froze when that turn opened, so replay has to know which turn runs
 // the code it is running.
 
-import { UnsupportedWorkflowPatchError } from './errors.ts';
+import { UnsupportedWorkflowPatchError, WorkflowShapeError } from './errors.ts';
 import type { HistoryEvent } from './protocol.ts';
 import { wireName } from './references.ts';
 
@@ -62,6 +62,21 @@ export function refuseUndeclaredPatches(history: readonly HistoryEvent[], declar
       throw new UnsupportedWorkflowPatchError(changeId, version);
     }
   }
+}
+
+/**
+ * The Server refuses a marker for a staged patch until the worker declares
+ * its id. `changeIds` has several when the Server didn't say which it was.
+ */
+export function undeclaredPatch(changeIds: readonly string[], patched = true): WorkflowShapeError {
+  const ids = changeIds.map((id) => JSON.stringify(id)).join(', ');
+  const single = changeIds.length === 1;
+  return new WorkflowShapeError(
+    'staged_patch_undeclared',
+    `${single ? `patch ${ids}` : `one of the patches ${ids}`} is staged on the task queue, and the worker's supportedPatchIds doesn't list it. ${
+      patched ? '' : 'Use ctx.patched() instead of ctx.getVersion() for it. '
+    }Add ${single ? ids : 'the staged one'} to supportedPatchIds and deploy the worker again; the run waits, and goes on then`,
+  );
 }
 
 function isSequence(value: unknown, least: number): value is number {

@@ -98,7 +98,7 @@ describe('Steps that a workflow awaits at once', () => {
   const alone: Array<[name: string, body: Body, instead: RegExp]> = [
     ['conditions', (ctx) => Promise.all([ctx.condition('k', () => false), ctx.activity(work, 'a')]), /Use ctx\.all, ctx\.allSettled, ctx\.race or ctx\.any for a condition/],
     ['waits in two scopes', (ctx) => Promise.all([ctx.cancellationScope((scope) => scope.sleep(1)), ctx.cancellationScope((scope) => scope.sleep(2))]), /one cancellation scope at a time/],
-    ['service operations', (ctx) => Promise.all([1, 2].map(() => ctx.serviceOperation(charge))), /Await each service operation on its own/],
+    ['service operations', (ctx) => Promise.all([1, 2].map(() => ctx.serviceOperation(charge))), /Await service operation billing\/invoices\/charge on its own/],
   ];
   for (const [name, body, instead] of alone) {
     test(`${name} can't, and the refusal says what to write instead`, async () => {
