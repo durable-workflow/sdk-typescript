@@ -30,6 +30,8 @@ export class FakeServer {
   digest: string | null = null;
   /** Extra fields of the registration answer, such as a negotiated `protocol_version`. */
   registrationAnswer: Record<string, unknown> = {};
+  /** How long a poll stays open without a task. */
+  pollMs = 25;
   #waiters: Array<() => void> = [];
 
   readonly fetch = async (url: string, init: RequestInit): Promise<Response> => {
@@ -114,7 +116,7 @@ export class FakeServer {
           resolve(undefined);
         }
       };
-      const timer = setTimeout(done, 25);
+      const timer = setTimeout(done, this.pollMs);
       this.#waiters.push(done);
       signal?.addEventListener('abort', aborted, { once: true });
     });

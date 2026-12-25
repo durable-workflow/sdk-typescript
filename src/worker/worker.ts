@@ -1250,12 +1250,17 @@ export class Worker {
   #lost: { outcome: LostActivityOutcome; error: unknown }[] = [];
   #running = false;
   #stop: AbortController | null = null;
+  /** Aborts when a stopping worker runs nothing any more, and closes the polls that are still open. */
+  #polls: AbortController | null = null;
+  /** Tasks of every kind that run now. */
+  #runningTasks = 0;
+  /** Whether the worker is stopping and its activities had their grace period. */
+  #graceOver = false;
   #activityControllers = new Map<AbortController, ActivityTask>();
   /** Activities that were stopped because the Server has no record of them. */
   readonly #unknownTasks = new WeakSet<ActivityTask>();
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #localControllers = new Set<AbortController>();
-  #localStopping = false;
   /** Event types already logged as passed over. */
   readonly #passedOver = new Set<string>();
   /** Takes the rejections that workflow and activity code leaves behind, while the worker runs. */
@@ -1349,10 +1354,12 @@ export class Worker {
       throw new Error('this worker is already running');
     }
     this.#running = true;
-    this.#localStopping = false;
     this.#idInUse = null;
     const stop = new AbortController();
     this.#stop = stop;
+    const polls = new AbortController();
+    this.#polls = polls;
+    this.#graceOver = false;
     this.#lost = [];
     stop.signal.addEventListener('abort', () => {
       this.#stopEnds = performance.now() + (this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS);
@@ -1390,6 +1397,10 @@ export class Worker {
           stop.abort();
         },
       );
+      stop.signal.addEventListener('abort', () => {
+        this.#closeIdlePolls();
+        void this.#drain(polls.signal);
+      }, { once: true });
       const loops: Promise<void>[] = [this.#heartbeatLoop(stop.signal)];
       if (this.#workflows.size > 0) {
         loops.push(
@@ -1399,7 +1410,6 @@ export class Worker {
             stop.signal,
             (signal, poll) => this.#pollWorkflowTask(signal, poll),
             (task) => this.#handleWorkflowTask(task),
-            () => this.#drainLocalActivities(),
           ),
         );
       }
@@ -1433,7 +1443,6 @@ export class Worker {
             stop.signal,
             (signal, poll) => this.#pollActivityTask(signal, poll),
             (delivery) => this.#handleActivityDelivery(delivery),
-            () => this.#drainActivities(),
           ),
         );
       }
@@ -1735,14 +1744,14 @@ export class Worker {
    * worker sends a heartbeat first: the Server accepts it, and holds polls
    * again, as long as the registration token is still the current one.
    */
-  async #staleRegistration(answer: Record<string, unknown>, signal: AbortSignal, token: string): Promise<boolean> {
+  async #staleRegistration(answer: Record<string, unknown>, token: string): Promise<boolean> {
     if (answer['poll_status'] !== 'stale_worker_registration') {
       this.#confirmedStalePolls = 0;
       this.#pollRefused = false;
       return false;
     }
     if (this.#registration?.registrationToken === token) {
-      this.#confirming ??= this.#confirmRegistration(signal, token).finally(() => {
+      this.#confirming ??= this.#confirmRegistration((this.#stop as AbortController).signal, token).finally(() => {
         this.#confirming = null;
       });
       await this.#confirming;
@@ -2082,8 +2091,8 @@ export class Worker {
     stop: AbortSignal,
     poll: (signal: AbortSignal, identity: PollIdentity) => Promise<T | null>,
     handle: (task: T) => Promise<void>,
-    drain?: () => Promise<void>,
   ): Promise<void> {
+    const polls = (this.#polls as AbortController).signal;
     const inflight = new Set<Promise<void>>();
     let failures = 0;
     let refusal: { error: unknown } | null = null;
@@ -2098,7 +2107,7 @@ export class Worker {
       let task: T | null;
       const started = performance.now();
       try {
-        task = await poll(stop, identity);
+        task = await poll(polls, identity);
         identity.id = null;
         failures = 0;
       } catch (refused) {
@@ -2141,12 +2150,21 @@ export class Worker {
         this.#track(kind, inflight, handle(task));
       }
     }
-    if (drain !== undefined && inflight.size > 0) {
-      await drain();
-    }
     await Promise.allSettled([...inflight]);
     if (refusal !== null) {
       throw refusal.error;
+    }
+  }
+
+  /**
+   * Closes the polls of a stopping worker that runs nothing any more. While
+   * it still runs a task it keeps them open, because the Server may just have
+   * given one of them a task. The worker would hold that task until it signs
+   * off. An idle one signs off right away, and that gives the task back.
+   */
+  #closeIdlePolls(): void {
+    if (this.#stop?.signal.aborted === true && this.#runningTasks === 0) {
+      this.#polls?.abort();
     }
   }
 
@@ -2163,8 +2181,11 @@ export class Worker {
       })
       .finally(() => {
         inflight.delete(running);
+        this.#runningTasks--;
+        this.#closeIdlePolls();
       });
     inflight.add(running);
+    this.#runningTasks++;
   }
 
   /**
@@ -2306,7 +2327,7 @@ export class Worker {
       ...this.#workflowProtocol(),
     });
     const receivedAt = performance.now();
-    if (await this.#staleRegistration(answer, signal, token)) {
+    if (await this.#staleRegistration(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -2326,7 +2347,7 @@ export class Worker {
       timeoutMs: this.#pollTimeoutMs(),
     });
     const receivedAt = performance.now();
-    if (await this.#staleRegistration(answer, signal, token)) {
+    if (await this.#staleRegistration(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -2388,7 +2409,7 @@ export class Worker {
       signal,
       timeoutMs: this.#pollTimeoutMs(),
     });
-    if (await this.#staleRegistration(answer, signal, token)) {
+    if (await this.#staleRegistration(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -2462,7 +2483,7 @@ export class Worker {
       signal,
       timeoutMs: this.#pollTimeoutMs(),
     });
-    if (await this.#staleRegistration(answer, signal, token)) {
+    if (await this.#staleRegistration(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -3397,7 +3418,7 @@ export class Worker {
     const attempts: LocalActivityAttemptReport[] = [];
     let budget = MAX_LOCAL_HEARTBEATS;
     for (let number = 1; ; number++) {
-      if (this.#localStopping) {
+      if (this.#graceOver) {
         throw new LocalClaimLost('the worker is shutting down');
       }
       await claim.renew();
@@ -3558,19 +3579,6 @@ export class Worker {
     }
   }
 
-  /** On shutdown, gives running local attempts the activity grace period, then stops them and abandons their tasks. */
-  async #drainLocalActivities(): Promise<void> {
-    const grace = this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
-    const deadline = Date.now() + grace;
-    while (this.#localControllers.size > 0 && Date.now() < deadline) {
-      await sleep(Math.min(50, deadline - Date.now()));
-    }
-    this.#localStopping = true;
-    for (const controller of this.#localControllers) {
-      controller.abort(new ActivityStopped('worker_shutdown', 'the worker is shutting down'));
-    }
-  }
-
   /**
    * The failure a workflow task reports for an error thrown before its
    * commands were built. A payload this worker cannot decode, or an external
@@ -3696,15 +3704,21 @@ export class Worker {
 
   // ----------------------------------------------------------- activity tasks
 
-  async #drainActivities(): Promise<void> {
+  /** Gives a stopping worker's activities, local ones too, the grace period, and then stops them. `idle` aborts when nothing runs any more. */
+  async #drain(idle: AbortSignal): Promise<void> {
     const grace = this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
-    if (this.#activeActivityTasks > 0 && grace > 0) {
-      const running = this.#activeActivityTasks;
+    const running = this.#activeActivityTasks;
+    if (running > 0 && grace > 0) {
       this.#logger.info?.(`stopping: waiting for ${running} running ${running === 1 ? 'activity' : 'activities'} to finish`, { forAtMostSeconds: grace / 1000 });
-      const deadline = Date.now() + grace;
-      while (this.#activeActivityTasks > 0 && Date.now() < deadline) {
-        await sleep(Math.min(50, deadline - Date.now()));
-      }
+    }
+    await sleep(grace, idle);
+    if (idle.aborted) {
+      return;
+    }
+    this.#graceOver = true;
+    const reason = new ActivityStopped('worker_shutdown', 'the worker is shutting down');
+    for (const controller of this.#localControllers) {
+      controller.abort(reason);
     }
     for (const [controller, task] of this.#activityControllers) {
       if (!controller.signal.aborted && !this.#reported.has(task)) {
@@ -3715,7 +3729,7 @@ export class Worker {
           attempt: task.attempt_number,
         });
       }
-      controller.abort(new ActivityStopped('worker_shutdown', 'the worker is shutting down'));
+      controller.abort(reason);
     }
   }
 
@@ -3723,6 +3737,9 @@ export class Worker {
     this.#activeActivityTasks++;
     const controller = new AbortController();
     this.#activityControllers.set(controller, task);
+    if (this.#graceOver) {
+      controller.abort(new ActivityStopped('worker_shutdown', 'the worker is shutting down'));
+    }
     try {
       await this.#runActivity(task, controller);
     } finally {

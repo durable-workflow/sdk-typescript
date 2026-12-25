@@ -11,6 +11,11 @@
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
+- **A stopping worker loses no task.** If a worker got SIGTERM while it ran an activity, and the
+  Server had just given it another task, that task was lost. Its workflow, query or update stood
+  still until the worker had ended, up to 25 seconds by default, although other workers were
+  free. The worker does such a task now, or gives it back. It still takes no new work, and an
+  idle worker stops as fast as before.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
