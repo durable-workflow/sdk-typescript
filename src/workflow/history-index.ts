@@ -21,19 +21,23 @@ const NONE: readonly HistoryEvent[] = [];
 export class HistoryIndex {
   /** The highest sequence of a step in history, or 0. */
   lastStep = 0;
-  /** The last event that a task goes on from without ending: a cancellation that it delivered or a local activity that it ran. Or 0. */
-  lastInTask = 0;
+  /** The last cancellation that a task delivered, or 0. */
+  lastDelivery = 0;
   readonly #events = new Map<string, Map<unknown, HistoryEvent[]>>(Object.keys(KEYS).map((type) => [type, new Map()]));
   readonly #counts = new Map<string, number>();
+  #localEnds: HistoryEvent[] = [];
 
   /** Adds the next event of the history. */
-  add(event: HistoryEvent, { isStep, isInTask }: { isStep: boolean; isInTask: boolean }): void {
+  add(event: HistoryEvent, { isStep, isDelivery, isLocalEnd }: { isStep: boolean; isDelivery: boolean; isLocalEnd: boolean }): void {
     const { event_type: type, payload, sequence } = event;
     if (isStep && typeof payload['sequence'] === 'number') {
       this.lastStep = Math.max(this.lastStep, payload['sequence']);
     }
-    if (isInTask) {
-      this.lastInTask = sequence;
+    if (isDelivery) {
+      this.lastDelivery = sequence;
+    }
+    if (isLocalEnd) {
+      this.#localEnds.push(event);
     }
     const events = this.#events.get(type);
     if (events !== undefined) {
@@ -52,6 +56,12 @@ export class HistoryIndex {
   /** The events of `type` about `key`, in the order of history. */
   all(type: IndexedEvent, key: unknown): readonly HistoryEvent[] {
     return this.#events.get(type)?.get(key) ?? NONE;
+  }
+
+  /** The ends of the local activities that ran after `sequence`. A later call never asks for earlier ones. */
+  localEndsAfter(sequence: number): readonly HistoryEvent[] {
+    this.#localEnds = this.#localEnds.filter((event) => event.sequence > sequence);
+    return this.#localEnds;
   }
 
   count(type: IndexedEvent): number {

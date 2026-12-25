@@ -279,6 +279,8 @@ interface DueLocal {
   readonly run: NonNullable<WorkflowTaskRoutes['runLocalActivity']>;
   /** Hands its outcome to workflow code, once it has run. */
   end: (() => void) | null;
+  /** Runs before the workflow goes on from the conditions that this task found true. */
+  first?: boolean;
 }
 
 interface ConditionState {
@@ -1248,6 +1250,13 @@ function losingGroups(scope: ScopeState): DurablePromise<unknown>[] {
   return [...scope.combinators].flatMap((race) => (race.type === 'selection' && race.done ? race.members.flatMap(({ group }) => (group === null || group.done ? [] : [group.handle])) : []));
 }
 
+/** The operations and groups that are still open after they lost a race, and that workflow code awaits. */
+function awaitedLosers(scopes: readonly ScopeState[]): Waitable[] {
+  const races = scopes.flatMap(({ combinators }) => [...combinators]).filter(({ type, done }) => type === 'selection' && done);
+  const losers = races.flatMap(({ members }) => members.flatMap(({ group, op }): Waitable[] => (group !== null ? [{ promise: group.handle, label: group.label, waitsFor: group }] : op !== null ? [op] : [])));
+  return losers.filter(({ promise }) => consumed(promise) && !inspect(promise).settled);
+}
+
 /** The open members of a group or selection, nested groups included, unless only one operation is open: its outcome ends the wait. */
 function uncertainMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
   const operations = (current: CombinatorState): number => current.members.reduce((open, member) => open + (member.group !== null ? operations(member.group) : member.settled ? 0 : 1), 0);
@@ -1551,6 +1560,8 @@ class RunCore {
   #namedAtOnce: OpState[] = [];
   /** The recorded ends of conditions by the last event that the task had which found them true. */
   #foundTrue = new Map<number, HistoryEvent[]>();
+  /** By the event of a condition that a task found true: the ends of the local activities that the task ran before. */
+  readonly #localsBefore = new Map<number, HistoryEvent[]>();
   /** Where replay last went on from one. */
   #foundTrueAt = -1;
   /** Where a replay is while the task it replays ended early, because the next scope had to open in another task. */
@@ -1746,9 +1757,10 @@ class RunCore {
       this.#trueConditions = [];
     }
     this.#dueLocals = [];
-    this.#replacedLocals = [];
     this.#deliveryHeld = false;
     this.#routes = routes ?? this.#options.routes;
+    const run = this.#routes?.runLocalActivity;
+    this.#replacedLocals = run === undefined ? [] : this.#replacedLocals.map((local) => ({ ...local, run }));
     this.#halt = null;
     this.#live = null;
     // Replies an earlier task sent are confirmed by events that are not matched.
@@ -1806,12 +1818,15 @@ class RunCore {
         continue;
       }
       if (this.#trueConditions.length > 0 && this.#heldSlots.length === 0 && !this.#poisoned()) {
+        if (this.#keepReplacedBefore(this.#trueConditions[0] as OpState)) {
+          continue;
+        }
         this.#goOnFromCondition(this.#trueConditions.shift() as OpState);
         await this.#settleTurn();
         continue;
       }
-      if (this.#dueLocals.length > 0 && !this.#poisoned() && (this.#heldSlots.length > 0 || !this.#aheadOfLocals())) {
-        if (this.#nameTrueConditions((this.#dueLocals[0] as DueLocal).sequence)) {
+      if (this.#dueLocals.length > 0 && this.#heldSlots.length === 0 && !this.#poisoned() && !this.#aheadOfLocals()) {
+        if ((this.#dueLocals[0] as DueLocal).first !== true && this.#nameTrueConditions((this.#dueLocals[0] as DueLocal).sequence)) {
           await this.#settleTurn();
           continue;
         }
@@ -2167,11 +2182,22 @@ class RunCore {
   /**
    * Replays what a task did after the last event that it had: it went on from
    * the next condition it found true, before it saw what ended while it ran.
+   * Local activities that it ran before ended first.
    */
   #goOnFromRecordedCondition(): boolean {
     const event = this.#nextFoundTrue();
     if (event === undefined) {
       return false;
+    }
+    const local = this.#localsBefore.get(event.sequence)?.find(({ sequence }) => sequence > this.#cursor && !this.#appliedAhead.has(sequence));
+    if (local !== undefined) {
+      if (!this.#locals.has(local.payload['sequence'] as number)) {
+        return false;
+      }
+      this.#appliedAhead.add(local.sequence);
+      this.#enterTurnOf(local);
+      this.#applySettlement(local);
+      return true;
     }
     this.#appliedAhead.add(event.sequence);
     this.#foundTrueAt = this.#cursor;
@@ -2343,6 +2369,7 @@ class RunCore {
     this.#trueConditions = [];
     this.#namedAtOnce = [];
     this.#foundTrue.clear();
+    this.#localsBefore.clear();
     this.#versions.clear();
     this.#locals.clear();
     this.#externalSignals.clear();
@@ -2383,8 +2410,12 @@ class RunCore {
         this.#horizon = index + 1;
       }
       if (event.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] === 'number') {
-        // Its task may have delivered a cancellation or run a local activity before it looked at the conditions.
-        const seen = Math.max(event.payload['history_sequence'], this.#index.lastInTask);
+        // Its task may have delivered a cancellation before it looked at the conditions.
+        const seen = Math.max(event.payload['history_sequence'], this.#index.lastDelivery);
+        const ends = this.#index.localEndsAfter(event.payload['history_sequence']).filter((end) => end.sequence > seen);
+        if (ends.length > 0) {
+          this.#localsBefore.set(event.sequence, ends);
+        }
         this.#foundTrue.set(seen, [...(this.#foundTrue.get(seen) ?? []), event]);
       }
       if (event.event_type === 'UpdateCompleted') {
@@ -2397,7 +2428,7 @@ class RunCore {
 
   #append(event: HistoryEvent): void {
     this.#history.push(event);
-    this.#index.add(event, { isStep: this.#isRecord(event), isInTask: DELIVERY_EVENTS.has(event.event_type) || (LOCAL_ENDS.has(event.event_type) && isLocalRecord(event.payload)) });
+    this.#index.add(event, { isStep: this.#isRecord(event), isDelivery: DELIVERY_EVENTS.has(event.event_type), isLocalEnd: LOCAL_ENDS.has(event.event_type) && isLocalRecord(event.payload) });
   }
 
   /**
@@ -4488,10 +4519,14 @@ class RunCore {
         waiting.push(waitable);
       }
     }
-    if (waiting.length < 2 || this.#runCancellationWaits()) {
-      return; // the run's cancellation ends every wait, so none of them is recorded beside another
+    if (waiting.length === 1 && this.#localPromises.has((waiting[0] as Waitable).promise)) {
+      // What lost a race may finish while the local activity runs. History has its outcome first then, though the workflow saw it later.
+      waiting.unshift(...awaitedLosers([this.rootScope, ...this.#scopes]));
     }
     const scopes = new Set(waiting.map((waitable) => this.#scopeOfWait(waitable)));
+    if (waiting.length < 2 || (scopes.size === 1 && this.#runCancellationWaits())) {
+      return; // the run's cancellation ends every wait of a scope, so none of them is recorded beside another
+    }
     const alone = waiting.map((waitable) => this.#waitsAlone(waitable)).find((advice) => advice !== null) ?? (scopes.size > 1 ? 'Wait in one cancellation scope at a time, or start a child workflow for each' : null);
     if (alone === null && !this.#lacks('awaited_steps')) {
       return;
@@ -4504,9 +4539,9 @@ class RunCore {
     );
   }
 
-  /** The cancellation scope that a wait belongs to, or null for one without. */
-  #scopeOfWait({ promise, waitsFor }: Waitable): ScopeState | null {
-    return waitsFor?.scope ?? this.#opsByPromise.get(promise)?.scope ?? null;
+  /** The cancellation scope that a wait belongs to. */
+  #scopeOfWait({ promise, waitsFor }: Waitable): ScopeState {
+    return waitsFor?.scope ?? this.#opsByPromise.get(promise)?.scope ?? this.rootScope;
   }
 
   /**
@@ -4663,7 +4698,7 @@ class RunCore {
           this.#hold(slots.slice(index));
           return;
         }
-        if (!(await this.#runLocals(this.#dueLocals))) {
+        if (!(await this.#runSent(this.#outbox))) {
           this.#dueLocals = [];
           return;
         }
@@ -5191,7 +5226,7 @@ class RunCore {
       return true;
     }
     const run = this.#routes?.runLocalActivity;
-    if (run !== undefined && this.#cancelledBefore(slot.promise)) {
+    if (this.#cancelledBefore(slot.promise)) {
       this.#commitReplaced(slot, base, match);
       return true;
     }
@@ -5249,10 +5284,9 @@ class RunCore {
     this.#ops.set(sequence, op);
     this.rootScope.ops.add(op);
     this.#push({ kind: 'command', sequence, command }, sequence, match(sequence), () => {
-      const local = this.#locals.get(sequence);
-      if (local !== undefined) {
-        local.acknowledged = true;
-      }
+      // It ran after all, because the workflow took steps behind it.
+      const local = this.#locals.get(sequence) ?? this.#runInstead(slot, sequence);
+      local.acknowledged = true;
     });
     const run = this.#routes?.runLocalActivity;
     if (run !== undefined) {
@@ -5267,8 +5301,9 @@ class RunCore {
    */
   #aheadOfLocals(): boolean {
     const rest = this.#history.slice(this.#cursor);
-    if (this.#runCancellationWaits() || rest.some((event) => event.event_type === 'CooperativeCancellationRequested')) {
-      return false; // a cancellation is delivered at the step that waits for it
+    if (this.#shields.size === 0 && (this.#runCancellationWaits() || rest.some((event) => event.event_type === 'CooperativeCancellationRequested'))) {
+      // The cancellation is delivered at the step that waits for it, but what an earlier task found comes first.
+      return rest.some(isTaskOutcome);
     }
     return rest.length > 0;
   }
@@ -5303,15 +5338,49 @@ class RunCore {
    */
   #runSent(entries: readonly OutboxEntry[]): Promise<boolean> {
     const sent = ({ command }: DueLocal): boolean => entries.some(({ step }) => step.kind === 'command' && step.command === command);
-    const replaced = this.#replacedLocals.filter(sent);
-    this.#replacedLocals = this.#replacedLocals.filter((local) => !replaced.includes(local));
-    for (const { slot, sequence } of replaced) {
-      this.rootScope.ops.delete(this.#ops.get(sequence) as OpState);
-      this.#ops.delete(sequence);
-      this.#locals.set(sequence, { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false });
-    }
-    this.#dueLocals = [...this.#dueLocals, ...replaced].sort((left, right) => left.sequence - right.sequence);
+    this.#keepReplaced(sent);
     return this.#runLocals(this.#dueLocals.filter(sent));
+  }
+
+  /** Makes local activities that the run's cancellation would have taken the place of run after all, and returns them. */
+  #keepReplaced(which: (local: DueLocal) => boolean): DueLocal[] {
+    // The delivery takes some out of the outbox, and later steps have their numbers then. The others stay unsent until it, also into the next task.
+    this.#replacedLocals = this.#replacedLocals.filter(({ command }) => this.#outbox.some(({ step }) => step.kind === 'command' && step.command === command));
+    const kept = this.#replacedLocals.filter(which);
+    this.#replacedLocals = this.#replacedLocals.filter((local) => !kept.includes(local));
+    for (const { slot, sequence } of kept) {
+      this.#runInstead(slot, sequence);
+    }
+    this.#dueLocals = [...this.#dueLocals, ...kept].sort((left, right) => left.sequence - right.sequence);
+    return kept;
+  }
+
+  /** A local activity that the run's cancellation doesn't take the place of. */
+  #runInstead(slot: Extract<Slot, { type: 'local' }>, sequence: number): { acknowledged: boolean } {
+    const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
+    this.rootScope.ops.delete(this.#ops.get(sequence) as OpState);
+    this.#ops.delete(sequence);
+    this.#locals.set(sequence, local);
+    return local;
+  }
+
+  /**
+   * The workflow goes on from the true condition `op`, so the cancellation
+   * comes later than the local activities called before the condition was
+   * found true. They run, and end first, as in the history that this task records.
+   */
+  #keepReplacedBefore(op: OpState): boolean {
+    const commands = this.#outbox.map(({ step }) => (step.kind === 'command' ? step.command : null));
+    const named = commands.findIndex((command) => command?.type === 'resolve_condition_wait' && command['sequence'] === op.seq);
+    const kept = this.#keepReplaced(({ command }) => commands.indexOf(command) < named);
+    if (kept.length === 0) {
+      return false;
+    }
+    for (const local of kept) {
+      local.first = true;
+    }
+    this.#namedAtOnce.unshift(...this.#trueConditions.splice(0));
+    return true;
   }
 
   /** Runs a local activity in this process. False when its task ends without going on: the worker stops, or the Server cancelled it. */

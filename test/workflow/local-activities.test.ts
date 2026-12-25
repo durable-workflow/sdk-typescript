@@ -654,3 +654,233 @@ describe('the cancellation of a run at a local activity', () => {
     assert.deepEqual(sent(results[1]), ['2 deliver-cancellation timer', '3 schedule_activity test.ship']);
   });
 });
+
+describe('a local activity beside another wait, in a run that is cancelled', () => {
+  const kid = defineWorkflow('test.kid', async () => null);
+  const more = defineSignal<[string]>('more');
+  const branch = (run: () => Promise<unknown>): Promise<unknown> => run();
+  type Case = { run: (ctx: WorkflowContext, order: unknown[]) => Promise<unknown>; script: Array<(history: History) => void>; before?: (history: History) => unknown; ran?: number };
+  const cases: Record<string, Case> = {
+    'ends before a race behind it whose condition is true': {
+      run: async (ctx, order) => {
+        await ctx.sleep(1);
+        await Promise.all([
+          ctx.localActivity(charge, 1).then(() => order.push('charged')),
+          branch(async () => {
+            await ctx.race({ open: ctx.condition('open', () => true), late: ctx.sleep(60) });
+            order.push('open');
+          }),
+        ]);
+      },
+      script: [(history) => history.fire(1).requestRunCancellation()],
+    },
+    'ends before a condition that is true only after its call': {
+      run: async (ctx, order) => {
+        let notes = 0;
+        ctx.setSignalHandler(more, () => void notes++);
+        await ctx.sleep(1);
+        await ctx.sideEffect(() => 0);
+        await ctx.waitForSignal(note);
+        await Promise.all([
+          branch(async () => {
+            await ctx.race({ late: ctx.child(kid), noted: ctx.condition('noted', () => notes > 0) });
+            order.push('noted');
+          }),
+          ctx.localActivity(charge, 1).then(() => order.push('charged')),
+        ]);
+      },
+      script: [
+        (history) => history.fire(1).requestRunCancellation(),
+        (history) => history.signal('note', ['noted']),
+        (history) => history.signal('more', ['more']),
+      ],
+    },
+    'waits for a condition that an earlier task found true': {
+      run: async (ctx) => {
+        await ctx.activity(ship, 1);
+        await ctx.condition('open', () => true);
+        await Promise.all([ctx.sleep(1), ctx.localActivity(charge, 1), ctx.sideEffect(() => 1)]);
+      },
+      script: [(history) => history.complete(1, 'shipped').requestRunCancellation(), () => undefined],
+    },
+    'runs if a step behind it is sent, also in the task after its call': {
+      run: async (ctx) => {
+        await ctx.sideEffect(() => 0);
+        await ctx.waitForSignal(note);
+        await Promise.all([
+          branch(async () => {
+            await ctx.sideEffect(() => 1);
+            await ctx.patched('later');
+          }),
+          ctx.activity(ship, 1),
+          ctx.localActivity(charge, 1),
+        ]);
+      },
+      before: (history) => history.requestRunCancellation(),
+      script: [(history) => history.signal('note', ['noted']), () => undefined],
+    },
+    'gives its number to the next step if it never ran': {
+      run: async (ctx, order) => {
+        const cleanUp = async (): Promise<void> => {
+          await ctx.all([ctx.condition('clean', () => true), ctx.condition('dry', () => true)]);
+          order.push('clean');
+        };
+        await Promise.all([ctx.sleep(1), branch(async () => ctx.localActivity(charge, (await ctx.waitForSignal(note)).length))]).catch(cleanUp);
+      },
+      script: [
+        (history) => {
+          history.requestRunCancellation();
+          history.signal('note', ['noted']);
+        },
+        () => undefined,
+      ],
+      ran: 0,
+    },
+    'waits for the delivery, while a race beside it goes on from a signal': {
+      run: async (ctx, order) => {
+        await ctx.sleep(1);
+        await Promise.all([
+          branch(async () => {
+            await ctx.race({ noted: ctx.waitForSignal(note), late: ctx.all([ctx.child(kid), ctx.child(kid)]) });
+            order.push(await ctx.sideEffect(() => 'noted'));
+          }),
+          ctx.localActivity(charge, 1),
+        ]);
+      },
+      script: [
+        (history) => {
+          history.fire(1).requestRunCancellation();
+          history.signal('note', ['noted']);
+        },
+      ],
+      ran: 0,
+    },
+    'waits in a shield for the signals of its task': {
+      run: async (ctx, order) => {
+        ctx.setSignalHandler(note, (text) => void order.push(text));
+        await ctx
+          .cancellationScope(async (outer) => {
+            await outer.activity(ship, 1);
+            outer.cancel('enough');
+            await ctx.cancellationShield(() =>
+              ctx.cancellationScope(async (inner) => {
+                inner.cancel('enough');
+                await ctx.cancellationShield(() => ctx.localActivity(charge, 1));
+                order.push('charged');
+              }),
+            );
+          })
+          .catch(() => undefined);
+      },
+      script: [
+        (history) => history.complete(2, 'shipped'),
+        (history) => {
+          history.requestRunCancellation();
+          history.signal('note', ['noted']);
+        },
+      ],
+    },
+  };
+  for (const [name, { run, script, before, ran = 1 }] of Object.entries(cases)) {
+    for (const mode of ['warm', 'cold'] as const) {
+      test(`${name} (${mode})`, async () => {
+        const saw: unknown[][] = [];
+        const definition = defineWorkflow('test.local.beside', async (ctx) => {
+          const order: unknown[] = [];
+          saw.push(order);
+          try {
+            await run(ctx, order);
+          } catch (error) {
+            order.push((error as Error).name);
+            await ctx.activity(ship, 2);
+          }
+          return order;
+        }) as Definition;
+        const { results, history } = await drive(definition, script, runOptions(localRoutes((request) => completed(request.arguments[0]))), mode, before);
+        assert.deepEqual(results.filter(({ outcome }) => outcome !== 'open' && outcome !== 'completed'), []);
+        const locals = results.flatMap(commands).filter(({ type }) => type === 'record_local_activity');
+        assert.deepEqual(locals.map((command) => command['outcome']), Array(ran).fill('completed'));
+        const live = saw.at(-1);
+        assert.ok(['open', 'completed'].includes((await replay(definition, history.events)).outcome));
+        assert.deepEqual(saw.at(-1), live);
+      });
+    }
+  }
+
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`runs after a scope beside it is opened (${mode})`, async () => {
+      const saw: unknown[][] = [];
+      const definition = defineWorkflow('test.local.scope', async (ctx) => {
+        const order: unknown[] = [];
+        saw.push(order);
+        const cancelled = async (scope: { cancel(reason: string): void }): Promise<void> => {
+          scope.cancel('enough');
+          await ctx.cancellationShield(async () => undefined);
+        };
+        await ctx.cancellationScope(cancelled);
+        await Promise.all([ctx.localActivity(charge, 1).then(() => order.push('charged')), ctx.cancellationScope(cancelled).then(() => order.push('opened'))]);
+        return order;
+      }) as Definition;
+      const { results, history } = await drive(definition, [() => undefined], runOptions(localRoutes(() => completed(5))), mode);
+      assert.deepEqual(results.map(({ outcome }) => outcome), ['open', 'completed']);
+      const live = saw.at(-1);
+      assert.equal((await replay(definition, history.events)).outcome, 'completed');
+      assert.deepEqual(saw.at(-1), live);
+    });
+
+    test(`ends before what finished while it ran, if the task goes on from a condition (${mode})`, async () => {
+      let history = null as History | null;
+      const saw: unknown[][] = [];
+      const routes = localRoutes(() => {
+        history?.childCompleted(1, 'done');
+        return completed(5);
+      });
+      const definition = defineWorkflow('test.local.during', async (ctx) => {
+        const order: unknown[] = [];
+        saw.push(order);
+        await Promise.all([
+          ctx.child(kid).then(async () => order.push(await ctx.sideEffect(() => 'child'))),
+          branch(async () => {
+            await ctx.activity(ship, 1);
+            const charged = ctx.localActivity(charge, 1);
+            await ctx.condition('open', () => true);
+            order.push(await charged, await ctx.activity(ship, 2));
+          }),
+        ]);
+        return order;
+      }) as Definition;
+      const script: Array<(history: History) => void> = [(history) => history.complete(2, 'shipped'), (history) => history.complete(5, 'again')];
+      const { results, history: recorded } = await drive(definition, script, runOptions(routes), mode, (created) => void (history = created));
+      assert.deepEqual(results.map(({ outcome }) => outcome), ['open', 'open', 'completed']);
+      const live = saw.at(-1);
+      assert.equal((await replay(definition, recorded.events)).outcome, 'completed');
+      assert.deepEqual(saw.at(-1), live);
+    });
+
+    test(`is refused beside a wait in another scope, also in a run that is cancelled (${mode})`, async () => {
+      const definition = defineWorkflow('test.local.scopes', async (ctx) => {
+        await ctx.sleep(1);
+        await ctx.sideEffect(() => 0);
+        await ctx.waitForSignal(note);
+        await Promise.all([ctx.cancellationScope((scope) => scope.activity(ship, 1)), ctx.localActivity(charge, 1)]);
+      }) as Definition;
+      const { results } = await drive(definition, [(history) => history.fire(1).requestRunCancellation(), (history) => history.signal('note', ['noted']), () => undefined], runOptions(localRoutes(() => completed(5))), mode);
+      const last = results.at(-1);
+      assert.match(last?.outcome === 'refused' ? last.refusal.message : '', /test\.ship and local activity test\.charge at once .* Await local activity test\.charge on its own/);
+    });
+
+    test(`is refused beside an activity that lost a race (${mode})`, async () => {
+      const routes = localRoutes(() => completed(5));
+      const definition = defineWorkflow('test.local.loser', async (ctx) => {
+        const shipped = ctx.activity(ship, 1);
+        await ctx.race({ shipped, late: ctx.sleep(1) });
+        await Promise.all([shipped, ctx.localActivity(charge, 1)]);
+      }) as Definition;
+      const { results } = await drive(definition, [(history) => history.fire(2).resolve(2)], runOptions(routes), mode);
+      const last = results.at(-1);
+      assert.equal(last?.outcome === 'refused' && last.refusal.kind, 'ungrouped_concurrent_await');
+      assert.match(last?.outcome === 'refused' ? last.refusal.message : '', /test\.ship and local activity test\.charge at once .* Await local activity test\.charge on its own/);
+      assert.equal(routes.requests.length, 0);
+    });
+  }
+});
