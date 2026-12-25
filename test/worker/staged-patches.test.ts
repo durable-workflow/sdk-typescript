@@ -122,6 +122,60 @@ describe('staged patch negotiation', () => {
   });
 });
 
+describe('a staged patch that the worker does not declare', () => {
+  const unready = () => ({ status: 409, body: { reason: 'staged_workflow_patch_unready', message: 'staged_workflow_patch_unready' } });
+  const failure = async (server: FakeServer): Promise<Record<string, unknown>> => (await server.until('/fail'))[0]?.body['failure'] as Record<string, unknown>;
+
+  test('fails the task before a completion is sent, and names the patch and the option', async () => {
+    const server = serving();
+    server.workflowTasks.push(task({ staged_workflow_patch_state: { turn_sequence: 1, states: { v2: 'unready' } } }));
+    await running(server, { supportedPatchIds: [] }, async () => {
+      const { type, message, reason } = await failure(server);
+      assert.equal(type, 'WorkflowRefusal:staged_patch_undeclared');
+      assert.match(message as string, /^patch "v2" is staged .*supportedPatchIds/);
+      assert.equal(reason, undefined);
+      assert.equal(server.calls('/complete').length, 0);
+    });
+  });
+
+  const both = defineWorkflow('staged.both', async (ctx) => [await ctx.patched('v1'), await ctx.patched('v2'), await ctx.activity(step, 'a')]);
+  const scoped = defineWorkflow('staged.scoped', async (ctx) => {
+    await ctx.patched('v2');
+    return ctx.cancellationScope(async () => ctx.sleep(5));
+  });
+  for (const [name, type, path, says] of [
+    ['one patch', 'staged.checkout', '/wt-1/complete', /^patch "v2" is staged/],
+    ['two patches', 'staged.both', '/wt-1/complete', /^one of the patches "v1", "v2" is staged/],
+    ['a patch before a cancellation scope', 'staged.scoped', '/cancellation-scopes/checkpoint', /^patch "v2" is staged/],
+  ] as const) {
+    test(`a worker without supportedPatchIds says the same after the Server's refusal: ${name}`, async () => {
+      const server = serving();
+      server.handlers.set(path, unready);
+      const fields = task({ workflow_type: type });
+      delete fields['staged_workflow_patch_state'];
+      server.workflowTasks.push(fields);
+      const controller = new AbortController();
+      const worker = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', workerId: 'w-1', fetch: server.fetch, workflows: [checkout, both, scoped] });
+      const done = worker.run({ signal: controller.signal });
+      const { type: reported, message } = await failure(server);
+      controller.abort();
+      await done;
+      assert.equal(reported, 'WorkflowRefusal:staged_patch_undeclared');
+      assert.match(message as string, says);
+      assert.match(message as string, /supportedPatchIds/);
+    });
+  }
+
+  test('a declared patch that became unready keeps the reason of the Server', async () => {
+    const server = serving();
+    server.handlers.set('/wt-1/complete', unready);
+    server.workflowTasks.push(task());
+    await running(server, {}, async () => {
+      assert.equal((await failure(server))['type'], 'WorkflowTaskCompletionRefused');
+    });
+  });
+});
+
 describe('staged patch claims', () => {
   test('pages the turns beside the history, including a page that holds only turns', async () => {
     const server = serving();

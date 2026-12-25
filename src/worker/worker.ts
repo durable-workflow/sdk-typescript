@@ -36,11 +36,12 @@ import { provedStart } from '../workflow/clock.ts';
 import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
 import { snapshot } from '../workflow/snapshot.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
-import { HistoryPayloadError, UnsupportedWorkflowPatchError } from '../workflow/errors.ts';
+import { HistoryPayloadError, UnsupportedWorkflowPatchError, WorkflowShapeError } from '../workflow/errors.ts';
 import {
   checkStagedPatchIds,
   refuseUndeclaredPatches,
   type StagedPatchState,
+  undeclaredPatch,
   WORKFLOW_TURNS_PROTOCOL_VERSION,
   type WorkflowTaskTurn,
   type WorkflowTurns,
@@ -214,7 +215,9 @@ export interface WorkerOptions extends TransportOptions {
    *
    * A Server that does not serve staged patches leaves these patches off: a
    * run keeps the decision its history records, and otherwise takes the
-   * old branch. An id that is not listed keeps the ordinary behavior.
+   * old branch. An id that is not listed takes the patched branch, unless it
+   * is staged on the task queue: then the run waits for a worker that lists
+   * it, and the failed workflow task names it.
    */
   supportedPatchIds?: readonly string[];
   /**
@@ -253,6 +256,7 @@ const WORKFLOW_TURNS = 'workflow_task_turns';
 const STAGED_PATCHES = 'staged_workflow_patches';
 /** The release reason for a recorded staged patch this worker does not support. */
 const UNSUPPORTED_PATCH = 'unsupported_workflow_patch';
+const PATCH_UNREADY = 'staged_workflow_patch_unready';
 /** Native's retryable refusal of a promoted target build when the task queue has none. */
 const PROMOTED_BUILD_UNAVAILABLE = 'promoted_build_unavailable';
 
@@ -3061,6 +3065,11 @@ export class Worker {
         this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] ?? error.reason });
         return;
       }
+      const undeclared = this.#undeclaredPatch(error, commands);
+      if (undeclared !== undefined) {
+        await this.#failWorkflowTask(task, await this.#workflowTaskFault(undeclared, rawHistory));
+        return;
+      }
       if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
         return;
       }
@@ -3073,6 +3082,23 @@ export class Worker {
       run.dispose();
       this.#sticky.delete(task.run_id);
     }
+  }
+
+  /**
+   * The staged patch that the Server refused because this worker doesn't
+   * declare it. A worker without `supportedPatchIds` learns of it only here.
+   */
+  #undeclaredPatch(error: unknown, commands: ReadonlyArray<Record<string, unknown>>): WorkflowShapeError | undefined {
+    if (!(error instanceof ServerError) || error.reason !== PATCH_UNREADY) {
+      return undefined;
+    }
+    const markers = commands.filter((command) => command['type'] === 'record_version_marker' && this.#supportedPatches?.has(String(command['change_id'])) !== true);
+    return markers.length === 0
+      ? undefined
+      : undeclaredPatch(
+          markers.map((marker) => String(marker['change_id'])),
+          markers.every((marker) => marker['min_supported'] === -1 && marker['max_supported'] === 1),
+        );
   }
 
   /** The synchronous routes the engine calls while it holds this task's claim. */
@@ -3104,7 +3130,9 @@ export class Worker {
         const commands = request.commands.map((command) => toWireCommand(command, streamIdentity(task)));
         const body: Record<string, unknown> = { checkpoint_id: request.checkpoint_id, start_sequence: request.start_sequence, commands };
         await this.#offloadCommands(body, commands);
-        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
+        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body).catch((error: unknown) => {
+          throw this.#undeclaredPatch(error, commands) ?? error;
+        });
         const steps = request.commands.filter(({ type }) => !REPLIES.has(type)).length;
         if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + steps) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
@@ -3457,6 +3485,9 @@ export class Worker {
     if (error instanceof UnsupportedWorkflowPatchError) {
       // Native releases the task to a worker that declares the patch.
       return { type: 'worker_incompatibility', message: UNSUPPORTED_PATCH_MESSAGE, reason: UNSUPPORTED_PATCH, patch: error };
+    }
+    if (error instanceof WorkflowShapeError) {
+      return { type: `WorkflowRefusal:${error.kind}`, message: error.message };
     }
     if (error instanceof UnhandledWorkflowRejection) {
       return { type: 'UnhandledRejection', message: error.message };
