@@ -1533,8 +1533,8 @@ class RunCore {
   #halt: 'waiting' | 'released' | null = null;
   /** The run's cooperative cancellation request, from CooperativeCancellationRequested. */
   #runRequest: RunRequest | null = null;
-  /** The interruption a root timeout-cleanup delivery gave workflow code; `fail_workflow` marks it when it escapes unchanged. */
-  readonly #timeoutInterruptions = new WeakSet<object>();
+  /** The errors that gave workflow code this run's own cancellation or time limit. `fail_workflow` marks one that escapes unchanged. */
+  readonly #interruptions = new WeakSet<object>();
   #handledUpdates = new Set<string>();
   #signalBuffer = new Map<string, unknown[][]>();
   /** Where history applied each signal, by its arguments. */
@@ -2780,7 +2780,7 @@ class RunCore {
     scope = member === null ? this.#target(scope) : scope;
     if (this.#delivered(scope)) {
       this.#countNotStarted(scope);
-      settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
+      settle(promise, false, this.#notStartedError(label, scope));
       this.#notStarted.add(promise);
       if (member !== null) {
         this.#memberNotStarted(member.combinator, member.member, promise);
@@ -3242,7 +3242,7 @@ class RunCore {
     parent = this.#target(parent);
     if (this.#delivered(parent)) {
       this.#countNotStarted(parent);
-      settle(handle as DurablePromise<unknown>, false, new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason));
+      settle(handle as DurablePromise<unknown>, false, this.#interrupts(new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason), this.#cancelledByRun(parent)));
       return handle;
     }
     // Only a shield that began in the parent scope is between the two. A scope
@@ -3678,7 +3678,7 @@ class RunCore {
     this.#refuseAsValue(promise, label, call);
     if (this.#delivered(scope)) {
       this.#countNotStarted(scope);
-      settle(promise, false, new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason));
+      settle(promise, false, this.#notStartedError(label, scope));
       return promise;
     }
     this.#slots.push({ type: 'local', promise, activityType, args: snapshot([...args]), fields: checked.fields, label });
@@ -4370,7 +4370,8 @@ class RunCore {
     if (op !== undefined && (op.kind === 'signal' || op.kind === 'condition')) {
       const block = payload['cancellation_scope'];
       const scopeId = block !== null && typeof block === 'object' ? text((block as Record<string, unknown>)['scope_id']) : null;
-      this.#cancelOp(op, new CancelledError(`${op.label} was cancelled`, scopeId ?? op.scope.id, op.scope.reason));
+      const scope = this.#scopes.find(({ id }) => id === scopeId) ?? op.scope;
+      this.#cancelOp(op, this.#interrupts(new CancelledError(`${op.label} was cancelled`, scopeId ?? op.scope.id, op.scope.reason), this.#cancelledByRun(scope)));
     }
   }
 
@@ -4417,7 +4418,7 @@ class RunCore {
     } else if (type === 'ActivityFailed' || type === 'ActivityTimedOut') {
       settle(local.promise, false, recordedActivityFailure(type, payload, local.activityType, (value) => this.#recordedValue(value, event)));
     } else {
-      settle(local.promise, false, new CancelledError(`${local.label} was cancelled`, 'root', null));
+      settle(local.promise, false, this.#interrupts(new CancelledError(`${local.label} was cancelled`, 'root', null), this.#runRequest !== null));
     }
   }
 
@@ -4506,7 +4507,7 @@ class RunCore {
         settle(op.promise, false, serviceOperationFailure(event, op));
         break;
       default:
-        settle(op.promise, false, new CancelledError(`${op.label} was cancelled`, op.scope.id, op.scope.reason));
+        settle(op.promise, false, this.#interrupts(new CancelledError(`${op.label} was cancelled`, op.scope.id, op.scope.reason), !op.cancelRequested && this.#cancelledByRun(op.scope)));
         break;
     }
   }
@@ -5000,17 +5001,48 @@ class RunCore {
   }
 
   /**
-   * Which interruption ended the workflow, if `error` is one and hides no
-   * other error. Native records any other failure as a failed cleanup.
+   * Which interruption ended the workflow: the kind of the run's own request
+   * if `error` is what it raised, and hides no other error. Native records
+   * any other failure as a failed cleanup.
    */
   #interruption(error: unknown): 'cancellation' | 'timeout_cleanup' | null {
-    if (typeof error === 'object' && error !== null && this.#timeoutInterruptions.has(error)) {
-      return 'timeout_cleanup';
+    if (!(error instanceof CancelledError) || error.cause !== undefined || !this.#interruptions.has(error)) {
+      return null;
     }
-    // A workflow that waits inside a scope gets the run's cancellation there. It
-    // may end with the scope's error, before the run's own delivery.
-    const cancelled = this.#runRequest !== null && !this.#runRequest.rootTimeout;
-    return cancelled && error instanceof CancelledError && error.cause === undefined ? 'cancellation' : null;
+    return this.#runRequest?.rootTimeout === true ? 'timeout_cleanup' : 'cancellation';
+  }
+
+  /** Remembers `error` as the run's own interruption if it is `byRun`. */
+  #interrupts(error: CancelledError, byRun: boolean): CancelledError {
+    if (byRun) {
+      this.#interruptions.add(error);
+    }
+    return error;
+  }
+
+  #notStartedError(label: string, scope: ScopeState): CancelledError {
+    return this.#interrupts(new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason), this.#cancelledByRun(scope));
+  }
+
+  /**
+   * Whether the run's own request cancelled `scope`, and not a request of
+   * workflow code for the scope or one around it. In a child, the lineage
+   * begins with the parent's request, so every entry counts.
+   */
+  #cancelledByRun(scope: ScopeState): boolean {
+    const request = this.#runRequest;
+    let current: ScopeState | null = scope;
+    while (current !== null && !current.root && current.requestId === null) {
+      current = current.shieldParent ? null : current.parent;
+    }
+    if (request === null || current === null || current.root) {
+      return request !== null && current !== null;
+    }
+    const { requestId } = current;
+    return this.#index.all('CancellationScopeRequested', current.id).some(({ payload }) => {
+      const lineage = isRecord(payload['cancellation']) ? payload['cancellation']['lineage'] : null;
+      return payload['request_id'] === requestId && Array.isArray(lineage) && lineage.some((entry) => isRecord(entry) && entry['scope_id'] === 'root' && entry['request_id'] === request.requestId);
+    });
   }
 
   /**
@@ -5661,7 +5693,7 @@ class RunCore {
         this.#assertCanSchedule();
         if (this.#delivered(group.scope)) {
           group.done = true;
-          settle(group.handle, false, new CancelledError(`${group.label} was not started: its cancellation scope was cancelled`, group.scope.id, group.scope.reason));
+          settle(group.handle, false, this.#notStartedError(group.label, group.scope));
           return;
         }
         this.#slots.push({ type: 'combinator', combinator: group });
@@ -6792,11 +6824,7 @@ class RunCore {
           : `the workflow delivered the cancellation of scope ${scopeId} at sequence ${sequence}, where history records ${event.event_type}`,
     );
     this.#outbox.push(...following);
-    const reason = new CancelledError(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason);
-    if (this.#runRequest?.rootTimeout === true && !scope.requestSent) {
-      // The run's time limit reached the workflow through the scope that it waits in.
-      this.#timeoutInterruptions.add(reason);
-    }
+    const reason = this.#interrupts(new CancelledError(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason), this.#cancelledByRun(scope));
     const deliver = (current: ScopeState): void => {
       current.delivered = true;
       for (const combinator of current.combinators) {
@@ -6906,16 +6934,16 @@ class RunCore {
     this.#outbox.push(...following);
     request.delivered = true;
     this.#slots.unshift(...this.#afterDelivery.splice(0));
-    const reason = new CancelledError(
-      request.cause === 'timeout' ? "the workflow run's work deadline passed" : 'the workflow run was cancelled',
-      'root',
-      request.reason,
-      request.cause,
-      request.recorded,
+    const reason = this.#interrupts(
+      new CancelledError(
+        request.cause === 'timeout' ? "the workflow run's work deadline passed" : 'the workflow run was cancelled',
+        'root',
+        request.reason,
+        request.cause,
+        request.recorded,
+      ),
+      true,
     );
-    if (request.rootTimeout) {
-      this.#timeoutInterruptions.add(reason);
-    }
     this.#cancelAtBoundary(boundary, reason, unsent);
     this.#cancelOtherWaits(boundary, reason, boundary.sequence === null || unsent ? sequence : 0);
     this.rootScope.controller.abort(reason);
