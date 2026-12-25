@@ -33,6 +33,19 @@
   On Server 3.78.0, a run can stand still if a scope is cancelled whose child is already being
   cancelled by something else, and the child's cleanup takes longer than the scope's. Server
   3.79.0 fixes that.
+- **A cleanup that used to be broken off runs now, and can stop at a step it never reached
+  before.** This concerns workflows that clean up in `ctx.cancellationShield()` with steps made
+  through a cancellation scope, once the Server is 3.79.0. If the scope was cancelled, 0.7.0 broke
+  off such a cleanup without a word. Now it runs to its end. But four steps can't run in a scope,
+  in 0.7.0 neither: a child workflow in `scope.all()`, `scope.allSettled()` or `scope.race()`,
+  `scope.localActivity()`, `scope.serviceOperation()` and `scope.signalExternalWorkflow()`. If
+  the cleanup reaches one, the run stands still there. After five attempts, about 15 seconds,
+  `dw workflow:describe` and Waterline show the step, the scope, the line in your code and what
+  to write instead. Correct the code and restart the worker: the run goes on at this step, and
+  what has already run doesn't run again. If the run itself was cancelled, that has to happen
+  before the time for its cleanup is over.
+  **Before you upgrade,** look in your code for these calls on the `scope` that
+  `ctx.cancellationScope()` passes. The same calls on `ctx` are fine.
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
@@ -100,8 +113,8 @@
   before it runs, and no attempt is lost any more. While the worker stays frozen, the activity
   can still wait for up to 300 seconds before another one gets it. With an older Server, the
   run can still fail.
-- **The refusal of a local activity in a cancellation scope says what to write instead:** an
-  ordinary activity, `scope.activity(...)`.
+- **The refusal of a step that can't run in a cancellation scope says what to write instead,** and
+  names the scope and the line of the call.
 - **A local activity beside a side effect ends in the same order on replay.** In
   `Promise.all([ctx.localActivity(price), ctx.sideEffect(now)])` the first run saw the local
   activity end first, and a replay the side effect. After a worker restart the run could stop

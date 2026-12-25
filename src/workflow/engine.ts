@@ -2702,7 +2702,7 @@ class RunCore {
       return promise;
     }
     if (!scope.root) {
-      this.#admitScopeMember(kind, member !== null, label);
+      this.#admitScopeMember(scope, kind, member !== null, label);
     }
     const op: OpState = {
       kind,
@@ -2750,12 +2750,12 @@ class RunCore {
   }
 
   /** Refuses, before anything is sent, a scope member that the Server does not admit. */
-  #admitScopeMember(kind: OpKind, grouped: boolean, label: string): void {
+  #admitScopeMember(scope: ScopeState, kind: OpKind, grouped: boolean, label: string): void {
     if (kind === 'service') {
-      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} cannot run in a cancellation scope: the Server does not admit a service operation there`));
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} was called through ${nameOf(scope)}, where a service operation can't run. Call it outside the scope: ctx.serviceOperation(...)`));
     }
     if (kind === 'child' && grouped) {
-      throw this.#poison(new WorkflowShapeError('unsupported_group_member', `${label} cannot be grouped in a cancellation scope: the Server does not admit a grouped child workflow there`));
+      throw this.#poison(new WorkflowShapeError('unsupported_group_member', `${label} belongs to ${nameOf(scope)}, where a child workflow can't be in a group. ${GROUPED_CHILD_ADVICE}`));
     }
   }
 
@@ -2991,7 +2991,10 @@ class RunCore {
     }
     if (op.kind === 'child' && !combinator.scope.root) {
       throw this.#poison(
-        new WorkflowShapeError('unsupported_group_member', `${combinator.label} member ${index} (${op.label}) cannot be grouped in a cancellation scope: the Server does not admit a grouped child workflow there`),
+        new WorkflowShapeError(
+          'unsupported_group_member',
+          `${combinator.label} member ${index} (${op.label}) belongs to ${nameOf(combinator.scope)}, where a child workflow can't be in a group${calledAt(callSite(combinator.type === 'selection' ? WorkflowContext.prototype.race : combinator.policy === 'settle' ? WorkflowContext.prototype.allSettled : WorkflowContext.prototype.all))}. ${GROUPED_CHILD_ADVICE}`,
+        ),
       );
     }
     if (op.scope !== combinator.scope) {
@@ -3505,7 +3508,7 @@ class RunCore {
     scope = this.#target(scope);
     const label = `service operation ${String(fields['endpoint_name'])}/${String(fields['service_name'])}/${String(fields['operation_name'])}`;
     if (!scope.root) {
-      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} was called in a cancellation scope; Native does not admit start_service_operation as a scope member. Call it outside the scope`));
+      throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} was called through ${nameOf(scope)}, where a service operation can't run${calledAt(callSite(WorkflowContext.prototype.serviceOperation))}. Call it outside the scope: ctx.serviceOperation(...)`));
     }
     return this.createOp(scope, null, 'service', fields, label);
   }
@@ -3577,7 +3580,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `${label} was sent in a cancellation scope; Native does not admit signal_external_workflow as a scope member. Send it outside the scope`,
+          `${label} was sent through ${nameOf(scope)}, where a signal to another workflow can't be sent${calledAt(callSite(WorkflowContext.prototype.signalExternalWorkflow))}. Send it outside the scope: ctx.signalExternalWorkflow(...)`,
         ),
       );
     }
@@ -3597,7 +3600,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_operation',
-          `${label} was called through a cancellation scope, where a local activity can't run. Use an ordinary activity there: scope.activity(...), with the same reference. Or run the local activity outside the scope: ctx.localActivity(...)`,
+          `${label} was called through ${nameOf(scope)}, where a local activity can't run${calledAt(callSite(WorkflowContext.prototype.localActivity))}. Use an ordinary activity there: scope.activity(...), with the same reference. Or run the local activity outside the scope: ctx.localActivity(...)`,
         ),
       );
     }
@@ -6918,6 +6921,13 @@ function forgotten(op: OpState): boolean {
   }
   return op.combinator === null ? !consumed(op.promise) : !op.combinator.nested && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
 }
+
+/** The scope, for a message. It has no ID before the Server has opened it. */
+function nameOf(scope: ScopeState): string {
+  return scope.id === null ? 'a cancellation scope' : `cancellation scope ${scope.id}`;
+}
+
+const GROUPED_CHILD_ADVICE = "Await the child by itself there: await scope.child(...). Or make the whole group outside the scope: call it on ctx, with members made with ctx";
 
 /** Where a step was called, for a message: ` (called at …/order.ts:12:9)`. */
 function calledAt(call: CallSite): string {
