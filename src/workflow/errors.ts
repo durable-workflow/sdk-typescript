@@ -46,7 +46,9 @@ export type RefusalKind =
   /** A side effect function returned a promise; it must return its value synchronously. */
   | 'side_effect_not_synchronous'
   /** Workflow code used `getVersion` and a staged `patched` with one change id. */
-  | 'staged_patch_version_conflict';
+  | 'staged_patch_version_conflict'
+  /** Workflow code reached a patch that is staged on the task queue, and the worker's `supportedPatchIds` lacks its id. */
+  | 'staged_patch_undeclared';
 
 /** The refusal a workflow task reports with `outcome: 'refused'` and no steps. */
 export interface Refusal {
