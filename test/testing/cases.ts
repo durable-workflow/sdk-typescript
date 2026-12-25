@@ -351,7 +351,7 @@ export const cases: Case[] = [
   {
     name: 'the run is cancelled while a child runs that is abandoned',
     children: [waitingChild],
-    workflow: defineWorkflow('env.abandoned-child', async (ctx) => attempt(() => ctx.child(waitingChild, {}))),
+    workflow: defineWorkflow('env.abandoned-child', async (ctx) => attempt(() => ctx.child(waitingChild, { cancellationPolicy: 'abandon' }))),
     act: async (handle, reached) => {
       await reached('ChildRunStarted');
       await handle.cancel('stop');

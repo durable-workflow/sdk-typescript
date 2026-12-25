@@ -75,6 +75,7 @@ describe('child workflow retry policies', () => {
           workflow_type: child.name,
           arguments: [],
           workflow_id: 'kid',
+          cancellation_policy: 'try_cancel',
           retry_policy: { max_attempts: 3, backoff_seconds: [1, 5], non_retryable_error_types: ['FatalError'] },
         },
       ]);
