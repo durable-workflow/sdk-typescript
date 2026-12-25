@@ -133,7 +133,8 @@ describe('a staged patch that the worker does not declare', () => {
       const { type, message, reason } = await failure(server);
       assert.equal(type, 'WorkflowRefusal:staged_patch_undeclared');
       assert.match(message as string, /^patch "v2" is staged .*supportedPatchIds/);
-      assert.equal(reason, undefined);
+      // Without a reason the Server judges by the message, which quotes the patch id.
+      assert.equal(reason, 'staged_patch_undeclared');
       assert.equal(server.calls('/complete').length, 0);
     });
   });

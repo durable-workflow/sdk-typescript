@@ -386,8 +386,12 @@ durable-workflow/.github). Arguments that can't be read are not compared.
 | `open` with commands | `complete` with the encoded commands; the run stays warm |
 | `open` with no commands | `fail` with `WorkflowTaskWaitingForHistory`, as Go does; Native refuses an empty completion |
 | `completed` / `failed` / `continued` | `complete` with the terminal command; the run is disposed. A `fail_workflow` for an activity failure the workflow let escape (as is or through `Error.cause`) carries `failed_step_sequence` and `failed_activity_execution_id`, which make the run redrivable |
-| `refused` | `fail` with type `WorkflowRefusal:<kind>`; the Server retries the task with backoff, so a fixed deployment resumes the run |
+| `refused` | `fail` with type `WorkflowRefusal:<kind>` and the kind as `reason`; the Server retries the task with backoff, so a fixed deployment resumes the run |
 | `nondeterminism` | `fail` with type `NondeterminismError` and reason `workflow_nondeterministic`; Native tries the task again from time to time, and soon after a new worker registers |
+
+Every failed task but the wait for history has a `reason`. Without one Native searches the
+message for words such as "determinism", and marks a run as impossible to replay because of
+the name of a patch, a workflow or an activity in it.
 
 ### Signals and updates
 

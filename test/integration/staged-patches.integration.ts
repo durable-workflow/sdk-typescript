@@ -303,6 +303,27 @@ describe('staged patches against a real Native Server', { skip }, () => {
     });
   }
 
+  test('an undeclared patch with "determinism" in its ID does not mark the run as impossible to replay', async (t) => {
+    if (unserved(t)) {
+      return;
+    }
+    const patch = 'determinism-of-rates';
+    const rates = defineWorkflow('it.staged.rates', async (ctx) => ctx.patched(patch));
+    const taskQueue = unique('ts-it-rates');
+    await change(taskQueue, patch, 'stage');
+    const handle = await client().start(rates, { workflowId: unique('rates'), taskQueue });
+    await withWorker({ taskQueue, workflows: [rates], supportedPatchIds: [] }, async () => {
+      const { execution } = await eventually(async () => {
+        const seen = await control().request<{ execution: Record<string, unknown> }>('debug workflow', `/workflows/${segment(handle.workflowId)}/debug`, { plane: 'control' });
+        return JSON.stringify(seen).includes(patch) ? seen : undefined;
+      });
+      assert.notEqual(execution['liveness_state'], 'workflow_replay_blocked');
+    });
+    await withWorker({ taskQueue, workflows: [rates], supportedPatchIds: [patch] }, async () => {
+      assert.equal(await handle.result({ signal: AbortSignal.timeout(40_000) }), false);
+    });
+  });
+
   for (const stickyCacheSize of [0, 100]) {
     test(`a decision beside an open wait is recorded by its own turn (${stickyCacheSize === 0 ? 'every task cold' : 'warm'})`, async (t) => {
       if (unserved(t)) {
