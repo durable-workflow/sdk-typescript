@@ -4276,7 +4276,10 @@ class RunCore {
       this.#nondeterministic(`ConditionWaitSatisfied closes sequence ${String(sequence)}, which this workflow did not open as a condition wait`, typeof sequence === 'number' ? sequence : null, event.event_type);
       return;
     }
-    if (!condition.done) {
+    // A task can end after it has named the condition, and before the workflow goes on from it.
+    const named = this.#namedAtOnce.includes(op);
+    this.#namedAtOnce = this.#namedAtOnce.filter((other) => other !== op);
+    if (named || !condition.done) {
       this.#endCondition(op, true, instant(text(event.payload['resolved_at'])));
     }
   }
@@ -6480,6 +6483,10 @@ class RunCore {
         operation_sequence_span: boundary.operation_sequence_span,
       });
       if (answer !== undefined && answer.delivered === false) {
+        if (unsent) {
+          // The Server admits no step to a scope whose delivery waits, and would refuse the task.
+          this.#holdFrom(this.#outbox.findLastIndex(isSent) + 1);
+        }
         return 'waiting';
       }
       if (recorded === null && !unsent && (await this.#readRecorded(uncertainOperations(scope, boundary, answer?.cancelled)))) {

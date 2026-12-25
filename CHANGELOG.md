@@ -133,6 +133,14 @@
   half a minute or longer, it could have to register again when it went on. If a heartbeat of the old registration
   was still on its way, the worker took its own new registration for another process and ended
   with a `WorkerIdInUseError`. It goes on now.
+- **No failing tasks while a cancelled scope waits for a child.** If a scope was cancelled whose
+  child has the policy `wait_cancellation_completed`, and the workflow then called another step
+  in a scope inside it, the Server refused the task again and again until the child had stopped.
+  The run went on then, with the right result. The SDK doesn't send that step any more.
+- **`ctx.now()` reads the same time on replay after a condition that was true at once.** If such
+  a condition was created after `scope.cancel()`, another scope opened behind it, and the
+  workflow awaited the condition later, the first run could read a later time than a replay. A
+  workflow that decides by the time could then stop with a `NondeterminismError`.
 - **`WorkflowTestEnvironment` treats a cancellation as a Server does.** Some workflows passed a
   test and then behaved differently on a Server. Four things changed:
   - A scope that a cancelled workflow opens before it has got the cancellation is cancelled as

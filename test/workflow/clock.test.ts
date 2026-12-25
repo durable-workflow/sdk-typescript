@@ -323,6 +323,37 @@ test('a wait for a signal that has arrived leaves the clock', async () => {
   assert.equal(again.outcome === 'completed' ? again.result : again.outcome, '03');
 });
 
+// The task sends the opening and the end of the condition, but opens the scope only in the next one.
+for (const [name, wait] of Object.entries({
+  'a condition': (ctx: WorkflowContext) => ctx.condition('yes', () => true),
+  'a race with a condition': (ctx: WorkflowContext) => ctx.race({ late: ctx.sleep(50), yes: ctx.condition('yes', () => true) }),
+})) {
+  test(`${name} that is true at once keeps its time when the workflow goes on from it in the next task`, async () => {
+    const flow = defineWorkflow('test.clock.true-at-once', async (ctx) => {
+      let kept: PromiseLike<unknown> | undefined;
+      await ctx
+        .cancellationScope(async (scope) => {
+          await scope.sleep(1);
+          scope.cancel('enough');
+          kept = wait(ctx);
+          await ctx.cancellationShield(async () => {
+            await ctx.cancellationScope(async () => undefined);
+          });
+        })
+        .catch(() => undefined);
+      await kept;
+      return ctx.now().toISOString().slice(17, 19);
+    }) as Definition;
+    const history = new History({ whole: true });
+    const start = { startedAt: '2026-01-01T00:00:00Z' };
+    const { results } = await drive(flow, [(h) => h.advance(1).fire(2), (h) => h.advance(5).signal('test.other')], options(start), 'warm', undefined, history);
+    const end = results.at(-1);
+    const again = await replay(flow, history.events, options(start));
+    assert.equal(again.outcome, 'completed', JSON.stringify([end, again]));
+    assert.equal(end?.outcome === 'completed' && end.result, '01');
+  });
+}
+
 // The rule of https://github.com/durable-workflow/.github/issues/957 for conditions.
 describe('a condition that a signal or an update makes true', () => {
   const add = defineUpdate<[number], number>('test.clock.add');
