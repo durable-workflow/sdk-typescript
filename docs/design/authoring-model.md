@@ -453,6 +453,13 @@ only while the run has no other open one, so the task that brings the outcome
 may be the last (#130). Once history records a later step, a task has already
 gone on from the outcome, and the delivery waits for the next awaited call.
 
+Native takes a group or selection as decided once a member has failed. The
+workflow still waits at an `allSettled` and at an `any`, and a delivery there
+would be refused each time. The engine then names the first member that is still
+open: a step by itself, or a selection's group as `parallel`. A run's delivery
+stops only that member, and the others go on until the run ends. Replay takes
+the place that history names, because a member can fail while the task delivers.
+
 If the workflow waits for nothing in the scope, but steps of the scope still
 run, the engine delivers the cancellation at the first of these steps, also if
 workflow code doesn't await it (#245). It first records the task's other steps

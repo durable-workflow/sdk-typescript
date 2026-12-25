@@ -11,6 +11,7 @@ import {
   defineUpdate,
   defineWorkflow,
   implementActivity,
+  type WorkflowContext,
   type WorkflowDefinition,
   type ScopeContext,
 } from '../../src/index.ts';
@@ -521,6 +522,20 @@ cases.push(
       await reached('ActivityStarted');
       await handle.signal('go');
     } } : {}),
+  })),
+  ...(['run', 'scope']).map((whom): Case => ({
+    name: `the ${whom} is cancelled at an allSettled in which an activity has failed`,
+    workflow: defineWorkflow('env.after-failure', async (ctx) => {
+      let scope: ScopeContext | undefined;
+      ctx.setSignalHandler(go, () => scope?.cancel('enough'));
+      const work = (inner: WorkflowContext | ScopeContext) => inner.allSettled([inner.activity(reject, 'no'), inner.activity(slow), inner.sleep(600)]);
+      return [await attempt(async () => (whom === 'run' ? work(ctx) : ctx.cancellationScope((inner) => work((scope = inner))))), await ctx.activity(greet, 'after')];
+    }, { signals: [go] }),
+    act: async (handle, reached) => {
+      await reached('ActivityFailed');
+      await reached('ActivityStarted', 2);
+      await (whom === 'run' ? handle.cancel('stop') : handle.signal('go'));
+    },
   })),
   ...([false, true]).map((shield): Case => ({
     name: `a cleanup ${shield ? 'in a shield ' : ''}cancels a scope of its own and gives up`,

@@ -55,6 +55,32 @@ const flow = defineWorkflow(
   { signals: [stop], updates: [cut] },
 );
 
+/** The outer scope is cancelled while the inner one still waits for its child to stop. */
+const nested = defineWorkflow(
+  'left.nested',
+  async (ctx, waits: boolean): Promise<string[]> => {
+    const seen: string[] = [];
+    await ctx
+      .cancellationScope(async (outer) => {
+        await outer.cancellationScope(async (inner) => {
+          void inner.child(child, { cancellationPolicy: 'wait_cancellation_completed' }).ignore();
+          await ctx.sleep(1);
+          inner.cancel('the inner one');
+        });
+        seen.push(await outer.activity(quick));
+        void outer.activity(slow, 'a').ignore();
+        await ctx.sleep(1);
+        outer.cancel('the outer one');
+        if (waits) {
+          await outer.sleep(600);
+        }
+      })
+      .catch((error: unknown) => seen.push((error as Error).name));
+    await ctx.sleep(4);
+    return [...seen, await ctx.activity(quick)];
+  },
+);
+
 describe('the steps of a cancelled scope that the workflow does not wait for', { skip, concurrency: 8 }, () => {
   for (const kind of Object.keys(steps)) {
     for (const by of ['itself', 'signal', 'update']) {
@@ -94,6 +120,37 @@ describe('the steps of a cancelled scope that the workflow does not wait for', {
           });
         });
       }
+    }
+  }
+
+  for (const waits of [true, false]) {
+    for (const stickyCacheSize of [100, 0]) {
+      test(`two scopes, one in the other, ${waits ? 'with' : 'without'} a wait, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
+        const taskQueue = unique('left');
+        const warnings: string[] = [];
+        const logger = { debug() {}, info() {}, warn: (message: string, fields?: object) => void warnings.push(`${message} ${JSON.stringify(fields)}`), error: (message: string) => void warnings.push(message) };
+        const activities = [
+          implementActivity(quick, async () => 'went on'),
+          implementActivity(slow, async (ctx) => {
+            while (!ctx.signal.aborted) {
+              await ctx.heartbeat().catch(() => undefined);
+              await new Promise((resolve) => setTimeout(resolve, 200));
+            }
+            throw ctx.signal.reason;
+          }),
+        ];
+        await withWorker({ taskQueue, workflows: [nested, child], activities, stickyCacheSize, logger }, async () => {
+          await registered(taskQueue);
+          const handle = await client().start(nested, { workflowId: taskQueue, taskQueue, args: [waits] });
+          assert.deepEqual(await handle.result({ timeoutMs: 45_000 }), ['went on', ...(waits ? ['CancelledError'] : []), 'went on']);
+          const recorded = await history(taskQueue, (await handle.describe()).runId as string);
+          const types = eventTypes(recorded);
+          assert.equal(types.filter((type) => type === 'CancellationScopeDelivered').length, 2, types.join(' '));
+          assert.deepEqual(warnings.filter((warning) => warning.startsWith('workflow task failed')), []);
+          const replayed = await replay(nested, recorded.map((event) => ({ ...event, recorded_at: event.timestamp })) as never);
+          assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
+        });
+      });
     }
   }
 });

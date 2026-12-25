@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
@@ -143,4 +143,126 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
       assert.equal((await replay(definition, history.events)).outcome, 'completed');
     });
   }
+
+  /**
+   * Runs `definition` cold in each task on a Server whose history grows while a
+   * task runs. `deliver` answers a request, and `after` acts once a task is over.
+   */
+  const play = async (definition: Parameters<typeof replay>[0], history: History, deliver: (at: Parameters<NonNullable<WorkflowTaskRoutes['deliverScope']>>[0]) => boolean, after: (task: number) => void): Promise<string[]> => {
+    let scopes = 0;
+    const routes = {
+      ...stubRoutes(),
+      openScope: async (at: object) => {
+        const scope = `scope-${String(++scopes)}`;
+        history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id: scope, ...at } as never]);
+        return { scope_id: scope };
+      },
+      checkpoint: async (at: { commands: readonly object[] }) => {
+        history.record(at.commands.map((entry) => ({ kind: 'command', ...entry })) as never);
+      },
+      deliverScope: async (at: Parameters<typeof deliver>[0]) => ({ delivered: deliver(at) }),
+      recordedSince: (known: number) => history.events.slice(known),
+    } as unknown as WorkflowTaskRoutes;
+    const types = (): string[] => history.events.map(({ event_type: type }) => type);
+    for (let task = 0; task < 12 && !types().includes('WorkflowCompleted'); task++) {
+      const start = history.handOut();
+      const run = new WorkflowRun(definition as never, options({ routes }));
+      try {
+        const result = await run.activate([...history.events], start);
+        assert.ok(result.outcome === 'open' || result.outcome === 'completed', JSON.stringify(result));
+        const known = (sequence: unknown): boolean => history.events.some(({ event_type: type, payload }) => /Scheduled$/.test(type) && payload['sequence'] === sequence);
+        history.record(result.steps.filter((entry) => entry.kind === 'command' && !known(entry.sequence)));
+      } finally {
+        run.dispose();
+      }
+      after(task);
+    }
+    assert.equal(types().at(-1), 'WorkflowCompleted', types().join(' '));
+    const replayed = await replay(definition, history.events);
+    assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
+    return types();
+  };
+  const latest = (history: History): number => history.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number;
+
+  test('a step that ends just before the delivery opens the next scope, also on replay', async () => {
+    const definition = defineWorkflow('test.overtaken', async (ctx) => {
+      await ctx.cancellationScope(async (scope) => {
+        void scope.sleep(600).ignore();
+        await ctx.sleep(1);
+        scope.cancel('enough');
+      });
+      await ctx.activity(step, 'first');
+      return await ctx.cancellationScope((scope) => scope.activity(step, 'second'));
+    });
+    const history = new History();
+    const types = await play(
+      definition,
+      history,
+      (at) => {
+        history.complete(latest(history), 'done');
+        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+        return true;
+      },
+      (task) => {
+        if (task === 0) {
+          history.fire(3);
+        } else if (history.events.at(-1)?.event_type === 'ActivityScheduled' && history.events.some(({ event_type: type }) => type === 'CancellationScopeDelivered')) {
+          history.complete(latest(history), 'done');
+        }
+      },
+    );
+    const prepared = types.indexOf('CancellationScopeDeliveryPrepared');
+    assert.ok(types.indexOf('ActivityCompleted') < prepared && prepared < types.lastIndexOf('CancellationScopeOpened'), types.join(' '));
+  });
+
+  test('a scope in the scope that waits for a child goes first', async () => {
+    const definition = defineWorkflow('test.nested', async (ctx) => {
+      await ctx
+        .cancellationScope(async (outer) => {
+          await outer.cancellationScope(async (inner) => {
+            void inner.child(child, { cancellationPolicy: 'wait_cancellation_completed' }).ignore();
+            await ctx.sleep(1);
+            inner.cancel('the inner one');
+          });
+          await outer.activity(step, 'first');
+          outer.cancel('the outer one');
+          await outer.sleep(600);
+        })
+        .catch(() => undefined);
+      return await ctx.activity(step, 'last');
+    });
+    const history = new History();
+    const asked: string[] = [];
+    const answered = new Set<number>();
+    let waited = 0;
+    let stopped = false;
+    await play(
+      definition,
+      history,
+      (at) => {
+        const isInner = at.scope_id === 'scope-2';
+        asked.push(`${isInner ? 'inner' : 'outer'} ${String(stopped)}`);
+        if (isInner && !stopped) {
+          history.prepareDelivery(at.scope_id, at);
+        } else if (!isInner || !history.deliverPrepared(at.scope_id)) {
+          history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+        }
+        return !isInner || stopped;
+      },
+      (task) => {
+        const requests = history.events.filter(({ event_type: type }) => type === 'CancellationScopeRequested').length;
+        if (task === 0) {
+          history.fire(4);
+        } else if (requests === 2 && !stopped && ++waited > 1) {
+          stopped = true;
+          history.add('ChildRunCancelled', { sequence: 3 });
+        } else if (asked.length > 0 && !answered.has(latest(history))) {
+          answered.add(latest(history));
+          history.complete(latest(history), 'done');
+        }
+      },
+    );
+    const outer = asked.indexOf('outer true');
+    assert.ok(outer > 0 && !asked.includes('outer false') && asked.slice(0, outer).includes('inner true'), asked.join(', '));
+  });
 });

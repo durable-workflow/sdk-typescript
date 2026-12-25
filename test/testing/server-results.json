@@ -1047,6 +1047,72 @@
    "WorkflowCompleted"
   ]
  },
+ "the run is cancelled at an allSettled in which an activity has failed": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ActivityScheduled",
+   "ActivityScheduled",
+   "TimerScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "ActivityStarted",
+   "CooperativeCancellationRequested",
+   "ActivityCancelled",
+   "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "TimerCancelled",
+   "WorkflowCancelled"
+  ]
+ },
+ "the scope is cancelled at an allSettled in which an activity has failed": {
+  "end": {
+   "result": [
+    {
+     "error": {
+      "message": "cancellation scope ID was cancelled",
+      "name": "CancelledError",
+      "reason": "enough",
+      "scope": "scope"
+     }
+    },
+    "hello after"
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ActivityScheduled",
+   "ActivityScheduled",
+   "TimerScheduled",
+   "ActivityStarted",
+   "ActivityFailed",
+   "ActivityStarted",
+   "SignalReceived",
+   "SignalApplied",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "CancellationScopeDeliveryPrepared",
+   "TimerCancelled",
+   "ActivityCancelled",
+   "CancellationScopeDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
  "a cleanup cancels a scope of its own and gives up": {
   "end": {
    "error": {

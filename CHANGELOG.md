@@ -38,6 +38,11 @@
   cancelled the scope, they ran to their end, or until the workflow waited for something in the
   scope again. They're cancelled right away now, and the workflow goes on where it is. A step
   with the policy `abandon` still runs on.
+- **A cancellation arrives after a member of `ctx.allSettled()` or `ctx.any()` has failed.** If the
+  run or the scope was cancelled while the workflow still waited for the other members, the
+  Server refused each delivery. The run stood still, and its cleanup never began. The
+  cancellation arrives now. When a run is cancelled there, one of the open members stops at once
+  and the others when the run ends. In a scope, all stop at once.
 - **A cancellation scope opens while a wait is open.** A workflow that started a wait for a signal
   or a condition and then opened a scope, without awaiting the wait first, was refused, and the
   run stood still. On Server 3.79.0 the scope opens. On an older Server the refusal names the
