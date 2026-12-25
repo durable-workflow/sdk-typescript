@@ -566,6 +566,16 @@ saga compensations hold the run's delivery back, so they see only the first
 A query replays without delivering anything. It sees the workflow as it was
 before the cancellation.
 
+**How the cleanup went.** The Server goes by a marker on `fail_workflow`:
+`failure: { interruption: "cancellation" }`, or `"timeout_cleanup"` at the run's
+time limit. The engine sends it only for an error that it raised itself for the
+run's own request. In a scope it knows them by the `lineage` of the
+`CancellationScopeRequested`: one of its entries has `scope_id: "root"` and the
+request of this run. In a child, the parent's request comes before it. A
+cleanup that cancels a scope of its own and ends with that cancellation has no
+such entry, so history says that it failed
+(https://github.com/durable-workflow/.github/issues/985).
+
 **Timeout cleanup.** A run started with `timeoutCleanupSeconds` (or a child
 started with it) reserves the end of its execution or run timeout for
 cleanup. At the work deadline Native records `WorkflowTimeoutCleanupStarted`,

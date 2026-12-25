@@ -172,7 +172,18 @@ export class ServerHistory {
     if (parent === 'root' || this.#runScopes.has(parent)) {
       this.#runScopes.add(scopeId);
     }
-    return this.add('CancellationScopeRequested', { scope_id: scopeId, parent_scope_id: parent, request_id: requestId });
+    const lineage = this.#scopeLineage(scopeId, requestId, parent);
+    return this.add('CancellationScopeRequested', { scope_id: scopeId, parent_scope_id: parent, request_id: requestId, cancellation: { lineage } });
+  }
+
+  readonly #lineages = new Map<string, readonly Record<string, unknown>[]>();
+
+  /** Which requests led to the scope's: the run's or the outermost scope's first, unless workflow code made this one. */
+  #scopeLineage(scopeId: string, requestId: string, parent?: string): readonly Record<string, unknown>[] {
+    const above = parent === 'root' ? [{ scope_id: 'root', request_id: this.runCancellation }] : (this.#lineages.get(String(parent)) ?? []);
+    const lineage = [...above, { scope_id: scopeId, request_id: requestId }];
+    this.#lineages.set(scopeId, lineage);
+    return lineage;
   }
 
   /** Native passes a cancellation on, when it is requested or delivered, to every scope below that no shield protects. */
@@ -521,7 +532,7 @@ export class ServerHistory {
           const requestId = existing ?? `scope-request-${this.#scopeRequests.size + 1}`;
           if (existing === undefined) {
             this.#scopeRequests.set(scopeId, requestId);
-            this.add('CancellationScopeRequested', { scope_id: scopeId, request_id: requestId });
+            this.add('CancellationScopeRequested', { scope_id: scopeId, request_id: requestId, cancellation: { lineage: this.#scopeLineage(scopeId, requestId) } });
           }
           this.add('ScopeCancellationRequested', {
             sequence,

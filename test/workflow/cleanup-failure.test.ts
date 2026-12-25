@@ -7,7 +7,7 @@ import { describe, test } from 'node:test';
 import { WorkflowClosedError } from '../../src/client/index.ts';
 import { type ActivationResult, CancelledError, ChildWorkflowFailure, defineActivity, defineWorkflow, type HistoryEvent, implementActivity, replay, type WorkflowContext, type WorkflowDefinition } from '../../src/index.ts';
 import { WorkflowTestEnvironment } from '../../src/testing/index.ts';
-import { drive, options } from './support.ts';
+import { drive, History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -46,6 +46,27 @@ const scopedFailing: typeof clean = {
   'another error after a scope': async (ctx) => ctx.cancellationScope(async (scope) => scope.sleep(3600)).then(null, () => Promise.reject(new Error('refund failed'))),
 };
 
+/** Cancels a scope of its own and waits in it, as a cleanup that takes too long. */
+const givesUp = (ctx: WorkflowContext) =>
+  ctx.cancellationScope(async (scope) => {
+    scope.cancel('the refund takes too long');
+    await scope.sleep(3600);
+  });
+const waits: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
+  'outside a scope': later,
+  'in a scope': scoped['a scope'] as (typeof clean)[string],
+  'in a scope in a scope': scoped['a scope in a scope'] as (typeof clean)[string],
+};
+/** How a cleanup goes that began with `error`, and whether the workflow still ends with the interruption. */
+const cleanups: Record<string, [run: (ctx: WorkflowContext, error: unknown) => Promise<unknown>, ends: boolean]> = {
+  finishes: [async (ctx) => ctx.cancellationShield(async () => ctx.sideEffect(() => 'refunded')), true],
+  'gives up, and the workflow ends with the interruption all the same': [async (ctx) => ctx.cancellationShield(() => givesUp(ctx).catch(() => undefined)), true],
+  throws: [async () => Promise.reject(new Error('refund failed')), false],
+  'gives up': [async (ctx) => givesUp(ctx), false],
+  'gives up in a shield': [async (ctx) => ctx.cancellationShield(() => givesUp(ctx)), false],
+  'throws a CancelledError that it made itself': [async (_ctx, error) => Promise.reject(new CancelledError((error as Error).message, (error as CancelledError).scopeId)), false],
+};
+
 /** Workflows whose cleanup has an error of its own. */
 const failing: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
   'another error': async (ctx) => later(ctx).then(null, () => Promise.reject(new Error('refund failed'))),
@@ -82,6 +103,53 @@ describe('A cancelled workflow', () => {
       });
     }
   }
+
+  for (const [where, wait] of Object.entries(waits)) {
+    for (const [name, [cleanUp, ends]] of Object.entries(cleanups)) {
+      for (const how of ['cancelled', 'at its time limit'] as const) {
+        for (const mode of ['warm', 'cold'] as const) {
+          test(`${how} ${where}, and its cleanup ${name} (${mode})`, async () => {
+            const flow = defineWorkflow('cf.interrupted', async (ctx) => {
+              try {
+                await wait(ctx);
+              } catch (error) {
+                await cleanUp(ctx, error);
+                throw error;
+              }
+            }) as Definition;
+            const interrupt = (history: History) => (how === 'cancelled' ? history.requestRunCancellation('sold out') : history.requestTimeoutCleanup());
+            const run = (tasks: number) => drive(flow, [interrupt, ...Array(tasks).fill(() => undefined)], options(), mode, undefined, new History({ whole: true }));
+            // A cleanup that cancels a scope of its own needs one more task.
+            let { results, history } = await run(0);
+            if (results.at(-1)?.outcome === 'open') {
+              ({ results, history } = await run(1));
+            }
+            const closing = commands(results.at(-1) as ActivationResult).filter(({ type }) => type === 'fail_workflow');
+            assert.equal(closing.length, 1, JSON.stringify(results));
+            const interruption = how === 'cancelled' ? 'cancellation' : 'timeout_cleanup';
+            assert.deepEqual(closing[0]?.['failure'], ends ? { interruption } : undefined);
+            assert.equal((await replay(flow, history.events)).outcome, 'failed');
+          });
+        }
+      }
+    }
+  }
+
+  test('a child that is cancelled through its parent: the lineage of its scope begins with the parent\'s request', async () => {
+    for (const [entries, marker] of [
+      [['parent-request-1', 'run-request-1'], { interruption: 'cancellation' }],
+      [['parent-request-1'], undefined],
+    ] as const) {
+      const cancel = (history: History): void => {
+        history.requestRunCancellation('sold out');
+        history.propagateScopeRequest('scope-1', 'root');
+        const { cancellation } = history.events.at(-1)?.payload as { cancellation: { lineage: Record<string, unknown>[] } };
+        cancellation.lineage = [...entries.map((request) => ({ scope_id: 'root', request_id: request })), ...cancellation.lineage.slice(1)];
+      };
+      const { results } = await drive(defineWorkflow('cf.child', scoped['a scope'] as (typeof clean)[string]) as Definition, [cancel]);
+      assert.deepEqual(results.flatMap(commands).at(-1)?.['failure'], marker);
+    }
+  });
 
   test('says nothing about a cancellation that was not the run\'s own', async () => {
     const flow = defineWorkflow('cf.own-scope', async (ctx) => {
