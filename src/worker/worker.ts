@@ -1792,6 +1792,10 @@ export class Worker {
     if (this.#options.workerId === undefined || this.#idInUse !== null || this.#registration?.registrationToken !== token) {
       return;
     }
+    if (token === this.#lostToken) {
+      // This worker is replacing that registration itself. The Server may already have the new one.
+      return;
+    }
     if (!(error instanceof ServerError) || error.reason !== 'lease_credential_mismatch') {
       return;
     }
