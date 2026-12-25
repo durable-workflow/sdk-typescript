@@ -94,6 +94,28 @@ describe('A scope that opens while a wait is open', () => {
     });
   }
 
+  test('a replay without a Server, as for a query, takes a history that ends before the wait and the scope', async () => {
+    const definition = defineWorkflow(
+      'test.scope-behind-later-wait',
+      async (ctx) => {
+        await ctx.activity(prepare);
+        const waiting = ctx.waitForSignal(approve);
+        await ctx.cancellationScope((scope) => scope.activity(prepare));
+        await waiting;
+      },
+      { signals: [approve] },
+    );
+    let before: History['events'] = [];
+    const goOn = (history: History): void => {
+      history.complete(1, 'ready');
+      before = [...history.events];
+    };
+    const { results } = await drive(definition, [goOn], options({ routes: takesWaits() }));
+    assert.deepEqual(names(results[1]?.steps ?? []), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
+    const replayed = await replay(definition, before);
+    assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
+  });
+
   test('a condition that becomes true while the scope runs', async () => {
     const definition = defineWorkflow(
       'test.condition-behind-wait',

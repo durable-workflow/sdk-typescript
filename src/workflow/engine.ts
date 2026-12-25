@@ -4441,9 +4441,13 @@ class RunCore {
     }
   }
 
-  /** Whether a step of this type can't go to the Server in a checkpoint, only with the end of the task. */
+  /**
+   * Whether a step of this type can't go to the Server in a checkpoint, only
+   * with the end of the task. A replay without a Server sends nothing, and
+   * doesn't know what the Server takes.
+   */
   #closesTask(type: string): boolean {
-    return NOT_CHECKPOINTABLE.has(type) || (WAIT_COMMANDS.has(type) && this.#routes?.checkpointWaits !== true);
+    return NOT_CHECKPOINTABLE.has(type) || (WAIT_COMMANDS.has(type) && this.#routes !== undefined && this.#routes.checkpointWaits !== true);
   }
 
   /** Whether history has the condition that `entry` opens as named by the task that opened it. */
