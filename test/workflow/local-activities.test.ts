@@ -703,6 +703,16 @@ describe('a local activity beside another wait, in a run that is cancelled', () 
       },
       script: [(history) => history.complete(1, 'shipped').requestRunCancellation(), () => undefined],
     },
+    'ends behind conditions that were true before it ran': {
+      run: async (ctx, order) => {
+        await ctx.sleep(1);
+        await Promise.all([
+          ctx.all([ctx.condition('clean', () => true), ctx.condition('dry', () => true)]).then(() => order.push('clean')),
+          ctx.localActivity(charge, 1).then(() => order.push('charged')),
+        ]);
+      },
+      script: [(history) => history.fire(1)],
+    },
     'runs if a step behind it is sent, also in the task after its call': {
       run: async (ctx) => {
         await ctx.sideEffect(() => 0);

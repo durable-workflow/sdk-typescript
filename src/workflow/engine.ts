@@ -291,6 +291,8 @@ interface ConditionState {
   held: boolean;
   /** On replay: whether the task that opened it also found it true, so no delivery is at this wait. */
   passed?: boolean;
+  /** When the task began that told the Server that it is true. */
+  foundAt: number | null;
   done: boolean;
 }
 
@@ -1604,7 +1606,7 @@ class RunCore {
   /** Local activities of this task that the run's cancellation takes the place of, if it's delivered there. */
   #replacedLocals: DueLocal[] = [];
   /** Local activities by sequence, until history's terminal event for them is applied. */
-  #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
+  #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean; /** On replay: whether the run's cancellation held it back when it was called. */ heldBack?: boolean }>();
   /** What to say if text that was made from a step's promise is sent. */
   #madeText: { readonly say: () => string; readonly activation: number } | null = null;
   #localPromises = new Map<DurablePromise<unknown>, { readonly label: string; readonly call: CallSite }>();
@@ -2139,6 +2141,7 @@ class RunCore {
   #nameCondition(op: OpState): void {
     const condition = op.condition as ConditionState;
     condition.done = true;
+    condition.foundAt = this.#taskStart;
     this.#pushReply({ type: 'resolve_condition_wait', sequence: op.seq as number });
   }
 
@@ -2189,7 +2192,7 @@ class RunCore {
 
   /** The workflow goes on from a condition that this task found true. The time is the task's. */
   #goOnFromCondition(op: OpState): void {
-    this.#endCondition(op, true, this.#taskStart);
+    this.#endCondition(op, true, (op.condition as ConditionState).foundAt);
   }
 
   /**
@@ -2203,7 +2206,7 @@ class RunCore {
       return false;
     }
     const local = this.#localsBefore.get(event.sequence)?.find(({ sequence }) => sequence > this.#cursor && !this.#appliedAhead.has(sequence));
-    if (local !== undefined) {
+    if (local !== undefined && !this.#trueBefore(event, local)) {
       if (!this.#locals.has(local.payload['sequence'] as number)) {
         return false;
       }
@@ -2217,6 +2220,27 @@ class RunCore {
     this.#enterTurnOf(event);
     this.#applyConditionSatisfied(event, event.payload['sequence']);
     return true;
+  }
+
+  /**
+   * Whether the condition that `event` ends was true before the local activity
+   * of `end` ran. A task looks at the conditions opened before a local activity
+   * before it runs it, and names them behind it in history. One that the run's
+   * cancellation held back ran because the workflow went on from a condition
+   * found true, or took a step behind it, so it comes first.
+   */
+  #trueBefore(event: HistoryEvent, end: HistoryEvent): boolean {
+    const sequence = event.payload['sequence'] as number;
+    const condition = this.#ops.get(sequence)?.condition ?? null;
+    const local = end.payload['sequence'] as number;
+    if (condition === null || sequence > local || this.#locals.get(local)?.heldBack === true) {
+      return false;
+    }
+    try {
+      return condition.held || condition.predicate();
+    } catch {
+      return false;
+    }
   }
 
   /** The next open condition that a task found true with the history up to here. Behind that, history first has the scopes that the task opened. */
@@ -3540,7 +3564,7 @@ class RunCore {
     const promise = this.createOp(scope, null, 'condition', fields, label, existing);
     const op = this.#opsByPromise.get(promise);
     if (op !== undefined) {
-      op.condition = { key, predicate, options, held, done: false };
+      op.condition = { key, predicate, options, held, foundAt: null, done: false };
       this.#messageWaits.add(op);
     }
     return promise;
@@ -5278,7 +5302,7 @@ class RunCore {
         return false;
       }
       const sequence = this.#allocate();
-      const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false };
+      const local = { promise: slot.promise, activityType: slot.activityType, label: slot.label, acknowledged: false, heldBack: this.#cancelledBefore(slot.promise) };
       this.#locals.set(sequence, local);
       this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), (event) => {
         local.acknowledged = true;

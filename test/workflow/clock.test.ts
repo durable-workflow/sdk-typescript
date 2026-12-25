@@ -482,6 +482,31 @@ describe('a result that the workflow has not awaited', () => {
     }
   }
 
+  test('a condition moves it to the task that found it true, also if the workflow goes on in the next one', async () => {
+    const reads: number[][] = [];
+    const definition = defineWorkflow('test.clock.found', async (ctx) => {
+      const times: number[] = [];
+      reads.push(times);
+      const step = async (): Promise<unknown> => {
+        await ctx.race({ open: ctx.condition('open', () => true), child: ctx.child('test.clock.kid') });
+        times.push(ctx.now().getTime());
+        return ctx.activity(work, 'behind');
+      };
+      await ctx.sleep(1);
+      await Promise.all([step(), ctx.activity(work, 'beside')]).catch(() => undefined);
+      return times;
+    });
+    const script = [
+      (h: History) => void h.advance(1).fire(1).requestRunCancellation('stop'),
+      (h: History) => void h.advance(5),
+    ];
+    const { history } = await drive(definition, script, options({ startedAt }));
+    const live = reads.at(-1);
+    assert.equal(live?.length, 1);
+    await replay(definition, history.events, { startedAt });
+    assert.deepEqual(reads.at(-1), live);
+  });
+
   // In 0.7.0 such a result moved the time, so the cleanup went the other way.
   test('a run of 0.7.0 whose steps depend on the time goes on', async () => {
     const cleaning = (moved: (now: Date) => boolean) =>
