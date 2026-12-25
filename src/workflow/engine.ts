@@ -4356,21 +4356,26 @@ class RunCore {
   // ------------------------------------------------------------- commit
 
   #checkWaits(): void {
-    const waiting: string[] = [];
+    const waiting: Waitable[] = [];
     for (const waitable of this.#waitables) {
       if (inspect(waitable.promise).settled) {
         this.#waitables.delete(waitable);
       } else if (consumed(waitable.promise) && !this.#endsNow(waitable)) {
-        waiting.push(waitable.label);
+        waiting.push(waitable);
       }
     }
     if (waiting.length > 1) {
+      const alone = waiting.find(({ promise, label }) => label.startsWith('service operation ') || this.#localPromises.has(promise) || this.#externalPromises.has(promise));
       throw this.#poison(
         new WorkflowShapeError(
           'ungrouped_concurrent_await',
-          `workflow code is waiting on ${waiting.join(' and ')} at once outside an SDK combinator; native Promise.all, race, any and allSettled cannot record an all-group or selection. ${
-            waiting.some((label) => label.startsWith('service operation ')) ? 'Await each service operation on its own: ctx.all and the other combinators take none' : 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any'
-          }`,
+          `workflow code is waiting on ${waiting.map(({ label }) => label).join(' and ')} at once outside an SDK combinator; native Promise.all, race, any and allSettled cannot record an all-group or selection. ${
+            alone !== undefined
+              ? `Await ${alone.label} on its own, before or after the other steps: ctx.all and the other combinators don't take it`
+              : waiting.some(({ label }) => label.startsWith('condition message-stream:'))
+                ? 'Read a message stream on its own, before or after the other steps'
+                : 'Use ctx.all, ctx.allSettled, ctx.race or ctx.any'
+          }. A .then() or .catch() on a step counts as waiting for it: for a step that the workflow doesn't wait for, call .ignore() instead`,
         ),
       );
     }

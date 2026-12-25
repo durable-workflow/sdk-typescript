@@ -14,6 +14,11 @@
 - **A workflow can catch an error of `ctx.sideEffect()` and go on.** Nothing was recorded, so
   the next replay failed. The error is recorded now. The workflow gets it as an
   `ApplicationFailure` with the message, and the error's name as `type`.
+- **The refusal of `Promise.all` over durable steps gives the right advice.** It named `ctx.all`
+  also for a local activity, a signal to another workflow and a message stream, which `ctx.all`
+  doesn't take. It says to await those on their own now. It also says that `.then()` or
+  `.catch()` on a step counts as waiting for it, and names `.ignore()` for a step that nobody
+  waits for, such as a child workflow that is only started.
 - **A staged patch that a worker doesn't declare is named.** If workflow code reached
   `ctx.patched()` with an ID that is staged on the task queue and not in the worker's
   `supportedPatchIds`, the Server refused each attempt with `staged_workflow_patch_unready`,
