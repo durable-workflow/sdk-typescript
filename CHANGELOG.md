@@ -28,6 +28,11 @@
   `supportedPatchIds`, the Server refused each attempt with `staged_workflow_patch_unready`,
   and nothing said which patch it was. The failed task names the ID and the option now. The
   run waits, and goes on when a worker that lists the ID gets its task.
+- **A name with "determinism" in it no longer marks a run as impossible to replay.** The Server
+  judged some failed workflow tasks by their message, which can quote the ID of a patch or the
+  name of a workflow or activity. It showed such a run as `workflow_replay_blocked` and
+  waited up to five minutes between attempts instead of one. The worker sends a `reason` with
+  each failed task now, and the Server goes by that.
 - **An update no longer stops a run whose task ended early.** If a workflow task got an update
   and delivered the cancellation of a scope, and then ended before the Server had its
   result, the next attempt left out the update's answer. The Server refused each attempt

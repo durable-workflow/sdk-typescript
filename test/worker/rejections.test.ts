@@ -78,6 +78,7 @@ describe('unhandled rejections in workflow code', () => {
     assert.deepEqual(failure?.['failure'], {
       type: 'UnhandledRejection',
       message: 'workflow code left a promise that rejected and that nothing handles: Error: left behind',
+      reason: 'unhandled_rejection',
     });
     assert.equal(errors.length, 1);
     const [message, fields] = errors[0] as [string, Record<string, unknown>];

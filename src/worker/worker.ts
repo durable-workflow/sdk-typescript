@@ -36,7 +36,7 @@ import { provedStart } from '../workflow/clock.ts';
 import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
 import { snapshot } from '../workflow/snapshot.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
-import { HistoryPayloadError, UnsupportedWorkflowPatchError, WorkflowShapeError } from '../workflow/errors.ts';
+import { HistoryPayloadError, type RefusalKind, UnsupportedWorkflowPatchError, WorkflowShapeError } from '../workflow/errors.ts';
 import {
   checkStagedPatchIds,
   refuseUndeclaredPatches,
@@ -240,7 +240,12 @@ export interface WorkerRunOptions {
 interface WorkflowTaskFault {
   type: string;
   message: string;
-  reason?: string;
+  /**
+   * What the Server judges the failure by. Without one it searches the message
+   * for words such as "determinism", and the message can quote a name from the
+   * workflow. Only a wait for history, which is no failure, has none.
+   */
+  reason: string | null;
   sequence?: number;
   /** The worker protocol version the failure report sends, when it needs a later one. */
   protocolVersion?: string;
@@ -1089,6 +1094,11 @@ function reachingEnd(events: HistoryEvent[], expectedLast: number | null): Histo
 }
 
 const UNSUPPORTED_PATCH_MESSAGE = 'Worker lacks support for this patch.';
+
+/** The failure of a task whose workflow code the SDK refuses. No kind is a reason for which the Server takes the run for one that cannot be replayed. */
+function refusalFault({ kind, message }: { readonly kind: RefusalKind; readonly message: string }): WorkflowTaskFault {
+  return { type: `WorkflowRefusal:${kind}`, message, reason: kind };
+}
 
 /** The failure fields that release a task to a worker that declares the recorded staged patch. */
 function unsupportedPatch(error: UnsupportedWorkflowPatchError): Record<string, unknown> {
@@ -2809,7 +2819,11 @@ export class Worker {
   async #processWorkflowTask(task: WorkflowTask): Promise<void> {
     const definition = this.#workflows.get(task.workflow_type);
     if (definition === undefined) {
-      await this.#failWorkflowTask(task, { type: 'WorkflowNotRegistered', message: `workflow type ${task.workflow_type} is not registered on this worker` });
+      await this.#failWorkflowTask(task, {
+        type: 'WorkflowNotRegistered',
+        message: `workflow type ${task.workflow_type} is not registered on this worker`,
+        reason: 'workflow_not_registered',
+      });
       return;
     }
     let activated: { run: WorkflowRun; result: ActivationResult };
@@ -2963,7 +2977,7 @@ export class Worker {
     run.dispose();
     this.#sticky.delete(task.run_id);
     if (result.outcome === 'refused') {
-      await this.#failWorkflowTask(task, { type: `WorkflowRefusal:${result.refusal.kind}`, message: result.refusal.message });
+      await this.#failWorkflowTask(task, refusalFault(result.refusal));
       return;
     }
     // The Server holds a replay-blocked run for repair instead of retrying it.
@@ -2988,7 +3002,7 @@ export class Worker {
       run.dispose();
       this.#sticky.delete(task.run_id);
       if (error instanceof CodecError) {
-        await this.#failWorkflowTask(task, { type: 'PayloadEncodeFailure', message: error.message });
+        await this.#failWorkflowTask(task, { type: 'PayloadEncodeFailure', message: error.message, reason: error.code });
         return;
       }
       throw error;
@@ -2997,7 +3011,7 @@ export class Worker {
       // The workflow waits on something history has not recorded yet. Tell
       // the Server, so it releases the claim without an empty completion.
       this.#rememberWarmRun(task, run, rawHistory);
-      await this.#failWorkflowTask(task, { type: WAITING_FOR_HISTORY, message: 'Workflow task waiting for scheduled history.' });
+      await this.#failWorkflowTask(task, { type: WAITING_FOR_HISTORY, message: 'Workflow task waiting for scheduled history.', reason: null });
       return;
     }
     const completion: Record<string, unknown> = {
@@ -3025,7 +3039,7 @@ export class Worker {
       run.dispose();
       this.#sticky.delete(task.run_id);
       if (error instanceof ExternalPayloadError) {
-        await this.#failWorkflowTask(task, { type: 'ExternalPayloadFailure', message: error.message });
+        await this.#failWorkflowTask(task, { type: 'ExternalPayloadFailure', message: error.message, reason: error.code });
         return;
       }
       throw error;
@@ -3487,10 +3501,10 @@ export class Worker {
       return { type: 'worker_incompatibility', message: UNSUPPORTED_PATCH_MESSAGE, reason: UNSUPPORTED_PATCH, patch: error };
     }
     if (error instanceof WorkflowShapeError) {
-      return { type: `WorkflowRefusal:${error.kind}`, message: error.message };
+      return refusalFault(error);
     }
     if (error instanceof UnhandledWorkflowRejection) {
-      return { type: 'UnhandledRejection', message: error.message };
+      return { type: 'UnhandledRejection', message: error.message, reason: 'unhandled_rejection' };
     }
     if (error instanceof HistoryPayloadError) {
       return {
@@ -3505,7 +3519,7 @@ export class Worker {
     }
     if (error instanceof ExternalPayloadError) {
       if (error.code !== 'external_payload_integrity_mismatch') {
-        return { type: 'ExternalPayloadFailure', message: error.message };
+        return { type: 'ExternalPayloadFailure', message: error.message, reason: error.code };
       }
       const event = await this.#unresolvableEvent(events);
       const fault: WorkflowTaskFault = {
@@ -3518,7 +3532,7 @@ export class Worker {
       }
       return fault;
     }
-    return { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error) };
+    return { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error), reason: 'workflow_task_failure' };
   }
 
   /** The first history event whose external payloads do not resolve, or null. Verified payloads are cached, so only the failing one is fetched again. */
@@ -3564,7 +3578,7 @@ export class Worker {
     const level = failure.type === WAITING_FOR_HISTORY ? 'debug' : 'warn';
     this.#logger[level]?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...logged });
     const report: Record<string, unknown> = { type: failure.type, message: failure.message === '' ? failure.type : failure.message };
-    if (failure.reason !== undefined) {
+    if (failure.reason !== null) {
       report['reason'] = failure.reason;
     }
     if (failure.sequence !== undefined) {
