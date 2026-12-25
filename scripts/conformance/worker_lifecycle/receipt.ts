@@ -11,11 +11,11 @@ export const CORPUS_COMMIT = 'f0f484a603187f6898be946b3694e9ff6a342815';
 export const LIFECYCLE_FIXTURE_SHA256 = '22ccc7cb685e8a329e386f491cb2502c4a99806dedb7b64409a83d3c60b85897';
 export const FAILURE_FIXTURE_SHA256 = '20d4d01945448d890cac9a6761251fd304ef3fc2e095200396300bf83cb3780b';
 
-/** Native Server 3.77.1, the image index CI runs. */
+/** Native Server 3.78.0, the image index CI runs. */
 export const RUNTIME = Object.freeze({
   name: 'durable-workflow/server',
-  version: '3.77.1',
-  sha256: 'a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418',
+  version: '3.78.0',
+  sha256: '95df7d69406e7be12f1dcb9d81ed83ccf9ba9a99fc35be9efc7dec41b695f13f',
 });
 
 export const RECEIPT_SCHEMA = 'durable-workflow.worker-lifecycle-receipts/v1';
@@ -116,6 +116,8 @@ export interface Claim {
   run_id: string;
   lease_expires_at: string | null;
   attempt_number: number;
+  /** Whether the Server only reserved the activity, so its attempt has not started. */
+  admission_required: boolean;
 }
 
 /** Reads the claim from an activity poll answer, or null when it holds no task. */
@@ -132,6 +134,7 @@ export function claimFromPoll(answer: unknown): Claim | null {
     run_id: String(task['workflow_run_id'] ?? task['run_id'] ?? ''),
     lease_expires_at: typeof task['lease_expires_at'] === 'string' ? task['lease_expires_at'] : null,
     attempt_number: typeof task['attempt_number'] === 'number' ? task['attempt_number'] : 0,
+    admission_required: task['admission_required'] === true,
   };
 }
 
@@ -337,6 +340,48 @@ export function recoveryHistory(document: unknown, runId: string, claim: Claim, 
     throw new Error(`wrong recovery record for ${expectedReason} (starts=${starts}, retries=${retries}, reason=${JSON.stringify(retry.reason)})`);
   }
   return cell;
+}
+
+export interface ProvisionalCell {
+  run_id: string;
+  activity_id: string;
+  original_attempt: Attempt;
+  replacement_attempt: Attempt;
+  terminal_outcomes: Outcome[];
+  max_attempts: number;
+  activity_starts: number;
+  scheduled_retries: number;
+}
+
+/**
+ * The history of an activity whose first worker only held a reservation: the
+ * replacement's start at attempt one, its completion, and nothing about the
+ * reservation.
+ */
+export function provisionalHistory(document: unknown, runId: string, claim: Claim, replacementOwner: string): ProvisionalCell {
+  const events = exportEvents(document, runId);
+  const starts = events.filter((event) => event.type === 'ActivityStarted');
+  const outcomes = events.filter((event) => ['ActivityCompleted', 'ActivityFailed', 'ActivityCancelled', 'ActivityTimedOut'].includes(event.type));
+  const retries = events.filter((event) => event.type === 'ActivityRetryScheduled').length;
+  const maxAttempts = events.find((event) => event.type === 'ActivityScheduled')?.retryPolicy?.max_attempts;
+  const [start] = starts;
+  const [outcome] = outcomes;
+  if (
+    !claim.admission_required || starts.length !== 1 || retries !== 0 || start?.activityId !== claim.activity_execution_id || start.attemptId === claim.activity_attempt_id ||
+    start.number !== 1 || start.owner !== replacementOwner || outcomes.length !== 1 || outcome?.type !== 'ActivityCompleted' || outcome.attemptId !== start.attemptId || maxAttempts === undefined
+  ) {
+    throw new Error(`wrong record of a reserved activity (starts=${starts.length}, attempt=${start?.number}, retries=${retries}, outcomes=${outcomes.map(({ type }) => type).join()})`);
+  }
+  return {
+    run_id: runId,
+    activity_id: claim.activity_execution_id,
+    original_attempt: { id: claim.activity_attempt_id, owner: claim.lease_owner, number: claim.attempt_number, callbacks: 0 },
+    replacement_attempt: { id: start.attemptId, owner: start.owner, number: start.number, callbacks: 1 },
+    terminal_outcomes: [{ run_id: runId, activity_id: start.activityId, attempt_id: start.attemptId, kind: 'completed' }],
+    max_attempts: maxAttempts,
+    activity_starts: starts.length,
+    scheduled_retries: retries,
+  };
 }
 
 /** The cancellation latency cell's history: one start at attempt one by `owner` and its one cancellation. */

@@ -11,6 +11,21 @@
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
+- **A stopping worker loses no task.** If a worker got SIGTERM while it ran an activity, and the
+  Server had just given it another task, that task was lost. Its workflow, query or update stood
+  still until the worker had ended, up to 25 seconds by default, although other workers were
+  free. The worker does such a task now, or gives it back. It still takes no new work, and an
+  idle worker stops as fast as before.
+- **A cancellation now reaches child workflows too.** If a run was cancelled while it waited for
+  a child, the child ran on. The same happened to the children of a cancelled scope, and to the
+  other children of a group with `cancel_remaining` after a failure. They're cancelled now, as
+  activities are, and can clean up. **To keep a child running, set
+  `cancellationPolicy: 'abandon'` in `ctx.child()`.** A child that was started before the
+  upgrade runs on, as before. So does a child that nobody waits for, unless it was started in
+  the scope that is cancelled.
+  On Server 3.78.0, a run can stand still if a scope is cancelled whose child is already being
+  cancelled by something else, and the child's cleanup takes longer than the scope's. Server
+  3.79.0 fixes that.
 - **A cancellation scope opens while a wait is open.** A workflow that started a wait for a signal
   or a condition and then opened a scope, without awaiting the wait first, was refused, and the
   run stood still. On Server 3.79.0 the scope opens. On an older Server the refusal names the
@@ -75,6 +90,13 @@
   cancelled, and only `ctx.activity(refund)` went through. Both finish now, and the
   cancellation arrives at the scope's first wait after the shield. An older Server can't
   deliver it that late, so nothing changes there.
+- **A run no longer fails because a worker stood still, with Server 3.79.0.** If a worker's
+  process was paused or cut off while it waited for work, the Server could still hand it an
+  activity. The activity then waited for up to five minutes, and that counted as an attempt. If
+  it had only one, the run failed although no code had run. The worker now confirms an activity
+  before it runs, and no attempt is lost any more. While the worker stays frozen, the activity
+  can still wait for up to 300 seconds before another one gets it. With an older Server, the
+  run can still fail.
 - **The refusal of a local activity in a cancellation scope says what to write instead:** an
   ordinary activity, `scope.activity(...)`.
 - **A local activity beside a side effect ends in the same order on replay.** In
@@ -91,6 +113,10 @@
 - **A long run replays faster.** The time of a cold replay now grows with the length of the
   history and no longer with its square. After 5,000 updates or signals it takes about
   0.1 seconds instead of 2 to 5.
+- **A worker with a `workerId` no longer stops after a pause.** If its process stood still for
+  half a minute or longer, it could have to register again when it went on. If a heartbeat of the old registration
+  was still on its way, the worker took its own new registration for another process and ended
+  with a `WorkerIdInUseError`. It goes on now.
 
 ## 0.7.0 - 2026-12-24
 

@@ -793,10 +793,11 @@ export interface ChildWorkflowOptions {
    */
   parentClosePolicy?: 'abandon' | 'request_cancellation' | 'terminate';
   /**
-   * What a cancellation of the child's scope does to it: `abandon` (the
-   * Server's default) leaves it running, `try_cancel` requests its
-   * cooperative cancellation, and `wait_cancellation_completed` also holds
-   * the scope's delivery until the child closes.
+   * What a cancellation does to the child: of its scope, or of the run while
+   * it waits for the child, or the failure of another member in a group with
+   * `cancel_remaining`. `try_cancel` (the default, as for an activity)
+   * cancels the child, which can clean up. `wait_cancellation_completed`
+   * also waits until it has closed. `abandon` leaves it running.
    */
   cancellationPolicy?: 'try_cancel' | 'wait_cancellation_completed' | 'abandon';
   /** Caps the child's whole execution, across retries and continue-as-new runs, in whole seconds. */
@@ -3469,9 +3470,8 @@ class RunCore {
     if (options.runTimeoutSeconds !== undefined) {
       fields['run_timeout_seconds'] = options.runTimeoutSeconds;
     }
-    if (options.cancellationPolicy !== undefined) {
-      fields['cancellation_policy'] = options.cancellationPolicy;
-    }
+    // The Server takes a child without a policy as `abandon`.
+    fields['cancellation_policy'] = options.cancellationPolicy ?? 'try_cancel';
     if (options.retryPolicy !== undefined) {
       fields['retry_policy'] = { max_attempts: 1, ...retryPolicyField(options.retryPolicy) };
     }
@@ -5362,7 +5362,8 @@ class RunCore {
       op.identity = typeof identity === 'string' ? identity : null;
       if (op.kind === 'activity' || op.kind === 'child') {
         const surface = isRecord(event.payload['activity']) ? event.payload['activity'] : event.payload;
-        op.fields['cancellation_policy'] = surface['cancellation_policy'] ?? op.fields['cancellation_policy'];
+        // The recorded policy counts, also the `abandon` of a child whose command had none.
+        op.fields['cancellation_policy'] = surface['cancellation_policy'] ?? (op.kind === 'child' ? 'abandon' : op.fields['cancellation_policy']);
       }
       if (op.kind === 'activity') {
         this.#checkArguments('activity', op.fields['activity_type'], sequence, op.fields['arguments'], event);
