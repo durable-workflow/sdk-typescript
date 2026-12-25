@@ -11,6 +11,11 @@
   stop that waited there for a condition, read a message stream, or got a signal before the
   workflow waited for it. Their tasks fail with a `NondeterminismError` and repeat, and
   nothing is lost: they go on when a worker with 0.7.0 takes them over.
+- **A stopping worker loses no task.** If a worker got SIGTERM while it ran an activity, and the
+  Server had just given it another task, that task was lost. Its workflow, query or update stood
+  still until the worker had ended, up to 25 seconds by default, although other workers were
+  free. The worker does such a task now, or gives it back. It still takes no new work, and an
+  idle worker stops as fast as before.
 - **A cancellation now reaches child workflows too.** If a run was cancelled while it waited for
   a child, the child ran on. The same happened to the children of a cancelled scope, and to the
   other children of a group with `cancel_remaining` after a failure. They're cancelled now, as
@@ -85,9 +90,9 @@
   process was paused or cut off while it waited for work, the Server could still hand it an
   activity. The activity then waited for up to five minutes, and that counted as an attempt. If
   it had only one, the run failed although no code had run. The worker now confirms an activity
-  before it runs. Until then it's only reserved: it goes to another worker as soon as the first
-  one is back, or when the reservation ends, and keeps all its attempts. With an older Server,
-  this can still happen.
+  before it runs, and no attempt is lost any more. While the worker stays frozen, the activity
+  can still wait for up to 300 seconds before another one gets it. With an older Server, the
+  run can still fail.
 - **The refusal of a local activity in a cancellation scope says what to write instead:** an
   ordinary activity, `scope.activity(...)`.
 - **A local activity beside a side effect ends in the same order on replay.** In

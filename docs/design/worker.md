@@ -638,6 +638,23 @@ then aborts with `cancelled`, and the attempt goes on until it settles:
 `worker_shutdown`, their tasks are abandoned the same way, and no new local
 attempt starts.
 
+## Stopping
+
+The rule is the same in all SDKs
+(https://github.com/durable-workflow/sdk-typescript/issues/240). A worker told to stop
+starts no new poll. What it does with those that are open depends on whether it still
+runs a task of any kind:
+
+- **While it does,** the polls stay open. The Server may just have given one of them a
+  task, and would hold it for this worker until it signs off. The worker does a workflow
+  task, a query, an update's check or an activity whose attempt has started, and posts
+  `release` for an activity that is only reserved.
+- **As soon as nothing runs,** it closes the polls and deregisters. The Server then
+  gives back what was still on its way. An idle worker does so at once.
+
+All activities share one grace period, `activityShutdownGraceMs` from the moment the
+worker was told to stop. One that arrives after it starts with an aborted signal.
+
 ## Activity tasks
 
 `implementActivity(reference, fn)` pairs an activity reference with its
