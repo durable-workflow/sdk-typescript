@@ -107,6 +107,20 @@ const ordered = defineWorkflow('fixture.ordered', async (ctx, input: Input) => {
   return 'recorded result order';
 });
 
+export const STAGED_PATCH = 'qualification.replay.staged-patch';
+
+/** Reads a staged patch before and after a wait, so a reader decides its branch from history. */
+export const stagedPatch = defineWorkflow(
+  'qualification.release-replay.staged-patch',
+  async (ctx, _input: Input) => {
+    const branch = async (): Promise<string> => ctx.activity(greet, { Value: (await ctx.patched(STAGED_PATCH)) ? 'new' : 'old' });
+    const before = await branch();
+    await ctx.waitForSignal(answer);
+    return `${before} ${await branch()}`;
+  },
+  { signals: [answer] },
+);
+
 export interface ReplayCase {
   name: string;
   workflow: typeof singleActivity;

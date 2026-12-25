@@ -89,6 +89,13 @@ set before each release.
   runs that the release wrote. A newer Server gives no tasks to a worker of
   the older SDK, so otherwise there is no way back.
 
+- **staged patch**: the predecessor starts one run on the old branch of a staged
+  patch and one on the new branch, on a Server with
+  `DW_WORKFLOW_TURN_ENROLLMENT=true`. The release completes both on their
+  branches and replays them offline. If both releases need the same Server, the
+  other direction runs too. The shared set has no such case, so the driver
+  checks it and `report.json` doesn't list it; a failure ends the comparison.
+
 `corpus_set.py compare` requires the commands of each resumed run from the
 checkpoint on, and its terminal result, to equal the producer's: the
 predecessor's own runs for upgrade, and the release's own for the way back.

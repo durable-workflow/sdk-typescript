@@ -112,11 +112,12 @@ if [[ -n "$predecessor" ]]; then
     python3 -I "$here/corpus_set.py" fetch "$corpus" "$out/.corpus" "$out/predecessor-identity.json"
 fi
 
-# start_native DATABASE IMAGE
+# start_native DATABASE IMAGE [ENROLLMENT]: ENROLLMENT is true for staged patches.
 start_native() {
     docker run -d --rm --init --name "$container" --user "$(id -u):$(id -g)" \
         --memory 2g --cpus 2 -p 127.0.0.1::8080 -v "$data:/data" \
-        -e DB_CONNECTION=sqlite -e "DB_DATABASE=/data/$1" -e DW_AUTH_TOKEN "$2" >/dev/null
+        -e DB_CONNECTION=sqlite -e "DB_DATABASE=/data/$1" -e DW_AUTH_TOKEN \
+        -e "DW_WORKFLOW_TURN_ENROLLMENT=${3:-false}" "$2" >/dev/null
     # Plain HTTP stays on the loopback interface: the port is published on
     # 127.0.0.1 only.
     DW_ENDPOINT="http://$(docker port "$container" 8080/tcp | head -n 1)" # NOSONAR: loopback endpoint (127.0.0.1)
@@ -194,6 +195,19 @@ run_cases() {
     python3 -I "$here/corpus_set.py" confirm "$cases"
 }
 
+# run_staged WRITER READER DIR DATABASE BEFORE AFTER: WRITER starts a run on
+# each branch of a staged patch on the Server BEFORE, and READER completes
+# them on AFTER. The shared set has no such case, so the driver checks it.
+run_staged() {
+    mkdir -p "$3"
+    start_native "$4.sqlite" "$5" true
+    driver "$1" staged-write "$3"
+    stop_native
+    start_native "$4.sqlite" "$6" true
+    driver "$2" staged-resume "$3"
+    stop_native
+}
+
 run_cases "$version" "$version" "$out/cases" server
 
 if [[ -n "$predecessor" ]]; then
@@ -209,6 +223,7 @@ if [[ -n "$predecessor" ]]; then
     # an older Native, which records other events.
     run_cases "$predecessor" "$predecessor" "$out/compare/predecessor" predecessor "$predecessor_image" "$predecessor_image"
     run_cases "$predecessor" "$version" "$out/compare/upgrade" upgrade "$predecessor_image" "$image"
+    run_staged "$predecessor" "$version" "$out/compare/staged-upgrade" staged-upgrade "$predecessor_image" "$image"
     # The way back exists only if both releases need the same Server: a newer
     # one gives no tasks to a worker of the older SDK.
     if [[ "$image" == "$predecessor_image" ]]; then
@@ -217,6 +232,7 @@ if [[ -n "$predecessor" ]]; then
         done
         driver "$predecessor" mismatch-offline "$out/cases/$reorder/reordered.json" > "$out/compare/candidate-control-report.json"
         run_cases "$version" "$predecessor" "$out/compare/rollback" rollback
+        run_staged "$version" "$predecessor" "$out/compare/staged-rollback" staged-rollback "$image" "$image"
     fi
     python3 -I "$here/corpus_set.py" compare "$out" "$native_version" "$image_index" "$predecessor_native_version" "$predecessor_image_index"
     if [[ -n "$candidate" ]]; then
