@@ -28,6 +28,16 @@
   refused with `group_member_already_started`, and the run stood still before its cleanup.
 - **A cleanup after a time limit is recorded as completed** also if the limit was reached in a
   cancellation scope. The closing event said that the cleanup had failed.
+- **A cancelled scope stops at once after a cleanup in a shield.** If a workflow cancelled its
+  own scope, cleaned up in `ctx.cancellationShield()` and then waited for something in the
+  scope, the wait still began, and the cancellation arrived only when it had ended. A wait of
+  more than 30 seconds left the run open for good. The cancellation arrives instead of the
+  wait now.
+- **A workflow can cancel several scopes in a row when another worker takes over.** The new
+  worker sent steps again that history already had, and the run never ended.
+- **A scope where history has another step is reported as nondeterminism.** After a change of
+  the code, the worker asked the Server to open the scope there, was refused, and tried again
+  without end.
 - **`nonRetryableErrorTypes` of a local activity ignores spaces at the ends of a type,** as it
   does for other activities.
 

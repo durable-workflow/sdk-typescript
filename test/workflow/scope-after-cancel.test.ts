@@ -126,10 +126,10 @@ describe('A scope opened right after scope.cancel()', () => {
     );
     const { results, history } = await drive(definition, []);
     assert.deepEqual(sent(results[0]).slice(-3), ['request_scope_cancellation', 'record_side_effect', 'schedule_activity']);
-    // Another attempt of a task of which history has only the request sends the rest as before.
+    // Another attempt of a task of which history has only the request delivers it before the activity starts.
     const requested = history.events.findIndex((event) => event.event_type === 'ScopeCancellationRequested');
     const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-    assert.deepEqual(sent(await run.activate(history.events.slice(0, requested + 1))), ['record_side_effect', 'schedule_activity']);
+    assert.deepEqual(sent(await run.activate(history.events.slice(0, requested + 1))), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver', 'complete_workflow']);
     run.dispose();
   });
 
