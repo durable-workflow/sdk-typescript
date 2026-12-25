@@ -1572,7 +1572,11 @@ class RunCore {
   readonly #givenToWait = new Set<number>();
   /** The messages applied before the history cursor reached them. */
   readonly #appliedAhead = new Set<number>();
-  /** Local activities that this task called and hasn't run yet. */
+  /**
+   * Local activities that this task called and hasn't run yet. They run when
+   * workflow code waits, because a replay settles the side effects and
+   * versions beside them first too.
+   */
   #dueLocals: DueLocal[] = [];
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
@@ -4648,7 +4652,7 @@ class RunCore {
         continue;
       }
       if (slot.type === 'local') {
-        if (!(await this.#commitLocal(slot))) {
+        if (!this.#commitLocal(slot)) {
           return;
         }
         continue;
@@ -5135,7 +5139,7 @@ class RunCore {
    * workflow code continues; the report is sent as `record_local_activity`,
    * which Native records as the activity's schedule, attempts and outcome.
    */
-  async #commitLocal(slot: Extract<Slot, { type: 'local' }>): Promise<boolean> {
+  #commitLocal(slot: Extract<Slot, { type: 'local' }>): boolean {
     const recorded = this.#nextRecord();
     const base: Command = { type: 'record_local_activity', activity_type: slot.activityType, arguments: slot.args, ...slot.fields };
     const match = (sequence: number) => (event: HistoryEvent): string | null =>
@@ -5182,7 +5186,7 @@ class RunCore {
       local.acknowledged = true;
     });
     this.#dueLocals.push({ slot, sequence, command: base, run });
-    return this.#dueLocals.length > 1 || this.#aheadOfLocals() || (await this.#runDueLocal());
+    return true;
   }
 
   /** Whether the run's cancellation is to be delivered at a new local activity, which then doesn't run. */
