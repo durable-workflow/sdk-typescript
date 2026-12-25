@@ -1113,6 +1113,74 @@
    "WorkflowCompleted"
   ]
  },
+ "any goes on with its signal after a child workflow has failed": {
+  "end": {
+   "result": [
+    "open",
+    []
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "SignalWaitOpened",
+   "ChildRunFailed",
+   "SelectionResolved",
+   "SignalReceived",
+   "SignalApplied",
+   "WorkflowCompleted"
+  ]
+ },
+ "any goes on with its condition after a child workflow has failed": {
+  "end": {
+   "result": [
+    "open",
+    true
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ConditionWaitOpened",
+   "ChildRunFailed",
+   "SelectionResolved",
+   "ConditionWaitOpened",
+   "SignalReceived",
+   "SignalApplied",
+   "ConditionWaitSatisfied",
+   "WorkflowCompleted"
+  ]
+ },
+ "any goes on with its condition with a time limit after a child workflow has failed": {
+  "end": {
+   "result": [
+    "open",
+    true
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ConditionWaitOpened",
+   "TimerScheduled",
+   "ChildRunFailed",
+   "SelectionResolved",
+   "ConditionWaitOpened",
+   "TimerScheduled",
+   "SignalReceived",
+   "SignalApplied",
+   "ConditionWaitSatisfied",
+   "TimerCancelled",
+   "TimerCancelled",
+   "WorkflowCompleted"
+  ]
+ },
  "a cleanup cancels a scope of its own and gives up": {
   "end": {
    "error": {

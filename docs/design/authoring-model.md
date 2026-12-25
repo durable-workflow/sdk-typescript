@@ -453,6 +453,16 @@ only while the run has no other open one, so the task that brings the outcome
 may be the last (#130). Once history records a later step, a task has already
 gone on from the outcome, and the delivery waits for the next awaited call.
 
+`any` exists only in the SDK. For Native a selection is decided by the first
+member that ends, also by a failure. A signal for the other member still
+arrives, but a condition's wait is over, so the engine opens the condition
+again as a wait of its own, right after the failure.
+
+A scope that opens behind `scope.cancel()` opens in the next task. A task that
+ends there first handles the updates it got, because Native refuses a
+completion that leaves one without an answer. History then has the answer
+before the scope's opening, and a replay handles the update at the same point.
+
 Native takes a group or selection as decided once a member has failed. The
 workflow still waits at an `allSettled` and at an `any`, and a delivery there
 would be refused each time. The engine then names the first member that is still

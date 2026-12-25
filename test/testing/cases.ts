@@ -537,6 +537,25 @@ cases.push(
       await (whom === 'run' ? handle.cancel('stop') : handle.signal('go'));
     },
   })),
+  ...(['signal', 'condition', 'condition with a time limit']).map((open): Case => ({
+    name: `any goes on with its ${open} after a child workflow has failed`,
+    children: [failingChild],
+    workflow: defineWorkflow('env.any-after-failure', async (ctx) => {
+      let arrived = false;
+      if (open !== 'signal') {
+        ctx.setSignalHandler(go, () => {
+          arrived = true;
+        });
+      }
+      const failed = ctx.child(failingChild);
+      const won = await (open === 'signal' ? ctx.any({ failed, open: ctx.waitForSignal(go) }) : ctx.any({ failed, open: ctx.condition('arrived', () => arrived, open === 'condition' ? {} : { timeout: 600 }) }));
+      return [won.key, won.value];
+    }, { signals: [go] }),
+    act: async (handle, reached) => {
+      await reached('SelectionResolved');
+      await handle.signal('go');
+    },
+  })),
   ...([false, true]).map((shield): Case => ({
     name: `a cleanup ${shield ? 'in a shield ' : ''}cancels a scope of its own and gives up`,
     workflow: defineWorkflow(`env.gives-up-${shield}`, async (ctx) => {

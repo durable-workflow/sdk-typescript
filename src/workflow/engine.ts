@@ -1898,10 +1898,10 @@ class RunCore {
     return op !== undefined && !this.#passesSignalOn(op) && !this.#lostBefore(op, event);
   }
 
-  /** Whether history decides the race of `op` before the signal `event`, so another member wins. */
+  /** Whether history decides the race of `op` before the signal `event`, so another member wins. An `any` goes on after a failure. */
   #lostBefore(op: OpState, event: HistoryEvent): boolean {
-    const race = op.combinator?.type === 'selection' ? op.combinator.id : null;
-    return race !== null && this.#unseenBefore(event, 'SelectionResolved', (payload) => payload['selection_group_id'] === race);
+    const race = op.combinator?.type === 'selection' ? op.combinator : null;
+    return race !== null && this.#unseenBefore(event, 'SelectionResolved', ({ selection_group_id: id, outcome }) => id === race.id && (race.mode === 'race' || outcome === 'completed'));
   }
 
   /** Whether history has such an event before `event`, which the workflow hasn't reached yet. */
@@ -1995,6 +1995,42 @@ class RunCore {
     }
   }
 
+  /**
+   * Handles the updates that the Server applied while the workflow opened one
+   * scope after the other, each in a task of its own: a task has to answer the
+   * updates it got before it ends. `opening` is what history records for the
+   * next scope, and then these are the updates that were answered before it.
+   */
+  async #answerUpdates(opening: HistoryEvent | undefined): Promise<void> {
+    if (opening === undefined && this.#readOnly) {
+      return;
+    }
+    const answered = (answer: HistoryEvent | undefined): boolean => (opening === undefined ? answer === undefined : answer !== undefined && answer.sequence < opening.sequence);
+    const until = this.#history.slice(this.#cursor, opening?.sequence);
+    const last = until.findLastIndex(({ event_type: type, payload }) => {
+      const id = String(payload['update_id']);
+      return type === 'UpdateApplied' && !this.#handledUpdates.has(id) && answered(this.#answers.get(id));
+    });
+    for (const event of until.slice(0, last + 1)) {
+      if (!isArrival(event) || this.#appliedAhead.has(event.sequence) || this.#takenByWait(event)) {
+        continue;
+      }
+      this.#appliedAhead.add(event.sequence);
+      this.#fresh ||= event.sequence > this.#horizon;
+      this.#enterTurnOf(event);
+      this.#apply(event);
+      await this.#drain();
+      if (this.#poisoned() || this.#disposed) {
+        return;
+      }
+    }
+    if (opening === undefined) {
+      this.#refuseUpdates();
+    } else {
+      this.#unhandledUpdates = this.#unhandledUpdates.filter(({ answer }) => !answered(answer) || !failedUpdate(answer as HistoryEvent));
+    }
+  }
+
   /** The task that applied an update ended before the workflow set a handler for it. */
   #dropUnhandledUpdates(next: HistoryEvent): void {
     if (this.#unhandledUpdates.length === 0 || (!isArrival(next) && !this.#goesOnAfter(next))) {
@@ -2014,9 +2050,12 @@ class RunCore {
 
   /** Answers the updates that the workflow has no handler for at the end of the task that applied them. */
   #refuseUnhandledUpdates(): void {
-    if (this.#readOnly || this.halted || this.#cursor < this.#history.length) {
-      return;
+    if (!this.#readOnly && !this.halted && this.#cursor === this.#history.length) {
+      this.#refuseUpdates();
     }
+  }
+
+  #refuseUpdates(): void {
     for (const { event, answer } of this.#unhandledUpdates.splice(0)) {
       if (answer === undefined) {
         const name = String(event.payload['update_name']);
@@ -3447,7 +3486,7 @@ class RunCore {
   /** Whether the workflow went on without the signal wait `op`: it lost a race, or got an earlier signal. */
   #passesSignalOn(op: OpState): boolean {
     const race = op.role === 'member' && op.combinator?.type === 'selection' ? op.combinator : null;
-    return inspect(op.promise).settled || (race !== null && (race.winner === null ? inspect(race.handle).settled : race.members[race.winner]?.op !== op));
+    return inspect(op.promise).settled || (race !== null && (race.winner === null || waitsForOther(race) ? inspect(race.handle).settled : race.members[race.winner]?.op !== op));
   }
 
   createCondition(scope: ScopeState, key: string, predicate: () => boolean, options: ConditionOptions, existing?: DurablePromise<unknown>): DurablePromise<unknown> {
@@ -4181,6 +4220,18 @@ class RunCore {
     }
     this.#selectWinner(combinator, index);
     this.#finishSelection(combinator);
+    const other = combinator.members[1 - index];
+    if (other !== undefined && (other.op?.condition ?? null) !== null && !other.settled && waitsForOther(combinator)) {
+      this.#reopenCondition(other);
+    }
+  }
+
+  /** Opens the condition of an `any` again whose other member has failed: Native ended its wait with that failure. */
+  #reopenCondition(member: MemberState): void {
+    this.#startLoser(member.op as OpState);
+    const op = this.#opsByPromise.get((member.op as OpState).promise) as OpState;
+    this.#waitables.delete(op); // the workflow waits for the `any`
+    member.op = op;
   }
 
   /** Applies a cancellation request, a wait cancellation, a signal, an update or a satisfied condition. False for any other event. */
@@ -4522,8 +4573,13 @@ class RunCore {
     }
     for (const [index, slot] of slots.entries()) {
       if (slot.type === 'scope') {
-        if (this.#opensInNextTask() || this.#cannotOpen()) {
-          this.#hold(slots.slice(index));
+        const recorded = this.#lookahead('CancellationScopeOpened', this.#peekSequence());
+        const later = this.#opensInNextTask();
+        if (later || recorded !== undefined) {
+          await this.#answerUpdates(recorded);
+        }
+        if (later || this.#cannotOpen()) {
+          this.#hold([...slots.slice(index), ...this.#slots.splice(0)]);
           return;
         }
         if (!(await this.#runLocals(this.#dueLocals))) {
@@ -6061,7 +6117,12 @@ class RunCore {
       return null;
     }
     const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
-    return scope !== undefined && this.#scopePending(scope) && this.#boundary(scope, true) === null ? scope : null;
+    if (scope === undefined || !this.#scopePending(scope)) {
+      return null;
+    }
+    // Steps that history has only after it: the workflow didn't wait there yet when the task delivered.
+    const before = this.#unsentSteps().length > 0 && !this.#replacesStep(event);
+    return before || this.#boundary(scope, true) === null ? scope : null;
   }
 
   /** Whether a recorded preparation is at a step that the workflow made before it. */
@@ -7227,6 +7288,12 @@ function selectionOutcome(combinator: CombinatorState, winner: MemberState, fulf
   return remaining ?? (other?.settled === true ? other.fulfilled : null);
 }
 
+/** Whether an `any` goes on with its other member: the first one to end, which Native names as the winner, has failed. */
+function waitsForOther({ mode, winner, members, done }: CombinatorState): boolean {
+  const first = winner === null ? undefined : members[winner];
+  return mode === 'any' && !done && first?.settled === true && !first.fulfilled;
+}
+
 /** The boundary at a committed combinator workflow code awaits. */
 function combinatorBoundary(combinator: CombinatorState, awaited = true): Boundary | null {
   if (combinator.base === null || combinator.done || (awaited && !consumed(combinator.handle))) {
@@ -7830,8 +7897,9 @@ export class WorkflowContext {
    * The same selection, resolving with the first member to succeed. Native
    * has no first-success selection, so when the recorded winner failed this
    * awaits the remaining member. If both fail it rejects with an
-   * AggregateError in member order. What {@link WorkflowContext.race} says
-   * about updates and cancellation applies here too.
+   * AggregateError in member order. The time limit of a remaining condition
+   * starts again when the other member fails. What {@link WorkflowContext.race}
+   * says about updates and cancellation applies here too.
    */
   any<const M extends SelectionMembers>(members: M): SelectionHandle<SelectionValue<M>> {
     const run = core(this);

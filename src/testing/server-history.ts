@@ -250,7 +250,7 @@ export class ServerHistory {
 
   /**
    * What is still open when the run closes: Native cancels the activities, then
-   * the timers. Only the end of a cancelled run (`cooperative`) leaves an
+   * the timers, also those of waits with a time limit. Only the end of a cancelled run (`cooperative`) leaves an
    * activity open whose policy is `abandon`.
    */
   #closeOpen(cooperative = false): void {
@@ -264,8 +264,14 @@ export class ServerHistory {
       }
     }
     for (const [sequence, command] of open) {
+      const condition = this.#conditions.get(sequence);
+      const signal = this.#signalWaits.get(sequence);
       if (command['type'] === 'start_timer') {
         this.cancelTimer(sequence);
+      } else if (condition?.timed === true) {
+        this.add('TimerCancelled', { sequence, timer_kind: 'condition_timeout', condition_wait_id: condition.waitId });
+      } else if (signal?.timed === true) {
+        this.add('TimerCancelled', { sequence, timer_kind: 'signal_timeout', signal_wait_id: signal.waitId });
       }
     }
   }

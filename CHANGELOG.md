@@ -38,6 +38,14 @@
   cancelled the scope, they ran to their end, or until the workflow waited for something in the
   scope again. They're cancelled right away now, and the workflow goes on where it is. A step
   with the policy `abandon` still runs on.
+- **`ctx.any()` goes on with a signal or a condition after its other member has failed.** If a
+  child workflow or a child group failed first, the workflow never got the signal, or never saw
+  that the condition was true. The run stood still. Both arrive now. A condition with a time
+  limit starts its limit again when the other member fails.
+- **An update no longer stops a run that opens several scopes in a row.** If a workflow cancelled
+  a scope and opened the next one, and an update came in between, the task ended without an
+  answer to the update. The Server refused each attempt with `update_not_answered`. The update
+  gets its answer now.
 - **A cancellation arrives after a member of `ctx.allSettled()` or `ctx.any()` has failed.** If the
   run or the scope was cancelled while the workflow still waited for the other members, the
   Server refused each delivery. The run stood still, and its cleanup never began. The
