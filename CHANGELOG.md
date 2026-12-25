@@ -33,6 +33,10 @@
   On Server 3.78.0, a run can stand still if a scope is cancelled whose child is already being
   cancelled by something else, and the child's cleanup takes longer than the scope's. Server
   3.79.0 fixes that.
+- **A run that is cancelled and gets a signal at the same time keeps its cleanup.** If the
+  signal's handler cancels a scope, and another worker then took the run over, its tasks could
+  fail with a `NondeterminismError` until the cleanup time was over. Runs that 0.7.0 recorded go
+  on.
 - **A run that was cancelled at a group with a child keeps its cleanup.** If a run was cancelled
   at `ctx.all([activity, child])`, or at another group with a child behind another step, and a
   worker then replayed it from the start, its tasks failed with a `NondeterminismError`. The rest
