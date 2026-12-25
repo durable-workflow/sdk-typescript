@@ -34,6 +34,48 @@ const flow = defineWorkflow(
   { signals: [go] },
 );
 
+describe('a signal that arrives while the last task of a run runs', { skip }, () => {
+  for (const kind of ['cancels a scope', 'starts an activity']) {
+    test(`doesn't stop the run if its handler ${kind}`, { timeout: 60_000 }, async () => {
+      const taskQueue = unique('late-signal');
+      const work = defineActivity<[], string>('it.refused.work');
+      const late = defineWorkflow(
+        'it.refused.late',
+        async (ctx: WorkflowContext) => {
+          const result = await ctx.cancellationScope(async (scope) => {
+            ctx.setSignalHandler(go, () => {
+              if (kind === 'cancels a scope') {
+                scope.cancel('stop');
+              } else {
+                void ctx.activity(work);
+              }
+            });
+            return await scope.activity(work);
+          });
+          await ctx.sideEffect(() => 1);
+          return result;
+        },
+        { signals: [go] },
+      );
+      let sent = false;
+      // The signal is accepted when the last task is about to report.
+      const fetching: typeof fetch = async (input, init) => {
+        if (!sent && /\/workflow-tasks\/[^/]+\/complete$/.test(String(input)) && String(init?.body).includes('complete_workflow')) {
+          sent = true;
+          await client().handle(taskQueue).signal(go);
+        }
+        return await fetch(input, init);
+      };
+      await withWorker({ taskQueue, workflows: [late], activities: [implementActivity(work, async () => 'done')], fetch: fetching }, async () => {
+        const handle = await client().start(late, { workflowId: taskQueue, taskQueue });
+        assert.equal(await handle.result({ timeoutMs: 30_000 }), 'done');
+        assert.ok(sent);
+        assert.ok(eventTypes(await history(taskQueue, String(handle.runId))).includes('SignalApplied'));
+      });
+    });
+  }
+});
+
 describe('a run that is cancelled while its workflow task runs', { skip }, () => {
   for (const kind of Object.keys(waits)) {
     test(`has its whole cleanup when the task ends in a wait: ${kind}`, { timeout: 60_000 }, async () => {
