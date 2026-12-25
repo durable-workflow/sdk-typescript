@@ -6,7 +6,7 @@ import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineUpdate, defineWorkflow, implementActivity, type ScopeContext } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { client, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
+import { client, eventually, eventTypes, failedTasks, history, registered, skip, unique, withWorker } from './support.ts';
 
 const slow = defineActivity<[string], string>('left.slow', { heartbeatTimeout: 30, retryPolicy: { maxAttempts: 1 } });
 const quick = defineActivity<[], string>('left.quick');
@@ -100,7 +100,8 @@ describe('the steps of a cancelled scope that the workflow does not wait for', {
               return name;
             }),
           ];
-          await withWorker({ taskQueue, workflows: [flow, child], activities, stickyCacheSize }, async () => {
+          const { failed, logger } = failedTasks();
+          await withWorker({ taskQueue, workflows: [flow, child], activities, stickyCacheSize, logger }, async () => {
             await registered(taskQueue);
             const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [kind, by] });
             const events = async (): ReturnType<typeof history> => history(taskQueue, (await handle.describe()).runId as string);
@@ -114,6 +115,7 @@ describe('the steps of a cancelled scope that the workflow does not wait for', {
             assert.equal(types.filter((type) => type === 'CancellationScopeDeliveryPrepared').length, 1, types.join(' '));
             assert.ok(types.includes('CancellationScopeDelivered'), types.join(' '));
             assert.equal(types.filter((type) => type === 'ActivityCompleted').length, 1, types.join(' '));
+            assert.deepEqual(failed, []);
             assert.ok(ended.every((end) => end.endsWith('stopped')), ended.join(', '));
             const replayed = await replay(flow, recorded.map((event) => ({ ...event, recorded_at: event.timestamp })) as never);
             assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
@@ -127,8 +129,7 @@ describe('the steps of a cancelled scope that the workflow does not wait for', {
     for (const stickyCacheSize of [100, 0]) {
       test(`two scopes, one in the other, ${waits ? 'with' : 'without'} a wait, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
         const taskQueue = unique('left');
-        const warnings: string[] = [];
-        const logger = { debug() {}, info() {}, warn: (message: string, fields?: object) => void warnings.push(`${message} ${JSON.stringify(fields)}`), error: (message: string) => void warnings.push(message) };
+        const { failed, logger } = failedTasks();
         const activities = [
           implementActivity(quick, async () => 'went on'),
           implementActivity(slow, async (ctx) => {
@@ -146,7 +147,7 @@ describe('the steps of a cancelled scope that the workflow does not wait for', {
           const recorded = await history(taskQueue, (await handle.describe()).runId as string);
           const types = eventTypes(recorded);
           assert.equal(types.filter((type) => type === 'CancellationScopeDelivered').length, 2, types.join(' '));
-          assert.deepEqual(warnings.filter((warning) => warning.startsWith('workflow task failed')), []);
+          assert.deepEqual(failed, []);
           const replayed = await replay(nested, recorded.map((event) => ({ ...event, recorded_at: event.timestamp })) as never);
           assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
         });

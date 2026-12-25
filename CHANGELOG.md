@@ -43,6 +43,10 @@
   Server refused each delivery. The run stood still, and its cleanup never began. The
   cancellation arrives now. When a run is cancelled there, one of the open members stops at once
   and the others when the run ends. In a scope, all stop at once.
+- **No failed task after a cancellation on a Server with `DW_WORKFLOW_TURN_ENROLLMENT=true`.** If a
+  step ended while a worker delivered a cancellation, the worker read the history as it was
+  before, and the task failed with `history does not record the cancellation that this task
+  delivered`. The next attempt went on. The worker reads the present history now.
 - **A cancellation scope opens while a wait is open.** A workflow that started a wait for a signal
   or a condition and then opened a scope, without awaiting the wait first, was refused, and the
   run stood still. On Server 3.79.0 the scope opens. On an older Server the refusal names the

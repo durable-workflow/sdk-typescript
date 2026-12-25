@@ -54,6 +54,17 @@ export async function withWorker<T>(options: Omit<WorkerOptions, 'endpoint' | 't
   }
 }
 
+/** A logger that keeps the workflow tasks that failed. A failed task is tried again, so the run's result doesn't show it. */
+export function failedTasks(): { failed: string[]; logger: NonNullable<WorkerOptions['logger']> } {
+  const failed: string[] = [];
+  const keep = (message: string, fields?: unknown): void => {
+    if (message === 'workflow task failed') {
+      failed.push(JSON.stringify(fields));
+    }
+  };
+  return { failed, logger: { debug() {}, info() {}, warn: keep, error: keep } };
+}
+
 export interface RecordedEvent {
   sequence: number;
   event_type: string;

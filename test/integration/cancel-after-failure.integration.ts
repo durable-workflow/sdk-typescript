@@ -8,7 +8,7 @@ import { describe, test } from 'node:test';
 
 import { ApplicationFailure, CancelledError, defineActivity, defineSignal, defineWorkflow, implementActivity, type ScopeContext, type WorkflowContext } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { client, eventually, eventTypes, history, registered, skip, unique, withWorker } from './support.ts';
+import { client, eventually, eventTypes, failedTasks, history, registered, skip, unique, withWorker } from './support.ts';
 
 const failing = defineActivity<[], string>('after.failing', { retryPolicy: { maxAttempts: 1 } });
 const slow = defineActivity<[string], string>('after.slow', { heartbeatTimeout: 30 });
@@ -82,7 +82,8 @@ describe('a cancellation after a member has failed', { skip, concurrency: 8 }, (
             }),
             implementActivity(clean, async () => `cleaned ${++cleaned}`),
           ];
-          await withWorker({ taskQueue, workflows: [flow, broken, waiting], activities, stickyCacheSize }, async () => {
+          const { failed, logger } = failedTasks();
+          await withWorker({ taskQueue, workflows: [flow, broken, waiting], activities, stickyCacheSize, logger }, async () => {
             await registered(taskQueue);
             const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [wait, whom] });
             const events = async (): ReturnType<typeof history> => history(taskQueue, (await handle.describe()).runId as string);
@@ -93,6 +94,7 @@ describe('a cancellation after a member has failed', { skip, concurrency: 8 }, (
             const recorded = await events();
             assert.equal(whom === 'run' ? (end as Error).name : end, whom === 'run' ? 'WorkflowClosedError' : 'cleaned 1', `${String(end)}: ${eventTypes(recorded).join(' ')}`);
             assert.equal(cleaned, 1);
+            assert.deepEqual(failed, []);
             const replayed = await replay(flow, recorded.map((event) => ({ ...event, recorded_at: event.timestamp })) as never);
             assert.equal(replayed.outcome, whom === 'run' ? 'failed' : 'completed', JSON.stringify(replayed));
             await eventually(async () => (running.size === 0 ? true : undefined), 5_000);

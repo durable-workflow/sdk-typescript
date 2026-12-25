@@ -1090,6 +1090,12 @@ async function renewOrStop(renew: () => Promise<void>, controller: AbortControll
   }
 }
 
+/**
+ * Asks for the first history page as it is now. Without a token, a Server with
+ * workflow turns answers with the history as it was when the task was claimed.
+ */
+const HISTORY_START_TOKEN = 'MA==';
+
 /** The delivery-pending reasons after which a scope delivery is retried within the claim. */
 const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
 /**
@@ -3052,7 +3058,11 @@ export class Worker {
    * those after the first `known`.
    */
   async #recordedSince(task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[], known: number): Promise<HistoryEvent[]> {
-    const added = (await this.#refetchFullHistory(task, [], null)).slice(rawHistory.length);
+    const events = await this.#pageHistory(task, [], [], HISTORY_START_TOKEN);
+    if (!isContiguousHistory(events)) {
+      throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
+    }
+    const added = events.slice(rawHistory.length);
     const resolved = await this.#payloads.resolve(structuredClone(added));
     rawHistory.push(...added);
     history.push(...resolved);
