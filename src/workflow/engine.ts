@@ -8654,9 +8654,11 @@ export class WorkflowContext {
    * scope around it that isn't, or to the run, also when they are made through
    * the cancelled scope's context. If a scope is cancelled while a
    * shield in it runs, the steps made through the scope finish too, and the
-   * cancellation arrives at the scope's first wait after the shield. That takes
-   * Server 3.79.0. With an older one such a step is cancelled at once, so start
-   * the steps with `ctx` there.
+   * cancellation arrives at the scope's first wait after the shield.
+   *
+   * The shield lasts until `body` has ended. A step that was made through the
+   * scope and is still open then is cancelled with the scope. Make it with
+   * `ctx` if it has to go on.
    *
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
