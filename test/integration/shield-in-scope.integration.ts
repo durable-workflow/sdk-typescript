@@ -107,7 +107,8 @@ describe('a shield in a scope that is cancelled', { skip, concurrency: 6 }, () =
       const events = await recorded();
       assert.equal(events.some(({ event_type }) => event_type === 'CancellationScopeDelivered'), true);
       const replayed = await replay(flow as unknown as WorkflowDefinition<readonly unknown[], unknown>, events, { decodePayload: (payload) => fromEnvelope(payload) });
-      assert.equal(replayed.outcome, by === 'the run' ? 'failed' : 'completed', JSON.stringify(replayed));
+      assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
+      assert.deepEqual(replayed.outcome === 'completed' ? replayed.result : null, expected);
     });
   }
 

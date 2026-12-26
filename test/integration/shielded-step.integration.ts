@@ -71,8 +71,8 @@ describe('a shielded step in a scope that is already cancelled', { skip }, () =>
           if (kind !== 'timer' && kind !== 'child' && kind !== 'condition') {
             assert.equal(calls.filter((label) => label === 'refund').length, 1);
           }
-          // The run's own cancellation arrives at the first step after the shield.
-          assert.deepEqual(calls.filter((label) => label === 'after the step' || label === 'no step'), by === 'run' ? [] : ['after the step']);
+          // The scope's error brought the run's own cancellation out with it, so nothing interrupts the step after it.
+          assert.deepEqual(calls.filter((label) => label === 'after the step' || label === 'no step'), ['after the step']);
         });
       });
     }
