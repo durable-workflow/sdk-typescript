@@ -12,8 +12,8 @@
     "golden_case": "map_keys_0_1",
     "blob": "wwHioz3/VYAiNw4EAjAKCHplcm8CMQoGb25lAA=="
   },
-  "workflow_id": "general-ts040-dr-external-payload-76fd1ffa",
-  "run_id": "01MAMPGXH5EYQ8BS79N75C9SDV",
+  "workflow_id": "general-ts040-dr-external-payload-99877f96",
+  "run_id": "01MARNW43YZ70R276K1V8T1X0E",
   "fault_event": "ActivityCompleted",
   "fault_sequence": 5,
   "codec_error": {
@@ -22,12 +22,12 @@
   },
   "faults": [
     {
-      "task_id": "01MAMPGXSZPM387165ZZBE4PMB",
+      "task_id": "01MARNW4E5VXQ3NA7N4QP8JGPA",
       "polled": {
-        "lease_owner": "general-ts040-dr-external-payload-76fd1ffa-incompatible-5bc363ac",
+        "lease_owner": "general-ts040-dr-external-payload-99877f96-incompatible-e8424dec",
         "workflow_task_attempt": 1
       },
-      "lease_owner": "general-ts040-dr-external-payload-76fd1ffa-incompatible-5bc363ac",
+      "lease_owner": "general-ts040-dr-external-payload-99877f96-incompatible-e8424dec",
       "workflow_task_attempt": 1,
       "status": 200,
       "type": "ExternalPayloadFailure",
@@ -35,19 +35,19 @@
       "sequence": 5,
       "message": "external payload failed verification: external_payload_integrity_mismatch in ActivityCompleted at history sequence 5",
       "codec_error": "external_payload_integrity_mismatch",
-      "at_ms": 515,
+      "at_ms": 587,
       "consecutive_fault_count": 1,
-      "available_at": "2026-12-24T18:55:26.709000Z",
+      "available_at": "2026-12-26T08:01:03.176000Z",
       "run_status": "waiting",
       "history_unchanged": true
     },
     {
-      "task_id": "01MAMPGXSZPM387165ZZBE4PMB",
+      "task_id": "01MARNW4E5VXQ3NA7N4QP8JGPA",
       "polled": {
-        "lease_owner": "general-ts040-dr-external-payload-76fd1ffa-incompatible-5bc363ac",
+        "lease_owner": "general-ts040-dr-external-payload-99877f96-incompatible-e8424dec",
         "workflow_task_attempt": 2
       },
-      "lease_owner": "general-ts040-dr-external-payload-76fd1ffa-incompatible-5bc363ac",
+      "lease_owner": "general-ts040-dr-external-payload-99877f96-incompatible-e8424dec",
       "workflow_task_attempt": 2,
       "status": 200,
       "type": "ExternalPayloadFailure",
@@ -55,14 +55,14 @@
       "sequence": 5,
       "message": "external payload failed verification: external_payload_integrity_mismatch in ActivityCompleted at history sequence 5",
       "codec_error": "external_payload_integrity_mismatch",
-      "at_ms": 1578,
+      "at_ms": 1868,
       "consecutive_fault_count": 2,
-      "available_at": "2026-12-24T18:55:28.771000Z",
+      "available_at": "2026-12-26T08:01:05.513000Z",
       "run_status": "waiting",
       "history_unchanged": true
     }
   ],
-  "second_attempt_delay_ms": 1051,
+  "second_attempt_delay_ms": 1263,
   "prefix_preserved": true,
   "final_status": "completed",
   "settled_work": {

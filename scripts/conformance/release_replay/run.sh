@@ -34,12 +34,12 @@ umask 077
 # The Server that the release needs, and the one that the predecessor was published with.
 native_version=3.79.0
 image_index=sha256:42393ce6e002282a0b77a548f76b19d808958965d630a72533511bfd454f419f
-predecessor_native_version=3.77.1
-predecessor_image_index=sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
+predecessor_native_version=3.79.0
+predecessor_image_index=sha256:42393ce6e002282a0b77a548f76b19d808958965d630a72533511bfd454f419f
 image=ghcr.io/durable-workflow/server@$image_index
 predecessor_image=ghcr.io/durable-workflow/server@$predecessor_image_index
 # The durable-workflow/.github commit that holds the predecessor's retained set.
-corpus_revision=4f2760ac78e806ad75cb4f8b4013aa1cab4dd7d1
+corpus_revision=63cb22734c1188233913f41d4a7a6b0b700f155e
 corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revision/conformance/cross-release-replay"
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results

@@ -13,8 +13,8 @@
     "golden_case": "long_max",
     "blob": "wwHioz3/VYAiNwT+//////////8B"
   },
-  "workflow_id": "general-ts040-dr-activity-result-unsafe-long-9aca18e8",
-  "run_id": "01MAMPH2WP4AJD3H243G39YVWK",
+  "workflow_id": "general-ts040-dr-activity-result-unsafe-long-82fa3a62",
+  "run_id": "01MARNWA5QG6EC4V1FWJMFG0F2",
   "fault_event": "ActivityCompleted",
   "fault_sequence": 5,
   "codec_error": {
@@ -23,12 +23,12 @@
   },
   "faults": [
     {
-      "task_id": "01MAMPH366KN8AHNE5CA19XT4F",
+      "task_id": "01MARNWA7VQJ24BSHQWNPW2T7A",
       "polled": {
-        "lease_owner": "general-ts040-dr-activity-result-unsafe-long-9aca18e8-incompatible-03d1f846",
+        "lease_owner": "general-ts040-dr-activity-result-unsafe-long-82fa3a62-incompatible-a2bba13f",
         "workflow_task_attempt": 1
       },
-      "lease_owner": "general-ts040-dr-activity-result-unsafe-long-9aca18e8-incompatible-03d1f846",
+      "lease_owner": "general-ts040-dr-activity-result-unsafe-long-82fa3a62-incompatible-a2bba13f",
       "workflow_task_attempt": 1,
       "status": 200,
       "type": "PayloadDecodeFailure",
@@ -36,19 +36,19 @@
       "sequence": 5,
       "message": "workflow history payload could not be decoded: unsafe_integer in ActivityCompleted at history sequence 5",
       "codec_error": "unsafe_integer",
-      "at_ms": 345,
+      "at_ms": 107,
       "consecutive_fault_count": 1,
-      "available_at": "2026-12-24T18:55:32.095000Z",
+      "available_at": "2026-12-26T08:01:08.883000Z",
       "run_status": "waiting",
       "history_unchanged": true
     },
     {
-      "task_id": "01MAMPH366KN8AHNE5CA19XT4F",
+      "task_id": "01MARNWA7VQJ24BSHQWNPW2T7A",
       "polled": {
-        "lease_owner": "general-ts040-dr-activity-result-unsafe-long-9aca18e8-incompatible-03d1f846",
+        "lease_owner": "general-ts040-dr-activity-result-unsafe-long-82fa3a62-incompatible-a2bba13f",
         "workflow_task_attempt": 2
       },
-      "lease_owner": "general-ts040-dr-activity-result-unsafe-long-9aca18e8-incompatible-03d1f846",
+      "lease_owner": "general-ts040-dr-activity-result-unsafe-long-82fa3a62-incompatible-a2bba13f",
       "workflow_task_attempt": 2,
       "status": 200,
       "type": "PayloadDecodeFailure",
@@ -56,14 +56,14 @@
       "sequence": 5,
       "message": "workflow history payload could not be decoded: unsafe_integer in ActivityCompleted at history sequence 5",
       "codec_error": "unsafe_integer",
-      "at_ms": 1640,
+      "at_ms": 1268,
       "consecutive_fault_count": 2,
-      "available_at": "2026-12-24T18:55:34.455000Z",
+      "available_at": "2026-12-26T08:01:11.072000Z",
       "run_status": "waiting",
       "history_unchanged": true
     }
   ],
-  "second_attempt_delay_ms": 1289,
+  "second_attempt_delay_ms": 1145,
   "prefix_preserved": true,
   "final_status": "completed",
   "settled_work": {
