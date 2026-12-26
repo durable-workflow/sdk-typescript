@@ -15,8 +15,8 @@
     "blob": "wwHioz3/VYAiNwT+//////////8B",
     "value_pointer": "/arguments/0"
   },
-  "workflow_id": "general-ts040-dr-update-input-23de6cbe",
-  "run_id": "01MAMPGNBRQJQ8PS1J0MAY4XGK",
+  "workflow_id": "general-ts040-dr-update-input-d1fbe865",
+  "run_id": "01MARNVVY29J86AXFM808PETMW",
   "fault_event": "UpdateAccepted",
   "fault_sequence": 4,
   "codec_error": {
@@ -25,12 +25,12 @@
   },
   "faults": [
     {
-      "task_id": "01MAMPGSFZRM29VP7W2EDY14HX",
+      "task_id": "01MARNW01TK3246NYPYHYGEY35",
       "polled": {
-        "lease_owner": "general-ts040-dr-update-input-23de6cbe-incompatible-d46ec3d7",
+        "lease_owner": "general-ts040-dr-update-input-d1fbe865-incompatible-2f95f79c",
         "workflow_task_attempt": 1
       },
-      "lease_owner": "general-ts040-dr-update-input-23de6cbe-incompatible-d46ec3d7",
+      "lease_owner": "general-ts040-dr-update-input-d1fbe865-incompatible-2f95f79c",
       "workflow_task_attempt": 1,
       "status": 200,
       "type": "PayloadDecodeFailure",
@@ -38,19 +38,19 @@
       "sequence": 4,
       "message": "workflow history payload could not be decoded: unsafe_integer in UpdateAccepted at history sequence 4",
       "codec_error": "unsafe_integer",
-      "at_ms": 4398,
+      "at_ms": 4334,
       "consecutive_fault_count": 1,
-      "available_at": "2026-12-24T18:55:22.278000Z",
+      "available_at": "2026-12-26T08:00:58.512000Z",
       "run_status": "waiting",
       "history_unchanged": true
     },
     {
-      "task_id": "01MAMPGSFZRM29VP7W2EDY14HX",
+      "task_id": "01MARNW01TK3246NYPYHYGEY35",
       "polled": {
-        "lease_owner": "general-ts040-dr-update-input-23de6cbe-incompatible-d46ec3d7",
+        "lease_owner": "general-ts040-dr-update-input-d1fbe865-incompatible-2f95f79c",
         "workflow_task_attempt": 2
       },
-      "lease_owner": "general-ts040-dr-update-input-23de6cbe-incompatible-d46ec3d7",
+      "lease_owner": "general-ts040-dr-update-input-d1fbe865-incompatible-2f95f79c",
       "workflow_task_attempt": 2,
       "status": 200,
       "type": "PayloadDecodeFailure",
@@ -58,14 +58,14 @@
       "sequence": 4,
       "message": "workflow history payload could not be decoded: unsafe_integer in UpdateAccepted at history sequence 4",
       "codec_error": "unsafe_integer",
-      "at_ms": 5531,
+      "at_ms": 5484,
       "consecutive_fault_count": 2,
-      "available_at": "2026-12-24T18:55:24.412000Z",
+      "available_at": "2026-12-26T08:01:00.672000Z",
       "run_status": "waiting",
       "history_unchanged": true
     }
   ],
-  "second_attempt_delay_ms": 1130,
+  "second_attempt_delay_ms": 1144,
   "prefix_preserved": true,
   "final_status": "completed",
   "settled_work": {
