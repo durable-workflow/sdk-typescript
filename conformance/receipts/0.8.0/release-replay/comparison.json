@@ -3,33 +3,33 @@
   "candidate": {
     "registry": "npm",
     "package": "@durable-workflow/sdk",
-    "version": "0.7.0",
-    "artifact_sha256": "09a25e2bd058db3a2e70e1f572a85029b27ad6adc0aa85227abfb9d02a81c597",
-    "source_revision": "eb4451bda9b7a5a1a37ba861a69a5e99289b0ff6"
+    "version": "0.8.0",
+    "artifact_sha256": "40c51c196c0a38fa22882fb7365a89678936990ec59c19687eee8e52e298f01c",
+    "source_revision": "1bb4c2131caf254d21a1ea0eb1ac58fccfc8cfa5"
   },
   "predecessor": {
     "registry": "npm",
     "package": "@durable-workflow/sdk",
-    "version": "0.6.2",
-    "artifact_sha256": "8c1fd369eecc3e8cf08c5075d59f012489a13a72e3327d013ab7245bc6d5a621",
-    "source_revision": "7802ed8466f4260bfe958926ec91d5d51dec380d"
+    "version": "0.7.0",
+    "artifact_sha256": "09a25e2bd058db3a2e70e1f572a85029b27ad6adc0aa85227abfb9d02a81c597",
+    "source_revision": "eb4451bda9b7a5a1a37ba861a69a5e99289b0ff6"
   },
   "retained_predecessor_set": {
-    "path": "sets/typescript/durable-workflow-sdk/0.6.2/sqlite",
-    "manifest_sha256": "bc1e49071cd1a9343fd73cc9fa451693bd162cad03c89b1af8a5514290ab5847"
+    "path": "sets/typescript/durable-workflow-sdk/0.7.0/sqlite",
+    "manifest_sha256": "e33bea17f806035c8dbb2fa0597148c6cf8955955f1ccfafd4cca64c4f0dce64"
   },
   "servers": {
     "candidate": {
       "kind": "native",
       "backend": "sqlite",
-      "version": "3.77.1",
-      "image_index": "sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418"
+      "version": "3.79.0",
+      "image_index": "sha256:42393ce6e002282a0b77a548f76b19d808958965d630a72533511bfd454f419f"
     },
     "predecessor": {
       "kind": "native",
       "backend": "sqlite",
-      "version": "3.76.0",
-      "image_index": "sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3"
+      "version": "3.77.1",
+      "image_index": "sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418"
     }
   },
   "offline": {
@@ -52,8 +52,8 @@
   },
   "live": {
     "upgrade": {
-      "writer": "0.6.2",
-      "reader": "0.7.0",
+      "writer": "0.7.0",
+      "reader": "0.8.0",
       "cases": {
         "single-activity": {
           "checkpoint_history_sequence": 5,
