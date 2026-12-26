@@ -610,6 +610,8 @@
    "TimerCancelled",
    "CancellationScopeDelivered",
    "CooperativeCancellationDelivered",
+   "TimerScheduled",
+   "TimerFired",
    "ActivityScheduled",
    "ActivityStarted",
    "ActivityCompleted",
@@ -775,6 +777,9 @@
    "TimerCancelled",
    "CancellationScopeDelivered",
    "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
    "WorkflowCancelled"
   ]
  },
@@ -866,6 +871,9 @@
    "TimerCancelled",
    "CancellationScopeDelivered",
    "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
    "WorkflowCancelled"
   ]
  },
@@ -891,6 +899,9 @@
    "TimerCancelled",
    "CancellationScopeDelivered",
    "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
    "WorkflowCancelled"
   ]
  },
@@ -907,22 +918,19 @@
   "events": [
    "WorkflowStarted",
    "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
    "ActivityScheduled",
    "ActivityStarted",
    "CooperativeCancellationRequested",
    "CancellationScopeRequested",
    "CancellationScopeDeliveryPrepared",
    "ActivityCancelled",
-   "CancellationScopeDelivered",
-   "CancellationScopeOpened",
-   "CancellationScopeRequested",
-   "ChildWorkflowScheduled",
-   "ChildRunStarted",
-   "CancellationScopeDeliveryPrepared",
    "ChildCancellationRequested",
    "ChildRunCancelled",
    "ChildCancellationResolved",
    "CancellationScopeDelivered",
+   "CooperativeCancellationDelivered",
    "WorkflowCancelled"
   ]
  },
@@ -1067,11 +1075,11 @@
    "ActivityStarted",
    "CooperativeCancellationRequested",
    "ActivityCancelled",
+   "TimerCancelled",
    "CooperativeCancellationDelivered",
    "ActivityScheduled",
    "ActivityStarted",
    "ActivityCompleted",
-   "TimerCancelled",
    "WorkflowCancelled"
   ]
  },
@@ -1207,6 +1215,7 @@
    "CancellationScopeDeliveryPrepared",
    "TimerCancelled",
    "CancellationScopeDelivered",
+   "CooperativeCancellationDelivered",
    "WorkflowCancelled"
   ]
  },
@@ -1266,6 +1275,9 @@
    "ActivityCancelled",
    "CancellationScopeDelivered",
    "CooperativeCancellationDelivered",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
    "WorkflowCancelled"
   ]
  },
@@ -1368,6 +1380,12 @@
    "CancellationScopeDeliveryPrepared",
    "CancellationScopeDelivered",
    "CooperativeCancellationDelivered",
+   "TimerScheduled",
+   "ActivityCompleted",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
    "WorkflowCancelled"
   ]
  }

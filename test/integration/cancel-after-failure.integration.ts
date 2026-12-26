@@ -1,7 +1,6 @@
 // A member of a group or selection has failed, and the workflow still waits for
-// the others. The run or the scope is cancelled then. Native delivers no
-// cancellation at a group that a member's failure has decided, so the engine
-// delivers it at a member that is still open.
+// the others. The run or the scope is cancelled then, and every open member
+// stops at once.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -94,6 +93,10 @@ describe('a cancellation after a member has failed', { skip, concurrency: 8 }, (
             const recorded = await events();
             assert.equal(whom === 'run' ? (end as Error).name : end, whom === 'run' ? 'WorkflowClosedError' : 'cleaned 1', `${String(end)}: ${eventTypes(recorded).join(' ')}`);
             assert.equal(cleaned, 1);
+            const slows = recorded.filter(({ event_type, payload }) => event_type === 'ActivityScheduled' && payload['activity_type'] === 'after.slow').map(({ payload }) => payload['sequence']);
+            const cleanup = recorded.findIndex(({ event_type, payload }) => event_type === 'ActivityScheduled' && payload['activity_type'] === 'after.clean');
+            const stopped = recorded.slice(0, cleanup).filter(({ event_type }) => event_type === 'ActivityCancelled').map(({ payload }) => payload['sequence']);
+            assert.deepEqual(stopped, slows, eventTypes(recorded).join(' '));
             assert.deepEqual(failed, []);
             const replayed = await replay(flow, recorded.map((event) => ({ ...event, recorded_at: event.timestamp })) as never);
             assert.equal(replayed.outcome, whom === 'run' ? 'failed' : 'completed', JSON.stringify(replayed));

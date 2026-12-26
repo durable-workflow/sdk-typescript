@@ -104,7 +104,10 @@ export interface ActivityOptions {
   /**
    * `try_cancel` (the Server's default) requests a stop and lets the
    * workflow carry on; `wait_cancellation_completed` holds the cancellation
-   * until the activity stops; `abandon` lets the activity run to its own
+   * until the activity stops, or the Server's wait for it ends: with the
+   * activity's lease or one of its time limits, and in a cancelled run at the
+   * latest after half of the cleanup time. After that the activity can still
+   * run while the workflow cleans up. `abandon` lets the activity run to its own
    * deadline while the workflow carries on.
    */
   cancellationPolicy?: ActivityCancellationPolicy;

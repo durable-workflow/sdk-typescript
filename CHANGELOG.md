@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.0 - 2026-12-26
+
+This version needs Durable Workflow Server 3.81.0 or later. Let the open runs finish, stop the
+workers, update the Server, then start the workers with this version. A run that was cancelled in a
+cancellation scope before the update can fail its replay as nondeterministic.
+
+### Check your code for this
+
+- **A cleanup after a cancellation scope runs when the whole run is cancelled, also without a
+  shield.** The scope's error and the run's cancellation now arrive together, outside the outermost
+  scope. Before, the run's came at the next step, so the first step of the cleanup never started.
+  **Code that catches the scope's error and goes on isn't interrupted any more,** and its next
+  steps run as cleanup until the workflow ends or the cleanup's time is over. Check
+  `ctx.signal.aborted` first if you go on with other work.
+
+### Changed
+
+- **A scope's `CancelledError` says whether the run was cancelled.** Its `cancellationCause` and
+  `request` are set then, and null if only the scope was cancelled.
+- **A cancelled run has its cleanup, also if a worker is gone.** With
+  `wait_cancellation_completed`, the workflow waited for an activity or a child until the cleanup
+  time was over, and the cleanup was lost. Server 3.81.0 ends that wait in time. **The activity or
+  the child can still run during the cleanup then.** If they must not overlap, let the activity
+  send heartbeats and give it a `heartbeatTimeout`.
+- **All steps of an `allSettled` or `any` stop at once when the run is cancelled,** also if one of
+  them has already failed. Before, one of the open steps stopped at once and the others when the
+  run ended.
+
 ## 0.8.0 - 2026-12-25
 
 This version needs Durable Workflow Server 3.79.0 or later. Let the open runs finish, stop the

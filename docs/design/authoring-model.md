@@ -463,13 +463,6 @@ ends there first handles the updates it got, because Native refuses a
 completion that leaves one without an answer. History then has the answer
 before the scope's opening, and a replay handles the update at the same point.
 
-Native takes a group or selection as decided once a member has failed. The
-workflow still waits at an `allSettled` and at an `any`, and a delivery there
-would be refused each time. The engine then names the first member that is still
-open: a step by itself, or a selection's group as `parallel`. A run's delivery
-stops only that member, and the others go on until the run ends. Replay takes
-the place that history names, because a member can fail while the task delivers.
-
 If the workflow waits for nothing in the scope, but steps of the scope still
 run, the engine delivers the cancellation at the first of these steps, also if
 workflow code doesn't await it (#245). It first records the task's other steps
@@ -497,9 +490,11 @@ not acknowledged its stop (`cancellation_scope_activity_stop_not_acknowledged`)
 or a child's close is not established. The worker retries a held activity
 delivery within its claim until five seconds before the lease expires, as Go
 does. If the claim ends first, the task ends with no steps. A child's close
-wakes the run to deliver again, but Native 3.68.0 does not wake it for a
-late activity acknowledgement (durable-workflow/server#1946), so an activity
-should stop within one workflow-task lease. An `abandon` activity is not fenced
+wakes the run to deliver again, and so does the end of the Server's wait. It
+ends with the stop, with the activity's lease or one of its time limits, or at
+the limit in the Server's `docs/contracts/worker-cancellation.md`. So a replay
+takes any `evidence_source` of `ActivityCancellationAcknowledged`, and a
+delivery behind a child without `ChildCancellationResolved`. An `abandon` activity is not fenced
 and runs on, but the workflow sees the cancellation at the call it waited on.
 
 The run's own delivery is held in the same way. What Native records meanwhile
@@ -548,7 +543,8 @@ false`), the result is `outcome: 'released'` and the worker reports nothing.
 recorded with the request: who asked, why, when, until when cleanup may run,
 and the parents' requests that led to this one. The workflow sees it only at
 the delivery, so a replay sees it at the same place. For timeout cleanup it is
-the Server's own request. A scope's cancellation has none.
+the Server's own request. A scope's error has both if the scope was cancelled with
+the run.
 
 **Work that ends between the request and the delivery.** No worker may be free
 when the run is cancelled, and the activity, timer, child or signal that the
@@ -561,7 +557,8 @@ The outcome counts, and the next step sees the cancellation, in these cases:
 
 - The outcome came before the request.
 - History has a later step, so an earlier task went on from the outcome.
-- The step started after a scope had seen its cancellation, so it's a cleanup.
+- The step started after a scope had seen its cancellation, in a shield, so it's a
+  cleanup.
 
 **A cancellation that arrives before the next step.** The request can be
 recorded before the run's first task, or between two steps. The step the
@@ -582,12 +579,34 @@ After the delivery, the cleanup can use every step
 limit. `ctx.continueAsNew()` closes the run as cancelled and starts no other.
 
 **A run cancelled while the workflow waits in a scope.** Native sends the request
-on to every unshielded scope, so there are two deliveries: the scope's, and the
-run's at the next root step. Both happen in one task, because Native may not
-offer another. The workflow sees two `CancelledError`s, first with the scope's
-`scopeId` and then with `root`, as in the other SDKs. A cancellation shield and
-saga compensations hold the run's delivery back, so they see only the first
-(https://github.com/durable-workflow/sdk-typescript/issues/136).
+on to every unshielded scope, so there are two deliveries: the scope's, and then
+the run's where the scope's error leaves the outermost scope
+(https://github.com/durable-workflow/.github/issues/904). Both happen in one task,
+because Native may not offer another. The code outside gets one error for both, with
+the scope's `scopeId`, `ctx.signal` is aborted, and the next step is a normal cleanup
+step.
+
+| The scope's error | The run's delivery |
+| --- | --- |
+| leaves the outermost scope, as it is or as the `cause` of another error | there |
+| leaves only an inner scope | none yet |
+| is caught inside, or replaced by an error that doesn't name it | at the next step outside, which is interrupted |
+| comes from a request of the workflow for the scope, made before the run's | at the next step outside |
+| comes out at a wait outside, for a step of a scope that has ended | at that wait |
+| can't come, because a shield is around the scope | at the first step after the shield |
+
+- **The event** is `CooperativeCancellationDelivered` with the `call_kind`
+  `cancellation_scope`. It takes the next sequence. A scope that nothing is delivered at
+  takes none.
+- **Holding the error.** The engine settles the scope's promise only after the delivery, so
+  workflow code can't make a step before it. For a step of a scope that has ended, it holds
+  what the scope's delivery settles.
+- **Steps before the exit** that aren't sent yet go first, in a checkpoint. If only the end of
+  a task can send one, such as a signal to another workflow, the task ends there, and the
+  next one delivers.
+- **Replay** expects the delivery at the exit. A step or another delivery in its place is
+  nondeterministic. Without either, the task asks for it. An outcome that history lists before
+  the delivery came while the task was running, so the workflow sees it afterwards.
 
 A query replays without delivering anything. It sees the workflow as it was
 before the cancellation.
