@@ -55,12 +55,12 @@ describe('ctx.cancellationShield()', () => {
             return await ctx.cancellationShield(async () => [isCancelled(error), await ctx.activity(work, '1'), await ctx.activity(work, '2')]);
           }
         },
-        [cancelRun, (h) => h.complete(3, 'one'), (h) => h.complete(4, 'two')],
+        [cancelRun, (h) => h.complete(4, 'one'), (h) => h.complete(5, 'two')],
         mode,
       );
       assert.deepEqual(result, ['cancelled scope', 'one', 'two']);
-      assert.deepEqual(activities(history), [3, 4]);
-      assert.deepEqual(deliveredAt(history), []);
+      assert.deepEqual(activities(history), [4, 5]);
+      assert.deepEqual(deliveredAt(history), [3]);
     });
 
     test(`delivers the cancellation at the first wait after it, ${mode}`, async () => {
@@ -204,15 +204,11 @@ describe('ctx.cancellationShield()', () => {
   test('added where a cancellation was already delivered is nondeterminism', async () => {
     const flow = (shielded: boolean) =>
       defineWorkflow('test.shield', async (ctx) => {
-        try {
-          return await ctx.cancellationScope((scope) => scope.sleep(600));
-        } catch {
-          const cleanUp = () => ctx.activity(work, 'clean').catch(() => ctx.activity(work, 'again'));
-          return await (shielded ? ctx.cancellationShield(cleanUp) : cleanUp());
-        }
+        const wait = () => ctx.sleep(600);
+        return await (shielded ? ctx.cancellationShield(wait) : wait()).catch(() => ctx.activity(work, 'clean'));
       });
     const { history } = await drive(flow(false), [cancelRun], undefined, 'cold');
-    assert.deepEqual(deliveredAt(history), [3]);
+    assert.deepEqual(deliveredAt(history), [1]);
     const run = new WorkflowRun(flow(true), options({ routes: stubRoutes() }));
     const replayed = await run.activate(history.events);
     run.dispose();

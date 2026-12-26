@@ -1,6 +1,6 @@
 // A run is cancelled while the workflow waits in a cancellation scope. The
-// scope's cancellation is delivered first, then the run's own at the next root
-// step, all in one task: Native may not offer another.
+// scope's cancellation is delivered first, then the run's own where the scope's
+// error leaves the outermost scope, all in one task: Native may not offer another.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -30,11 +30,11 @@ interface Shape {
   depth?: number;
   /** A step in the task that begins the wait. */
   before?: (ctx: WorkflowContext) => unknown;
-  cleanUp?: 'twice' | 'saga';
+  cleanUp?: 'plain' | 'saga';
 }
 
-/** Records which cancellations the workflow saw. */
-function workflow(run: (scope: ScopeContext) => PromiseLike<unknown>, seen: string[], { depth = 1, before, cleanUp = 'twice' }: Shape = {}) {
+/** Records which cancellations the workflow saw. The cleanup is an ordinary step. */
+function workflow(run: (scope: ScopeContext) => PromiseLike<unknown>, seen: string[], { depth = 1, before, cleanUp = 'plain' }: Shape = {}) {
   return defineWorkflow(
     'test.run-cancellation-in-scope',
     async (ctx) => {
@@ -46,6 +46,7 @@ function workflow(run: (scope: ScopeContext) => PromiseLike<unknown>, seen: stri
       };
       const note = (error: unknown): void => {
         assert.ok(error instanceof CancelledError, String(error));
+        assert.equal(error.cancellationCause, 'cancellation');
         seen.push(error.scopeId === 'root' ? 'root' : 'scope');
       };
       const saga = ctx.saga();
@@ -57,10 +58,8 @@ function workflow(run: (scope: ScopeContext) => PromiseLike<unknown>, seen: stri
         if (cleanUp === 'saga') {
           await saga.compensate(error);
         } else {
-          await ctx.activity(cleanup).catch((second: unknown) => {
-            note(second);
-            return ctx.activity(cleanup);
-          });
+          assert.equal(ctx.signal.aborted, true);
+          await ctx.activity(cleanup);
         }
         return 'cleaned';
       }
@@ -111,7 +110,7 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
           const seen: string[] = [];
           const definition = workflow(run, seen, { depth });
           const { results, history } = await drive(definition, [cancelRun, (h) => h.complete(cleanups(h)[0] as number, 'ok')], undefined, mode);
-          assert.deepEqual(seen, ['scope', 'root']);
+          assert.deepEqual(seen, ['scope']);
           const last = results.at(-1);
           assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
           const wait = depth + 1;
@@ -120,7 +119,7 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
           const rootAt = wait + span + (sent === 'selection_handle' ? 1 : 0);
           assert.deepEqual(deliveries(history), [
             ['scope', sent, scopeAt, sent === 'parallel' ? span : 1],
-            ['root', 'activity', rootAt, 1],
+            ['root', 'cancellation_scope', rootAt, 1],
           ]);
           assert.deepEqual(cleanups(history), [rootAt + 1]);
           await replaysEverywhere(definition, history, history.events.findIndex((event) => event.event_type === 'CancellationScopeRequested') + depth);
@@ -143,7 +142,7 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
         history.record(first.steps);
         assert.deepEqual(deliveries(history), [
           ['scope', unsent, 2, span],
-          ['root', 'activity', 2 + span, 1],
+          ['root', 'cancellation_scope', 2 + span, 1],
         ]);
         assert.deepEqual(cleanups(history), [3 + span]);
         history.complete(3 + span, 'ok');
@@ -154,7 +153,7 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
         const last = await workflowRun.activate(history.events);
         workflowRun.dispose();
         assert.equal(last.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
-        assert.deepEqual(seen, ['scope', 'root']);
+        assert.deepEqual(seen, ['scope']);
         await replaysEverywhere(definition, history, requested);
       });
     }
@@ -162,11 +161,11 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
     test(`a saga compensates in the task that delivers the scope's cancellation, ${mode}`, async () => {
       const seen: string[] = [];
       const definition = workflow((scope) => scope.sleep(600), seen, { cleanUp: 'saga' });
-      const { results, history } = await drive(definition, [cancelRun, (h) => h.complete(3, 'ok')], undefined, mode);
+      const { results, history } = await drive(definition, [cancelRun, (h) => h.complete(4, 'ok')], undefined, mode);
       const last = results.at(-1);
       assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
       assert.deepEqual(seen, ['scope']);
-      assert.deepEqual(cleanups(history), [3]);
+      assert.deepEqual(cleanups(history), [4]);
       await replaysEverywhere(definition, history, 5);
     });
   }
@@ -195,7 +194,7 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
     history.record((await attempt()).steps);
     assert.deepEqual(deliveries(history), [
       ['scope', 'signal', 3, 1],
-      ['root', 'activity', 4, 1],
+      ['root', 'cancellation_scope', 4, 1],
     ]);
     history.complete(5, 'ok');
     const last = await attempt();

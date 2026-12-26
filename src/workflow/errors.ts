@@ -183,8 +183,9 @@ export class CancelledError extends Error {
   /**
    * Why the run's cooperative cancellation was requested: `cancellation`
    * for a cancellation request, or `timeout` when the run's work deadline
-   * passed and the Server started its timeout cleanup. `null` for a
-   * cancellation scope's cancellation.
+   * passed and the Server started its timeout cleanup. A cancellation scope's
+   * error has it too if the scope was cancelled with the run. `null` if only
+   * the scope was.
    */
   readonly cancellationCause: 'cancellation' | 'timeout' | null;
   /** Who cancelled the run, and how long its cleanup may take. `null` where `cancellationCause` is. */
