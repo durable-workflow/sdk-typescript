@@ -465,9 +465,10 @@ cases.push(
     name: 'the run is cancelled while an activity and a child run in a scope',
     children: [waitingChild],
     workflow: defineWorkflow('env.activity-in-scope', async (ctx) => {
-      const activity = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.activity(slow); }));
-      const child = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.child(waitingChild, { cancellationPolicy: 'wait_cancellation_completed' }); }));
-      return [activity, child];
+      return await attempt(() => ctx.cancellationScope(async (scope) => {
+        scope.child(waitingChild, { cancellationPolicy: 'wait_cancellation_completed' }).ignore();
+        await scope.activity(slow);
+      }));
     }),
     act: async (handle, reached) => {
       await reached('ActivityStarted');
