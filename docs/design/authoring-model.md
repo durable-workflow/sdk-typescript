@@ -490,9 +490,11 @@ not acknowledged its stop (`cancellation_scope_activity_stop_not_acknowledged`)
 or a child's close is not established. The worker retries a held activity
 delivery within its claim until five seconds before the lease expires, as Go
 does. If the claim ends first, the task ends with no steps. A child's close
-wakes the run to deliver again, but Native 3.68.0 does not wake it for a
-late activity acknowledgement (durable-workflow/server#1946), so an activity
-should stop within one workflow-task lease. An `abandon` activity is not fenced
+wakes the run to deliver again, and so does the end of the Server's wait. It
+ends with the stop, with the activity's lease or one of its time limits, or at
+the limit in the Server's `docs/contracts/worker-cancellation.md`. So a replay
+takes any `evidence_source` of `ActivityCancellationAcknowledged`, and a
+delivery behind a child without `ChildCancellationResolved`. An `abandon` activity is not fenced
 and runs on, but the workflow sees the cancellation at the call it waited on.
 
 The run's own delivery is held in the same way. What Native records meanwhile

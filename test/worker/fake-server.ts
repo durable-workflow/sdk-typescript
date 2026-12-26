@@ -25,7 +25,7 @@ export class FakeServer {
   /** The `server_capabilities` of a registration answer. */
   capabilities: Record<string, unknown> = {};
   /** What `GET /api/cluster/info` says, unless a handler's answer has a version of its own. */
-  version: unknown = '3.79.0';
+  version: unknown = '3.81.0';
   /** The capabilities digest that worker answers name, or null for none. */
   digest: string | null = null;
   /** Extra fields of the registration answer, such as a negotiated `protocol_version`. */

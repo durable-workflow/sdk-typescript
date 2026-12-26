@@ -800,7 +800,8 @@ export interface ChildWorkflowOptions {
    * it waits for the child, or the failure of another member in a group with
    * `cancel_remaining`. `try_cancel` (the default, as for an activity)
    * cancels the child, which can clean up. `wait_cancellation_completed`
-   * also waits until it has closed. `abandon` leaves it running.
+   * also waits until it has closed, in a cancelled run at the latest for half
+   * of the cleanup time. `abandon` leaves it running.
    */
   cancellationPolicy?: 'try_cancel' | 'wait_cancellation_completed' | 'abandon';
   /** Caps the child's whole execution, across retries and continue-as-new runs, in whole seconds. */
@@ -8037,8 +8038,7 @@ export class WorkflowContext {
    * step outside the scope gets the run's cancellation. An error that names the
    * caught one as its `cause` counts as the same.
    *
-   * Before Server 3.79.0, a scope can't open after a signal or condition wait
-   * in the same workflow task. A child workflow inside a group can't belong to
+   * A child workflow inside a group can't belong to
    * a scope.
    */
   cancellationScope<T>(
