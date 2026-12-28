@@ -278,14 +278,22 @@ describe('cancellation scopes', () => {
     });
   });
 
-  test('a child in a group inside a scope is refused', async () => {
+  test('a child in a group inside a scope carries the scope and group metadata', async () => {
     const child = defineWorkflow('test.child', async () => 'child');
     const { results } = await drive(
       workflow(async (ctx) => ctx.cancellationScope(async (scope) => scope.all([(m) => m.child(child), (m) => m.child(child)]))),
       [],
     );
     const first = results[0] as ActivationResult;
-    assert.equal(first.outcome, 'refused', JSON.stringify(first));
+    assert.equal(first.outcome, 'open', JSON.stringify(first));
+    const commands = first.steps.filter((step) => step.kind === 'command').map((step) => step.command);
+    assert.equal(commands.length, 2);
+    for (const [index, command] of commands.entries()) {
+      assert.equal(command['type'], 'start_child_workflow');
+      assert.equal(command['cancellation_scope_id'], 'scope-1');
+      assert.equal(command['parallel_group_id'], 'parallel-children:2:2');
+      assert.equal(command['parallel_group_index'], index);
+    }
   });
 });
 

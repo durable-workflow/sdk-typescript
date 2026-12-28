@@ -13,25 +13,8 @@ import { drive, options } from './support.ts';
 const work = defineActivity<[string], string>('work');
 const refund = defineServiceOperation<[], string>('pay', 'cards', 'refund');
 const go = defineSignal<[]>('go');
-const kid = defineWorkflow('kid', async () => 'kid');
-const outside = 'make the whole group outside the scope: call it on ctx, with members made with ctx';
 
 const shapes: Record<string, { step: (scope: ScopeContext) => PromiseLike<unknown>; what: string; instead: string }> = {
-  'a child workflow in ctx.all()': {
-    step: (scope) => scope.all([scope.activity(work, '1'), scope.child(kid)]),
-    what: "ctx.all() member 1 (child workflow kid) belongs to SCOPE, where a child workflow can't be in a group",
-    instead: `Await the child by itself there: await scope.child(...). Or ${outside}`,
-  },
-  'a child workflow in ctx.allSettled()': {
-    step: (scope) => scope.allSettled([scope.child(kid), scope.activity(work, '1')]),
-    what: "ctx.allSettled() member 0 (child workflow kid) belongs to SCOPE, where a child workflow can't be in a group",
-    instead: `Await the child by itself there: await scope.child(...). Or ${outside}`,
-  },
-  'a child workflow in ctx.race()': {
-    step: (scope) => scope.race({ child: scope.child(kid), limit: scope.sleep(5) }),
-    what: "ctx.race() member 0 (child workflow kid) belongs to SCOPE, where a child workflow can't be in a group",
-    instead: `Await the child by itself there: await scope.child(...). Or ${outside}`,
-  },
   'a local activity': {
     step: (scope) => scope.localActivity(work, '1'),
     what: "local activity work was called through SCOPE, where a local activity can't run",
