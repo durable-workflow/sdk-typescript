@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Child workflows can now run in `all`, `allSettled`, `race`, and `any` inside a cancellation scope or shield**
+  ([#243](https://github.com/durable-workflow/sdk-typescript/issues/243)). Grouped child workflows inside a scope now
+  send `cancellation_scope_id` along with their group metadata, and scope or run cancellation reaches each member
+  according to its `cancellationPolicy`.
+
 ## 0.8.0 - 2026-12-25
 
 This version needs Durable Workflow Server 3.79.0 or later. Let the open runs finish, stop the

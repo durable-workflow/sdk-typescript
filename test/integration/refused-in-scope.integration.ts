@@ -22,7 +22,6 @@ import { client, eventually, eventTypes, history, registered, skip, unique, with
 
 const undo = defineActivity<[string], string>('it.refused-in-scope.undo');
 const note = defineSignal<[]>('it.refused-in-scope.note');
-const child = defineWorkflow('it.refused-in-scope.child', async () => 'child');
 const listener = defineWorkflow('it.refused-in-scope.listener', async (ctx) => {
   await ctx.waitForSignal(note);
 }, { signals: [note] });
@@ -31,17 +30,6 @@ type Step = (scope: ScopeContext, ctx: WorkflowContext, id: string) => PromiseLi
 
 /** Steps that can't run in a scope, what the run says, and what the message advises. */
 const cases: Record<string, { refused: Step; says: RegExp; corrected: Record<string, Step> }> = {
-  'a child workflow in a group': {
-    refused: (scope) => scope.all([scope.activity(undo, 'second'), scope.child(child)]),
-    says: /^ctx\.all\(\) member 1 \(child workflow it\.refused-in-scope\.child\) belongs to cancellation scope \w+, where a child workflow can't be in a group \(called at .*refused-in-scope\.integration\.ts:\d+:\d+\)+\. Await the child by itself there: /,
-    corrected: {
-      'the child by itself': async (scope) => {
-        await scope.activity(undo, 'second');
-        await scope.child(child);
-      },
-      'the group outside the scope': (_scope, ctx) => ctx.all([ctx.activity(undo, 'second'), ctx.child(child)]),
-    },
-  },
   'a local activity': {
     refused: (scope) => scope.localActivity(undo, 'second'),
     says: /^local activity it\.refused-in-scope\.undo was called through cancellation scope \w+, where a local activity can't run \(called at .*refused-in-scope\.integration\.ts:\d+:\d+\)+\. Use an ordinary activity there: /,
@@ -88,7 +76,7 @@ describe("a shielded cleanup with a step that can't run in a scope", { skip, con
       ran.push(what);
       return what;
     })] as unknown as ActivityImplementation<readonly never[], unknown>[];
-    await withWorker({ taskQueue, workflows: [flowWith(refused), child, listener], activities }, async () => {
+    await withWorker({ taskQueue, workflows: [flowWith(refused), listener], activities }, async () => {
       await registered(taskQueue);
       await client().start(listener, { workflowId: `${taskQueue}-listener`, taskQueue });
       await client().start(flowWith(refused), { workflowId: taskQueue, taskQueue, args: [taskQueue] });
@@ -101,7 +89,7 @@ describe("a shielded cleanup with a step that can't run in a scope", { skip, con
       assert.deepEqual(ran, ['booked', 'first']);
     });
     const step = flowWith(corrected);
-    await withWorker({ taskQueue, workflows: [step, child, listener], activities }, async () => {
+    await withWorker({ taskQueue, workflows: [step, listener], activities }, async () => {
       const handle = client().handle(taskQueue);
       assert.equal(await handle.result({ signal: AbortSignal.timeout(60_000) }), 'CancelledError');
       assert.deepEqual(ran, ['booked', 'first', 'second', 'last']);
