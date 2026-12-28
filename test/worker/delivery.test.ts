@@ -1153,3 +1153,52 @@ describe('The lease of a running activity', () => {
     await ended;
   });
 });
+
+describe('Poll backoff after an outage', () => {
+  test('caps failed poll waits at 5 seconds with jitter and resumes once the Server is back', async () => {
+    const server = new FakeServer();
+    let outagesLeft = 16;
+    let captureNextSleep = false;
+    const pollWaits: number[] = [];
+    server.handlers.set('/worker/activity-tasks/poll', () => {
+      if (outagesLeft > 0) {
+        outagesLeft--;
+        captureNextSleep = true;
+        return outage(503);
+      }
+      return undefined;
+    });
+    server.activityTasks.push(activityTask({ id: 'x', type: 'test.charge', arguments: encodeArguments([]) }));
+
+    const realSetTimeout = globalThis.setTimeout;
+    const wrapped = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (captureNextSleep && typeof ms === 'number' && ms >= 100) {
+        captureNextSleep = false;
+        pollWaits.push(ms);
+        return realSetTimeout(fn, 1, ...args);
+      }
+      return realSetTimeout(fn, ms, ...args);
+    }) as typeof setTimeout;
+    globalThis.setTimeout = wrapped;
+    try {
+      const { subject } = worker(server, {
+        activities: [implementActivity(charge, async () => 'charged')],
+      });
+      await running(subject, async () => {
+        await server.until('/at-x/complete', 1, 5_000);
+      });
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+
+    assert.equal(pollWaits.length, 16, `expected 16 failed-poll waits, got ${pollWaits.length}`);
+    for (const [index, wait] of pollWaits.entries()) {
+      assert.ok(wait <= 5_000, `poll wait #${index + 1} exceeded 5000 ms: ${wait}`);
+    }
+    const saturated = pollWaits.slice(5);
+    for (const wait of saturated) {
+      assert.ok(wait >= 2_500 && wait <= 5_000, `saturated poll wait outside [2500, 5000] ms: ${wait}`);
+    }
+    assert.ok(new Set(saturated).size > 1, `poll waits should keep random jitter: ${JSON.stringify(saturated)}`);
+  });
+});
