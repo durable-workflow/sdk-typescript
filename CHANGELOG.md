@@ -6,7 +6,7 @@ This version needs Durable Workflow Server 3.81.0 or later. Let the open runs fi
 workers, update the Server, then start the workers with this version. A run that was cancelled in a
 cancellation scope before the update can fail its replay as nondeterministic.
 
-### Check your code for this
+### Check your code for these
 
 - **A cleanup after a cancellation scope runs when the whole run is cancelled, also without a
   shield.** The scope's error and the run's cancellation now arrive together, outside the outermost
@@ -14,9 +14,6 @@ cancellation scope before the update can fail its replay as nondeterministic.
   **Code that catches the scope's error and goes on isn't interrupted any more,** and its next
   steps run as cleanup until the workflow ends or the cleanup's time is over. Check
   `ctx.signal.aborted` first if you go on with other work.
-
-### Check your code for this
-
 - **A workflow has to declare the signals that it waits for or handles.** The Server refuses a
   signal that no worker declares, so a wait for one never ended, without a word. Now the workflow
   task fails and names the signal. Add it to the `signals` of `defineWorkflow()`; the run goes on
