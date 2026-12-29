@@ -5064,7 +5064,11 @@ class RunCore {
     const step = { kind, name: String(stepName), sequence };
     let differences: ChangedArguments['differences'] | null;
     try {
-      const recorded = kind === 'signal' ? event.payload['arguments'] : record(event.payload['activity'])['arguments'];
+      const recorded = kind === 'signal' || kind === 'child workflow' ? event.payload['arguments'] : record(event.payload['activity'])['arguments'];
+      if (kind === 'child workflow' && (recorded === undefined || recorded === null)) {
+        this.notCompared.push(`${changedStep({ ...step, differences: [] })}: history does not record arguments`);
+        return;
+      }
       differences = compareArguments(recorded, current as readonly unknown[], decodePayload);
     } catch (error) {
       this.notCompared.push(`${changedStep({ ...step, differences: [] })}: ${errorMessage(error)}`);
@@ -5415,6 +5419,8 @@ class RunCore {
       }
       if (op.kind === 'activity') {
         this.#checkArguments('activity', op.fields['activity_type'], sequence, op.fields['arguments'], event);
+      } else if (op.kind === 'child') {
+        this.#checkArguments('child workflow', op.fields['workflow_type'], sequence, op.fields['arguments'], event);
       }
     });
   }

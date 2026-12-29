@@ -26,8 +26,8 @@ export interface ArgumentDifference {
 /** A step whose arguments differ from the recorded ones. */
 export interface ChangedArguments {
   /** The kind of step; `signal` is a signal to another workflow. */
-  readonly kind: 'activity' | 'local activity' | 'signal';
-  /** The activity type or the signal name. */
+  readonly kind: 'activity' | 'local activity' | 'child workflow' | 'signal';
+  /** The activity type, child workflow type, or signal name. */
   readonly name: string;
   /** The step's position in the workflow. */
   readonly sequence: number;

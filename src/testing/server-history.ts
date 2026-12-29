@@ -707,6 +707,8 @@ export class ServerHistory {
             sequence,
             child_workflow_type: command['workflow_type'],
             child_workflow_instance_id: command['workflow_id'] ?? `child-${String(sequence)}`,
+            arguments: command['arguments'],
+            payload_codec: 'avro',
             // The Server names the policy that applies, also when the command has none.
             cancellation_policy: command['cancellation_policy'] ?? 'abandon',
             ...frame(command),
