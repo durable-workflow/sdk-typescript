@@ -26,10 +26,6 @@ const waits: Record<string, (ctx: WorkflowContext | ScopeContext) => PromiseLike
   'allSettled: failed, activity, timer': (ctx) => ctx.allSettled([ctx.activity(failing), ctx.activity(slow, 'a'), ctx.sleep(600)]),
   'allSettled: activity, failed': (ctx) => ctx.allSettled([ctx.activity(slow, 'a'), ctx.activity(failing)]),
   'allSettled: failed, two activities': (ctx) => ctx.allSettled([ctx.activity(failing), ctx.activity(slow, 'a'), ctx.activity(slow, 'b')]),
-};
-
-/** A child workflow in a group or selection can't be in a scope. */
-const rootOnly: typeof waits = {
   'any: failed child, condition': (ctx) => ctx.any({ failed: ctx.child(broken), open: ctx.condition('never', () => false) }),
   'any: condition, failed child': (ctx) => ctx.any({ open: ctx.condition('never', () => false), failed: ctx.child(broken) }),
   'any: failed group, signal': (ctx) => ctx.any({ failed: ctx.all([ctx.child(broken), ctx.child(waiting)]), open: ctx.waitForSignal(never) }),
@@ -42,7 +38,7 @@ const flow = defineWorkflow(
   async (ctx, wait: string, whom: string): Promise<string> => {
     let scope: ScopeContext | undefined;
     ctx.setSignalHandler(stop, () => scope?.cancel('enough'));
-    const work = { ...waits, ...rootOnly }[wait] as (typeof waits)[string];
+    const work = waits[wait] as (typeof waits)[string];
     try {
       await (whom === 'run' ? work(ctx) : ctx.cancellationScope((inner) => work((scope = inner))));
       return 'not cancelled';
@@ -59,8 +55,8 @@ const flow = defineWorkflow(
 );
 
 describe('a cancellation after a member has failed', { skip, concurrency: 8 }, () => {
-  for (const wait of [...Object.keys(waits), ...Object.keys(rootOnly)]) {
-    for (const whom of wait in rootOnly ? ['run'] : ['run', 'scope']) {
+  for (const wait of Object.keys(waits)) {
+    for (const whom of ['run', 'scope']) {
       for (const stickyCacheSize of [100, 0]) {
         test(`${wait}, the ${whom} is cancelled, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
           const taskQueue = unique('after');

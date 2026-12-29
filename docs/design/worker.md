@@ -342,8 +342,8 @@ repeated until the claim ends.
 
 Replay matches a step by its kind, name and position. If changed code gives the
 step other arguments, the run goes on with the result of the old ones.
-`replay()` always compares the arguments of activities, local activities and
-signals to other workflows, and shows both values. In a worker, `changedArguments`
+`replay()` always compares the arguments of activities, local activities, child
+workflows and signals to other workflows, and shows both values. In a worker, `changedArguments`
 decides: `off` (the default) compares nothing, `warn` logs a step once per run,
 and `block` fails the task with the reason `activity_identity_mismatch`, for
 which the Server tries the task again from time to time, until the code is right. Logs and failures name only

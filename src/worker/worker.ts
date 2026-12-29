@@ -159,8 +159,8 @@ export interface WorkerOptions extends TransportOptions {
   refusedTokenTimeout?: number;
   /**
    * What the worker does when changed workflow code gives a recorded activity,
-   * local activity or signal to another workflow other arguments than history
-   * has. The run would go on with the result that belongs to the old arguments.
+   * local activity, child workflow or signal to another workflow other
+   * arguments than history has. The run would go on with the result that belongs to the old arguments.
    *
    * - `'off'` (default): nothing.
    * - `'warn'`: logs the step and the places that differ, once per run and step.
@@ -472,6 +472,8 @@ const VARIADIC_PARAMETERS = [
   { name: 'input', position: 0, required: false, variadic: true, default_available: false, default: null, type: '', allows_null: true },
 ];
 const MAX_BACKOFF_MS = 30_000;
+/** Cap failed poll waits so workers return quickly once an outage ends. */
+const MAX_POLL_BACKOFF_MS = 5_000;
 const MIN_HEARTBEAT_SECONDS = 1;
 
 function positiveInteger(name: string, value: number | undefined, fallback: number, minimum = 1): number {
@@ -518,8 +520,8 @@ function processMetrics(host: { process?: { pid?: unknown }; performance?: { tim
   });
 }
 
-function backoff(attempt: number): number {
-  const base = Math.min(MAX_BACKOFF_MS, 250 * 2 ** Math.min(attempt, 10));
+function backoff(attempt: number, maxMs = MAX_BACKOFF_MS): number {
+  const base = Math.min(maxMs, 250 * 2 ** Math.min(attempt, 10));
   // Jitter only spreads retries out; it identifies nothing and need not be unpredictable.
   return base / 2 + Math.random() * (base / 2); // NOSONAR: retry jitter, not a security value
 }
@@ -2146,7 +2148,7 @@ export class Worker {
           this.#stop?.abort();
           break;
         }
-        await sleep(backoff(failures), stop);
+        await sleep(backoff(failures, MAX_POLL_BACKOFF_MS), stop);
         continue;
       }
       if (task !== null) {

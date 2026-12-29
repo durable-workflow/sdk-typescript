@@ -2751,7 +2751,7 @@ class RunCore {
       return promise;
     }
     if (!scope.root) {
-      this.#admitScopeMember(scope, kind, member !== null, label);
+      this.#admitScopeMember(scope, kind, label);
     }
     const op: OpState = {
       kind,
@@ -2799,12 +2799,9 @@ class RunCore {
   }
 
   /** Refuses, before anything is sent, a scope member that the Server does not admit. */
-  #admitScopeMember(scope: ScopeState, kind: OpKind, grouped: boolean, label: string): void {
+  #admitScopeMember(scope: ScopeState, kind: OpKind, label: string): void {
     if (kind === 'service') {
       throw this.#poison(new WorkflowShapeError('unsupported_operation', `${label} was called through ${nameOf(scope)}, where a service operation can't run. Call it outside the scope: ctx.serviceOperation(...)`));
-    }
-    if (kind === 'child' && grouped) {
-      throw this.#poison(new WorkflowShapeError('unsupported_group_member', `${label} belongs to ${nameOf(scope)}, where a child workflow can't be in a group. ${GROUPED_CHILD_ADVICE}`));
     }
   }
 
@@ -3035,14 +3032,6 @@ class RunCore {
         new WorkflowShapeError(
           'group_member_already_started',
           `${combinator.label} member ${index} (${op.label}) was already sent, settled or claimed; create members in the activation that calls the combinator`,
-        ),
-      );
-    }
-    if (op.kind === 'child' && !combinator.scope.root) {
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_group_member',
-          `${combinator.label} member ${index} (${op.label}) belongs to ${nameOf(combinator.scope)}, where a child workflow can't be in a group${calledAt(callSite(combinator.type === 'selection' ? WorkflowContext.prototype.race : combinator.policy === 'settle' ? WorkflowContext.prototype.allSettled : WorkflowContext.prototype.all))}. ${GROUPED_CHILD_ADVICE}`,
         ),
       );
     }
@@ -5119,7 +5108,7 @@ class RunCore {
     const step = { kind, name: String(stepName), sequence };
     let differences: ChangedArguments['differences'] | null;
     try {
-      const recorded = kind === 'signal' ? event.payload['arguments'] : record(event.payload['activity'])['arguments'];
+      const recorded = kind === 'signal' || kind === 'child workflow' ? event.payload['arguments'] : record(event.payload['activity'])['arguments'];
       differences = compareArguments(recorded, current as readonly unknown[], decodePayload);
     } catch (error) {
       this.notCompared.push(`${changedStep({ ...step, differences: [] })}: ${errorMessage(error)}`);
@@ -5470,6 +5459,8 @@ class RunCore {
       }
       if (op.kind === 'activity') {
         this.#checkArguments('activity', op.fields['activity_type'], sequence, op.fields['arguments'], event);
+      } else if (op.kind === 'child') {
+        this.#checkArguments('child workflow', op.fields['workflow_type'], sequence, op.fields['arguments'], event);
       }
     });
   }
@@ -7253,8 +7244,6 @@ function nameOf(scope: ScopeState): string {
   return scope.id === null ? 'a cancellation scope' : `cancellation scope ${scope.id}`;
 }
 
-const GROUPED_CHILD_ADVICE = "Await the child by itself there: await scope.child(...). Or make the whole group outside the scope: call it on ctx, with members made with ctx";
-
 /** Where a step was called, for a message: ` (called at …/order.ts:12:9)`. */
 function calledAt(call: CallSite): string {
   const line = lineOf(call);
@@ -8037,9 +8026,6 @@ export class WorkflowContext {
    * If code in the scope catches the error and doesn't throw it again, the next
    * step outside the scope gets the run's cancellation. An error that names the
    * caught one as its `cause` counts as the same.
-   *
-   * A child workflow inside a group can't belong to
-   * a scope.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,
