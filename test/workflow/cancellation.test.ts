@@ -30,7 +30,7 @@ const b = defineActivity<[], string>('test.b');
 const stop = defineSignal<[]>('test.stop');
 
 function workflow(run: (ctx: WorkflowContext) => Promise<unknown>) {
-  return defineWorkflow('test.cancellation', run, { signals: [stop] }) as WorkflowDefinition<readonly unknown[], unknown>;
+  return defineWorkflow('test.cancellation', run, { signals: [stop, defineSignal<[]>('test.never')] }) as WorkflowDefinition<readonly unknown[], unknown>;
 }
 
 function names(steps: readonly Step[]): string[] {

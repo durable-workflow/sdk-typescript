@@ -48,7 +48,9 @@ export type RefusalKind =
   /** Workflow code used `getVersion` and a staged `patched` with one change id. */
   | 'staged_patch_version_conflict'
   /** Workflow code reached a patch that is staged on the task queue, and the worker's `supportedPatchIds` lacks its id. */
-  | 'staged_patch_undeclared';
+  | 'staged_patch_undeclared'
+  /** Workflow code waited for or handled a signal that is not declared in `defineWorkflow(..., { signals: [...] })`. */
+  | 'undeclared_signal';
 
 /** The refusal a workflow task reports with `outcome: 'refused'` and no steps. */
 export interface Refusal {

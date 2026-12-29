@@ -15,6 +15,13 @@ cancellation scope before the update can fail its replay as nondeterministic.
   steps run as cleanup until the workflow ends or the cleanup's time is over. Check
   `ctx.signal.aborted` first if you go on with other work.
 
+### Check your code for this
+
+- **A workflow has to declare the signals that it waits for or handles.** The Server refuses a
+  signal that no worker declares, so a wait for one never ended, without a word. Now the workflow
+  task fails and names the signal. Add it to the `signals` of `defineWorkflow()`; the run goes on
+  once a worker with the new code takes the task.
+
 ### Added
 
 - **A child workflow can be in a group or a race in a cancellation scope.** `scope.all()`,

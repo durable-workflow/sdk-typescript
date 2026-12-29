@@ -3359,6 +3359,9 @@ class RunCore {
       handlers.delete(name);
       return;
     }
+    if (kind === 'signal' && !this.replaying) {
+      this.#checkSignalDeclared(name);
+    }
     handlers.set(name, handler);
     if (kind === 'signal') {
       const buffered = this.#signalBuffer.get(name) ?? [];
@@ -5428,6 +5431,20 @@ class RunCore {
     return payload['cancellation_scope_id'] ?? null;
   }
 
+  /** Refuses a new wait or handler for a signal that the workflow doesn't declare: the Server takes no such signal, so it would never come. */
+  #checkSignalDeclared(name: string): void {
+    const definition = this.#definition;
+    if (definition === null || name === MESSAGE_STREAM_SIGNAL || definition.signals.includes(name)) {
+      return;
+    }
+    throw this.#poison(
+      new WorkflowShapeError(
+        'undeclared_signal',
+        `workflow ${JSON.stringify(definition.name)} doesn't declare the signal ${JSON.stringify(name)}, so the Server refuses it. Add it to the workflow's signals: defineWorkflow(name, run, { signals: [...] })`,
+      ),
+    );
+  }
+
   #commitOp(op: OpState, sequence: number): void {
     if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#lacks('worker_sessions') && this.#nextRecord() === undefined) {
       throw this.#poison(
@@ -5437,6 +5454,9 @@ class RunCore {
           'worker_sessions',
         ),
       );
+    }
+    if (op.kind === 'signal' && this.#nextRecord() === undefined) {
+      this.#checkSignalDeclared(String(op.fields['signal_name']));
     }
     op.seq = sequence;
     this.#ops.set(sequence, op);

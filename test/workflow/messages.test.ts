@@ -528,3 +528,90 @@ describe('an outcome recorded while the task of a signal or an update runs', () 
     return { run, history, claimed };
   }
 });
+
+describe('undeclared signals', () => {
+  async function assertRefusedUndeclared(definition: Definition, signal: RegExp): Promise<void> {
+    const history = new History();
+    const run = new WorkflowRun(definition, options());
+    const result = await run.activate(history.events);
+    run.dispose();
+    assert.equal(refusalKind(result), 'undeclared_signal');
+    assert.deepEqual(result.steps, []);
+    const message = result.outcome === 'refused' ? result.refusal.message : '';
+    assert.match(message, signal);
+    assert.match(message, /defineWorkflow/);
+  }
+
+  test('waitForSignal refuses an undeclared signal and names the declaration call', async () => {
+    const missing = defineWorkflow('test.undeclared.wait', async (ctx) => (await ctx.waitForSignal(approve))[0]);
+    await assertRefusedUndeclared(missing as Definition, /approve/);
+  });
+
+  test('waitForSignal in a race refuses an undeclared signal before sending any command', async () => {
+    const missing = defineWorkflow(
+      'test.undeclared.race',
+      async (ctx) => ctx.race({ done: ctx.waitForSignal(done), signal: ctx.waitForSignal(approve) }),
+      { signals: [done] },
+    );
+    await assertRefusedUndeclared(missing as Definition, /approve/);
+  });
+
+  test('setSignalHandler refuses an undeclared signal and names the declaration call', async () => {
+    const missing = defineWorkflow('test.undeclared.handler', async (ctx) => {
+      let seen = false;
+      ctx.setSignalHandler(approve, () => {
+        seen = true;
+      });
+      await ctx.condition('seen', () => seen);
+      return seen;
+    });
+    await assertRefusedUndeclared(missing as Definition, /approve/);
+  });
+
+  test('setSignalHandler is refused too if the signal came before a worker had registered', async () => {
+    const missing = defineWorkflow('test.undeclared.early', async (ctx) => {
+      ctx.setSignalHandler(approve, () => undefined);
+      await ctx.sleep(1);
+    });
+    const history = new History();
+    history.signal('approve', ['early']);
+    const run = new WorkflowRun(missing as Definition, options());
+    assert.equal(refusalKind(await run.activate(history.events)), 'undeclared_signal');
+    run.dispose();
+  });
+
+  test('replaying a run that already recorded a wait for an undeclared signal still completes', async () => {
+    const declared = defineWorkflow(
+      'test.undeclared.upgrade-wait',
+      async (ctx) => (await ctx.waitForSignal(approve))[0],
+      { signals: [approve] },
+    );
+    const { history } = await drive(declared as Definition, [(h) => h.signal('approve', ['ok'])], options(), 'cold');
+
+    // A worker without the signal declaration replays the already-recorded wait cleanly.
+    const undeclared = defineWorkflow('test.undeclared.upgrade-wait', async (ctx) => (await ctx.waitForSignal(approve))[0]);
+    const result = await replayed(undeclared as Definition, history);
+    assert.equal(result.outcome, 'completed');
+    assert.equal(result.outcome === 'completed' ? result.result : null, 'ok');
+  });
+
+  test('replaying a run whose history already opened steps with setSignalHandler still completes', async () => {
+    const makeHandlerWorkflow = (signals?: readonly (typeof approve)[]) =>
+      defineWorkflow(
+        'test.undeclared.upgrade-handler',
+        async (ctx) => {
+          let got: string | null = null;
+          ctx.setSignalHandler(approve, (value) => {
+            got = value;
+          });
+          await ctx.condition('got', () => got !== null);
+          return got;
+        },
+        signals === undefined ? undefined : { signals },
+      );
+    const { history } = await drive(makeHandlerWorkflow([approve]) as Definition, [(h) => h.signal('approve', ['ok'])], options(), 'cold');
+    const result = await replayed(makeHandlerWorkflow() as Definition, history);
+    assert.equal(result.outcome, 'completed');
+    assert.equal(result.outcome === 'completed' ? result.result : null, 'ok');
+  });
+});
