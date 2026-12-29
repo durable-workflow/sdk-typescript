@@ -5939,6 +5939,11 @@ class RunCore {
     return this.#outbox.some((entry) => entry.auto === true && !isSent(entry) && entry.step.kind === 'command' && entry.step.command.type === 'resolve_condition_wait');
   }
 
+  /** Whether the workflow has yet to go on from a condition that this task ended. A replay does that before a delivery behind it. */
+  #conditionGoesFirst(): boolean {
+    return this.#namedAtOnce.length > 0 || this.#trueConditions.length > 0;
+  }
+
   /** The steps that the Server may not have, without the replies. */
   #unsentSteps(): OutboxEntry[] {
     return this.#outbox.filter((entry) => entry.auto !== true);
@@ -6125,19 +6130,20 @@ class RunCore {
   }
 
   /**
-   * Whether the workflow went on in a cancelled scope, for example after a
-   * shield, and waits there for a step that isn't sent yet. The Server offers
-   * no other task for the delivery before that step has ended, so this one
-   * delivers, unless there are steps that can't be sent by themselves before.
+   * Whether the workflow went on after a scope's cancellation, for example in
+   * a shield, and waits in that scope now, while steps of this task aren't
+   * sent yet. The Server offers no other task for the delivery before the step
+   * that it waits for has ended, so this one delivers, unless there are steps
+   * that can't be sent by themselves before.
    */
   #deliversInPlace(): boolean {
-    if (this.#resolvesCondition()) {
+    if (this.#conditionGoesFirst()) {
       return false;
     }
     for (const scope of this.#scopes) {
       const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
-      if (waiting !== null && waiting.at >= 0) {
-        const follow = this.#outbox.length - waiting.at > waiting.boundary.sequence_span;
+      if (waiting !== null) {
+        const follow = waiting.at < 0 || this.#outbox.length - waiting.at > waiting.boundary.sequence_span;
         const first = this.#outbox.slice(0, follow ? undefined : waiting.at);
         scope.taskUsed ||= !first.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
         return scope.taskUsed;
@@ -6187,7 +6193,7 @@ class RunCore {
   /** Delivers the cancellation of a scope whose steps run on, behind every step of this task. */
   async #deliverLeftRunning(): Promise<Delivery> {
     const left = this.#leftRunning();
-    if (left === null || this.#resolvesCondition() || this.#dueLocals.length > 0) {
+    if (left === null || this.#dueLocals.length > 0 || this.#conditionGoesFirst()) {
       return 'none';
     }
     const unsent = this.#outbox.filter((entry) => !isSent(entry));
@@ -6297,7 +6303,7 @@ class RunCore {
       return 'none';
     }
     if (this.#resolvesCondition()) {
-      return this.#deliverAfterCondition();
+      return this.#afterDelivery(this.#deliverAfterCondition());
     }
     return this.#afterDelivery(this.#unsentSteps().length > 0 ? this.#deliverBeforeSteps() : this.#deliverPending());
   }
@@ -6318,12 +6324,13 @@ class RunCore {
   #deliverBeforeSteps(): 'none' | Promise<Delivery> {
     for (const scope of this.#scopes) {
       const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
-      if (waiting === null || waiting.at < 0) {
+      // Without a delivery in this task, one at a step that the Server has comes in the next.
+      if (waiting === null || (waiting.at < 0 && (!scope.taskUsed || this.#runRequest !== null))) {
         continue;
       }
       // Steps of the scope that follow the wait would have to go with it, so all are sent.
       // If one of them can only be sent by the end of the task, the delivery comes after the wait.
-      if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
+      if (waiting.at < 0 || this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
         return this.#outbox.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type)) ? 'none' : this.#deliverStarted(scope);
       }
       if (waiting.before > 0) {
@@ -6361,6 +6368,9 @@ class RunCore {
     const passes = ({ boundary, at }: UnsentBoundary): boolean => at < 0 || boundary.op?.condition?.done === true;
     for (const scope of this.#scopes) {
       const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
+      if (waiting !== null && waiting.at < 0 && scope.taskUsed && this.#runRequest === null && !this.#conditionGoesFirst()) {
+        return this.#deliverStarted(scope);
+      }
       if (waiting !== null && !passes(waiting)) {
         return waiting.at > ended ? this.#deliverAfter(scope, waiting) : this.#deliverStarted(scope);
       }

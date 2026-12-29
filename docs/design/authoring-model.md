@@ -958,6 +958,12 @@ it in a checkpoint and delivers the cancellation in its place. If a checkpoint
 can't carry one of them, for example a signal to another workflow, all are sent,
 and the cancellation arrives when the wait ends.
 
+The same goes for a wait for a step of the scope that already runs, for example a
+child that was started before the cancellation. If the workflow ran a local
+activity, recorded a side effect or passed a condition that is true just before,
+Native creates no other task for those. So the engine sends them in a checkpoint
+and delivers the cancellation at the running step, in the same task.
+
 **A scope that waits for the next task.** Native can't open a scope in the task
 that requests the cancellation of another one. The engine keeps that scope for
 the next task, and with it every step behind it, because a replay opens the scope

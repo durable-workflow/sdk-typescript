@@ -44,6 +44,10 @@ cancellation scope before the update can fail its replay as nondeterministic.
 
 ### Fixed
 
+- **A run no longer stands still when a cancelled scope's open step is awaited after a shield.**
+  If the workflow ran a local activity, recorded a side effect or passed a condition that was
+  already true in between, the cancellation didn't arrive, and the run waited until the step ended
+  by itself. The cancellation arrives right away now.
 - **After an outage, a worker is back within 5 seconds.** While the Server didn't answer, a
   worker waited up to 30 seconds between two attempts, so it could stay idle that long after
   the Server was back ([#248](https://github.com/durable-workflow/sdk-typescript/issues/248)).
