@@ -1237,22 +1237,18 @@ function uncertainOperations(scope: ScopeState, boundary: Boundary, cancelled: R
   return [...scope.children].reduce((all, child) => (child.shieldParent ? all : [...all, ...uncertainOperations(child, boundary, cancelled)]), uncertain);
 }
 
-/** The open members of a group or selection, nested groups included, excluding operations proved cancelled by delivery receipts, unless only one operation is open: its outcome ends the wait. */
-function uncertainMembers(combinator: CombinatorState, cancelled: ReadonlySet<number> | undefined): DurablePromise<unknown>[] {
+/** The open members of a group or selection, nested groups included, unless only one operation is open: its outcome ends the wait. */
+function uncertainMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
   const operations = (current: CombinatorState): number => current.members.reduce((open, member) => open + (member.group !== null ? operations(member.group) : member.settled ? 0 : 1), 0);
-  return operations(combinator) > 1 ? openMembers(combinator, cancelled) : [];
+  return operations(combinator) > 1 ? openMembers(combinator) : [];
 }
 
-function openMembers(combinator: CombinatorState, cancelled: ReadonlySet<number> | undefined): DurablePromise<unknown>[] {
+function openMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
   return combinator.members.flatMap((member) => {
     if (member.settled) {
       return [];
     }
-    if (member.group !== null) {
-      const nested = openMembers(member.group, cancelled);
-      return nested.length === 0 ? [] : [member.group.handle, ...nested];
-    }
-    return member.op !== null && (member.op.seq === null || cancelled?.has(member.op.seq) !== true) ? [member.op.promise] : [];
+    return member.group !== null ? [member.group.handle, ...openMembers(member.group)] : member.op !== null ? [member.op.promise] : [];
   });
 }
 
@@ -5069,10 +5065,6 @@ class RunCore {
     let differences: ChangedArguments['differences'] | null;
     try {
       const recorded = kind === 'signal' || kind === 'child workflow' ? event.payload['arguments'] : record(event.payload['activity'])['arguments'];
-      if (kind === 'child workflow' && (recorded === undefined || recorded === null)) {
-        this.notCompared.push(`${changedStep({ ...step, differences: [] })}: history does not record arguments`);
-        return;
-      }
       differences = compareArguments(recorded, current as readonly unknown[], decodePayload);
     } catch (error) {
       this.notCompared.push(`${changedStep({ ...step, differences: [] })}: ${errorMessage(error)}`);
@@ -6739,6 +6731,7 @@ class RunCore {
       if (routes?.deliverRunCancellation === undefined) {
         throw new Error("delivering the run's cancellation needs workflow-task routes");
       }
+      const uncertain = unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator);
       const answer = await routes.deliverRunCancellation({
         request_id: request.requestId,
         sequence,
@@ -6750,7 +6743,6 @@ class RunCore {
       if (!answer.delivered) {
         return 'released';
       }
-      const uncertain = unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator, answer.cancelled);
       if (await this.#readRecorded(uncertain)) {
         return 'recorded';
       }
@@ -7131,7 +7123,6 @@ function forgotten(op: OpState): boolean {
 function nameOf(scope: ScopeState): string {
   return scope.id === null ? 'a cancellation scope' : `cancellation scope ${scope.id}`;
 }
-
 
 /** Where a step was called, for a message: ` (called at …/order.ts:12:9)`. */
 function calledAt(call: CallSite): string {
@@ -7934,8 +7925,7 @@ export class WorkflowContext {
    * shield of its own.
    *
    * Before Server 3.79.0, a scope can't open after a signal or condition wait
-   * in the same workflow task. A child workflow inside a group can't belong to
-   * a scope.
+   * in the same workflow task.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,

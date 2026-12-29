@@ -1017,7 +1017,6 @@ attempts, fires timers and closes children.
     the scope is refused with `unsupported_operation`.
   - A replay without routes, such as a query's, stops before a scope that
     history doesn't have yet.
-- **Grouped children in a scope** are refused, because Native refuses them.
 - **The concurrent-await check is conservative.** A side-effect `.then` on one
   durable promise while awaiting another also counts as waiting on two, and
   is refused.
@@ -1028,8 +1027,7 @@ attempts, fires timers and closes children.
   Native has no scope membership, group leaf or cleanup-time form for
   `signal_external_workflow`, so those shapes are refused; await each signal,
   as with other durable calls, rather than awaiting two at once with
-  `Promise.all`. The arguments are not compared on replay, as activity
-  arguments are not.
+  `Promise.all`.
 - **Local activities run in the root scope, outside combinators.** A scoped
   or grouped local activity is refused; see
   [Local activities](#local-activities).
