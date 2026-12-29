@@ -15,7 +15,7 @@ if (process.argv[1] === import.meta.filename) {
     workerId: `${queue}-frozen`,
     // The poll stays open while the process stands still.
     pollTimeoutSeconds: 20,
-    ...(kind === 'workflow' ? { workflows: [flow] } : { activities: [implementActivity(step, async () => 'frozen')] }),
+    ...(kind === 'workflow' ? { workflows: [flow] } : { activities: [implementActivity(step, async () => { console.log('the activity runs here'); return 'frozen'; })] }),
     logger: { info: (message) => console.log(message), warn: (message, fields) => console.log(message, JSON.stringify(fields)) },
   }).run();
 }

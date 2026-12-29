@@ -15,6 +15,8 @@ import { closed, history, skip, start, unique, withWorker } from './support.ts';
 const FROZEN_MS = 85_000;
 /** The Server gives a workflow task back when it misses the worker's heartbeats, well before the task's lease ends. */
 const WORKFLOW_LIMIT_MS = 50_000;
+/** An activity that its worker doesn't confirm goes back after 30 seconds. */
+const ACTIVITY_LIMIT_MS = 45_000;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Starts the worker, and returns once it waits for work. */
@@ -34,7 +36,7 @@ async function idle(queue: string, kind: 'activity' | 'workflow'): Promise<{ chi
 
 describe('a worker that stands still while it waits for work', { skip, concurrency: true }, () => {
   /** Freezes a worker for `kind`, starts the workflow, and lets the frozen worker get the task. */
-  async function frozen(t: TestContext, kind: 'activity' | 'workflow', body: (run: { queue: string; child: ChildProcess; at: number; ends: () => Promise<number> }) => Promise<void>): Promise<void> {
+  async function frozen(t: TestContext, kind: 'activity' | 'workflow', body: (run: { queue: string; child: ChildProcess; log: () => string; at: number; ends: () => Promise<number> }) => Promise<void>): Promise<void> {
     const queue = unique('frozen');
     const { child, log } = await idle(queue, kind);
     t.after(() => child.kill('SIGKILL'));
@@ -52,29 +54,28 @@ describe('a worker that stands still while it waits for work', { skip, concurren
         assert.deepEqual([run['status'], attempts], ['completed', [1]]);
         return Date.now() - from;
       };
-      await body({ queue, child, at, ends });
+      await body({ queue, child, log, at, ends });
       assert.equal(child.exitCode, null, `the worker goes on: ${log()}`);
     });
     t.diagnostic(log());
   }
 
-  test('an activity with a single attempt runs once, soon after the worker goes on', { timeout: 200_000 }, async (t) => {
-    let starts = 0 as number;
+  test('an activity with a single attempt goes to another worker, and the first one does not run it too', { timeout: 200_000 }, async (t) => {
+    let starts = 0;
     const activities = [
       implementActivity(step, async () => {
         starts++;
         return 'other';
       }),
     ];
-    await frozen(t, 'activity', ({ queue, child, at, ends }) =>
+    await frozen(t, 'activity', ({ queue, child, log, ends }) =>
       withWorker({ taskQueue: queue, workflows: [flow], activities }, async () => {
-        await sleep(at + FROZEN_MS - Date.now());
-        assert.equal(starts, 0, 'the frozen worker has the activity');
-        child.kill('SIGCONT');
         const ms = await ends();
-        t.diagnostic(`it ran after ${ms} ms, ${starts > 0 ? 'on another worker' : 'on the worker that was frozen'}`);
-        assert.ok(ms < 20_000, `the activity waited ${ms} ms`);
-        await sleep(2_000);
+        t.diagnostic(`another worker had it after ${ms} ms`);
+        assert.ok(ms < ACTIVITY_LIMIT_MS, `the activity waited ${ms} ms`);
+        child.kill('SIGCONT');
+        await sleep(5_000);
+        assert.deepEqual([starts, log().includes('the activity runs here')], [1, false]);
       }),
     );
   });
