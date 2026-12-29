@@ -204,14 +204,10 @@ for (const mode of ['warm', 'cold'] as const) {
     });
 
     test('a local activity after a signal runs in the signal task', async () => {
-      const definition = defineWorkflow(
-        'test.local.signal',
-        async (ctx) => {
-          const [amount] = await ctx.waitForSignal('charge');
-          return ctx.localActivity(charge, amount as number);
-        },
-        { signals: [defineSignal<[number]>('charge')] },
-      );
+      const definition = defineWorkflow('test.local.signal', async (ctx) => {
+        const [amount] = await ctx.waitForSignal('charge');
+        return ctx.localActivity(charge, amount as number);
+      }, { signals: [defineSignal<[number]>('charge')] });
       const routes = localRoutes((request) => completed((request.arguments[0] as number) + 1));
       const { results, history } = await drive(definition as Definition, [(h) => h.signal('charge', [9])], runOptions(routes), mode);
       assert.equal(routes.requests.length, 1);
@@ -276,22 +272,18 @@ for (const mode of ['warm', 'cold'] as const) {
     }
 
     test('a local activity has run before the checkpoint of a scope that opens behind it, also with a signal on hand', async () => {
-      const definition = defineWorkflow(
-        'test.local.checkpoint',
-        async (ctx) => {
-          const order: string[] = [];
-          ctx.setSignalHandler(note, (text) => {
-            order.push(text);
-          });
-          await ctx.activity(ship, 1);
-          const charged = ctx.localActivity(charge, 1);
-          await ctx.cancellationScope((scope) => scope.sideEffect(() => 1));
-          order.push('scope');
-          order.push(`charged ${await charged}`);
-          return order;
-        },
-        { signals: [note] },
-      );
+      const definition = defineWorkflow('test.local.checkpoint', async (ctx) => {
+        const order: string[] = [];
+        ctx.setSignalHandler(note, (text) => {
+          order.push(text);
+        });
+        await ctx.activity(ship, 1);
+        const charged = ctx.localActivity(charge, 1);
+        await ctx.cancellationScope((scope) => scope.sideEffect(() => 1));
+        order.push('scope');
+        order.push(`charged ${await charged}`);
+        return order;
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const sent: unknown[] = [];
       const { checkpoint } = routes;
@@ -319,7 +311,7 @@ for (const mode of ['warm', 'cold'] as const) {
         order.push('charged');
         await ctx.sleep(1);
         return order;
-      });
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const { results, history } = await drive(
         definition as Definition,
@@ -334,23 +326,19 @@ for (const mode of ['warm', 'cold'] as const) {
     });
 
     test('a local activity runs after the signal of its task, also when a child was cancelled meanwhile', async () => {
-      const definition = defineWorkflow(
-        'test.local.child',
-        async (ctx) => {
-          const order: string[] = [];
-          ctx.setSignalHandler(note, (text) => {
-            order.push(text);
-          });
-          const child = ctx.child('test.kid', { args: [] });
-          await ctx.activity(ship, 1);
-          await ctx.localActivity(charge, 1);
-          order.push('charged');
-          await child.catch(() => order.push('child cancelled'));
-          await ctx.sleep(1);
-          return order;
-        },
-        { signals: [note] },
-      );
+      const definition = defineWorkflow('test.local.child', async (ctx) => {
+        const order: string[] = [];
+        ctx.setSignalHandler(note, (text) => {
+          order.push(text);
+        });
+        const child = ctx.child('test.kid', { args: [] });
+        await ctx.activity(ship, 1);
+        await ctx.localActivity(charge, 1);
+        order.push('charged');
+        await child.catch(() => order.push('child cancelled'));
+        await ctx.sleep(1);
+        return order;
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const { results, history } = await drive(
         definition as Definition,
@@ -367,21 +355,17 @@ for (const mode of ['warm', 'cold'] as const) {
     // The Server records what a task applies before the local activities the
     // task ran, so workflow code has to see them in that order too.
     test('a local activity runs after the signal of its task is applied', async () => {
-      const definition = defineWorkflow(
-        'test.local.order',
-        async (ctx) => {
-          const order: string[] = [];
-          ctx.setSignalHandler(note, (text) => {
-            order.push(text);
-          });
-          await ctx.activity(ship, 1);
-          await ctx.localActivity(charge, 1);
-          order.push('charged');
-          await ctx.sleep(1);
-          return order;
-        },
-        { signals: [note] },
-      );
+      const definition = defineWorkflow('test.local.order', async (ctx) => {
+        const order: string[] = [];
+        ctx.setSignalHandler(note, (text) => {
+          order.push(text);
+        });
+        await ctx.activity(ship, 1);
+        await ctx.localActivity(charge, 1);
+        order.push('charged');
+        await ctx.sleep(1);
+        return order;
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const { results, history } = await drive(
         definition as Definition,
@@ -481,24 +465,20 @@ describe('local activity replay', () => {
 
 for (const cancelled of ['run', 'scope'] as const) {
   test(`in a cleanup that another worker takes over, a local activity runs after the signals of that task: the ${cancelled} was cancelled`, async () => {
-    const definition = defineWorkflow(
-      'test.local.cleanup',
-      async (ctx) => {
-        try {
-          await (cancelled === 'run'
-            ? ctx.sleep(600)
-            : ctx.cancellationScope(async (scope) => {
-                ctx.setSignalHandler('stop', () => scope.cancel('stop'));
-                await scope.sleep(600);
-              }));
-        } catch {
-          const charged = await ctx.localActivity(charge, 1);
-          return [charged, await ctx.waitForSignal(note, { timeout: 5 })];
-        }
-        return 'not cancelled';
-      },
-      { signals: [defineSignal<[]>('stop'), note] },
-    ) as Definition;
+    const definition = defineWorkflow('test.local.cleanup', async (ctx) => {
+      try {
+        await (cancelled === 'run'
+          ? ctx.sleep(600)
+          : ctx.cancellationScope(async (scope) => {
+              ctx.setSignalHandler('stop', () => scope.cancel('stop'));
+              await scope.sleep(600);
+            }));
+      } catch {
+        const charged = await ctx.localActivity(charge, 1);
+        return [charged, await ctx.waitForSignal(note, { timeout: 5 })];
+      }
+      return 'not cancelled';
+    }, { signals: [defineSignal<[]>('stop'), note] }) as Definition;
     // The first worker delivers the cancellation, and is lost before the activity ends.
     const { history } = await drive(definition, cancelled === 'run' ? [(h) => h.requestRunCancellation('stop')] : [(h) => void h.signal('stop'), () => undefined], runOptions(localRoutes(() => null)));
     history.events.length = history.events.findIndex(({ event_type }) => event_type === (cancelled === 'run' ? 'CooperativeCancellationDelivered' : 'CancellationScopeDelivered')) + 1;
@@ -516,28 +496,24 @@ for (const cancelled of ['run', 'scope'] as const) {
 for (const mode of ['warm', 'cold'] as const) {
   // The shield keeps the run's cancellation away, so it is no reason either.
   test(`a local activity in a shield runs after the signals of its task, also when the run was cancelled (${mode})`, async () => {
-    const definition = defineWorkflow(
-      'test.local.shielded',
-      async (ctx) => {
-        const order: string[] = [];
-        ctx.setSignalHandler(note, (text) => void order.push(text));
-        await ctx
-          .cancellationScope(async (outer) => {
-            await outer.activity(ship, 1);
-            outer.cancel('enough');
-            await ctx.cancellationShield(() =>
-              ctx.cancellationScope(async (inner) => {
-                inner.cancel('enough');
-                await ctx.cancellationShield(() => ctx.localActivity(charge, 1));
-                order.push('charged');
-              }),
-            );
-          })
-          .catch(() => undefined);
-        return order;
-      },
-      { signals: [note] },
-    );
+    const definition = defineWorkflow('test.local.shielded', async (ctx) => {
+      const order: string[] = [];
+      ctx.setSignalHandler(note, (text) => void order.push(text));
+      await ctx
+        .cancellationScope(async (outer) => {
+          await outer.activity(ship, 1);
+          outer.cancel('enough');
+          await ctx.cancellationShield(() =>
+            ctx.cancellationScope(async (inner) => {
+              inner.cancel('enough');
+              await ctx.cancellationShield(() => ctx.localActivity(charge, 1));
+              order.push('charged');
+            }),
+          );
+        })
+        .catch(() => undefined);
+      return order;
+    }, { signals: [note] });
     const script = [(h: History) => h.complete(2, 'shipped'), (h: History) => void h.requestRunCancellation().signal('note', ['noted'])];
     const { results, history } = await drive(definition as Definition, script, runOptions(localRoutes((request) => completed(request.arguments[0]))), mode);
     for (const result of [results.at(-1), await replayed(definition as Definition, history)]) {

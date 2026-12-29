@@ -3327,23 +3327,29 @@ class RunCore {
       handlers.delete(name);
       return;
     }
-    if (kind === 'signal' && !this.replaying && !this.#signalBuffer.has(name)) {
-      this.#assertSignalDeclared(name);
+    if (kind === 'signal') {
+      this.#registerSignalHandler(name, handler);
+      return;
     }
     handlers.set(name, handler);
-    if (kind === 'signal') {
-      const buffered = this.#signalBuffer.get(name) ?? [];
-      this.#signalBuffer.delete(name);
-      for (const args of buffered) {
-        this.#invokeSignalHandler(handler, args);
-      }
-    }
     if (kind === 'update') {
       const due = this.#unhandledUpdates.filter(({ event }) => event.payload['update_name'] === name);
       this.#unhandledUpdates = this.#unhandledUpdates.filter((update) => !due.includes(update));
       for (const { event, answer } of due) {
         this.#runUpdate(event, answer);
       }
+    }
+  }
+
+  #registerSignalHandler(name: string, handler: HandlerFunction): void {
+    if (!this.replaying && !this.#signalBuffer.has(name)) {
+      this.#assertSignalDeclared(name);
+    }
+    this.#signalHandlers.set(name, handler);
+    const buffered = this.#signalBuffer.get(name) ?? [];
+    this.#signalBuffer.delete(name);
+    for (const args of buffered) {
+      this.#invokeSignalHandler(handler, args);
     }
   }
 
