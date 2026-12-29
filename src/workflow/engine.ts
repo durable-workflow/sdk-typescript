@@ -5396,7 +5396,7 @@ class RunCore {
     throw this.#poison(
       new WorkflowShapeError(
         'undeclared_signal',
-        `workflow ${JSON.stringify(definition.name)} doesn't declare the signal ${JSON.stringify(name)}, so the Server refuses it. Add it to the workflow's signals: defineWorkflow(name, run, { signals: [...] })`,
+        `workflow ${JSON.stringify(definition.name)} doesn't declare the signal ${JSON.stringify(name)}, so the Server refuses it. Add it to the workflow's signals: defineWorkflow(name, run, { signals: [...] }). Then start the run again, because a run keeps the signals that were declared when it started`,
       ),
     );
   }
@@ -7194,7 +7194,8 @@ function setMessageHandler(
   if (handler !== undefined && typeof handler !== 'function') {
     throw new TypeError(`a ${kind} handler is a function, or undefined to remove it`);
   }
-  core(context).setHandler(kind, name, handler, validator);
+  const run = core(context);
+  guarded(run, () => run.setHandler(kind, name, handler, validator), () => undefined);
 }
 
 function emitStream(context: WorkflowContext, directive: Record<string, unknown>, what: string): void {
