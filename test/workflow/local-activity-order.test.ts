@@ -266,7 +266,7 @@ test('a worker that takes over a task sends nothing again when the run is cancel
 
 describe('what happens while a local activity runs', () => {
   /** Runs `body` with routes that record at once, as the Server does, and checks that a replay goes the same way. */
-  async function play(body: (ctx: WorkflowContext, say: Say) => Promise<unknown>, { script, during }: { script: Array<(history: History) => unknown>; during: (history: History) => unknown }): Promise<string[]> {
+  async function play(body: (ctx: WorkflowContext, say: Say) => Promise<unknown>, { script, during, after }: { script: Array<(history: History) => unknown>; during: (history: History) => unknown; after?: (history: History) => unknown }): Promise<string[]> {
     const runs: string[][] = [];
     const definition = defineWorkflow(
       'test.meanwhile',
@@ -313,6 +313,9 @@ describe('what happens while a local activity runs', () => {
       const start = history.handOut();
       const result = await run.activate(history.events.slice(), start, routes);
       assert.ok(result.outcome === 'open' || result.outcome === 'completed', JSON.stringify(result));
+      if (history.events.at(-1)?.event_type === 'CooperativeCancellationDelivered') {
+        after?.(history);
+      }
       history.record(result.steps.filter(({ kind }) => kind === 'command'));
       live = [...(runs[0] as string[])];
       const again = await replay(definition, history.events);
@@ -352,6 +355,21 @@ describe('what happens while a local activity runs', () => {
       assert.deepEqual(live, [expected]);
     });
   }
+
+  test('a step ends between the delivery and the record of a true condition: the condition comes first, also in a replay', async () => {
+    const live = await play(
+      async (ctx, say) => {
+        const step = ctx.activity(work, 'started');
+        step.ignore();
+        await ctx.cancellationShield(() => ctx.sleep(1));
+        await Promise.all([ctx.localActivity(near), ctx.condition('ready', () => true).then(() => say('condition'))]).catch(() => say('cancelled'));
+        await step;
+        say('step');
+      },
+      { script: [(h) => (cancel(h), h.fire(2)), () => undefined], during: () => undefined, after: (h) => h.complete(1, 'done') },
+    );
+    assert.deepEqual(live, ['cancelled', 'condition', 'step']);
+  });
 
   test('signals that arrive before a scope opens in the next task are handled before a local activity in front of the scope ends', async () => {
     const live = await play(

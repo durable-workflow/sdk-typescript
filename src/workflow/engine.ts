@@ -227,7 +227,7 @@ type SelectionMode = 'race' | 'any';
 
 interface ScopeState {
   readonly root: boolean;
-  readonly parent: ScopeState | null;
+  parent: ScopeState | null;
   shieldParent: boolean;
   /** Its place in the order in which this run opened scopes and began shields. */
   openedAt: number;
@@ -1764,12 +1764,19 @@ class RunCore {
         continue;
       }
       let step: 'stop' | 'settle' | 'next' | 'again' | 'apply' = this.#acknowledgeStep();
+      if (step === 'next' && this.#dueEnd() !== null) {
+        continue; // the steps acknowledged end with what its task had read
+      }
       if (step === 'settle') {
         // The turn that opened the wait ended there; the next one saw it settle.
         this.#turnCursor.enterAfter(this.#cursor);
       }
       const next = this.#history[this.#cursor];
       if (step === 'next' && next === undefined && this.#taskEnds.length > 0) {
+        continue;
+      }
+      if (step === 'next' && this.#dropHeldScope()) {
+        await this.#settleTurn();
         continue;
       }
       if (step === 'next' && this.#heldSlots.length > 0 && (next === undefined || this.#isStepAhead(next))) {
@@ -4522,20 +4529,68 @@ class RunCore {
     }
   }
 
+  /** Whether a cancellation has ended a step that was held, so it's never sent. */
+  #endedUnsent(scope: ScopeState, promise: DurablePromise<unknown>): boolean {
+    return inspect(promise).settled && this.#delivered(scope);
+  }
+
   /** Whether history has a new step next, and not a delivery at one that the workflow made before. */
   #isStepAhead(event: HistoryEvent): boolean {
     return this.#isRecord(event) && !DELIVERY_EVENTS.has(event.event_type) && this.#unsentSteps().length === 0;
   }
 
-  /** Opens the scope that was held, where history has it or at the end of history. False if that is for the next task. */
+  /**
+   * Whether history delivers the scope's cancellation at an earlier step,
+   * before it could have the step that comes now. What ended before the
+   * delivery let the workflow go on. Native admits no step to the scope any
+   * more, so this one isn't sent and ends with the delivery.
+   */
+  #deliveredFirst(scope: ScopeState): boolean {
+    for (let index = this.#cursor; index < this.#history.length; index++) {
+      const event = this.#history[index] as HistoryEvent;
+      if (this.#isRecord(event) && event.payload['sequence'] === this.#authored + 1) {
+        return false;
+      }
+      const prepared = this.#preparedEarlier(event);
+      if (prepared !== null && isWithin(scope, prepared)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Leaves out the scope that is held if its cancellation was delivered
+   * meanwhile. Native opens none in a scope whose cancellation was delivered.
+   */
+  #dropHeldScope(): boolean {
+    const [held] = this.#heldSlots;
+    if (held?.type !== 'scope' || !this.#delivered(held.scope)) {
+      return false;
+    }
+    this.#slots = [...this.#heldSlots.splice(0).slice(1), ...this.#slots];
+    return true;
+  }
+
+  /**
+   * Opens the scope that was held, where history has it or at the end of
+   * history. False if that is for the next task. If the cancellation of the
+   * scope around it was delivered meanwhile, it has `shieldParent` and opens in
+   * the next one out.
+   */
   async #openHeldScope(recorded: HistoryEvent | undefined): Promise<boolean> {
+    const { scope } = this.#heldSlots[0] as Extract<Slot, { type: 'scope' }>;
+    while (this.#delivered(scope.parent as ScopeState)) {
+      scope.parent?.children.delete(scope);
+      scope.parent = (scope.parent as ScopeState).parent;
+      scope.parent?.children.add(scope);
+    }
     if ((recorded === undefined && this.#opensInNextTask()) || this.#cannotOpen()) {
       return false;
     }
-    const [first, ...behind] = this.#heldSlots.splice(0) as [Extract<Slot, { type: 'scope' }>, ...Slot[]];
-    this.#slots = [...behind, ...this.#slots];
+    this.#slots = [...this.#heldSlots.splice(0).slice(1), ...this.#slots];
     this.#enterTurnOf(recorded);
-    await this.#commitScope(first.scope);
+    await this.#commitScope(scope);
     return true;
   }
 
@@ -4636,6 +4691,9 @@ class RunCore {
   #commitSlot(slot: Exclude<Slot, { type: 'scope' | 'local' }>): boolean {
     switch (slot.type) {
       case 'op':
+        if (this.#endedUnsent(slot.op.scope, slot.op.promise) || this.#deliveredFirst(slot.op.scope)) {
+          return true;
+        }
         if (this.#refusesNewChild([slot.op])) {
           return false;
         }
@@ -4649,12 +4707,18 @@ class RunCore {
         }
         return true;
       case 'combinator':
+        if (this.#endedUnsent(slot.combinator.scope, slot.combinator.handle) || this.#deliveredFirst(slot.combinator.scope)) {
+          return true;
+        }
         if (this.#refusesNewChild(slot.combinator.members.flatMap((member) => (member.group === null ? [member.op] : member.group.members.map((inner) => inner.op))))) {
           return false;
         }
         this.#commitCombinator(slot.combinator);
         return true;
       case 'request-cancel':
+        if (slot.scope.id === null) {
+          return true; // it never opened
+        }
         // The Server may have the scope's cancellation already, from the run or from a scope around it.
         if (this.#index.all('CancellationScopeRequested', slot.scope.id).length === 0 || this.#requestRecorded(slot.scope)) {
           this.#commitRequest(slot.scope);

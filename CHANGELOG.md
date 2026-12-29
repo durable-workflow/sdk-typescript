@@ -64,6 +64,8 @@ cancellation scope before the update can fail its replay as nondeterministic.
     before the local activity, and no replay could follow. It arrives with the next task now.
 - **A step that ends at the moment when a cancellation arrives no longer breaks the replay.** The
   workflow didn't see its result, but a replay did.
+  The same happened if a step ended right after the cancellation of a run arrived, while the task
+  still went on from a condition that was already true. The replay saw the two in the other order.
 - **`scope.cancel()` reaches the steps of a scope that the workflow has left.** If they were awaited
   in a shield, the cancellation waited for the end of the shield, so nothing stopped them. If the
   workflow awaited one in another scope after the run was cancelled, the run stood still and lost
@@ -80,6 +82,14 @@ cancellation scope before the update can fail its replay as nondeterministic.
   waited for them, in a scope or in a run that was cancelled, went on only when they had ended.
   If a run was cancelled at an open race with such a group, awaiting the group gave a
   `ChildWorkflowFailure` and not the cancellation.
+- **A scope that opens in a cancelled scope no longer stops the run.** If a step of the cancelled
+  scope ended before the next task, the worker asked the Server to open the new scope too late. The
+  Server refused it on every attempt, and the run stood still, also when it was cancelled. Now such
+  a scope is cancelled with the one around it. With `shieldParent: true` it opens outside of it.
+- **A step that starts in a cancelled scope no longer stops the run.** The worker stops the steps
+  that still run in a cancelled scope. If another step ended while it asked the Server to, and the
+  workflow then started one more step in that scope, the Server refused this step on every attempt.
+  Now the step isn't sent, and ends with a `CancelledError` like the others.
 - **A signal that arrives before a cancellation scope opens keeps its place in a replay.** If the
   scope opened behind `scope.cancel()`, a replay could run the signal's handler at another point,
   and the run could then stop as nondeterministic.

@@ -1007,6 +1007,16 @@ awaited. Without that, the step ran on beside the cleanup.
 that requests the cancellation of another one. The engine keeps that scope for
 the next task, and with it every step behind it, because a replay opens the scope
 first. Only the answers to updates go out.
+If the cancellation of the scope around it is delivered meanwhile, Native would
+refuse to open it. So it's left out, with the steps in it, which end with that
+cancellation. One with `shieldParent` opens in the nearest scope that isn't
+cancelled.
+
+**A step behind a delivery.** The worker delivers a scope's cancellation at a
+step that still runs, and another step can end just before the Server records
+that. The workflow then goes on from this end first, as a replay does, and may
+start a step in the scope. History already has the delivery, so Native would
+refuse the step. The engine gives it no sequence, and it ends with the delivery.
 
 **An update beside `ctx.continueAsNew()`.** The messages of the first task are
 handled when the workflow gets to its first `await`. If it calls
