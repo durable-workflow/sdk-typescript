@@ -326,6 +326,35 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
     assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('CancellationScopeDeliveryPrepared'), types.join(' '));
   });
 
+  test('a step that ends just before the delivery opens a scope that waits for the cancelled step, also on replay', async () => {
+    const definition = defineWorkflow('test.awaited-in-next', async (ctx) => {
+      const { running } = await ctx.cancellationScope(async (scope) => {
+        const started = scope.sleep(600);
+        started.ignore();
+        await ctx.sleep(1);
+        scope.cancel('enough');
+        return { running: started };
+      });
+      return await ctx.cancellationShield(async () => {
+        await ctx.activity(step, 'first');
+        return await ctx.cancellationScope(async () => await running).catch((error: unknown) => (error as Error).name);
+      });
+    });
+    const history = new History();
+    const types = await play(
+      definition,
+      history,
+      (at) => {
+        history.complete(latest(history), 'done');
+        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+        return true;
+      },
+      (task) => (task === 0 ? void history.fire(3) : undefined),
+    );
+    const prepared = types.indexOf('CancellationScopeDeliveryPrepared');
+    assert.ok(types.indexOf('ActivityCompleted') < prepared && prepared < types.lastIndexOf('CancellationScopeOpened'), types.join(' '));
+  });
+
   test('a step that ends just before the delivery opens the next scope, also on replay', async () => {
     const definition = defineWorkflow('test.overtaken', async (ctx) => {
       await ctx.cancellationScope(async (scope) => {

@@ -54,6 +54,8 @@ cancellation scope before the update can fail its replay as nondeterministic.
   - If the run was cancelled while the local activity ran, the run stood still, the local activity
     ran twice, or a child that was started after it never started. Now the task ends right behind
     the local activity, and the next one goes on from there.
+  - If a worker took over such a task and the run was cancelled then, the worker sent steps again that
+    history already had, and the Server refused them.
   - If the run was cancelled in a shield, a cancellation could arrive at a step that was started
     before the local activity, and no replay could follow. It arrives with the next task now.
 - **A step that ends at the moment when a cancellation arrives no longer breaks the replay.** The

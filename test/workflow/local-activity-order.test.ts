@@ -8,7 +8,7 @@ import { describe, test } from 'node:test';
 
 import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type LocalActivityReport, replay, type Step, type WorkflowContext, type WorkflowDefinition, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History, options } from './support.ts';
+import { drive, History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 type Say = (what: string) => void;
@@ -239,3 +239,27 @@ for (const mode of ['warm', 'cold'] as const) {
     });
   });
 }
+
+test('a worker that takes over a task sends nothing again when the run is cancelled during a local activity before a scope', async () => {
+  const definition = defineWorkflow('test.takeover', async (ctx) => {
+    ctx.localActivity(near).ignore();
+    ctx.localActivity(near).ignore();
+    await ctx.cancellationScope((scope) => scope.sleep(60));
+  }) as Definition;
+  const history = new History();
+  let ran = 0;
+  const routes: WorkflowTaskRoutes = {
+    ...stubRoutes(),
+    async runLocalActivity(): Promise<LocalActivityReport | null> {
+      if (++ran === 2) {
+        return null; // the worker stops
+      }
+      if (ran === 3) {
+        cancel(history);
+      }
+      return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }], ...(ran === 3 ? { cancelled: true } : {}) };
+    },
+  };
+  const { results } = await drive(definition, [() => undefined], options({ routes }), 'cold', undefined, history);
+  assert.deepEqual(results.map(sent), [['1 record_local_activity'], ['2 record_local_activity']]);
+});

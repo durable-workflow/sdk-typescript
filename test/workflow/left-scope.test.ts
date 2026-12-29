@@ -12,7 +12,7 @@ import { History, options } from './support.ts';
 const work = defineActivity<[string], string>('test.work');
 
 interface Started {
-  readonly step: Promise<unknown>;
+  readonly step: PromiseLike<unknown>;
 }
 
 /** Starts a timer in a scope that the workflow cancels, and leaves the scope. The shield gives the run's cancellation time to arrive. */
@@ -22,11 +22,11 @@ const startAndLeave = (ctx: WorkflowContext, inScope: WorkflowContext = ctx): Pr
     step.ignore();
     await ctx.cancellationShield(() => ctx.sleep(1));
     scope.cancel('enough');
-    return { step: Promise.resolve(step) };
+    return { step }; // in an object, so that leaving the scope doesn't wait for it
   }) as Promise<Started>;
 
 /** Waits for the step in `at`, cleans up, and goes on until the run's cancellation. */
-async function finish(ctx: WorkflowContext, at: WorkflowContext, wait: () => Promise<unknown>): Promise<string> {
+async function finish(ctx: WorkflowContext, at: WorkflowContext, wait: () => PromiseLike<unknown>): Promise<string> {
   try {
     await wait();
   } catch (error) {

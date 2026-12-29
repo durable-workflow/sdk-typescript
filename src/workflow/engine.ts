@@ -3870,7 +3870,7 @@ class RunCore {
    * place of the step the scope waits on.
    */
   #deliveredAhead(event: HistoryEvent): boolean {
-    return (event.event_type === 'CooperativeCancellationDelivered' && this.#runRequest?.delivered !== true) || this.#replacesStep(event) || this.#preparedElsewhere(event) !== null;
+    return (event.event_type === 'CooperativeCancellationDelivered' && this.#runRequest?.delivered !== true) || this.#replacesStep(event) || this.#preparedEarlier(event) !== null;
   }
 
   /** Whether `event` records a scope delivery at a step of the outbox, which was then never sent. */
@@ -6105,13 +6105,19 @@ class RunCore {
     return null;
   }
 
-  /** The scope whose cancellation `event` prepares at a step that the workflow didn't wait for, or not only for that one. */
-  #preparedElsewhere(event: HistoryEvent): ScopeState | null {
+  /** The scope whose cancellation `event` prepares at a step that the workflow made before. */
+  #preparedEarlier(event: HistoryEvent): ScopeState | null {
     if (event.event_type !== 'CancellationScopeDeliveryPrepared' || !this.#atEarlierStep(event)) {
       return null;
     }
     const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
-    if (scope === undefined || !this.#scopePending(scope)) {
+    return scope !== undefined && this.#scopePending(scope) ? scope : null;
+  }
+
+  /** The scope whose cancellation `event` prepares at a step that the workflow didn't wait for, or not only for that one. */
+  #preparedElsewhere(event: HistoryEvent): ScopeState | null {
+    const scope = this.#preparedEarlier(event);
+    if (scope === null) {
       return null;
     }
     // Steps that history has only after it: the workflow didn't wait there yet when the task delivered.
@@ -7060,14 +7066,15 @@ class RunCore {
   }
 
   /**
-   * The steps this task sends, the answers to updates first. Native creates no task for a completion of
+   * The steps this task sends, the answers to updates first. A replay that
+   * ends before the end of history leaves out what history has. Native creates no task for a completion of
    * only side effects and version markers, which would strand the run, so
    * those wait for the next task's blocking or terminal command. Items of a
    * workflow stream go out at once, because someone is reading along.
    */
   #taskSteps(): Step[] {
     const entries = answersFirst(this.#outbox).filter(
-      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && (this.#heldSlots.length === 0 || this.#recordOf(entry) === undefined),
+      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && this.#recordOf(entry) === undefined,
     );
     if (
       this.#completion === null &&
