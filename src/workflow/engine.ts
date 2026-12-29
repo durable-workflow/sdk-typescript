@@ -3327,6 +3327,17 @@ class RunCore {
       handlers.delete(name);
       return;
     }
+    if (kind === 'signal' && name !== MESSAGE_STREAM_SIGNAL && !this.replaying && !this.#signalBuffer.has(name)) {
+      const definition = this.#definition;
+      if (definition !== null && !definition.signals.includes(name)) {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'undeclared_signal',
+            `signal ${JSON.stringify(name)} is not declared on workflow ${JSON.stringify(definition.name)}; list it in defineWorkflow(..., { signals: [...] })`,
+          ),
+        );
+      }
+    }
     handlers.set(name, handler);
     if (kind === 'signal') {
       const buffered = this.#signalBuffer.get(name) ?? [];
@@ -5401,6 +5412,18 @@ class RunCore {
           'worker_sessions',
         ),
       );
+    }
+    if (op.kind === 'signal' && this.#nextRecord() === undefined) {
+      const signalName = String(op.fields['signal_name']);
+      const definition = this.#definition;
+      if (definition !== null && signalName !== MESSAGE_STREAM_SIGNAL && !definition.signals.includes(signalName)) {
+        throw this.#poison(
+          new WorkflowShapeError(
+            'undeclared_signal',
+            `signal ${JSON.stringify(signalName)} is not declared on workflow ${JSON.stringify(definition.name)}; list it in defineWorkflow(..., { signals: [...] })`,
+          ),
+        );
+      }
     }
     op.seq = sequence;
     this.#ops.set(sequence, op);

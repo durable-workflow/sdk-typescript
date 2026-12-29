@@ -528,3 +528,101 @@ describe('an outcome recorded while the task of a signal or an update runs', () 
     return { run, history, claimed };
   }
 });
+
+describe('undeclared signals', () => {
+  test('waitForSignal refuses an undeclared signal and names the declaration call', async () => {
+    const missing = defineWorkflow('test.undeclared.wait', async (ctx) => {
+      return (await ctx.waitForSignal(approve))[0];
+    });
+    const history = new History();
+    const run = new WorkflowRun(missing as Definition, options());
+    const result = await run.activate(history.events);
+    run.dispose();
+    assert.equal(refusalKind(result), 'undeclared_signal');
+    assert.deepEqual(result.steps, []);
+    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /approve/);
+    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /defineWorkflow/);
+  });
+
+  test('waitForSignal in a race refuses an undeclared signal before sending any command', async () => {
+    const missing = defineWorkflow(
+      'test.undeclared.race',
+      async (ctx) => {
+        return await ctx.race({
+          done: ctx.waitForSignal(done),
+          signal: ctx.waitForSignal(approve),
+        });
+      },
+      { signals: [done] },
+    );
+    const history = new History();
+    const run = new WorkflowRun(missing as Definition, options());
+    const result = await run.activate(history.events);
+    run.dispose();
+    assert.equal(refusalKind(result), 'undeclared_signal');
+    assert.deepEqual(result.steps, []);
+    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /approve/);
+  });
+
+  test('setSignalHandler refuses an undeclared signal and names the declaration call', async () => {
+    const missing = defineWorkflow('test.undeclared.handler', async (ctx) => {
+      let seen = false;
+      ctx.setSignalHandler(approve, () => {
+        seen = true;
+      });
+      await ctx.condition('seen', () => seen);
+      return seen;
+    });
+    const history = new History();
+    const run = new WorkflowRun(missing as Definition, options());
+    const result = await run.activate(history.events);
+    run.dispose();
+    assert.equal(refusalKind(result), 'undeclared_signal');
+    assert.deepEqual(result.steps, []);
+    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /approve/);
+    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /defineWorkflow/);
+  });
+
+  test('replaying a run that already recorded a wait for an undeclared signal still completes', async () => {
+    const declared = defineWorkflow(
+      'test.undeclared.upgrade-wait',
+      async (ctx) => (await ctx.waitForSignal(approve))[0],
+      { signals: [approve] },
+    );
+    const { history } = await drive(declared as Definition, [(h) => h.signal('approve', ['ok'])], options(), 'cold');
+
+    // A worker without the signal declaration replays the already-recorded wait cleanly.
+    const undeclared = defineWorkflow('test.undeclared.upgrade-wait', async (ctx) => (await ctx.waitForSignal(approve))[0]);
+    const result = await replayed(undeclared as Definition, history);
+    assert.equal(result.outcome, 'completed');
+    assert.equal(result.outcome === 'completed' ? result.result : null, 'ok');
+  });
+
+  test('replaying a run whose history already opened steps with setSignalHandler still completes', async () => {
+    const declared = defineWorkflow(
+      'test.undeclared.upgrade-handler',
+      async (ctx) => {
+        let got: string | null = null;
+        ctx.setSignalHandler(approve, (value) => {
+          got = value;
+        });
+        await ctx.condition('got', () => got !== null);
+        return got;
+      },
+      { signals: [approve] },
+    );
+    const { history } = await drive(declared as Definition, [(h) => h.signal('approve', ['ok'])], options(), 'cold');
+
+    const undeclared = defineWorkflow('test.undeclared.upgrade-handler', async (ctx) => {
+      let got: string | null = null;
+      ctx.setSignalHandler(approve, (value) => {
+        got = value;
+      });
+      await ctx.condition('got', () => got !== null);
+      return got;
+    });
+    const result = await replayed(undeclared as Definition, history);
+    assert.equal(result.outcome, 'completed');
+    assert.equal(result.outcome === 'completed' ? result.result : null, 'ok');
+  });
+});
