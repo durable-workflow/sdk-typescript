@@ -219,6 +219,8 @@ The refusal kinds are:
   `workerSessions`, or something the test environment doesn't have
 - `unsupported_operation`
 - `unsupported_history_event`
+- `undeclared_signal`: a new wait or handler for a signal that isn't in the
+  workflow's `signals`. Replaying a recorded wait isn't refused.
 
 A refusal never throws into workflow code. The refused call returns a durable
 promise that never settles, and the run is halted. Workflow code that would

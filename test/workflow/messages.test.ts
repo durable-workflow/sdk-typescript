@@ -568,6 +568,18 @@ describe('undeclared signals', () => {
     await assertRefusedUndeclared(missing as Definition, /approve/);
   });
 
+  test('setSignalHandler is refused too if the signal came before a worker had registered', async () => {
+    const missing = defineWorkflow('test.undeclared.early', async (ctx) => {
+      ctx.setSignalHandler(approve, () => undefined);
+      await ctx.sleep(1);
+    });
+    const history = new History();
+    history.signal('approve', ['early']);
+    const run = new WorkflowRun(missing as Definition, options());
+    assert.equal(refusalKind(await run.activate(history.events)), 'undeclared_signal');
+    run.dispose();
+  });
+
   test('replaying a run that already recorded a wait for an undeclared signal still completes', async () => {
     const declared = defineWorkflow(
       'test.undeclared.upgrade-wait',

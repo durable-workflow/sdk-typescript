@@ -535,7 +535,7 @@ for (const mode of ['warm', 'cold'] as const) {
         await scope.sleep(5).catch(() => order.push('cancelled'));
       });
       return order;
-    });
+    }, { signals: [note] });
     const { results, history } = await drive(definition as Definition, [(h) => h.signal('note', ['noted'])], runOptions(localRoutes((request) => completed(request.arguments[0]))), mode);
     const live = results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: string[] }).result : results.at(-1);
     const replay = await replayed(definition as Definition, history);

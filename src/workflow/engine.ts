@@ -3327,29 +3327,23 @@ class RunCore {
       handlers.delete(name);
       return;
     }
-    if (kind === 'signal') {
-      this.#registerSignalHandler(name, handler);
-      return;
+    if (kind === 'signal' && !this.replaying) {
+      this.#checkSignalDeclared(name);
     }
     handlers.set(name, handler);
+    if (kind === 'signal') {
+      const buffered = this.#signalBuffer.get(name) ?? [];
+      this.#signalBuffer.delete(name);
+      for (const args of buffered) {
+        this.#invokeSignalHandler(handler, args);
+      }
+    }
     if (kind === 'update') {
       const due = this.#unhandledUpdates.filter(({ event }) => event.payload['update_name'] === name);
       this.#unhandledUpdates = this.#unhandledUpdates.filter((update) => !due.includes(update));
       for (const { event, answer } of due) {
         this.#runUpdate(event, answer);
       }
-    }
-  }
-
-  #registerSignalHandler(name: string, handler: HandlerFunction): void {
-    if (!this.replaying && !this.#signalBuffer.has(name)) {
-      this.#assertSignalDeclared(name);
-    }
-    this.#signalHandlers.set(name, handler);
-    const buffered = this.#signalBuffer.get(name) ?? [];
-    this.#signalBuffer.delete(name);
-    for (const args of buffered) {
-      this.#invokeSignalHandler(handler, args);
     }
   }
 
@@ -5401,11 +5395,8 @@ class RunCore {
     return payload['cancellation_scope_id'] ?? null;
   }
 
-  /**
-   * Fails the workflow task when opening a new wait or registering a live
-   * handler for a signal the workflow definition did not declare.
-   */
-  #assertSignalDeclared(name: string): void {
+  /** Refuses a new wait or handler for a signal that the workflow doesn't declare: the Server takes no such signal, so it would never come. */
+  #checkSignalDeclared(name: string): void {
     const definition = this.#definition;
     if (definition === null || name === MESSAGE_STREAM_SIGNAL || definition.signals.includes(name)) {
       return;
@@ -5413,7 +5404,7 @@ class RunCore {
     throw this.#poison(
       new WorkflowShapeError(
         'undeclared_signal',
-        `signal ${JSON.stringify(name)} is not declared on workflow ${JSON.stringify(definition.name)}; list it in defineWorkflow(..., { signals: [...] })`,
+        `workflow ${JSON.stringify(definition.name)} doesn't declare the signal ${JSON.stringify(name)}, so the Server refuses it. Add it to the workflow's signals: defineWorkflow(name, run, { signals: [...] })`,
       ),
     );
   }
@@ -5429,7 +5420,7 @@ class RunCore {
       );
     }
     if (op.kind === 'signal' && this.#nextRecord() === undefined) {
-      this.#assertSignalDeclared(String(op.fields['signal_name']));
+      this.#checkSignalDeclared(String(op.fields['signal_name']));
     }
     op.seq = sequence;
     this.#ops.set(sequence, op);
