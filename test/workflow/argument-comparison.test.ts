@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay, toEnvelope } from '../../src/index.ts';
 import { argumentDifferences, compareArguments } from '../../src/workflow/argument-comparison.ts';
 import { conformanceFixture } from '../conformance/support.ts';
 
@@ -99,4 +99,50 @@ test('encrypted arguments are compared once they are decoded', () => {
   const decode = (payload: unknown): unknown => [(payload as { secret: number }).secret];
   assert.deepEqual(compareArguments({ codec: 'vault', secret: 7 }, [7], decode), []);
   assert.equal(compareArguments({ codec: 'vault', secret: 7 }, [8], decode)?.length, 1);
+});
+
+describe('child workflow argument comparison (server#2042)', () => {
+  const child = defineWorkflow('invoice', async (_ctx, _input: unknown) => 'inv-1');
+  const parent = (arg: unknown) =>
+    defineWorkflow('billing', async (ctx) => ctx.child(child, { args: [arg] }));
+
+  const childHistory = (withArguments: boolean): HistoryEvent[] => [
+    { sequence: 1, event_type: 'WorkflowStarted', payload: { workflow_type: 'billing', arguments: toEnvelope([]) } },
+    {
+      sequence: 2,
+      event_type: 'ChildWorkflowScheduled',
+      payload: {
+        sequence: 1,
+        child_workflow_type: 'invoice',
+        child_workflow_instance_id: 'child-1',
+        cancellation_policy: 'abandon',
+        ...(withArguments ? { arguments: toEnvelope([{ order: 'o-1', amount: 4200 }]), payload_codec: 'avro' } : {}),
+      },
+    },
+    { sequence: 3, event_type: 'ChildRunStarted', payload: { sequence: 1, child_workflow_type: 'invoice', child_workflow_instance_id: 'child-1', child_workflow_run_id: 'run-child-1' } },
+    { sequence: 4, event_type: 'ChildRunCompleted', payload: { sequence: 1, result: toEnvelope('inv-1') } },
+    { sequence: 5, event_type: 'WorkflowCompleted', payload: { output: toEnvelope('inv-1') } },
+  ];
+
+  test('accepts matching child arguments regardless of key order and detects changes', async () => {
+    const ok = await replay(parent({ amount: 4200, order: 'o-1', note: null }), childHistory(true));
+    assert.equal(ok.outcome, 'completed', JSON.stringify(ok));
+    assert.deepEqual(ok.notCompared, []);
+
+    const changed = await replay(parent({ order: 'o-1', amount: 99 }), childHistory(true));
+    assert.equal(changed.outcome, 'nondeterminism');
+    assert.equal(changed.nondeterminism.reason, 'changed_arguments');
+    assert.equal(changed.nondeterminism.recorded_event_type, 'ChildWorkflowScheduled');
+    assert.match(changed.nondeterminism.message, /the arguments of child workflow "invoice" \(step 1\) differ .*:\n {2}\[0\]\.amount: 4200 -> 99\n.*acceptChangedArguments: \["invoice"\]/);
+
+    const accepted = await replay(parent({ order: 'o-1', amount: 99 }), childHistory(true), { acceptChangedArguments: ['invoice'] });
+    assert.equal(accepted.outcome, 'completed');
+  });
+
+  test('keeps histories without recorded child arguments valid and reports them as not compared', async () => {
+    const legacy = await replay(parent({ order: 'different' }), childHistory(false));
+    assert.equal(legacy.outcome, 'completed', JSON.stringify(legacy));
+    assert.equal(legacy.notCompared.length, 1);
+    assert.match(legacy.notCompared[0] as string, /^child workflow "invoice" \(step 1\): /);
+  });
 });
