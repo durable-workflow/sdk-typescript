@@ -530,38 +530,30 @@ describe('an outcome recorded while the task of a signal or an update runs', () 
 });
 
 describe('undeclared signals', () => {
-  test('waitForSignal refuses an undeclared signal and names the declaration call', async () => {
-    const missing = defineWorkflow('test.undeclared.wait', async (ctx) => {
-      return (await ctx.waitForSignal(approve))[0];
-    });
+  async function assertRefusedUndeclared(definition: Definition, signal: RegExp): Promise<void> {
     const history = new History();
-    const run = new WorkflowRun(missing as Definition, options());
+    const run = new WorkflowRun(definition, options());
     const result = await run.activate(history.events);
     run.dispose();
     assert.equal(refusalKind(result), 'undeclared_signal');
     assert.deepEqual(result.steps, []);
-    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /approve/);
-    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /defineWorkflow/);
+    const message = result.outcome === 'refused' ? result.refusal.message : '';
+    assert.match(message, signal);
+    assert.match(message, /defineWorkflow/);
+  }
+
+  test('waitForSignal refuses an undeclared signal and names the declaration call', async () => {
+    const missing = defineWorkflow('test.undeclared.wait', async (ctx) => (await ctx.waitForSignal(approve))[0]);
+    await assertRefusedUndeclared(missing as Definition, /approve/);
   });
 
   test('waitForSignal in a race refuses an undeclared signal before sending any command', async () => {
     const missing = defineWorkflow(
       'test.undeclared.race',
-      async (ctx) => {
-        return await ctx.race({
-          done: ctx.waitForSignal(done),
-          signal: ctx.waitForSignal(approve),
-        });
-      },
+      async (ctx) => ctx.race({ done: ctx.waitForSignal(done), signal: ctx.waitForSignal(approve) }),
       { signals: [done] },
     );
-    const history = new History();
-    const run = new WorkflowRun(missing as Definition, options());
-    const result = await run.activate(history.events);
-    run.dispose();
-    assert.equal(refusalKind(result), 'undeclared_signal');
-    assert.deepEqual(result.steps, []);
-    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /approve/);
+    await assertRefusedUndeclared(missing as Definition, /approve/);
   });
 
   test('setSignalHandler refuses an undeclared signal and names the declaration call', async () => {
@@ -573,14 +565,7 @@ describe('undeclared signals', () => {
       await ctx.condition('seen', () => seen);
       return seen;
     });
-    const history = new History();
-    const run = new WorkflowRun(missing as Definition, options());
-    const result = await run.activate(history.events);
-    run.dispose();
-    assert.equal(refusalKind(result), 'undeclared_signal');
-    assert.deepEqual(result.steps, []);
-    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /approve/);
-    assert.match(result.outcome === 'refused' ? result.refusal.message : '', /defineWorkflow/);
+    await assertRefusedUndeclared(missing as Definition, /approve/);
   });
 
   test('replaying a run that already recorded a wait for an undeclared signal still completes', async () => {
