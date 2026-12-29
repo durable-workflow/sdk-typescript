@@ -366,7 +366,7 @@ interface CombinatorState {
   /** When history records that the selection was decided. */
   decidedAt: number | null;
   /** Whether it is a member of a selection. */
-  nested: boolean;
+  race: CombinatorState | null;
 }
 
 type Slot =
@@ -2806,7 +2806,7 @@ class RunCore {
       id: null,
       winner: null,
       decidedAt: null,
-      nested: false,
+      race: null,
       done: false,
     };
     this.#slots.push({ type: 'combinator', combinator });
@@ -2861,7 +2861,7 @@ class RunCore {
       id: null,
       winner: null,
       decidedAt: null,
-      nested: false,
+      race: null,
       done: false,
     };
     const handle = this.#track(
@@ -3086,9 +3086,8 @@ class RunCore {
         this.#waitables.delete(waitable);
       }
     }
-    group.scope.combinators.delete(group);
     state.group = group;
-    group.nested = true;
+    group.race = combinator;
     listen(group.handle, (fulfilled, value) => this.#memberSettled(combinator, state, fulfilled, value));
   }
 
@@ -4346,7 +4345,7 @@ class RunCore {
    * losing member's result doesn't count.
    */
   #advanceTo(combinator: CombinatorState): void {
-    if (!combinator.nested) {
+    if (combinator.race === null) {
       this.#advanceOn(combinator.handle, this.#settledAt(combinator));
     }
   }
@@ -5475,7 +5474,7 @@ class RunCore {
           return;
         }
         this.#slots.push({ type: 'combinator', combinator: group });
-        group.scope.combinators.add(group);
+        group.race = null;
         this.#waitables.add({ promise: group.handle, label: group.label, waitsFor: group });
       },
       () => undefined,
@@ -5539,6 +5538,7 @@ class RunCore {
         const leaves = member.group !== null ? member.group.members.map((leaf) => leaf.op as OpState) : [member.op as OpState];
         if (member.group !== null) {
           member.group.base = memberBase;
+          member.group.span = width;
           member.group.id = `${groupPrefix('child')}:${memberBase}:${width}`;
         }
         leaves.forEach((op, offset) => {
@@ -6843,7 +6843,7 @@ class RunCore {
     this.#outbox.push(...following);
     request.delivered = true;
     const reason = this.#runCancelled();
-    this.#cancelAtBoundary(boundary, reason, unsent);
+    this.#cancelAtBoundary(boundary, reason);
     this.rootScope.controller.abort(reason);
     this.#passSignalsOn();
     return 'delivered';
@@ -6903,28 +6903,24 @@ class RunCore {
   }
 
   /** Cancels what the run's cancellation is delivered at: Native fences only the boundary; other calls keep running. */
-  #cancelAtBoundary(boundary: Boundary, reason: CancelledError, unsent: boolean): void {
-    if (boundary.combinator !== null) {
-      boundary.combinator.done = true;
-      this.#keepUnread(boundary.combinator);
-      settle(boundary.combinator.handle, false, reason);
-      for (const member of boundary.combinator.members) {
-        if (member.op !== null) {
-          this.#cancelOp(member.op, reason);
-        }
-        if (unsent && member.group !== null) {
-          // Its children were never started, so nothing else ends the group.
-          member.group.done = true;
-          settle(member.group.handle, false, reason);
-          for (const child of member.group.members) {
-            if (child.op !== null) {
-              this.#cancelOp(child.op, reason);
-            }
-          }
-        }
+  #cancelAtBoundary({ combinator, op }: Boundary, reason: CancelledError): void {
+    if (combinator !== null) {
+      this.#cancelCombinator(combinator, reason);
+    } else if (op !== null) {
+      this.#cancelOp(op, reason);
+    }
+  }
+
+  #cancelCombinator(combinator: CombinatorState, reason: CancelledError): void {
+    combinator.done = true;
+    this.#keepUnread(combinator);
+    settle(combinator.handle, false, reason);
+    for (const { op, group } of combinator.members) {
+      if (group !== null) {
+        this.#cancelCombinator(group, reason);
+      } else if (op !== null) {
+        this.#cancelOp(op, reason);
       }
-    } else if (boundary.op !== null) {
-      this.#cancelOp(boundary.op, reason);
     }
   }
 
@@ -7150,7 +7146,7 @@ function forgotten(op: OpState): boolean {
       return false;
     }
   }
-  return op.combinator === null ? !consumed(op.promise) : !op.combinator.nested && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
+  return op.combinator === null ? !consumed(op.promise) : op.combinator.race === null && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
 }
 
 /** The scope, for a message. It has no ID before the Server has opened it. */
@@ -7284,12 +7280,16 @@ function isSent(entry: OutboxEntry): boolean {
   return entry.step.kind !== 'command' || entry.checkpointed === true;
 }
 
-/** The boundary at an op workflow code awaits: a standalone call, or a losing member awaited after its selection resolved. Without `awaited`, also at one that it only started. */
+/**
+ * The boundary at an op workflow code awaits: a standalone call, one whose
+ * group has already failed, or a losing member awaited after its selection
+ * resolved. Without `awaited`, also at one that it only started.
+ */
 function opBoundary(op: OpState, awaited = true): Boundary | null {
   if (op.seq === null || op.replaced || inspect(op.promise).settled || (awaited && !consumed(op.promise))) {
     return null;
   }
-  if (op.role === 'standalone' || (!awaited && op.combinator?.type === 'selection')) {
+  if (op.role === 'standalone' || (op.combinator?.type === 'group' && op.combinator.done) || (!awaited && op.combinator?.type === 'selection')) {
     return { call_kind: CALL_KIND[op.kind], sequence: op.seq, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1, op, combinator: null };
   }
   if (op.combinator?.type === 'selection' && op.combinator.winner !== null) {
@@ -7318,8 +7318,11 @@ function waitsForOther({ mode, winner, members, done }: CombinatorState): boolea
   return mode === 'any' && !done && first?.settled === true && !first.fulfilled;
 }
 
-/** The boundary at a committed combinator workflow code awaits. */
+/** The boundary at a committed combinator workflow code awaits. A group in a race is one of its own once the race is over. */
 function combinatorBoundary(combinator: CombinatorState, awaited = true): Boundary | null {
+  if (awaited && combinator.race?.done === false) {
+    return null;
+  }
   if (combinator.base === null || combinator.done || (awaited && !consumed(combinator.handle))) {
     return null;
   }

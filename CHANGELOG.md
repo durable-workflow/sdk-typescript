@@ -18,7 +18,6 @@ cancellation scope before the update can fail its replay as nondeterministic.
   signal that no worker declares, so a wait for one never ended, without a word. Now the workflow
   task fails and names the signal. Add it to the `signals` of `defineWorkflow()` and start the run
   again: a run keeps the signals that were declared when it started.
-
 - **`cancelLosers()` throws for a losing child workflow, group or signal in every case.** For a
   child it threw only while the child ran, so the workflow could go one way or the other, and for
   a signal it did nothing. To cancel a child, run the race in a cancellation scope with
@@ -75,6 +74,12 @@ cancellation scope before the update can fail its replay as nondeterministic.
   If the workflow ran a local activity, recorded a side effect or passed a condition that was
   already true in between, or if a signal ended a condition in the shield, the cancellation didn't
   arrive, and the run waited until the step ended by itself. The cancellation arrives right away now.
+- **A cancellation stops what still runs of a group or a race that has ended.** If one step of
+  `ctx.all()` failed and the workflow then called `scope.cancel()`, the other steps ran on beside
+  the cleanup. The same happened to a group of children that had lost a race. A workflow that
+  waited for them, in a scope or in a run that was cancelled, went on only when they had ended.
+  If a run was cancelled at an open race with such a group, awaiting the group gave a
+  `ChildWorkflowFailure` and not the cancellation.
 - **A signal that arrives before a cancellation scope opens keeps its place in a replay.** If the
   scope opened behind `scope.cancel()`, a replay could run the signal's handler at another point,
   and the run could then stop as nondeterministic.

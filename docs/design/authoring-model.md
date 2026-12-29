@@ -994,8 +994,14 @@ and delivers the cancellation at the running step, in the same task.
 
 **Steps that end while a cancellation is delivered.** History can have the
 outcome of another step before the delivery, and the task didn't know it. So
-if other steps still run, the engine reads history again after the delivery and
-goes on from there. That is the way that every replay takes.
+the engine reads history again after each delivery and goes on from there. That
+is the way that every replay takes.
+
+**What still runs of a race or a group that has ended.** It stands for itself
+then: a group of children that lost its race is a boundary (`parallel`), and so
+is a single step whose group has already failed. A cancellation is delivered
+there if the workflow waits for it, or if nothing else of the cancelled scope is
+awaited. Without that, the step ran on beside the cleanup.
 
 **A scope that waits for the next task.** Native can't open a scope in the task
 that requests the cancellation of another one. The engine keeps that scope for
