@@ -594,7 +594,7 @@ step.
 | leaves only an inner scope | none yet |
 | is caught inside, or replaced by an error that doesn't name it | at the next step outside, which is interrupted |
 | comes from a request of the workflow for the scope, made before the run's | at the next step outside |
-| comes out at a wait outside, for a step of a scope that has ended | at that wait |
+| comes out at a wait outside, for a step of a scope that has ended, also if the step has already failed | at that wait |
 | can't come, because a shield is around the scope | at the first step after the shield |
 
 - **The event** is `CooperativeCancellationDelivered` with the `call_kind`

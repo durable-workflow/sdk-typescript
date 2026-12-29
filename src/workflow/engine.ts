@@ -36,7 +36,7 @@ import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onReceived, onText, passedSince, settle, watch } from './durable-promise.ts';
+import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onReceived, onText, passedSince, settle, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   type CancellationRequest,
@@ -2703,7 +2703,26 @@ class RunCore {
 
   #track<P extends DurablePromise<unknown>>(promise: P): P {
     this.#promises.add(promise);
+    onLateRead(promise, this.#lateRead);
     return promise;
+  }
+
+  /**
+   * Workflow code reads a step that has already failed. If the run's
+   * cancellation stopped it in a scope, and the code reads it outside of every
+   * scope, the error comes out there, as at the end of a scope.
+   */
+  readonly #lateRead = (reason: unknown, goOn: () => void): void => {
+    this.#leaveWith(reason, goOn, this.#scopes.every(({ handle }) => handle === null || inspect(handle).settled));
+  };
+
+  /** Lets the code go on with an error: at once, or with the run's cancellation if the error is `outside` of every scope and comes from it. */
+  #leaveWith(error: unknown, goOn: () => void, outside: boolean): void {
+    if (outside && this.#runCancellationWaits() && this.#comesFromRun(error)) {
+      this.#exits.push(goOn);
+    } else {
+      goOn();
+    }
   }
 
   #delivered(scope: ScopeState): boolean {
@@ -3219,14 +3238,7 @@ class RunCore {
         settle(handle as DurablePromise<unknown>, true, value);
       },
       (error: unknown) => {
-        const goOn = (): void => {
-          settle(handle as DurablePromise<unknown>, false, error);
-        };
-        if (scope.parent?.root === true && this.#runCancellationWaits() && this.#comesFromRun(error)) {
-          this.#exits.push(goOn);
-        } else {
-          goOn();
-        }
+        this.#leaveWith(error, () => settle(handle as DurablePromise<unknown>, false, error), scope.parent?.root === true);
       },
     );
     return handle;
@@ -6855,12 +6867,8 @@ class RunCore {
       abort(scope);
       this.#passSignalsOn();
     };
-    if (awaited && this.#runCancellationWaits() && this.#comesFromRun(reason) && hasEnded(scope)) {
-      // The workflow waits outside for a step of a scope that has ended. The scope's error comes out there.
-      this.#exits.push(goOn);
-    } else {
-      goOn();
-    }
+    // If the workflow waits outside for a step of a scope that has ended, the scope's error comes out there.
+    this.#leaveWith(reason, goOn, awaited && hasEnded(scope));
   }
 
   /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */

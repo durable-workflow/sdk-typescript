@@ -164,6 +164,74 @@ export const forms: Record<string, Form> = {
     after: 'TimerFired',
     ...atExit,
   },
+  // Code in the scope goes on after the cancellation, and the workflow then reads one of its steps outside.
+  'a step of a scope that went on': {
+    run: (ctx) =>
+      cleaningUp(ctx, async () => {
+        const { step } = await ctx.cancellationScope(async (scope) => {
+          const step = scope.activity(slow, 'a');
+          await scope.sleep(600).catch(() => undefined);
+          return { step };
+        });
+        await step;
+      }),
+    after: 'ActivityStarted',
+    ...atExit,
+  },
+  'a step that a cancelled scope did not start': {
+    run: (ctx) =>
+      cleaningUp(ctx, async () => {
+        const { step } = await ctx.cancellationScope((outer) =>
+          outer.cancellationScope(async (scope) => {
+            await scope.all([scope.sleep(600), scope.activity(slow, 'a')]).catch(() => undefined);
+            return { step: scope.child(child) };
+          }),
+        );
+        await step;
+      }),
+    after: 'ActivityStarted',
+    ...atExit,
+  },
+  'a race that a cancelled scope did not start': {
+    run: (ctx) =>
+      cleaningUp(ctx, async () => {
+        const { race } = await ctx.cancellationScope((outer) =>
+          outer.cancellationScope(async (scope) => {
+            await scope.waitForSignal(never).catch(() => undefined);
+            return { race: scope.race({ child: scope.child(child), limit: scope.sleep(4) }) };
+          }),
+        );
+        await race;
+      }),
+    after: 'SignalWaitOpened',
+    ...atExit,
+  },
+  'a scope inside one that went on': {
+    run: (ctx) =>
+      cleaningUp(ctx, async () => {
+        const { inner } = await ctx.cancellationScope(async (scope) => {
+          const inner = scope.cancellationScope((deep) => deep.sleep(600));
+          await inner.catch(() => undefined);
+          return { inner };
+        });
+        await inner;
+      }),
+    after: 'TimerScheduled',
+    ...atExit,
+  },
+  'read again in another scope': {
+    run: (ctx) =>
+      cleaningUp(ctx, async () => {
+        const { step } = await ctx.cancellationScope(async (scope) => {
+          const step = scope.activity(slow, 'a');
+          await scope.sleep(600).catch(() => undefined);
+          return { step };
+        });
+        await ctx.cancellationScope(async () => step);
+      }),
+    after: 'ActivityStarted',
+    ...atExit,
+  },
   'steps before the exit': {
     run: inScope((scope, ctx) =>
       scope.sleep(600).catch((error: unknown) => {
