@@ -263,17 +263,14 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
         ctx.setSignalHandler(stop, () => {
           arrived = true;
         });
-        let running: PromiseLike<unknown> | undefined;
-        const scope = await ctx.cancellationScope(async (inner) => {
-          const started = inner.child(child);
+        return await ctx.cancellationScope(async (scope) => {
+          const started = scope.child(child);
           started.ignore();
-          running = started;
-          return inner;
+          await scope.sleep(1);
+          scope.cancel('enough');
+          await ctx.cancellationShield(() => ctx.condition('arrived', () => arrived));
+          return await started.catch((error: unknown) => (error as Error).name);
         });
-        await ctx.sleep(1);
-        scope.cancel('enough');
-        await ctx.cancellationShield(() => ctx.condition('arrived', () => arrived));
-        return await Promise.resolve(running).catch((error: unknown) => (error as Error).name);
       },
       { signals: [stop] },
     );

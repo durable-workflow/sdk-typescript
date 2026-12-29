@@ -627,6 +627,37 @@ describe('A request that a workflow task needs before it goes on', () => {
   }
 });
 
+test('A workflow that ends behind a scope for the next task ends with that task, not before', async () => {
+  const flow = defineWorkflow('test.last-scope', async (ctx) => {
+    const first = await ctx.cancellationScope(async (scope) => scope);
+    first.cancel('not needed any more');
+    ctx.cancellationScope(async () => 'empty').ignore();
+    return 'done';
+  });
+  const opened = (id: string, sequence: number): [string, Record<string, unknown>] => ['CancellationScopeOpened', { scope_id: id, parent_scope_id: 'root', shield_parent: false, sequence }];
+  const started = { run: 'r1', type: 'test.last-scope', arguments: encodeArguments([]) };
+  const events: Array<[string, Record<string, unknown>]> = [['WorkflowStarted', {}], opened('s1', 1)];
+  const requested: Array<[string, Record<string, unknown>]> = [
+    ['CancellationScopeRequested', { scope_id: 's1', parent_scope_id: 'root', request_id: 'c1', reason: 'not needed any more' }],
+    ['ScopeCancellationRequested', { scope_id: 's1', sequence: 2 }],
+  ];
+  const server = new FakeServer();
+  server.handlers.set('/cancellation-scopes/open', () => ({ status: 200, body: { opened: true, scope_id: 's2', sequence: 3 } }));
+  server.workflowTasks.push(workflowTask({ ...started, events }));
+  const { subject } = worker(server, { workflows: [flow] });
+  const commands = (index: number): unknown => (server.calls('/complete')[index]?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type);
+  await running(subject, async () => {
+    await server.until('/complete');
+    server.workflowTasks.push({ ...workflowTask({ ...started, events: [...events, ...requested] }), task_id: 'wt-r1-next' });
+    server.wake();
+    await server.until('/complete', 2);
+  });
+  assert.deepEqual(commands(0), ['request_scope_cancellation']);
+  assert.equal(server.calls('/cancellation-scopes/open').length, 1);
+  assert.deepEqual(commands(1), ['complete_workflow']);
+  assert.equal(server.calls('/fail').length, 0);
+});
+
 describe('An update validation', () => {
   test('whose approval cannot be sent is not rejected instead', async () => {
     const spend = defineUpdate<[], null>('test.spend');

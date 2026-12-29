@@ -510,10 +510,12 @@ export class ServerHistory {
     return this.add(`ServiceCall${outcome}`, { ...this.serviceCall(sequence), status: outcome.toLowerCase(), ...fields });
   }
 
-  /** Records the steps one task sent, as Native would. */
+  /** Records the steps one task sent, as Native would. A route that is recorded when the task calls it leaves the task open. */
   record(steps: readonly Step[]): this {
     const claimed = this.#claimed ?? { through: this.events.length, at: this.now };
-    this.#claimed = null;
+    if (steps.some((step) => step.kind !== 'route')) {
+      this.#claimed = null;
+    }
     const expanded: Step[] = [];
     for (const step of steps) {
       if (step.kind === 'route' && step.route === 'cancellation-scopes/checkpoint') {

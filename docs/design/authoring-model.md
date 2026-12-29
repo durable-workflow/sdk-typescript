@@ -657,8 +657,10 @@ in the Server). A task then runs in this order:
    workflow first runs up to its first step.
 2. Answer each update that has no answer yet, in order.
 3. The workflow goes on.
-4. Evaluate the open conditions. One that holds is named, and the workflow goes
-   on from it in the same task. This repeats until none holds.
+4. End what the task can end by itself: run the local activities, and evaluate
+   the open conditions. One that holds is named. The workflow goes on from each
+   of these in the same task, in the order in which the task sends them. This
+   repeats until none is left.
 5. Send everything in one completion, the answers first. With nothing to send,
    the task fails with `WorkflowTaskWaitingForHistory`.
 
@@ -679,7 +681,8 @@ in the Server). A task then runs in this order:
   when it named the condition. An outcome recorded while the task ran stands
   between the two, and replay goes on from the condition first, as the task did.
 - If a cancellation of the run is requested, a true condition is still recorded,
-  by itself. The next task delivers the cancellation in place of the next step.
+  by itself, and so is a local activity. The next task delivers the cancellation
+  in place of the next step.
 
 ## Waits as combinator members
 
@@ -787,6 +790,19 @@ does on replay. The activity runs at that point too, or earlier if a
 cancellation scope opens behind it: the checkpoint before the scope carries
 its outcome.
 
+**Beside something else that ends in the task.** A local activity, a condition
+that is already true and a second local activity end in the order in which the
+task sends them, which is the order of history. So a branch behind a condition
+waits for a local activity that was called before it. What is recorded while the
+task runs, such as the end of a child, comes later for the workflow, although it
+stands before them in history. `ConditionWaitSatisfied.history_sequence` says
+where the task began, so a replay goes the same way.
+
+**The run is cancelled while it runs.** The task ends right behind the outcome.
+Nothing that the workflow called after the local activity is sent: no step, no
+true condition and not the end of the workflow. The next task replays the run and
+makes these calls again.
+
 **Replay.** A recorded `ActivityScheduled` with the local marker is matched
 at the call's sequence by activity type. A remote activity where history
 records a local one, or the reverse, is a nondeterminism error. The call
@@ -853,7 +869,8 @@ through the prepared routes. History like that is refused with
   does without them. A scope's cancellation is therefore never delivered at a
   local activity. The run's cancellation is, if it was requested before the
   activity started: the delivery (`call_kind` `local_activity`) takes the
-  place of the step, and the activity does not run. [worker.md](worker.md)
+  place of the step, and the activity does not run. The engine keeps the steps
+  behind it until then. [worker.md](worker.md)
   has what happens when the request arrives while the activity runs.
 - **As a combinator member** (`unsupported_group_member`). A group or a
   selection needs leaves that Native admits together and settles later; a
@@ -939,7 +956,12 @@ the shield is opened without `shield_parent`, so that it is still cancelled
 with its parent. Every scope opened
 during that time counts, also one that concurrent code outside the body opens.
 The cancellation of a scope is held back too while a shield that began in it
-runs. A replay takes a recorded delivery where history has it, also in a shield.
+runs. Once the workflow has left the scope, a shield isn't in it any more, so
+the scope's own `cancel()` reaches its steps, also when they are awaited in a
+shield, and also when the run was cancelled before. After the shield, a waiting
+cancellation arrives at the next wait and stops all open steps it covers,
+including those started in the shield. A step that must outlive it belongs in a
+scope with `shieldParent: true`. A replay takes a recorded delivery where history has it, also in a shield.
 The shield itself is local to the engine, as in the PHP, Python and Rust SDKs:
 no Server scope is opened for it, so it records nothing and replays the same way. Adding or removing a shield can
 still change where a cancellation is delivered, so it changes the replay of
@@ -962,9 +984,12 @@ The same goes for a wait for a step of the scope that already runs, for example 
 child that was started before the cancellation. If the workflow ran a local
 activity, recorded a side effect or passed a condition that is true just before,
 Native creates no other task for those. So the engine sends them in a checkpoint
-and delivers the cancellation at the running step, in the same task. The step may
-end meanwhile. So the engine reads history again after the delivery and goes on
-from there, and a replay sees the same.
+and delivers the cancellation at the running step, in the same task.
+
+**Steps that end while a cancellation is delivered.** History can have the
+outcome of another step before the delivery, and the task didn't know it. So
+if other steps still run, the engine reads history again after the delivery and
+goes on from there. That is the way that every replay takes.
 
 **A scope that waits for the next task.** Native can't open a scope in the task
 that requests the cancellation of another one. The engine keeps that scope for
@@ -1040,10 +1065,8 @@ attempts, fires timers and closes children.
     cancellation arrives. Native offers only one task for this delivery, so the
     task that opens the scope also delivers: it sends the steps before the wait
     as a checkpoint, and the wait itself is never sent.
-  - If the cancellation had already been requested, for example with the run's,
-    Native creates no other task
-    ([server#2100](https://github.com/durable-workflow/server/issues/2100)), and
-    the scope is refused with `unsupported_operation`.
+  - If history already has the request, for example the run's, `scope.cancel()`
+    sends nothing, and the new scope opens at once.
   - A replay without routes, such as a query's, stops before a scope that
     history doesn't have yet.
 - **The concurrent-await check is conservative.** A side-effect `.then` on one

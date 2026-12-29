@@ -7,10 +7,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, type Step, type WorkflowDefinition, WorkflowRun } from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineWorkflow, fromEnvelope, type HistoryEvent, replay, type Step, type WorkflowDefinition, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { overtaken } from './fixtures/overtaken/workflows.ts';
-import { options } from './support.ts';
+import { drive, type History, options } from './support.ts';
 
 interface Recorded {
   workflow_type: string;
@@ -20,8 +20,6 @@ interface Recorded {
 }
 
 const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'overtaken', 'native-3.73.0.json'), 'utf8')) as Recorded[];
-
-const poke = defineSignal<[]>('ov.poke');
 
 async function activate(run: Recorded, history = run.history): Promise<ActivationResult> {
   const definition = overtaken.get(run.workflow_type) as WorkflowDefinition<readonly unknown[], unknown>;
@@ -87,55 +85,44 @@ describe('A group member that finishes while the cancellation of its group is de
       assert.deepEqual(result.steps, []);
     });
   }
-
-  // Takes the steps that history records, without looking at the member.
-  const incurious = defineWorkflow(
-    'ov.member',
-    async (ctx, scoped: boolean) => {
-      const echo = defineActivity<[string], string>('ov.echo');
-      const group = (at: Pick<typeof ctx, 'activity' | 'sleep' | 'all'>): PromiseLike<unknown> => at.all([at.activity(defineActivity<[], string>('ov.brief')), at.sleep(600)]);
-      try {
-        if (scoped) {
-          await ctx.cancellationScope(async (scope) => {
-            ctx.setSignalHandler(poke, () => scope.cancel('stop'));
-            await group(scope);
-          });
-        } else {
-          await group(ctx);
-        }
-      } catch {
-        await ctx.activity(echo, 'undo the finished member');
-      }
-      await ctx.activity(echo, 'cleanup');
-      return true;
-    },
-    { signals: [poke] },
-  );
-
-  for (const run of recorded) {
-    const name = run.args[0] === true ? 'scope' : 'run';
-    const finished = run.history.findIndex((event) => event.event_type === 'ActivityCompleted');
-    const without = run.history.filter((_, index) => index !== finished).map((event, index) => ({ ...event, sequence: index + 1 }));
-    const cases = [
-      { title: 'a kept run takes the next task if no outcome came before the delivery', history: without, fails: false },
-      { title: 'a kept run is replaced if an outcome came before the delivery', history: run.history, fails: true },
-    ];
-    for (const { title, history, fails } of cases) {
-      test(`${title}, ${name}`, async () => {
-        const routes = { ...stubRoutes(), recordedSince: () => assert.fail('no code looks at the member, so nothing is read') };
-        const activation = new WorkflowRun(incurious as never, { ...options({ routes, input: run.args }), decodePayload: (payload) => fromEnvelope(payload) });
-        try {
-          const first = await activation.activate(run.history.slice(0, finished));
-          assert.equal(first.outcome, 'open', JSON.stringify(first));
-          if (fails) {
-            await assert.rejects(activation.activate(history), { name: 'OutdatedRunError' });
-          } else {
-            assert.equal((await activation.activate(history)).outcome, 'completed');
-          }
-        } finally {
-          activation.dispose();
-        }
-      });
-    }
-  }
 });
+
+// The step that the workflow waits for isn't sent, so the delivery takes its
+// place. Another step of the scope has been running since an earlier task.
+for (const mode of ['warm', 'cold'] as const) {
+  test(`an outcome recorded just before the delivery in place of a new step is seen by the task that delivers (${mode})`, async () => {
+    const work = defineActivity<[], string>('ov.work');
+    const definition = defineWorkflow('ov.new-step', async (ctx) => {
+      let started: PromiseLike<string> | undefined;
+      const ended = await ctx
+        .cancellationScope(async (scope) => {
+          const step = scope.activity(work);
+          step.ignore();
+          started = step;
+          await ctx.cancellationShield(() => ctx.sleep(1));
+          await scope.sleep(60);
+        })
+        .catch((error: unknown) => (error instanceof CancelledError ? 'cancelled' : 'failed'));
+      const outcome = await (started as PromiseLike<string>).then(null, (error: unknown) => (error instanceof CancelledError ? 'cancelled too' : 'failed'));
+      return [ended, outcome];
+    }) as WorkflowDefinition<readonly unknown[], unknown>;
+    let history: History | undefined;
+    const events = (): HistoryEvent[] => (history as History).events;
+    const routes: WorkflowTaskRoutes = {
+      ...stubRoutes(),
+      deliverScope: (request) => {
+        (history as History).complete(2, 'done').record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...request } as Step]);
+        return { delivered: true };
+      },
+      recordedSince: (known: number) => events().slice(known),
+    };
+    const scopeId = (h: History): string => String(h.events.find(({ event_type }) => event_type === 'CancellationScopeOpened')?.payload['scope_id']);
+    const { results } = await drive(definition, [(h) => h.propagateScopeRequest(scopeId(h), 'root').fire(3)], options({ routes }), mode, (created) => {
+      history = created;
+    });
+    const again = await replay(definition, events());
+for (const result of [results.at(-1), again]) {
+      assert.deepEqual(result?.outcome === 'completed' ? result.result : result, ['cancelled', 'done']);
+    }
+  });
+}

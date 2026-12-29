@@ -623,8 +623,9 @@ then aborts with `cancelled`, and the attempt goes on until it settles:
 - It ends by itself, with a result or with an error of its own: the outcome
   is recorded. The task sends it with the steps before it and ends there.
   The Server refuses a whole completion that also opens a wait, and the
-  outcome would be lost with it. The next task delivers the cancellation at
-  the next call.
+  outcome would be lost with it. What the workflow called behind the local
+  activity is left out too, the end of the workflow included. The next task
+  delivers the cancellation at the next call.
 - It throws the signal's reason, an error with that reason as a `cause`, or
   an `AbortError`: it stopped for the cancellation and has no outcome. The
   same goes for an attempt that has yet to start. The task sends the steps
@@ -864,6 +865,15 @@ their work here:
   signal, nondeterminism between local and remote activities, a recorded
   local activity without its outcome, the pending call without a route, and
   every refused shape and option.
+- `test/workflow/local-activity-order.test.ts`: local activities beside
+  conditions that are already true, with something recorded meanwhile, and a
+  cancellation before or while one runs.
+- `test/workflow/random-local-activities.test.ts`: 1,500 random programs with
+  local activities, scopes, shields, signals and cancellations. A replay
+  after every task has to do what the workflow did.
+- `test/workflow/left-scope.test.ts`: a scope's step that is awaited outside of
+  every scope, in another scope and in a shield, with the scope cancelled, the
+  run cancelled before, and the worker lost during the delivery.
 - `test/worker/local-activities.test.ts`: the worker's side against the fake
   Server: the declared capability, a completed attempt with heartbeats and
   lease renewals, retries with backoff, a non-retryable failure with

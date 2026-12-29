@@ -44,6 +44,26 @@ cancellation scope before the update can fail its replay as nondeterministic.
 
 ### Fixed
 
+- **A local activity beside other steps no longer breaks a run.** This happened if the workflow
+  didn't await the local activity at once, for example in a `Promise.all` with a condition that was
+  already true ([#191](https://github.com/durable-workflow/sdk-typescript/issues/191)):
+  - If a signal arrived or a child ended while the local activity ran, a replay went on from the
+    two in another order. The run could then stop as nondeterministic after a worker restart. Now
+    both end in the order of the calls, so a condition can wait for a local activity that was
+    called before it.
+  - If the run was cancelled while the local activity ran, the run stood still, the local activity
+    ran twice, or a child that was started after it never started. Now the task ends right behind
+    the local activity, and the next one goes on from there.
+  - If the run was cancelled in a shield, a cancellation could arrive at a step that was started
+    before the local activity, and no replay could follow. It arrives with the next task now.
+- **A step that ends at the moment when a cancellation arrives no longer breaks the replay.** The
+  workflow didn't see its result, but a replay did.
+- **`scope.cancel()` reaches the steps of a scope that the workflow has left.** If they were awaited
+  in a shield, the cancellation waited for the end of the shield, so nothing stopped them. If the
+  workflow awaited one in another scope after the run was cancelled, the run stood still and lost
+  its cleanup.
+- **A cancellation scope can open after `scope.cancel()` if the run was cancelled just before.** It
+  was refused, and the run stood still.
 - **A run no longer stands still when a cancelled scope's open step is awaited after a shield.**
   If the workflow ran a local activity, recorded a side effect or passed a condition that was
   already true in between, or if a signal ended a condition in the shield, the cancellation didn't
