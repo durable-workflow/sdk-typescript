@@ -16,8 +16,8 @@ cancellation scope before the update can fail its replay as nondeterministic.
   `ctx.signal.aborted` first if you go on with other work.
 - **A workflow has to declare the signals that it waits for or handles.** The Server refuses a
   signal that no worker declares, so a wait for one never ended, without a word. Now the workflow
-  task fails and names the signal. Add it to the `signals` of `defineWorkflow()`; the run goes on
-  once a worker with the new code takes the task.
+  task fails and names the signal. Add it to the `signals` of `defineWorkflow()` and start the run
+  again: a run keeps the signals that were declared when it started.
 
 ### Added
 

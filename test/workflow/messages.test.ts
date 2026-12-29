@@ -17,6 +17,7 @@ import {
   defineWorkflow,
   type HistoryEvent,
   replay,
+  type WorkflowContext,
   type WorkflowDefinition,
   WorkflowRun,
 } from '../../src/index.ts';
@@ -567,6 +568,51 @@ describe('undeclared signals', () => {
     });
     await assertRefusedUndeclared(missing as Definition, /approve/);
   });
+
+  // A workflow that handles every error must not take this one for a failure and undo its steps.
+  const forms: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
+    waitForSignal: (ctx) => ctx.waitForSignal(approve),
+    'waitForSignal with a timeout': (ctx) => ctx.waitForSignal(approve, { timeout: 5 }),
+    'waitForSignal by name': (ctx) => ctx.waitForSignal('approve'),
+    'a wait that is awaited later': async (ctx) => {
+      const wait = ctx.waitForSignal(approve);
+      await ctx.sideEffect(() => 1);
+      return wait;
+    },
+    race: (ctx) => ctx.race({ child: ctx.child('test.child'), signal: ctx.waitForSignal(approve) }),
+    any: (ctx) => ctx.any({ child: ctx.child('test.child'), signal: ctx.waitForSignal(approve) }),
+    'a scope': (ctx) => ctx.cancellationScope((scope) => scope.waitForSignal(approve)),
+    'a shield': (ctx) => ctx.cancellationShield(() => ctx.waitForSignal(approve)),
+    'a race in a scope': (ctx) => ctx.cancellationScope((scope) => scope.race({ child: scope.child('test.child'), signal: scope.waitForSignal(approve) })),
+    setSignalHandler: async (ctx) => ctx.setSignalHandler(approve, () => undefined),
+    'a handler and a condition': async (ctx) => {
+      let approved = false;
+      ctx.setSignalHandler(approve, () => {
+        approved = true;
+      });
+      return ctx.condition('approved', () => approved);
+    },
+  };
+  for (const [form, wait] of Object.entries(forms)) {
+    test(`handling the error doesn't let the run go on: ${form}`, async () => {
+      const seen: string[] = [];
+      const definition = defineWorkflow('test.undeclared.handled', async (ctx) => {
+        try {
+          await wait(ctx);
+          seen.push('went on');
+        } catch {
+          seen.push('caught');
+        } finally {
+          seen.push('finally');
+        }
+        await ctx.activity(newWork);
+        return 'undone';
+      });
+      await assertRefusedUndeclared(definition as Definition, /approve/);
+      // Setting a handler returns at once, so the code goes on up to its next step, which isn't sent.
+      assert.deepEqual(seen, form === 'setSignalHandler' ? ['went on', 'finally'] : []);
+    });
+  }
 
   test('setSignalHandler is refused too if the signal came before a worker had registered', async () => {
     const missing = defineWorkflow('test.undeclared.early', async (ctx) => {

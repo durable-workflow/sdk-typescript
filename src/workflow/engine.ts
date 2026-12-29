@@ -5452,7 +5452,7 @@ class RunCore {
     throw this.#poison(
       new WorkflowShapeError(
         'undeclared_signal',
-        `workflow ${JSON.stringify(definition.name)} doesn't declare the signal ${JSON.stringify(name)}, so the Server refuses it. Add it to the workflow's signals: defineWorkflow(name, run, { signals: [...] })`,
+        `workflow ${JSON.stringify(definition.name)} doesn't declare the signal ${JSON.stringify(name)}, so the Server refuses it. Add it to the workflow's signals: defineWorkflow(name, run, { signals: [...] }). Then start the run again, because a run keeps the signals that were declared when it started`,
       ),
     );
   }
@@ -7322,7 +7322,8 @@ function setMessageHandler(
   if (handler !== undefined && typeof handler !== 'function') {
     throw new TypeError(`a ${kind} handler is a function, or undefined to remove it`);
   }
-  core(context).setHandler(kind, name, handler, validator);
+  const run = core(context);
+  guarded(run, () => run.setHandler(kind, name, handler, validator), () => undefined);
 }
 
 function emitStream(context: WorkflowContext, directive: Record<string, unknown>, what: string): void {
@@ -8152,7 +8153,8 @@ export class WorkflowContext {
    * handler was set, is taken first without opening a wait. Several waits
    * may be open at once; Native gives a signal to the newest open wait of
    * its name. With `timeout` (whole seconds) the wait resolves with `null`
-   * if no signal arrives in time.
+   * if no signal arrives in time. The workflow has to declare the signal in
+   * the `signals` of `defineWorkflow()`.
    *
    * ```ts
    * const approval = await ctx.waitForSignal(approve, { timeout: 86_400 });
@@ -8187,7 +8189,8 @@ export class WorkflowContext {
   /**
    * Handles each signal of this name Native applies outside a signal wait.
    * Signals that arrived before the handler was set are passed to it now, in
-   * order. A handler that throws fails the workflow.
+   * order. A handler that throws fails the workflow. The workflow has to
+   * declare the signal in the `signals` of `defineWorkflow()`.
    *
    * ```ts
    * const notes: string[] = [];
