@@ -8044,7 +8044,8 @@ export class WorkflowContext {
    * handler was set, is taken first without opening a wait. Several waits
    * may be open at once; Native gives a signal to the newest open wait of
    * its name. With `timeout` (whole seconds) the wait resolves with `null`
-   * if no signal arrives in time.
+   * if no signal arrives in time. The workflow has to declare the signal in
+   * the `signals` of `defineWorkflow()`.
    *
    * ```ts
    * const approval = await ctx.waitForSignal(approve, { timeout: 86_400 });
@@ -8079,7 +8080,8 @@ export class WorkflowContext {
   /**
    * Handles each signal of this name Native applies outside a signal wait.
    * Signals that arrived before the handler was set are passed to it now, in
-   * order. A handler that throws fails the workflow.
+   * order. A handler that throws fails the workflow. The workflow has to
+   * declare the signal in the `signals` of `defineWorkflow()`.
    *
    * ```ts
    * const notes: string[] = [];
