@@ -246,7 +246,8 @@ describe('a cleanup that is still going on', { skip }, () => {
       await during(kind, 5, async (handle, events) => {
         await assert.rejects(handle.result());
         const recorded = await events();
-        assert.equal(recorded.at(-1)?.event_type, 'WorkflowCancelled');
+        // The activity stops when the run ends, and its confirmation can come after the last event.
+        assert.equal(recorded.findLast(({ event_type }) => event_type !== 'ActivityCancellationAcknowledged')?.event_type, 'WorkflowCancelled');
         assert.equal(recorded.some(({ event_type, payload }) => event_type === 'ActivityScheduled' && payload['activity_type'] === 'it.cleanup.quick' && Number(payload['sequence']) > 3), false);
         assert.equal((await handle.describe()).raw['closed_reason'], 'cleanup_timed_out');
         await replays(openFlow, handle, 'open');
