@@ -553,7 +553,8 @@ cases.push(
       return [won.key, won.value];
     }, { signals: [go] }),
     act: async (handle, reached) => {
-      await reached('SelectionResolved');
+      // The workflow opens its condition again after the failure. A signal before that comes first in history.
+      await (open === 'signal' ? reached('SelectionResolved') : reached('ConditionWaitOpened', 2));
       await handle.signal('go');
     },
   })),
