@@ -3327,16 +3327,8 @@ class RunCore {
       handlers.delete(name);
       return;
     }
-    if (kind === 'signal' && name !== MESSAGE_STREAM_SIGNAL && !this.replaying && !this.#signalBuffer.has(name)) {
-      const definition = this.#definition;
-      if (definition !== null && !definition.signals.includes(name)) {
-        throw this.#poison(
-          new WorkflowShapeError(
-            'undeclared_signal',
-            `signal ${JSON.stringify(name)} is not declared on workflow ${JSON.stringify(definition.name)}; list it in defineWorkflow(..., { signals: [...] })`,
-          ),
-        );
-      }
+    if (kind === 'signal' && !this.replaying && !this.#signalBuffer.has(name)) {
+      this.#assertSignalDeclared(name);
     }
     handlers.set(name, handler);
     if (kind === 'signal') {
@@ -5403,6 +5395,23 @@ class RunCore {
     return payload['cancellation_scope_id'] ?? null;
   }
 
+  /**
+   * Fails the workflow task when opening a new wait or registering a live
+   * handler for a signal the workflow definition did not declare.
+   */
+  #assertSignalDeclared(name: string): void {
+    const definition = this.#definition;
+    if (definition === null || name === MESSAGE_STREAM_SIGNAL || definition.signals.includes(name)) {
+      return;
+    }
+    throw this.#poison(
+      new WorkflowShapeError(
+        'undeclared_signal',
+        `signal ${JSON.stringify(name)} is not declared on workflow ${JSON.stringify(definition.name)}; list it in defineWorkflow(..., { signals: [...] })`,
+      ),
+    );
+  }
+
   #commitOp(op: OpState, sequence: number): void {
     if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#lacks('worker_sessions') && this.#nextRecord() === undefined) {
       throw this.#poison(
@@ -5414,16 +5423,7 @@ class RunCore {
       );
     }
     if (op.kind === 'signal' && this.#nextRecord() === undefined) {
-      const signalName = String(op.fields['signal_name']);
-      const definition = this.#definition;
-      if (definition !== null && signalName !== MESSAGE_STREAM_SIGNAL && !definition.signals.includes(signalName)) {
-        throw this.#poison(
-          new WorkflowShapeError(
-            'undeclared_signal',
-            `signal ${JSON.stringify(signalName)} is not declared on workflow ${JSON.stringify(definition.name)}; list it in defineWorkflow(..., { signals: [...] })`,
-          ),
-        );
-      }
+      this.#assertSignalDeclared(String(op.fields['signal_name']));
     }
     op.seq = sequence;
     this.#ops.set(sequence, op);

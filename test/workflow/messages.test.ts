@@ -599,29 +599,21 @@ describe('undeclared signals', () => {
   });
 
   test('replaying a run whose history already opened steps with setSignalHandler still completes', async () => {
-    const declared = defineWorkflow(
-      'test.undeclared.upgrade-handler',
-      async (ctx) => {
-        let got: string | null = null;
-        ctx.setSignalHandler(approve, (value) => {
-          got = value;
-        });
-        await ctx.condition('got', () => got !== null);
-        return got;
-      },
-      { signals: [approve] },
-    );
-    const { history } = await drive(declared as Definition, [(h) => h.signal('approve', ['ok'])], options(), 'cold');
-
-    const undeclared = defineWorkflow('test.undeclared.upgrade-handler', async (ctx) => {
-      let got: string | null = null;
-      ctx.setSignalHandler(approve, (value) => {
-        got = value;
-      });
-      await ctx.condition('got', () => got !== null);
-      return got;
-    });
-    const result = await replayed(undeclared as Definition, history);
+    const makeHandlerWorkflow = (signals?: readonly (typeof approve)[]) =>
+      defineWorkflow(
+        'test.undeclared.upgrade-handler',
+        async (ctx) => {
+          let got: string | null = null;
+          ctx.setSignalHandler(approve, (value) => {
+            got = value;
+          });
+          await ctx.condition('got', () => got !== null);
+          return got;
+        },
+        signals === undefined ? undefined : { signals },
+      );
+    const { history } = await drive(makeHandlerWorkflow([approve]) as Definition, [(h) => h.signal('approve', ['ok'])], options(), 'cold');
+    const result = await replayed(makeHandlerWorkflow() as Definition, history);
     assert.equal(result.outcome, 'completed');
     assert.equal(result.outcome === 'completed' ? result.result : null, 'ok');
   });
