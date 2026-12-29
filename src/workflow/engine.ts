@@ -3323,6 +3323,9 @@ class RunCore {
       handlers.delete(name);
       return;
     }
+    if (kind === 'signal' && !this.replaying) {
+      this.#checkSignalDeclared(name);
+    }
     handlers.set(name, handler);
     if (kind === 'signal') {
       const buffered = this.#signalBuffer.get(name) ?? [];
@@ -5384,6 +5387,20 @@ class RunCore {
     return payload['cancellation_scope_id'] ?? null;
   }
 
+  /** Refuses a new wait or handler for a signal that the workflow doesn't declare: the Server takes no such signal, so it would never come. */
+  #checkSignalDeclared(name: string): void {
+    const definition = this.#definition;
+    if (definition === null || name === MESSAGE_STREAM_SIGNAL || definition.signals.includes(name)) {
+      return;
+    }
+    throw this.#poison(
+      new WorkflowShapeError(
+        'undeclared_signal',
+        `workflow ${JSON.stringify(definition.name)} doesn't declare the signal ${JSON.stringify(name)}, so the Server refuses it. Add it to the workflow's signals: defineWorkflow(name, run, { signals: [...] }). Then start the run again, because a run keeps the signals that were declared when it started`,
+      ),
+    );
+  }
+
   #commitOp(op: OpState, sequence: number): void {
     if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#lacks('worker_sessions') && this.#nextRecord() === undefined) {
       throw this.#poison(
@@ -5393,6 +5410,9 @@ class RunCore {
           'worker_sessions',
         ),
       );
+    }
+    if (op.kind === 'signal' && this.#nextRecord() === undefined) {
+      this.#checkSignalDeclared(String(op.fields['signal_name']));
     }
     op.seq = sequence;
     this.#ops.set(sequence, op);
@@ -7174,7 +7194,8 @@ function setMessageHandler(
   if (handler !== undefined && typeof handler !== 'function') {
     throw new TypeError(`a ${kind} handler is a function, or undefined to remove it`);
   }
-  core(context).setHandler(kind, name, handler, validator);
+  const run = core(context);
+  guarded(run, () => run.setHandler(kind, name, handler, validator), () => undefined);
 }
 
 function emitStream(context: WorkflowContext, directive: Record<string, unknown>, what: string): void {
@@ -8024,7 +8045,8 @@ export class WorkflowContext {
    * handler was set, is taken first without opening a wait. Several waits
    * may be open at once; Native gives a signal to the newest open wait of
    * its name. With `timeout` (whole seconds) the wait resolves with `null`
-   * if no signal arrives in time.
+   * if no signal arrives in time. The workflow has to declare the signal in
+   * the `signals` of `defineWorkflow()`.
    *
    * ```ts
    * const approval = await ctx.waitForSignal(approve, { timeout: 86_400 });
@@ -8059,7 +8081,8 @@ export class WorkflowContext {
   /**
    * Handles each signal of this name Native applies outside a signal wait.
    * Signals that arrived before the handler was set are passed to it now, in
-   * order. A handler that throws fails the workflow.
+   * order. A handler that throws fails the workflow. The workflow has to
+   * declare the signal in the `signals` of `defineWorkflow()`.
    *
    * ```ts
    * const notes: string[] = [];

@@ -207,7 +207,7 @@ for (const mode of ['warm', 'cold'] as const) {
       const definition = defineWorkflow('test.local.signal', async (ctx) => {
         const [amount] = await ctx.waitForSignal('charge');
         return ctx.localActivity(charge, amount as number);
-      });
+      }, { signals: [defineSignal<[number]>('charge')] });
       const routes = localRoutes((request) => completed((request.arguments[0] as number) + 1));
       const { results, history } = await drive(definition as Definition, [(h) => h.signal('charge', [9])], runOptions(routes), mode);
       assert.equal(routes.requests.length, 1);
@@ -283,7 +283,7 @@ for (const mode of ['warm', 'cold'] as const) {
         order.push('scope');
         order.push(`charged ${await charged}`);
         return order;
-      });
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const sent: unknown[] = [];
       const { checkpoint } = routes;
@@ -311,7 +311,7 @@ for (const mode of ['warm', 'cold'] as const) {
         order.push('charged');
         await ctx.sleep(1);
         return order;
-      });
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const { results, history } = await drive(
         definition as Definition,
@@ -338,7 +338,7 @@ for (const mode of ['warm', 'cold'] as const) {
         await child.catch(() => order.push('child cancelled'));
         await ctx.sleep(1);
         return order;
-      });
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const { results, history } = await drive(
         definition as Definition,
@@ -365,7 +365,7 @@ for (const mode of ['warm', 'cold'] as const) {
         order.push('charged');
         await ctx.sleep(1);
         return order;
-      });
+      }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
       const { results, history } = await drive(
         definition as Definition,
@@ -478,7 +478,7 @@ for (const cancelled of ['run', 'scope'] as const) {
         return [charged, await ctx.waitForSignal(note, { timeout: 5 })];
       }
       return 'not cancelled';
-    }) as Definition;
+    }, { signals: [defineSignal<[]>('stop'), note] }) as Definition;
     // The first worker delivers the cancellation, and is lost before the activity ends.
     const { history } = await drive(definition, cancelled === 'run' ? [(h) => h.requestRunCancellation('stop')] : [(h) => void h.signal('stop'), () => undefined], runOptions(localRoutes(() => null)));
     history.events.length = history.events.findIndex(({ event_type }) => event_type === (cancelled === 'run' ? 'CooperativeCancellationDelivered' : 'CancellationScopeDelivered')) + 1;
@@ -513,7 +513,7 @@ for (const mode of ['warm', 'cold'] as const) {
         })
         .catch(() => undefined);
       return order;
-    });
+    }, { signals: [note] });
     const script = [(h: History) => h.complete(2, 'shipped'), (h: History) => void h.requestRunCancellation().signal('note', ['noted'])];
     const { results, history } = await drive(definition as Definition, script, runOptions(localRoutes((request) => completed(request.arguments[0]))), mode);
     for (const result of [results.at(-1), await replayed(definition as Definition, history)]) {
@@ -535,7 +535,7 @@ for (const mode of ['warm', 'cold'] as const) {
         await scope.sleep(5).catch(() => order.push('cancelled'));
       });
       return order;
-    });
+    }, { signals: [note] });
     const { results, history } = await drive(definition as Definition, [(h) => h.signal('note', ['noted'])], runOptions(localRoutes((request) => completed(request.arguments[0]))), mode);
     const live = results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: string[] }).result : results.at(-1);
     const replay = await replayed(definition as Definition, history);

@@ -33,7 +33,7 @@ function cancelRun(history: History): void {
 
 /** Drives `body` to its result and checks that every task's history replays. */
 async function outcome(body: (ctx: WorkflowContext) => Promise<unknown>, turns: Array<(history: History) => void>, mode: 'warm' | 'cold'): Promise<{ result: unknown; history: History }> {
-  const definition = defineWorkflow('test.shield', body);
+  const definition = defineWorkflow('test.shield', body, { signals: [defineSignal<[]>('test.stop')] });
   const { results, history } = await drive(definition, turns, undefined, mode);
   const last = results.at(-1);
   assert.equal(last?.outcome, 'completed', JSON.stringify(last));

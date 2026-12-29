@@ -259,19 +259,23 @@ const nextSteps: Record<string, Steps> = {
   },
 };
 
-const cancelledAhead = defineWorkflow('it.waits.cancelled-ahead', async (ctx, kind: string, first: boolean) => {
-  try {
-    if (!first) {
-      await ctx.sleep(1);
+const cancelledAhead = defineWorkflow(
+  'it.waits.cancelled-ahead',
+  async (ctx, kind: string, first: boolean) => {
+    try {
+      if (!first) {
+        await ctx.sleep(1);
+      }
+      await (nextSteps[kind] as Steps)(ctx);
+    } catch (error) {
+      await ctx.activity(echo, 'cleanup 1');
+      await ctx.activity(echo, 'cleanup 2');
+      throw error;
     }
-    await (nextSteps[kind] as Steps)(ctx);
-  } catch (error) {
-    await ctx.activity(echo, 'cleanup 1');
-    await ctx.activity(echo, 'cleanup 2');
-    throw error;
-  }
-  return 'finished';
-});
+    return 'finished';
+  },
+  signals,
+);
 
 /** Waits that settle within about a second, and the event that settles each. */
 const settling: Record<string, [Steps, string]> = {
