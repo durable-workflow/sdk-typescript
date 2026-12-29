@@ -15,7 +15,15 @@ if (application === 'uncaughtException') {
   process.on('uncaughtException', (error: Error & { code?: string }, origin) => console.log('application', error.code ?? error.message, origin));
 }
 const reasons: Record<string, unknown> = { error: new Error('boom'), string: 'text', undefined: undefined, object: { a: 1 } };
-for (const at of [5, 15]) {
-  setTimeout(() => void Promise.reject(reasons[reasonKind as string]), at);
+// One after the other, each a few turns of the event loop later, so the output doesn't depend on how fast the machine is.
+const later = async (): Promise<void> => {
+  for (let turn = 0; turn < 5; turn++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+for (let count = 0; count < 2; count++) {
+  await later();
+  void Promise.reject(reasons[reasonKind as string]);
 }
-setTimeout(() => console.log('still running'), 40);
+await later();
+console.log('still running');
