@@ -1161,10 +1161,20 @@ function reregistrationDelay(recovery: number): number {
   return Math.round(Math.min(MAX_REREGISTRATION_DELAY_MS, 1_000 * 2 ** Math.min(recovery - 2, 6)) * jitter);
 }
 
-/** The sequences of the operations that an accepted scope delivery cancelled, from its receipts. */
+const CANCELLATION_RECEIPT_FIELDS = ['activity_cancellations', 'timer_cancellations', 'wait_cancellations', 'child_cancellations'] as const;
+
+function hasCancellationReceipts(answer: Record<string, unknown>): boolean {
+  return CANCELLATION_RECEIPT_FIELDS.some((field) => Array.isArray(answer[field]));
+}
+
+/** The sequences of the operations that an accepted cancellation delivery cancelled, from its receipts. */
 function cancelledOperations(answer: Record<string, unknown>): ReadonlySet<number> {
-  const receipts = ['activity_cancellations', 'timer_cancellations', 'wait_cancellations'].flatMap((field) => (Array.isArray(answer[field]) ? (answer[field] as Record<string, unknown>[]) : []));
-  return new Set(receipts.filter((receipt) => receipt['fenced'] === true || receipt['cancelled'] === true).map((receipt) => receipt['sequence'] as number));
+  const receipts = CANCELLATION_RECEIPT_FIELDS.flatMap((field) => (Array.isArray(answer[field]) ? (answer[field] as Record<string, unknown>[]) : []));
+  return new Set(
+    receipts
+      .filter((receipt) => (receipt['fenced'] === true || receipt['cancelled'] === true) && typeof receipt['sequence'] === 'number')
+      .map((receipt) => receipt['sequence'] as number),
+  );
 }
 
 /**
@@ -3298,7 +3308,10 @@ export class Worker {
       }),
       deliverRunCancellation: async (request) => {
         const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
-        return { delivered: answer['delivered'] === true };
+        if (answer['delivered'] !== true) {
+          return { delivered: false };
+        }
+        return hasCancellationReceipts(answer) ? { delivered: true, cancelled: cancelledOperations(answer) } : { delivered: true };
       },
       runLocalActivity: async (request) => {
         // A refused renewal ends the claim. Without an answer, the local

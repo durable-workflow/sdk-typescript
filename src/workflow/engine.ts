@@ -1237,18 +1237,22 @@ function uncertainOperations(scope: ScopeState, boundary: Boundary, cancelled: R
   return [...scope.children].reduce((all, child) => (child.shieldParent ? all : [...all, ...uncertainOperations(child, boundary, cancelled)]), uncertain);
 }
 
-/** The open members of a group or selection, nested groups included, unless only one operation is open: its outcome ends the wait. */
-function uncertainMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
+/** The open members of a group or selection, nested groups included, excluding operations proved cancelled by delivery receipts, unless only one operation is open: its outcome ends the wait. */
+function uncertainMembers(combinator: CombinatorState, cancelled: ReadonlySet<number> | undefined): DurablePromise<unknown>[] {
   const operations = (current: CombinatorState): number => current.members.reduce((open, member) => open + (member.group !== null ? operations(member.group) : member.settled ? 0 : 1), 0);
-  return operations(combinator) > 1 ? openMembers(combinator) : [];
+  return operations(combinator) > 1 ? openMembers(combinator, cancelled) : [];
 }
 
-function openMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
+function openMembers(combinator: CombinatorState, cancelled: ReadonlySet<number> | undefined): DurablePromise<unknown>[] {
   return combinator.members.flatMap((member) => {
     if (member.settled) {
       return [];
     }
-    return member.group !== null ? [member.group.handle, ...openMembers(member.group)] : member.op !== null ? [member.op.promise] : [];
+    if (member.group !== null) {
+      const nested = openMembers(member.group, cancelled);
+      return nested.length === 0 ? [] : [member.group.handle, ...nested];
+    }
+    return member.op !== null && (member.op.seq === null || cancelled?.has(member.op.seq) !== true) ? [member.op.promise] : [];
   });
 }
 
@@ -6735,7 +6739,6 @@ class RunCore {
       if (routes?.deliverRunCancellation === undefined) {
         throw new Error("delivering the run's cancellation needs workflow-task routes");
       }
-      const uncertain = unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator);
       const answer = await routes.deliverRunCancellation({
         request_id: request.requestId,
         sequence,
@@ -6747,6 +6750,7 @@ class RunCore {
       if (!answer.delivered) {
         return 'released';
       }
+      const uncertain = unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator, answer.cancelled);
       if (await this.#readRecorded(uncertain)) {
         return 'recorded';
       }
