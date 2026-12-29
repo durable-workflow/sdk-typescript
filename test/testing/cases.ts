@@ -588,6 +588,23 @@ cases.push(
       await handle.cancel('stop');
     },
   },
+  ...(['the scope', 'the run'] as const).flatMap((what) => (['group', 'race'] as const).map((shape): Case => ({
+    name: `${what} is cancelled at a ${shape} with children in a scope`,
+    children: [waitingChild],
+    workflow: defineWorkflow(`env.${what === 'the run' ? 'run' : 'scope'}-cancelled-at-child-${shape}`, async (ctx) => {
+      const inScope = await attempt(() => ctx.cancellationScope(async (scope) => {
+        ctx.setSignalHandler(add, () => scope.cancel('enough'));
+        const child = scope.child(waitingChild, { cancellationPolicy: 'try_cancel' });
+        await (shape === 'group' ? scope.all([child, scope.child(waitingChild, { cancellationPolicy: 'abandon' }), scope.activity(slow)]) : scope.race({ child, limit: scope.sleep(600) }));
+      }));
+      await ctx.sleep(1); // the child closes first
+      return [inScope, await ctx.activity(greet, 'after')];
+    }, { signals: [add] }),
+    act: async (handle, reached) => {
+      await reached('ChildRunStarted', shape === 'group' ? 2 : 1);
+      await (what === 'the run' ? handle.cancel('stop') : handle.signal(add.name, 1));
+    },
+  }))),
   {
     name: 'the run is cancelled at a race of its own steps',
     workflow: defineWorkflow('env.race-cancelled', async (ctx) => {

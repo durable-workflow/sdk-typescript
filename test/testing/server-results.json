@@ -1281,6 +1281,156 @@
    "WorkflowCancelled"
   ]
  },
+ "the scope is cancelled at a group with children in a scope": {
+  "end": {
+   "result": [
+    {
+     "error": {
+      "message": "cancellation scope ID was cancelled",
+      "name": "CancelledError",
+      "reason": "enough",
+      "scope": "scope"
+     }
+    },
+    "hello after"
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "SignalReceived",
+   "SignalApplied",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "CancellationScopeDeliveryPrepared",
+   "ActivityCancelled",
+   "ChildCancellationRequested",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "TimerScheduled",
+   "ChildRunCancelled",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "the scope is cancelled at a race with children in a scope": {
+  "end": {
+   "result": [
+    {
+     "error": {
+      "message": "cancellation scope ID was cancelled",
+      "name": "CancelledError",
+      "reason": "enough",
+      "scope": "scope"
+     }
+    },
+    "hello after"
+   ]
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "SignalReceived",
+   "SignalApplied",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "CancellationScopeDeliveryPrepared",
+   "TimerCancelled",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "TimerScheduled",
+   "ChildRunCancelled",
+   "SelectionResolved",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCompleted"
+  ]
+ },
+ "the run is cancelled at a group with children in a scope": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "CooperativeCancellationRequested",
+   "CancellationScopeRequested",
+   "CancellationScopeDeliveryPrepared",
+   "ActivityCancelled",
+   "ChildCancellationRequested",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "CooperativeCancellationDelivered",
+   "TimerScheduled",
+   "ChildRunCancelled",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
+ "the run is cancelled at a race with children in a scope": {
+  "end": {
+   "error": {
+    "name": "WorkflowClosedError",
+    "message": "workflow ID closed as cancelled (cancelled)",
+    "status": "cancelled",
+    "closedReason": "cancelled"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "CooperativeCancellationRequested",
+   "CancellationScopeRequested",
+   "CancellationScopeDeliveryPrepared",
+   "TimerCancelled",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "CooperativeCancellationDelivered",
+   "TimerScheduled",
+   "ChildRunCancelled",
+   "SelectionResolved",
+   "TimerFired",
+   "ActivityScheduled",
+   "ActivityStarted",
+   "ActivityCompleted",
+   "WorkflowCancelled"
+  ]
+ },
  "the run is cancelled at a race of its own steps": {
   "end": {
    "error": {
