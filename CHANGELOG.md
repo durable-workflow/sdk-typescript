@@ -2,12 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- **A child workflow can be in a group or a race in a cancellation scope.** `scope.all()`,
+  `scope.allSettled()`, `scope.race()` and `scope.any()` take children now, also in a shield.
+  If the scope is cancelled, each child is treated as its `cancellationPolicy` says
+  ([#243](https://github.com/durable-workflow/sdk-typescript/issues/243)).
+- **`replay()` compares the arguments of child workflows too.** If changed code gives a recorded
+  child other arguments, the replay test fails and shows both values, as for an activity. Workers
+  do the same with `changedArguments: 'warn'` or `'block'`.
+
 ### Fixed
 
-- **Child workflows can now run in `all`, `allSettled`, `race`, and `any` inside a cancellation scope or shield**
-  ([#243](https://github.com/durable-workflow/sdk-typescript/issues/243)). Grouped child workflows inside a scope now
-  send `cancellation_scope_id` along with their group metadata, and scope or run cancellation reaches each member
-  according to its `cancellationPolicy`.
+- **After an outage, a worker is back within 5 seconds.** While the Server didn't answer, a
+  worker waited up to 30 seconds between two attempts, so it could stay idle that long after
+  the Server was back ([#248](https://github.com/durable-workflow/sdk-typescript/issues/248)).
 
 ## 0.8.0 - 2026-12-25
 
