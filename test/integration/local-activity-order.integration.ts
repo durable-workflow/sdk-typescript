@@ -18,7 +18,7 @@ const kid = defineWorkflow('it.order.kid', async () => 'kid');
 interface Shape {
   readonly run: (ctx: WorkflowContext, did: (what: string) => void) => Promise<unknown>;
   /** What happens while the local activity runs, or before it. */
-  readonly then: 'signal' | 'cancel' | 'cancel before';
+  readonly happens: 'signal' | 'cancel' | 'cancel before';
   /** The activities that run, in order. */
   readonly ran: string[];
   readonly recorded?: string;
@@ -28,7 +28,7 @@ const ready = (ctx: WorkflowContext) => ctx.condition('ready', () => true);
 
 const shapes: Record<string, Shape> = {
   'a true condition behind it in Promise.all, and a signal': {
-    then: 'signal',
+    happens: 'signal',
     ran: ['near', 'near first'],
     run: async (ctx, did) => {
       let first = '';
@@ -37,7 +37,7 @@ const shapes: Record<string, Shape> = {
     },
   },
   'a true condition behind it in Promise.all, and a cancellation': {
-    then: 'cancel',
+    happens: 'cancel',
     ran: ['near', 'cleanup'],
     run: async (ctx) => {
       await Promise.all([ctx.localActivity(near), ready(ctx)]);
@@ -45,7 +45,7 @@ const shapes: Record<string, Shape> = {
     },
   },
   'a true condition that is awaited before it, and a cancellation': {
-    then: 'cancel',
+    happens: 'cancel',
     ran: ['near', 'cleanup'],
     run: async (ctx) => {
       const started = ctx.localActivity(near);
@@ -55,7 +55,7 @@ const shapes: Record<string, Shape> = {
     },
   },
   'a child behind it and the end of the workflow, and a cancellation': {
-    then: 'cancel',
+    happens: 'cancel',
     ran: ['near'],
     recorded: 'ChildWorkflowScheduled',
     run: async (ctx) => {
@@ -64,7 +64,7 @@ const shapes: Record<string, Shape> = {
     },
   },
   'a step that a shield started before it, in a cancelled run': {
-    then: 'cancel before',
+    happens: 'cancel before',
     ran: ['near', 'cleanup'],
     run: async (ctx) => {
       const started = await ctx.cancellationShield(async () => {
@@ -78,7 +78,7 @@ const shapes: Record<string, Shape> = {
     },
   },
   'a true condition beside it, in a cancelled run': {
-    then: 'cancel before',
+    happens: 'cancel before',
     ran: ['cleanup'],
     run: async (ctx) => {
       await ctx.cancellationShield(() => ctx.sleep(3));
@@ -129,11 +129,11 @@ describe('local activities beside other steps against a real Native Server', { s
         await withWorker({ taskQueue, workflows: [flow, kid], activities, stickyCacheSize }, async () => {
           await registered(taskQueue);
           const handle = await client().start(flow, { workflowId: unique('order'), taskQueue, args: [name] });
-          await (shape.then === 'cancel before' ? pause(1000) : running);
-          await (shape.then === 'signal' ? handle.signal(poke) : handle.cancel('stop'));
+          await (shape.happens === 'cancel before' ? pause(1000) : running);
+          await (shape.happens === 'signal' ? handle.signal(poke) : handle.cancel('stop'));
           await handle.result({ signal: AbortSignal.timeout(40_000) }).catch(() => undefined);
           const { status } = await handle.describe();
-          assert.ok(status === 'completed' || (shape.then !== 'signal' && status === 'cancelled'), `the run is ${String(status)}`);
+          assert.ok(status === 'completed' || (shape.happens !== 'signal' && status === 'cancelled'), `the run is ${String(status)}`);
           assert.deepEqual(ran, shape.ran);
           const events = (await handle.history()) as unknown as HistoryEvent[];
           assert.ok(shape.recorded === undefined || events.some(({ event_type }) => event_type === shape.recorded), `history has no ${String(shape.recorded)}`);
