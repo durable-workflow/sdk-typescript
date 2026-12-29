@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type LocalActivityReport, replay, type Step, type WorkflowContext, type WorkflowDefinition, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type LocalActivityReport, replay, type Step, type WorkflowContext, type WorkflowDefinition, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
@@ -262,4 +262,127 @@ test('a worker that takes over a task sends nothing again when the run is cancel
   };
   const { results } = await drive(definition, [() => undefined], options({ routes }), 'cold', undefined, history);
   assert.deepEqual(results.map(sent), [['1 record_local_activity'], ['2 record_local_activity']]);
+});
+
+describe('what happens while a local activity runs', () => {
+  /** Runs `body` with routes that record at once, as the Server does, and checks that a replay goes the same way. */
+  async function play(body: (ctx: WorkflowContext, say: Say) => Promise<unknown>, { script, during }: { script: Array<(history: History) => unknown>; during: (history: History) => unknown }): Promise<string[]> {
+    const runs: string[][] = [];
+    const definition = defineWorkflow(
+      'test.meanwhile',
+      async (ctx) => {
+        const order: string[] = [];
+        runs.push(order);
+        ctx.setSignalHandler(note, () => void order.push('note'));
+        await body(ctx, (what) => order.push(what));
+      },
+      { signals: [note] },
+    ) as Definition;
+    const history = new History({ whole: true });
+    const record = (step: object): void => {
+      history.record([{ kind: 'route', ...step } as Step]);
+    };
+    let scopes = 0;
+    let ran = 0;
+    const routes: WorkflowTaskRoutes = {
+      ...stubRoutes(),
+      openScope: (request) => {
+        const scope_id = `scope-${++scopes}`;
+        record({ route: 'cancellation-scopes/open', scope_id, ...request });
+        return { scope_id };
+      },
+      checkpoint: (request) => {
+        record({ route: 'cancellation-scopes/checkpoint', ...request, commands: request.commands.map((command, index) => ({ sequence: request.start_sequence + index, command })) });
+      },
+      deliverRunCancellation: (request) => {
+        record({ route: 'deliver-cancellation', ...request });
+        return { delivered: true };
+      },
+      recordedSince: (known) => history.events.slice(known),
+      async runLocalActivity(): Promise<LocalActivityReport> {
+        await new Promise((resolve) => setImmediate(resolve));
+        if (++ran === 1) {
+          during(history);
+        }
+        return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
+      },
+    };
+    const run = new WorkflowRun(definition, options());
+    let live: string[] = [];
+    for (const next of [...script, () => undefined]) {
+      const start = history.handOut();
+      const result = await run.activate(history.events.slice(), start, routes);
+      assert.ok(result.outcome === 'open' || result.outcome === 'completed', JSON.stringify(result));
+      history.record(result.steps.filter(({ kind }) => kind === 'command'));
+      live = [...(runs[0] as string[])];
+      const again = await replay(definition, history.events);
+      // A replay already sees what happened during the task, so it can be further on.
+      assert.ok(again.outcome === 'open' || again.outcome === 'completed', JSON.stringify(again));
+      assert.deepEqual((runs.at(-1) as string[]).slice(0, live.length), live, 'a replay goes another way');
+      if (result.outcome === 'completed') {
+        break;
+      }
+      next(history);
+    }
+    run.dispose();
+    return live;
+  }
+
+  // The task that opens a scope delivers the cancellation itself, and doesn't know that the step has ended.
+  // Without a scope, the next task goes on, and that one knows.
+  for (const [place, expected] of [['a scope', 'cancelled'], ['the workflow itself', 'done']] as const) {
+    test(`a step ends that the cancelled run then awaits in ${place}: it is ${expected} there, also in a replay`, async () => {
+      const live = await play(
+        async (ctx, say) => {
+          const step = ctx.activity(work, 'started');
+          step.ignore();
+          await ctx.cancellationShield(async () => {
+            await ctx.sleep(1);
+            await ctx.localActivity(near);
+          });
+          try {
+            await (place === 'a scope' ? ctx.cancellationScope(async () => await step) : step);
+            say('done');
+          } catch (error) {
+            say(error instanceof CancelledError ? 'cancelled' : String(error));
+          }
+        },
+        { script: [(h) => (cancel(h), h.fire(2)), () => undefined], during: (h) => h.complete(1, 'done') },
+      );
+      assert.deepEqual(live, [expected]);
+    });
+  }
+
+  test('signals that arrive before a scope opens in the next task are handled before a local activity in front of the scope ends', async () => {
+    const live = await play(
+      async (ctx, say) => {
+        const first = await ctx.cancellationScope(async (scope) => scope);
+        first.cancel('enough');
+        const started = ctx.localActivity(near).then(() => say('near'));
+        await ctx.cancellationScope(async (scope) => {
+          say('scope');
+          await started;
+          await scope.sleep(60);
+        });
+      },
+      { script: [(h) => h.signal('test.note'), (h) => h.signal('test.note')], during: () => undefined },
+    );
+    assert.ok(live.includes('near') && live.includes('note'), JSON.stringify(live));
+  });
+
+  test('signals that arrive before a scope opens in the next task are handled before the steps in it', async () => {
+    const live = await play(
+      async (ctx, say) => {
+        const first = await ctx.cancellationScope(async (scope) => scope);
+        first.cancel('enough');
+        await ctx.cancellationScope(async (scope) => {
+          await ctx.sideEffect(() => 1);
+          say('side effect');
+          await scope.sleep(60);
+        });
+      },
+      { script: [(h) => h.signal('test.note'), (h) => h.signal('test.note')], during: () => undefined },
+    );
+    assert.deepEqual(live, ['note', 'side effect', 'note']);
+  });
 });

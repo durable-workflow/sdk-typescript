@@ -19,6 +19,11 @@ cancellation scope before the update can fail its replay as nondeterministic.
   task fails and names the signal. Add it to the `signals` of `defineWorkflow()` and start the run
   again: a run keeps the signals that were declared when it started.
 
+- **`cancelLosers()` throws for a losing child workflow, group or signal in every case.** For a
+  child it threw only while the child ran, so the workflow could go one way or the other, and for
+  a signal it did nothing. To cancel a child, run the race in a cancellation scope with
+  `scope.race()` and call `scope.cancel()`. A signal wait needs no cancellation.
+
 ### Added
 
 - **A child workflow can be in a group or a race in a cancellation scope.** `scope.all()`,
@@ -70,6 +75,12 @@ cancellation scope before the update can fail its replay as nondeterministic.
   If the workflow ran a local activity, recorded a side effect or passed a condition that was
   already true in between, or if a signal ended a condition in the shield, the cancellation didn't
   arrive, and the run waited until the step ended by itself. The cancellation arrives right away now.
+- **A signal that arrives before a cancellation scope opens keeps its place in a replay.** If the
+  scope opened behind `scope.cancel()`, a replay could run the signal's handler at another point,
+  and the run could then stop as nondeterministic.
+- **A worker that stood still starts nothing that another worker already has.** If its process was
+  paused for longer than a lease, for example with a virtual machine, it could start an activity or
+  a local activity once more after it woke up. Now it looks first whether the lease still lasts.
 - **After an outage, a worker is back within 5 seconds.** While the Server didn't answer, a
   worker waited up to 30 seconds between two attempts, so it could stay idle that long after
   the Server was back ([#248](https://github.com/durable-workflow/sdk-typescript/issues/248)).

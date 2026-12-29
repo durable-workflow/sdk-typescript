@@ -142,7 +142,7 @@ is explicit, as in Go.
 | `ctx.allSettled(members)` | All-group, `settle`. Resolves to `PromiseSettledResult`s in member order. |
 | `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:<size>`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. Members may be activities, timers, children, signal waits, conditions, or a `ctx.all()` of children; the pair must be one the Server admits (activity+timer, child+signal, child+condition, group+signal, group+condition, signal+signal, child+timer, group+timer, timer+condition), and any other pair is refused with `unsupported_selection_shape` before anything is sent. See [Waits as combinator members](#waits-as-combinator-members). |
 | `ctx.any({ a, b })` | Selection that settles on the first success. When every member fails it rejects with an `AggregateError` in member order. |
-| `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition and a losing signal wait need no cancellation; an open losing child or child group throws a `TypeError`, because Native cancels only activity and timer losers. |
+| `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition needs no cancellation. A losing child, child group or signal throws a `TypeError`, also if it has ended or never started, because Native cancels only activity and timer losers. To cancel a child, run the race in a cancellation scope and cancel the scope. |
 | `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason, { cleanupTimeoutSeconds })` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
 | `ctx.cancellationShield(body)` | Nothing. It holds back `deliver-cancellation`; see [Sagas](#sagas). |
 | `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). A retry policy sends only what it names, and the Server fills in the rest: no limit on attempts, and waits of 1, 2, 4 and so on up to 100 seconds. |
@@ -460,10 +460,11 @@ member that ends, also by a failure. A signal for the other member still
 arrives, but a condition's wait is over, so the engine opens the condition
 again as a wait of its own, right after the failure.
 
-A scope that opens behind `scope.cancel()` opens in the next task. A task that
-ends there first handles the updates it got, because Native refuses a
-completion that leaves one without an answer. History then has the answer
-before the scope's opening, and a replay handles the update at the same point.
+A scope opens once all that history has before it has reached the workflow, and
+once the local activities and true conditions called before it have ended. A
+scope that opens behind `scope.cancel()` opens in the next task. The signals and
+updates that come before that are handled before the scope opens, and a replay
+does it in the same order.
 
 If the workflow waits for nothing in the scope, but steps of the scope still
 run, the engine delivers the cancellation at the first of these steps, also if
@@ -505,31 +506,36 @@ the wait: when the work has stopped, the engine asks again and the workflow sees
 the cancellation at that wait
 (https://github.com/durable-workflow/sdk-typescript/issues/140).
 
+**One order for the first run and every replay.** History alone decides what the
+workflow is told next, in the first run as in a replay:
+
+- **After a delivery,** the worker reads the events recorded since the task
+  began, and the run goes on from them, the delivery included
+  (`recordedSince()`). An outcome can be recorded while the task delivers, and
+  only history says which came first. If the read fails, the task fails, and the
+  next attempt replays from the recorded delivery; no command was sent before
+  (https://github.com/durable-workflow/sdk-typescript/issues/120).
+- **What a task ends itself,** a local activity or a condition that is true,
+  comes once the workflow has all that its task had read (`#dueEnd()`). In the
+  task itself that is the whole history. In a replay the `history_sequence` of
+  the recorded condition says how much it was, and what was recorded while the
+  task ran comes later.
+
+Only the first run decides when to ask for a delivery, because a replay can't: it
+finds the delivery in history. The request can't contradict the replay, as the
+run takes the order from history again right after it. `WorkflowTestEnvironment`
+has no `recordedSince()`, because nothing happens beside a task there.
+
 **An outcome recorded before the delivery.** Native refuses a delivery only at a
 wait that closed before the request. An activity, a timer or a child can
 therefore finish while the task that delivers is running, and history then lists
-the outcome before the delivery. A delivery, of a scope or of the run, names the
-wait the workflow was held at, so replay applies it before an outcome that would
-have ended that wait. An outcome that leaves a group open keeps its place in
-history, because the workflow may have read that member by itself. Times aren't
-used, as Server nodes can have different clocks.
-
-History can't tell whether the delivering task saw such a member, if it
-finished during the delivery itself. So the live run follows history: after a
-delivery, the worker reads the events recorded since the task began, and the
-run replays them, the delivery included. It does that only when the difference
-can matter:
-
-- Workflow code looks at a member by itself, before the delivery or after it.
-  A plain `await ctx.all([...])` never reads.
-- The Server's answer doesn't show that the delivery cancelled this member. For
-  a scope it does, so a scope reads only if a member did finish. The answer for
-  a run doesn't say it, so there each such delivery reads once.
-
-If no code looks, the run compares the history that comes with its next task,
-and replays cold if a member finished first. If the read fails, the task fails
-and the next attempt replays from the recorded delivery; no command was sent
-before (https://github.com/durable-workflow/sdk-typescript/issues/120).
+the outcome before the delivery. The task didn't know of it, so the run leaves it
+out, and the step is still open when the delivery comes (`#endedUnseen()`). It
+makes no difference whether the workflow waited there already, or only later, for
+example behind a local activity. An outcome that leaves a group open keeps its
+place, because the workflow may have read that member by itself. A signal isn't
+left out: it goes to the next wait (`#deliveryBefore()`). Times aren't used, as
+Server nodes can have different clocks.
 
 **The run's own cancellation.** `handle.cancel()` records
 `CooperativeCancellationRequested`. The engine delivers it at the root

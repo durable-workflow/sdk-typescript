@@ -442,12 +442,7 @@ describe('a signal applied after the activity that leads to the wait', () => {
       const again = async (ctx: WorkflowContext): Promise<unknown> => {
         const keys: string[] = [];
         for (let races = 0; races < 2; races++) {
-          const winner = await ctx.race({ work: ctx.child('work'), go: ctx.waitForSignal(go) });
-          keys.push(winner.key);
-          if (winner.key === 'go') {
-            // The Server doesn't know this winner, and refuses to cancel its loser.
-            winner.cancelLosers();
-          }
+          keys.push((await ctx.race({ work: ctx.child('work'), go: ctx.waitForSignal(go) })).key);
         }
         return [...keys, await ctx.activity(ship)];
       };

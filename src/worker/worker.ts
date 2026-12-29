@@ -1161,12 +1161,6 @@ function reregistrationDelay(recovery: number): number {
   return Math.round(Math.min(MAX_REREGISTRATION_DELAY_MS, 1_000 * 2 ** Math.min(recovery - 2, 6)) * jitter);
 }
 
-/** The sequences of the operations that an accepted scope delivery cancelled, from its receipts. */
-function cancelledOperations(answer: Record<string, unknown>): ReadonlySet<number> {
-  const receipts = ['activity_cancellations', 'timer_cancellations', 'wait_cancellations'].flatMap((field) => (Array.isArray(answer[field]) ? (answer[field] as Record<string, unknown>[]) : []));
-  return new Set(receipts.filter((receipt) => receipt['fenced'] === true || receipt['cancelled'] === true).map((receipt) => receipt['sequence'] as number));
-}
-
 /**
  * A worker for one task queue. Call `run()` and abort its signal to stop.
  *
@@ -2360,10 +2354,19 @@ export class Worker {
   }
 
   async #handleActivityDelivery(delivery: ActivityDelivery): Promise<void> {
-    const task = delivery.task.admission_required === true ? await this.#confirm(delivery) : delivery.task;
-    if (task !== null) {
-      await this.#handleActivityTask(this.#leased(task, delivery.receivedAt, delivery.answer));
+    const confirmed = delivery.task.admission_required === true ? await this.#confirm(delivery) : delivery.task;
+    if (confirmed === null) {
+      return;
     }
+    const task = this.#leased(confirmed, delivery.receivedAt, delivery.answer);
+    if (performance.now() >= this.#claimEnds(task)) {
+      this.#logger.warn?.('an activity did not start, because this process stood still until its lease had ended; the Server gives it to a worker again', {
+        taskId: task.task_id,
+        activityType: task.activity_type,
+      });
+      return;
+    }
+    await this.#handleActivityTask(task);
   }
 
   /**
@@ -3272,7 +3275,7 @@ export class Worker {
           for (let attempt = 0; ; attempt++) {
             const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', body);
             if (answer['delivered'] === true) {
-              return { delivered: true, cancelled: cancelledOperations(answer) };
+              return { delivered: true };
             }
             if (answer['reason'] !== STOP_PENDING || Date.now() >= deadline) {
               this.#logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason: answer['reason'] });
@@ -3429,11 +3432,15 @@ export class Worker {
       if (this.#graceOver) {
         throw new LocalClaimLost('the worker is shutting down');
       }
+      const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
       await claim.renew();
+      if (performance.now() >= this.#claimEnds(task)) {
+        // This process stood still, and another worker may have the task by now. The Server knows.
+        await claim.renew();
+      }
       if (claim.stops()) {
         return null;
       }
-      const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
       const startedAt = Date.now();
       const attempt: LocalAttempt | null =
         total !== null && startedAt >= total

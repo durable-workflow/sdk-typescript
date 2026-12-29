@@ -606,6 +606,18 @@ describe('A request that a workflow task needs before it goes on', () => {
         server.handlers.set(other.path, () => other.answer);
       }
       script(server, path, () => outage(), lost, () => answer);
+      // After a delivery the worker goes on from what history has then.
+      server.handlers.set('/history', () => {
+        const all: Array<[string, Record<string, unknown>]> = [['WorkflowStarted', {}], ...events];
+        const [run] = server.calls('/deliver-cancellation');
+        const [scope] = server.calls('/cancellation-scopes/deliver');
+        if (run !== undefined) {
+          all.push(['CooperativeCancellationDelivered', { ...run.body, workflow_command_id: 'c1' }]);
+        } else if (scope !== undefined) {
+          all.push(['CancellationScopeDeliveryPrepared', scope.body], ['CancellationScopeDelivered', scope.body]);
+        }
+        return { status: 200, body: { history_events: all.map(([event_type, payload], index) => ({ sequence: index + 1, event_type, payload })), next_history_page_token: null } };
+      });
       const flow = defineWorkflow('test.local', async (ctx) => {
         if (!withoutLocal) {
           await ctx.localActivity(charge);
