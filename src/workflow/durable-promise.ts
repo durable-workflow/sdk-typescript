@@ -46,6 +46,9 @@ export function lineOf(call: CallSite): string | null {
 
 type Listener = (fulfilled: boolean, value: unknown) => void;
 
+/** Gets the reason of a rejected promise that workflow code reads, and calls `goOn` when the code may have it. */
+type LateRead = (reason: unknown, goOn: () => void) => void;
+
 const PENDING = 0;
 const FULFILLED = 1;
 const REJECTED = 2;
@@ -61,6 +64,7 @@ let orderInternal: (promise: DurablePromise<unknown>) => { made: number; passed:
 /** Counts promises made and awaits passed, to tell which came first. */
 let clock = 0;
 let misuseInternal: (promise: DurablePromise<unknown>) => { ignored: boolean; reads: readonly MisRead[] };
+let onLateReadInternal: (promise: DurablePromise<unknown>, listener: LateRead) => void;
 let onTextInternal: (promise: DurablePromise<unknown>, listener: () => void) => void;
 
 /**
@@ -82,6 +86,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
   #ignored = false;
   #reads: MisRead[] = [];
   #onText: (() => void) | null = null;
+  #onLateRead: LateRead = (_reason, goOn) => goOn();
 
   /** Always `DurablePromise`. */
   get [Symbol.toStringTag](): string {
@@ -121,7 +126,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
       if (this.#state === FULFILLED) {
         resolve(this.#value as T);
       } else if (this.#state === REJECTED) {
-        reject(this.#value);
+        this.#onLateRead(this.#value, () => reject(this.#value));
       } else if (this.#reactions !== null) {
         this.#reactions.push({ resolve: resolve as (value: unknown) => void, reject });
       }
@@ -207,6 +212,9 @@ export class DurablePromise<T> implements PromiseLike<T> {
     };
     orderInternal = (promise) => ({ made: promise.#made, passed: promise.#passed });
     misuseInternal = (promise) => ({ ignored: promise.#ignored, reads: promise.#reads });
+    onLateReadInternal = (promise, listener) => {
+      promise.#onLateRead = listener;
+    };
     onTextInternal = (promise, listener) => {
       promise.#onText = listener;
     };
@@ -258,6 +266,11 @@ export function misuse(promise: DurablePromise<unknown>): { ignored: boolean; re
 /** Calls `listener` when workflow code makes text from the promise. */
 export function onText(promise: DurablePromise<unknown>, listener: () => void): void {
   onTextInternal(promise, listener);
+}
+
+/** Asks `listener` when workflow code reads the promise after it was rejected. */
+export function onLateRead(promise: DurablePromise<unknown>, listener: LateRead): void {
+  onLateReadInternal(promise, listener);
 }
 
 /** Calls `onObserved` whenever workflow code or a combinator starts to observe the promise; null stops that. */

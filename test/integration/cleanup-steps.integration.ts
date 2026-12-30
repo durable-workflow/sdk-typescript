@@ -246,7 +246,8 @@ describe('a cleanup that is still going on', { skip }, () => {
       await during(kind, 5, async (handle, events) => {
         await assert.rejects(handle.result());
         const recorded = await events();
-        assert.equal(recorded.at(-1)?.event_type, 'WorkflowCancelled');
+        // The activity stops when the run ends, and its confirmation can come after the last event.
+        assert.equal(recorded.findLast(({ event_type }) => event_type !== 'ActivityCancellationAcknowledged')?.event_type, 'WorkflowCancelled');
         assert.equal(recorded.some(({ event_type, payload }) => event_type === 'ActivityScheduled' && payload['activity_type'] === 'it.cleanup.quick' && Number(payload['sequence']) > 3), false);
         assert.equal((await handle.describe()).raw['closed_reason'], 'cleanup_timed_out');
         await replays(openFlow, handle, 'open');
@@ -264,13 +265,12 @@ describe('a cleanup that is still going on', { skip }, () => {
   }
 
   for (const cache of [true, false]) {
-    test(`a scope that opens before the run's own cancellation is delivered can be cancelled${cache ? '' : ', replayed in every task'}`, { timeout: 60_000 }, async () => {
+    test(`a cleanup after a scope opens a scope and cancels it${cache ? '' : ', replayed in every task'}`, { timeout: 60_000 }, async () => {
       const taskQueue = unique('cleanup-inherits');
       const ran: string[] = [];
       const definition = defineWorkflow('it.cleanup.inherits', async (ctx) => {
         const givenUp = (error: unknown): void => assert.ok(error instanceof CancelledError);
         await ctx.cancellationScope((scope) => scope.sleep(600)).catch(givenUp);
-        // The Server cancels this scope with the run as soon as it opens.
         await ctx
           .cancellationScope(async (scope) => {
             await scope.condition('true', () => true);
@@ -278,8 +278,7 @@ describe('a cleanup that is still going on', { skip }, () => {
             await scope.sleep(600);
           })
           .catch(givenUp);
-        await ctx.cancellationShield(() => ctx.activity(quick, 'cleanup'));
-        await ctx.sleep(600);
+        await ctx.activity(quick, 'cleanup');
       });
       const activities = [
         implementActivity(quick, async (_ctx, label) => {
@@ -294,7 +293,7 @@ describe('a cleanup that is still going on', { skip }, () => {
         await assert.rejects(handle.result());
         assert.deepEqual(ran, ['cleanup']);
         assert.equal((await history(taskQueue, String(handle.runId))).at(-1)?.event_type, 'WorkflowCancelled');
-        await replays(definition as unknown as typeof flow, handle, 'failed');
+        await replays(definition as unknown as typeof flow, handle, 'completed');
       });
     });
   }

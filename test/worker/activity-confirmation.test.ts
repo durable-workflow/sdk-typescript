@@ -114,6 +114,24 @@ describe('An activity that the Server only reserved', () => {
     assert.equal(new Set(requests).size, 1);
   });
 
+  test("doesn't run when the worker stood still until the confirmed lease had ended", async () => {
+    const server = reserving();
+    server.activityTasks.push(reserved());
+    server.handlers.set('/admit', (body) => granted(body, { lease_expires_at: inMs(300) }));
+    const fetch: typeof server.fetch = async (url, init) => {
+      const answer = await server.fetch(url, init);
+      if (url.endsWith('/admit')) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      }
+      return answer;
+    };
+    const { starts } = await during(server, async () => {
+      await server.until('/admit');
+      await settle();
+    }, { fetch });
+    assert.equal(starts, 0);
+  });
+
   test("isn't asked for again once the reservation has ended", async (t) => {
     // The pauses are random: 125, 250 and 500 ms now, so the third request would come after the end.
     t.mock.method(Math, 'random', () => 0.5);

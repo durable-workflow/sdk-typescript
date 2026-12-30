@@ -1,13 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 - 2026-12-30
 
-### Check your code for this
+This version needs Durable Workflow Server 3.81.0 or later. Let the open runs finish, stop the
+workers, update the Server, then start the workers with this version. A run that was cancelled in a
+cancellation scope before the update can fail its replay as nondeterministic.
 
+### Check your code for these
+
+- **A cleanup after a cancellation scope runs when the whole run is cancelled, also without a
+  shield.** The scope's error and the run's cancellation now arrive together, outside the outermost
+  scope. Before, the run's came at the next step, so the first step of the cleanup never started.
+  **Code that catches the scope's error and goes on isn't interrupted any more,** and its next
+  steps run as cleanup until the workflow ends or the cleanup's time is over. Check
+  `ctx.signal.aborted` first if you go on with other work.
 - **A workflow has to declare the signals that it waits for or handles.** The Server refuses a
   signal that no worker declares, so a wait for one never ended, without a word. Now the workflow
   task fails and names the signal. Add it to the `signals` of `defineWorkflow()` and start the run
   again: a run keeps the signals that were declared when it started.
+- **`cancelLosers()` throws for a losing child workflow, group or signal in every case.** For a
+  child it threw only while the child ran, so the workflow could go one way or the other, and for
+  a signal it did nothing. To cancel a child, run the race in a cancellation scope with
+  `scope.race()` and call `scope.cancel()`. A signal wait needs no cancellation.
 
 ### Added
 
@@ -19,8 +33,87 @@
   child other arguments, the replay test fails and shows both values, as for an activity. Workers
   do the same with `changedArguments: 'warn'` or `'block'`.
 
+### Changed
+
+- **A scope's `CancelledError` says whether the run was cancelled.** Its `cancellationCause` and
+  `request` are set then, and null if only the scope was cancelled.
+- **A cancelled run has its cleanup, also if a worker is gone.** With
+  `wait_cancellation_completed`, the workflow waited for an activity or a child until the cleanup
+  time was over, and the cleanup was lost. Server 3.81.0 ends that wait in time. **The activity or
+  the child can still run during the cleanup then.** If they must not overlap, let the activity
+  send heartbeats and give it a `heartbeatTimeout`.
+- **All steps of an `allSettled` or `any` stop at once when the run is cancelled,** also if one of
+  them has already failed. Before, one of the open steps stopped at once and the others when the
+  run ended.
+
 ### Fixed
 
+- **A local activity beside other steps no longer breaks a run.** This happened if the workflow
+  didn't await the local activity at once, for example in a `Promise.all` with a condition that was
+  already true ([#191](https://github.com/durable-workflow/sdk-typescript/issues/191)):
+  - If a signal arrived or a child ended while the local activity ran, a replay went on from the
+    two in another order. The run could then stop as nondeterministic after a worker restart. Now
+    both end in the order of the calls, so a condition can wait for a local activity that was
+    called before it.
+  - If the run was cancelled while the local activity ran, the run stood still, the local activity
+    ran twice, or a child that was started after it never started. Now the task ends right behind
+    the local activity, and the next one goes on from there.
+  - If a worker took over such a task and the run was cancelled then, the worker sent steps again that
+    history already had, and the Server refused them.
+  - If the run was cancelled in a shield, a cancellation could arrive at a step that was started
+    before the local activity, and no replay could follow. It arrives with the next task now.
+- **A step that ends at the moment when a cancellation arrives no longer breaks the replay.** The
+  workflow didn't see its result, but a replay did.
+  The same happened if a step ended right after the cancellation of a run arrived, while the task
+  still went on from a condition that was already true. The replay saw the two in the other order.
+- **`scope.cancel()` reaches the steps of a scope that the workflow has left.** If they were awaited
+  in a shield, the cancellation waited for the end of the shield, so nothing stopped them. If the
+  workflow awaited one in another scope after the run was cancelled, the run stood still and lost
+  its cleanup.
+- **A cancellation scope can open after `scope.cancel()` if the run was cancelled just before.** It
+  was refused, and the run stood still.
+- **A run no longer stands still when a cancelled scope's open step is awaited after a shield.**
+  If the workflow ran a local activity, recorded a side effect or passed a condition that was
+  already true in between, or if a signal ended a condition in the shield, the cancellation didn't
+  arrive, and the run waited until the step ended by itself. The cancellation arrives right away now.
+- **A cancellation stops what still runs of a group or a race that has ended.** If one step of
+  `ctx.all()` failed and the workflow then called `scope.cancel()`, the other steps ran on beside
+  the cleanup. The same happened to a group of children that had lost a race. A workflow that
+  waited for them, in a scope or in a run that was cancelled, went on only when they had ended.
+  If a run was cancelled at an open race with such a group, awaiting the group gave a
+  `ChildWorkflowFailure` and not the cancellation.
+- **A scope that opens in a cancelled scope no longer stops the run.** If a step of the cancelled
+  scope ended before the next task, the worker asked the Server to open the new scope too late. The
+  Server refused it on every attempt, and the run stood still, also when it was cancelled. Now such
+  a scope is cancelled with the one around it. With `shieldParent: true` it opens outside of it.
+- **A step that starts in a cancelled scope no longer stops the run.** The worker stops the steps
+  that still run in a cancelled scope. If another step ended while it asked the Server to, and the
+  workflow then started one more step in that scope, the Server refused this step on every attempt.
+  Now the step isn't sent, and ends with a `CancelledError` like the others.
+- **A signal that arrives before a cancellation scope opens keeps its place in a replay.** If the
+  scope opened behind `scope.cancel()`, a replay could run the signal's handler at another point,
+  and the run could then stop as nondeterministic.
+- **A worker that stood still starts nothing that another worker already has.** If its process was
+  paused for longer than a lease, for example with a virtual machine, it could start an activity or
+  a local activity once more after it woke up. Now it looks first whether the lease still lasts.
+- **Two checkpoints of one task no longer stop the run.** If a task answered an update or passed a
+  condition, delivered the cancellation of a scope and then opened another scope, it sent two
+  checkpoints with the same ID. The Server refused the second one on every attempt, and the run
+  stood still.
+- **A cancellation isn't delivered at a signal wait that has ended.** If two waits for the same signal
+  raced, a second signal ended the wait that had lost. If the workflow then cancelled the scope and
+  went on in a shield, the worker delivered the cancellation at that wait, and the Server refused
+  the task.
+- **An update that arrives while a scope waits for its child no longer blocks the run.** The worker gave
+  the task back without the update's answer, which the Server doesn't take. The run then waited
+  until the task's lease was over. Now the worker keeps the task and waits for the child.
+- **A local activity beside a race with a condition no longer runs twice.** If the race's other member
+  ended while the task ran the activity, the Server refused the task. The next one ran the activity
+  again, and the other member had won. Now the worker has the condition recorded before the activity
+  starts.
+- **A cleanup in `scope.cancellationScope(…, { shieldParent: true })` runs also in a scope that is
+  cancelled already.** It got the scope's cancellation again, and nothing in it ran. It opens in the
+  nearest scope around it that isn't cancelled now.
 - **After an outage, a worker is back within 5 seconds.** While the Server didn't answer, a
   worker waited up to 30 seconds between two attempts, so it could stay idle that long after
   the Server was back ([#248](https://github.com/durable-workflow/sdk-typescript/issues/248)).

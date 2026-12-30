@@ -258,6 +258,37 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
+  test('a worker that stood still until its lease had ended asks again before it starts anything', async () => {
+    const server = new FakeServer();
+    let calls = 0;
+    let renewals = 0;
+    server.handlers.set('/heartbeat', (_body, path) => {
+      if (!path.startsWith('/worker/workflow-tasks/')) {
+        return undefined;
+      }
+      const now = Date.now();
+      return ++renewals === 1
+        ? { status: 200, body: { renewed: true, lease_expires_at: new Date(now + 300).toISOString(), server_time: new Date(now).toISOString() } }
+        : { status: 409, body: { reason: 'lease_owner_mismatch', message: 'another worker has the task' } };
+    });
+    // The process stands still right after the Server's answer.
+    const fetch: typeof server.fetch = async (url, init) => {
+      const answer = await server.fetch(url, init);
+      if (/workflow-tasks\/[^/]+\/heartbeat$/.test(url) && renewals === 1) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      }
+      return answer;
+    };
+    const definition = defineWorkflow('test.local.frozen', async (ctx) => ctx.localActivity(charge, 'x'));
+    server.workflowTasks.push(startTask('r7f', 'test.local.frozen'));
+    await running(worker(server, { fetch, workflows: [definition], activities: [implementActivity(charge, async (_ctx, _name) => String(++calls))] }), async () => {
+      await server.until('/worker/workflow-tasks/wt-r7f-1/heartbeat', 2);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(calls, 0);
+      assert.equal(server.calls('/complete').length, 0);
+    });
+  });
+
   describe('a run that is cancelled during the task', () => {
     /** Runs the workflow's first task. The renewal after the first `calls` of the activity carries the cancellation. Returns what the worker sent. */
     const cancelledAfter = async (name: string, calls: number, body: (ctx: WorkflowContext) => PromiseLike<unknown>, run: (signal: AbortSignal, name: string) => Promise<string>) => {

@@ -1,11 +1,12 @@
 // A run is cancelled while the workflow waits in a cancellation scope. The
-// workflow sees the scope's cancellation and then the run's own, and has its
-// whole cleanup long before the cleanup time ends.
+// scope's error brings the run's own cancellation out with it, so the workflow
+// has its whole cleanup, with or without a shield, long before the cleanup
+// time ends.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineSignal, defineWorkflow, implementActivity, type ScopeContext, withActivityOptions } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, implementActivity, type ScopeContext, withActivityOptions } from '../../src/index.ts';
 import { client, eventTypes, history, skip, unique, withWorker } from './support.ts';
 
 const cleanup = defineActivity<[], string>('it.in-scope.cleanup');
@@ -24,7 +25,7 @@ const waits: Record<string, (scope: ScopeContext, idle: string) => PromiseLike<u
 
 const flow = defineWorkflow(
   'it.in-scope.flow',
-  async (ctx, kind: string, idle: string, cleanUp: 'twice' | 'saga' | 'shield') => {
+  async (ctx, kind: string, idle: string, cleanUp: 'plain' | 'saga' | 'shield') => {
     const work = async (): Promise<void> => {
       await ctx.cancellationScope((outer) => outer.cancellationScope((scope) => (waits[kind] as (typeof waits)[string])(scope, idle)));
     };
@@ -38,14 +39,7 @@ const flow = defineWorkflow(
     try {
       await work();
     } catch (error) {
-      if (cleanUp === 'shield') {
-        await ctx.cancellationShield(() => ctx.activity(cleanup));
-        throw error;
-      }
-      await ctx.activity(cleanup).catch((second: unknown) => {
-        assert.ok(second instanceof CancelledError && second.scopeId === 'root');
-        return ctx.activity(cleanup);
-      });
+      await (cleanUp === 'shield' ? ctx.cancellationShield(() => ctx.activity(cleanup)) : ctx.activity(cleanup));
       throw error;
     }
   },
@@ -55,9 +49,9 @@ const flow = defineWorkflow(
 describe('a run that is cancelled while it waits in a cancellation scope', { skip }, () => {
   for (const kind of Object.keys(waits)) {
     for (const [when, cleanUp] of [
-      ['the wait is open', 'twice'],
+      ['the wait is open', 'plain'],
       ['the wait is open', 'shield'],
-      ['the task that begins the wait runs', 'twice'],
+      ['the task that begins the wait runs', 'plain'],
       ['the task that begins the wait runs', 'saga'],
       ['the task that begins the wait runs', 'shield'],
     ] as const) {
@@ -98,10 +92,12 @@ describe('a run that is cancelled while it waits in a cancellation scope', { ski
           const from = performance.now();
           await assert.rejects(handle.result());
           assert.ok(performance.now() - from < 30_000, 'the cleanup had to wait for its deadline or a lease');
-          const types = eventTypes(await history(taskQueue, String(handle.runId)));
+          const events = await history(taskQueue, String(handle.runId));
+          const types = eventTypes(events);
           assert.equal(types.at(-1), 'WorkflowCancelled');
           assert.ok(types.includes('CancellationScopeDelivered'));
-          assert.equal(types.includes('CooperativeCancellationDelivered'), cleanUp === 'twice');
+          const delivered = events.filter(({ event_type }) => event_type === 'CooperativeCancellationDelivered');
+          assert.deepEqual(delivered.map(({ payload }) => payload['call_kind']), ['cancellation_scope']);
           assert.equal(cleanups, 1);
         });
       });

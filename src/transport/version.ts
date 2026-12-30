@@ -1,7 +1,7 @@
 // The Server release this SDK needs, checked once when a worker starts.
 
 /** The oldest Server release that this SDK works with. */
-export const MINIMUM_SERVER_VERSION = '3.79.0';
+export const MINIMUM_SERVER_VERSION = '3.81.0';
 
 /** Whether the version that a Server reports is this SDK's minimum or later. A pre-release of the minimum is older. A Server built from source calls itself 0.0.0. */
 export function serverVersionFits(version: string): boolean {

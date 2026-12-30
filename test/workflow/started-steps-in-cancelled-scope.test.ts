@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
@@ -146,9 +146,10 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
 
   /**
    * Runs `definition` cold in each task on a Server whose history grows while a
-   * task runs. `deliver` answers a request, and `after` acts once a task is over.
+   * task runs. `deliver` answers a request, `after` acts once a task is over,
+   * and `before` once a task sends steps ahead of a delivery.
    */
-  const play = async (definition: Parameters<typeof replay>[0], history: History, deliver: (at: Parameters<NonNullable<WorkflowTaskRoutes['deliverScope']>>[0]) => boolean, after: (task: number) => void): Promise<string[]> => {
+  const play = async (definition: Parameters<typeof replay>[0], history: History, deliver: (at: Parameters<NonNullable<WorkflowTaskRoutes['deliverScope']>>[0]) => boolean, after: (task: number) => void, before: () => void = () => undefined): Promise<string[]> => {
     let scopes = 0;
     const routes = {
       ...stubRoutes(),
@@ -157,8 +158,11 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
         history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id: scope, ...at } as never]);
         return { scope_id: scope };
       },
-      checkpoint: async (at: { commands: readonly object[] }) => {
-        history.record(at.commands.map((entry) => ({ kind: 'command', ...entry })) as never);
+      runLocalActivity: async () => ({ outcome: 'completed', result: 'ok', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] }),
+      checkpoint: async (at: { start_sequence: number; commands: readonly { type: string }[] }) => {
+        before();
+        let next = at.start_sequence;
+        history.record(at.commands.map((command) => ({ kind: 'command', sequence: command.type === 'resolve_condition_wait' ? null : next++, command })) as never);
       },
       deliverScope: async (at: Parameters<typeof deliver>[0]) => ({ delivered: deliver(at) }),
       recordedSince: (known: number) => history.events.slice(known),
@@ -183,6 +187,173 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
     return types();
   };
   const latest = (history: History): number => history.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number;
+
+  // The shield used up the task that the Server offers for the delivery. The step may end while the next task runs.
+  const opened: Record<string, (scope: ScopeContext) => PromiseLike<unknown> & { ignore(): unknown }> = {
+    'an activity': (scope) => scope.activity(step, 'open'),
+    'a race': (scope) => scope.race({ work: scope.activity(step, 'open'), limit: scope.sleep(600) }),
+    'a group': (scope) => scope.all([scope.activity(step, 'open')]),
+  };
+  const nexts: Record<string, (ctx: WorkflowContext) => unknown> = {
+    'a local activity': (ctx) => ctx.localActivity(step, 'local'),
+    'a side effect': (ctx) => ctx.sideEffect(() => 1),
+    'a condition that is true': (ctx) => ctx.condition('true', () => true),
+    'a started activity': (ctx) => void ctx.activity(step, 'more').ignore(),
+  };
+  for (const [name, open] of Object.entries(opened)) {
+    for (const [next, make] of Object.entries(nexts)) {
+      for (const ends of ['never', 'before the steps', 'before the delivery'] as const) {
+        test(`${name}, awaited after a shield and ${next}, ends ${ends}: a replay sees the same`, async () => {
+          const definition = defineWorkflow('test.awaited-behind-shield', async (ctx) => {
+            let running: PromiseLike<unknown> | undefined;
+            const scope = await ctx.cancellationScope(async (inner) => {
+              const started = open(inner);
+              started.ignore();
+              running = started;
+              return inner;
+            });
+            await ctx.sleep(1);
+            scope.cancel('enough');
+            await ctx.cancellationShield(() => ctx.sleep(1));
+            await make(ctx);
+            const seen = await Promise.resolve(running).then(
+              () => 'ended',
+              (error: unknown) => (error as Error).name,
+            );
+            // What it saw decides the next step, so a replay that sees something else doesn't fit history.
+            if (seen !== 'ended') {
+              await ctx.sideEffect(() => seen);
+            }
+            return [seen, await ctx.activity(step, 'last')];
+          });
+          const history = new History({ whole: true });
+          const timer = (): number => history.events.findLast(({ event_type: type, payload }) => type === 'TimerScheduled' && payload['delay_seconds'] === 1)?.payload['sequence'] as number;
+          // The Server records the winner of a race right after its outcome.
+          const finish = (): unknown => (name === 'a race' ? history.complete(2, 'done').resolve(2) : history.complete(2, 'done'));
+          await play(
+            definition,
+            history,
+            (at) => {
+              if (ends === 'before the delivery') {
+                finish();
+              }
+              history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+              return true;
+            },
+            (task) => {
+              const done = history.events.some(({ event_type: type, payload }) => type === 'ActivityCompleted' && payload['sequence'] === latest(history));
+              if (task < 2) {
+                history.fire(timer());
+              } else if (!done) {
+                history.complete(latest(history), 'done');
+              }
+            },
+            () => (ends === 'before the steps' ? finish() : undefined),
+          );
+        });
+      }
+    }
+  }
+
+  test('a signal ends the condition of a shield, and the workflow awaits the running step next', async () => {
+    const definition = defineWorkflow(
+      'test.condition-in-shield',
+      async (ctx) => {
+        let arrived = false;
+        ctx.setSignalHandler(stop, () => {
+          arrived = true;
+        });
+        return await ctx.cancellationScope(async (scope) => {
+          const started = scope.child(child);
+          started.ignore();
+          await scope.sleep(1);
+          scope.cancel('enough');
+          await ctx.cancellationShield(() => ctx.condition('arrived', () => arrived));
+          return await started.catch((error: unknown) => (error as Error).name);
+        });
+      },
+      { signals: [stop] },
+    );
+    const history = new History();
+    let tasks = 0;
+    const delivered: number[] = [];
+    await play(
+      definition,
+      history,
+      (at) => {
+        delivered.push(tasks);
+        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+        return true;
+      },
+      (task) => {
+        tasks = task + 1;
+        if (task === 0) {
+          history.fire(3);
+        } else if (task === 2) {
+          history.signal('test.stop');
+        }
+      },
+    );
+    // The Server has no reason for another task, so it is the one with the signal.
+    assert.deepEqual(delivered, [3]);
+  });
+
+  test('a step that ends just before the delivery leads to an await of the race in the scope, also on replay', async () => {
+    const definition = defineWorkflow('test.race-awaited-later', async (ctx) => {
+      let race: PromiseLike<unknown> | undefined;
+      const scope = await ctx.cancellationScope(async (inner) => {
+        const started = inner.race({ work: inner.child(child), limit: inner.sleep(600) });
+        started.ignore();
+        race = started;
+        return inner;
+      });
+      await ctx.sleep(1);
+      scope.cancel('enough');
+      await ctx.activity(step, 'first');
+      return await Promise.resolve(race).catch((error: unknown) => (error as Error).name);
+    });
+    const history = new History();
+    const types = await play(
+      definition,
+      history,
+      (at) => {
+        history.complete(latest(history), 'done');
+        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+        return true;
+      },
+      (task) => (task === 0 ? void history.fire(4) : undefined),
+    );
+    assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('CancellationScopeDeliveryPrepared'), types.join(' '));
+  });
+
+  test('a step that ends just before the delivery opens a scope that waits for the cancelled step, also on replay', async () => {
+    const definition = defineWorkflow('test.awaited-in-next', async (ctx) => {
+      const { running } = await ctx.cancellationScope(async (scope) => {
+        const started = scope.sleep(600);
+        started.ignore();
+        await ctx.sleep(1);
+        scope.cancel('enough');
+        return { running: started };
+      });
+      return await ctx.cancellationShield(async () => {
+        await ctx.activity(step, 'first');
+        return await ctx.cancellationScope(async () => await running).catch((error: unknown) => (error as Error).name);
+      });
+    });
+    const history = new History();
+    const types = await play(
+      definition,
+      history,
+      (at) => {
+        history.complete(latest(history), 'done');
+        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
+        return true;
+      },
+      (task) => (task === 0 ? void history.fire(3) : undefined),
+    );
+    const prepared = types.indexOf('CancellationScopeDeliveryPrepared');
+    assert.ok(types.indexOf('ActivityCompleted') < prepared && prepared < types.lastIndexOf('CancellationScopeOpened'), types.join(' '));
+  });
 
   test('a step that ends just before the delivery opens the next scope, also on replay', async () => {
     const definition = defineWorkflow('test.overtaken', async (ctx) => {

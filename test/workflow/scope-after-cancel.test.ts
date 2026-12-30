@@ -42,7 +42,7 @@ async function replays(definition: ReturnType<typeof define>, history: History):
     const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
     const replayed = await run.activate(history.events.slice(0, length));
     run.dispose();
-    assert.ok(replayed.outcome === 'open' || replayed.outcome === 'completed', `${length} events: ${JSON.stringify(replayed)}`);
+    assert.ok(['open', 'completed', 'failed'].includes(replayed.outcome), `${length} events: ${JSON.stringify(replayed)}`);
   }
 }
 
@@ -63,6 +63,19 @@ describe('A scope opened right after scope.cancel()', () => {
       assert.deepEqual(sent(results[2]), ['cancellation-scopes/open', 'schedule_activity']);
       const last = results.at(-1);
       assert.equal(last?.outcome === 'completed' ? last.result : last, 'next');
+      await replays(definition, history);
+    });
+
+    test(`opens in the next task also if the workflow ends right behind it, so the run is open until then, ${mode}`, async () => {
+      const definition = define(async (ctx) => {
+        const first = await ctx.cancellationScope(async (scope) => scope);
+        first.cancel('not needed any more');
+        ctx.cancellationScope(async () => 'empty').ignore();
+        return 'done';
+      });
+      const { results, history } = await drive(definition, [() => undefined], undefined, mode);
+      assert.deepEqual(results.map(({ outcome }) => outcome), ['open', 'completed']);
+      assert.deepEqual(sent(results[1]), ['cancellation-scopes/open', 'complete_workflow']);
       await replays(definition, history);
     });
 
@@ -140,7 +153,7 @@ describe('A scope opened right after scope.cancel()', () => {
     return last?.outcome === 'refused' ? last.refusal.message : '';
   };
 
-  test('is refused if that cancellation was requested before, because no next task would come', async () => {
+  test('opens at once if that cancellation was requested before, because the workflow has nothing to request', async () => {
     const definition = define((ctx) =>
       ctx.cancellationScope(async (outer) => {
         await outer.activity(work, '1');
@@ -149,13 +162,14 @@ describe('A scope opened right after scope.cancel()', () => {
       }),
     );
     // The activity ends and the run is cancelled before the workflow sees either.
-    const message = await refusal(definition, [
+    const { results, history } = await drive(definition, [
       (h) => {
         h.complete(2, 'one').requestRunCancellation('stop');
         passOn(h, 'root');
       },
     ]);
-    assert.match(message, /was already requested/);
+    assert.deepEqual(sent(results[1]), ['cancellation-scopes/open', 'cancellation-scopes/deliver', 'deliver-cancellation', 'fail_workflow']);
+    await replays(definition, history);
   });
 
   test('is refused if a step that has to end a task comes before the next wait of the cancelled scope', async () => {

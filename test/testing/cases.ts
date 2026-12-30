@@ -465,9 +465,10 @@ cases.push(
     name: 'the run is cancelled while an activity and a child run in a scope',
     children: [waitingChild],
     workflow: defineWorkflow('env.activity-in-scope', async (ctx) => {
-      const activity = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.activity(slow); }));
-      const child = await attempt(() => ctx.cancellationScope(async (scope) => { await scope.child(waitingChild, { cancellationPolicy: 'wait_cancellation_completed' }); }));
-      return [activity, child];
+      return await attempt(() => ctx.cancellationScope(async (scope) => {
+        scope.child(waitingChild, { cancellationPolicy: 'wait_cancellation_completed' }).ignore();
+        await scope.activity(slow);
+      }));
     }),
     act: async (handle, reached) => {
       await reached('ActivityStarted');
@@ -552,7 +553,8 @@ cases.push(
       return [won.key, won.value];
     }, { signals: [go] }),
     act: async (handle, reached) => {
-      await reached('SelectionResolved');
+      // The workflow opens its condition again after the failure. A signal before that comes first in history.
+      await (open === 'signal' ? reached('SelectionResolved') : reached('ConditionWaitOpened', 2));
       await handle.signal('go');
     },
   })),
@@ -587,6 +589,23 @@ cases.push(
       await handle.cancel('stop');
     },
   },
+  ...(['the scope', 'the run'] as const).flatMap((what) => (['group', 'race'] as const).map((shape): Case => ({
+    name: `${what} is cancelled at a ${shape} with children in a scope`,
+    children: [waitingChild],
+    workflow: defineWorkflow(`env.${what === 'the run' ? 'run' : 'scope'}-cancelled-at-child-${shape}`, async (ctx) => {
+      const inScope = await attempt(() => ctx.cancellationScope(async (scope) => {
+        ctx.setSignalHandler(add, () => scope.cancel('enough'));
+        const child = scope.child(waitingChild, { cancellationPolicy: 'try_cancel' });
+        await (shape === 'group' ? scope.all([child, scope.child(waitingChild, { cancellationPolicy: 'abandon' }), scope.activity(slow)]) : scope.race({ child, limit: scope.sleep(600) }));
+      }));
+      await ctx.sleep(1); // the child closes first
+      return [inScope, await ctx.activity(greet, 'after')];
+    }, { signals: [add] }),
+    act: async (handle, reached) => {
+      await reached('ChildRunStarted', shape === 'group' ? 2 : 1);
+      await (what === 'the run' ? handle.cancel('stop') : handle.signal(add.name, 1));
+    },
+  }))),
   {
     name: 'the run is cancelled at a race of its own steps',
     workflow: defineWorkflow('env.race-cancelled', async (ctx) => {
@@ -707,11 +726,16 @@ export async function playHere(entry: Case, keep?: Keep): Promise<CaseResult> {
   return await play(entry, handle as unknown as CaseHandle, (id) => env.handle(id), reached, events, keep);
 }
 
-/**
- * The same result, whatever the order in which a Server hands out the
- * activities of a group: their starts are counted, not placed.
- */
+/** Events that a Server records when a worker or a child gets to it, so their place differs from run to run. */
+const UNPLACED = ['ActivityStarted', 'ChildRunCancelled'];
+
+/** The same result, wherever the events in `UNPLACED` stand: they are counted. */
 export function comparable(result: CaseResult): unknown {
-  const list = (events: string[]): unknown => ({ order: events.filter((type) => type !== 'ActivityStarted'), starts: events.filter((type) => type === 'ActivityStarted').length });
+  // The Server records the race that a child's end decides right behind that end.
+  const placed = (type: string, before: string | undefined): boolean => !UNPLACED.includes(type) && !(type === 'SelectionResolved' && before === 'ChildRunCancelled');
+  const list = (events: string[]): unknown => ({
+    order: events.filter((type, index) => placed(type, events[index - 1])),
+    counts: [...UNPLACED, 'SelectionResolved'].map((type) => events.filter((each) => each === type).length),
+  });
   return { ...result, events: list(result.events), ...(result.child === undefined ? {} : { child: { ...result.child, events: list(result.child.events) } }) };
 }

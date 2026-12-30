@@ -127,10 +127,7 @@ describe('A cancelled workflow', () => {
             const closing = commands(results.at(-1) as ActivationResult).filter(({ type }) => type === 'fail_workflow');
             assert.equal(closing.length, 1, JSON.stringify(results));
             const interruption = how === 'cancelled' ? 'cancellation' : 'timeout_cleanup';
-            // While the run's request isn't delivered at the root, it also takes the scope that a cleanup without a
-            // shield opens. So the interruption ends that cleanup, as on a Server, and not the scope's own request.
-            const interrupted = ends || (name === 'gives up' && where !== 'outside a scope');
-            assert.deepEqual(closing[0]?.['failure'], interrupted ? { interruption } : undefined);
+            assert.deepEqual(closing[0]?.['failure'], ends ? { interruption } : undefined);
             assert.equal((await replay(flow, history.events)).outcome, 'failed');
           });
         }

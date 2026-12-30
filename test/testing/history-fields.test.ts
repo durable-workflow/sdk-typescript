@@ -91,11 +91,6 @@ const NOT_WRITTEN: Readonly<Record<string, string>> = {
   StartAccepted: 'the client\'s command before the run starts',
 };
 
-/** Fields the Server writes in versions newer than `recorded.server` (see durable-workflow/server#2042). */
-const ADDED_AFTER_RECORDING: Readonly<Record<string, ReadonlySet<string>>> = {
-  ChildWorkflowScheduled: new Set(['arguments', 'arguments.codec', 'arguments.blob', 'payload_codec']),
-};
-
 describe('the test environment writes the fields a Server records', () => {
   test('the recording says where it comes from', () => {
     assert.match(recorded.server, /^\d+\.\d+\.\d+/);
@@ -118,8 +113,7 @@ describe('the test environment writes the fields a Server records', () => {
         assert.deepEqual({ absent, invented }, { absent: [], invented: [] }, 'event types');
         for (const [type, fields] of environment) {
           const real = server.get(type) as Set<string>;
-          const newer = ADDED_AFTER_RECORDING[type];
-          assert.deepEqual([...fields].filter((field) => !real.has(field) && !newer?.has(field)), [], `${type} has fields here that the Server doesn't record`);
+          assert.deepEqual([...fields].filter((field) => !real.has(field)), [], `${type} has fields here that the Server doesn't record`);
           assert.deepEqual([...(reads.get(type) ?? [])].filter((field) => !fields.has(field)), [], `${type} lacks fields here that the SDK reads in the Server's`);
         }
       }

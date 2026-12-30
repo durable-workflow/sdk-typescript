@@ -190,8 +190,8 @@ interface Goal {
  *
  * Arguments and results go through the Avro encoding, as on the Server. It
  * does not run worker sessions, message streams, workflow streams or staged
- * patches, and doesn't apply heartbeat timeouts, the limits of a run or the
- * deadline of a cancellation's cleanup. Test those against a Server.
+ * patches, and doesn't apply heartbeat timeouts, the limits of a run, or the
+ * end of a cancellation's cleanup and of its wait for a step. Test those against a Server.
  */
 export class WorkflowTestEnvironment {
   readonly #workflows = new Map<string, AnyDefinition>();

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type ScopeContext, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, options } from './support.ts';
 
@@ -89,6 +89,109 @@ describe('The next wait in a cancelled scope after a shield', () => {
     const { results } = await drive(definition, [(h) => h.complete(3, 'refunded')]);
     assert.deepEqual(sent(results[1] as ActivationResult), ['signal_external_workflow 4', 'start_timer 5']);
   });
+
+  // The step that the workflow waits for runs already. No other task comes for the delivery before it ends.
+  const local = async (ctx: WorkflowContext, label: string): Promise<unknown> => await ctx.localActivity(work, label);
+  const befores: Array<[name: string, before: (ctx: WorkflowContext) => PromiseLike<unknown> | void, ran: string[]]> = [
+    ['a local activity', (ctx) => local(ctx, 'one'), ['one']],
+    ['two local activities', async (ctx) => [await local(ctx, 'one'), await local(ctx, 'two')], ['one', 'two']],
+    ['a side effect', (ctx) => ctx.sideEffect(() => 'noted'), []],
+    ['a memo', (ctx) => ctx.upsertMemo({ noted: true }), []],
+    ['a started activity', (ctx) => void ctx.activity(work, 'more').ignore(), []],
+    ['a condition that is true', (ctx) => ctx.condition('true', () => true), []],
+    ['a race with a condition that is true', (ctx) => ctx.race({ now: ctx.condition('true', () => true), later: ctx.sleep(3600) }), []],
+    ['a local activity and a condition that is true', async (ctx) => [await local(ctx, 'one'), await ctx.condition('true', () => true)], ['one']],
+  ];
+  for (const [name, before, expected] of befores) {
+    for (const mode of ['warm', 'cold'] as const) {
+      test(`${name} before a wait for a step that runs already: the cancellation arrives in the same task, ${mode}`, async () => {
+        const definition = defineWorkflow('test.open-step', async (ctx) => {
+          let open: PromiseLike<unknown> | undefined;
+          const scope = await ctx.cancellationScope(async (inner) => {
+            open = inner.child(kid);
+            return inner;
+          });
+          await ctx.sleep(1);
+          await ctx.cancellationShield(async () => {
+            scope.cancel('no longer wanted');
+            await ctx.sleep(1);
+          });
+          await before(ctx);
+          return await Promise.resolve(open).catch((error: unknown) => (error instanceof CancelledError ? 'cancelled' : error));
+        });
+        const ran: unknown[] = [];
+        const routes: WorkflowTaskRoutes = {
+          ...stubRoutes(),
+          runLocalActivity: async ({ arguments: args }) => {
+            ran.push(...args);
+            return { outcome: 'completed', result: 'ok', attempts: [{ attempt_id: `a${ran.length}`, attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
+          },
+        };
+        const { results, history } = await drive(definition, [(h) => h.fire(3), (h) => h.fire(5)], options({ routes }), mode);
+        const last = results[2] as Extract<ActivationResult, { outcome: 'completed' }>;
+        assert.equal(last.result, 'cancelled', JSON.stringify(results));
+        assert.deepEqual(sent(last).slice(-3), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver 2', 'complete_workflow']);
+        assert.deepEqual(ran, expected);
+        assert.equal((await replay(definition, history.events)).outcome, 'completed');
+      });
+    }
+  }
+
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`a condition that is true before the wait in the scope is sent first, ${mode}`, async () => {
+      const definition = workflow(async (scope) => {
+        await scope.condition('true', () => true);
+        await scope.sleep(3600);
+      });
+      const { results, history } = await drive(definition, [(h) => h.complete(3, 'refunded')], undefined, mode);
+      assert.deepEqual(sent(results[1] as ActivationResult), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver 5', 'complete_workflow']);
+      assert.equal((await replay(definition, history.events)).outcome, 'completed');
+    });
+
+    test(`a condition that is true before a wait outside: the scope's step stops in the same task, ${mode}`, async () => {
+      const definition = defineWorkflow('test.left-behind', async (ctx) => {
+        const scope = await ctx.cancellationScope(async (inner) => {
+          inner.child(kid).ignore();
+          return inner;
+        });
+        await ctx.sleep(1);
+        await ctx.cancellationShield(async () => {
+          scope.cancel('no longer wanted');
+          await ctx.sleep(1);
+        });
+        await ctx.condition('true', () => true);
+        await ctx.sleep(3600);
+      });
+      const { results, history } = await drive(definition, [(h) => h.fire(3), (h) => h.fire(5)], undefined, mode);
+      assert.deepEqual(sent(results[2] as ActivationResult), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver 2']);
+      const again = await replay(definition, history.events);
+      assert.deepEqual([again.outcome, again.steps], ['open', []], JSON.stringify(again));
+    });
+  }
+
+  // The workflow goes on from the condition before the delivery, as a replay does.
+  for (const mode of ['warm', 'cold'] as const) {
+    test(`a condition that is true, then a new wait in the scope beside a running step: the cancellation arrives at the wait, ${mode}`, async () => {
+      const definition = defineWorkflow('test.behind-condition', async (ctx) => {
+        await ctx
+          .cancellationScope(async (scope) => {
+            scope.child(kid).ignore();
+            await ctx.sleep(1);
+            scope.cancel('no longer wanted');
+            await ctx.cancellationShield(() => ctx.sleep(1));
+            await ctx.condition('true', () => true);
+            await scope.sleep(3600);
+          })
+          .catch((error: unknown) => assert.ok(error instanceof CancelledError));
+        await ctx.activity(work, 'after');
+      });
+      const { results, history } = await drive(definition, [(h) => h.fire(3), (h) => h.fire(5), () => undefined], undefined, mode);
+      assert.deepEqual(sent(results[2] as ActivationResult), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver 7', 'schedule_activity 8']);
+      assert.equal(results[3]?.outcome, 'open', JSON.stringify(results[3]));
+      const again = await replay(definition, history.events);
+      assert.deepEqual([again.outcome, again.steps], ['open', []], JSON.stringify(again));
+    });
+  }
 
   // `cancel()` can only be sent by the end of a task, so the steps before it can't go by themselves.
   for (const mode of ['warm', 'cold'] as const) {

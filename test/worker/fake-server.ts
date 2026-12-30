@@ -25,7 +25,7 @@ export class FakeServer {
   /** The `server_capabilities` of a registration answer. */
   capabilities: Record<string, unknown> = {};
   /** What `GET /api/cluster/info` says, unless a handler's answer has a version of its own. */
-  version: unknown = '3.79.0';
+  version: unknown = '3.81.0';
   /** The capabilities digest that worker answers name, or null for none. */
   digest: string | null = null;
   /** Extra fields of the registration answer, such as a negotiated `protocol_version`. */
@@ -61,7 +61,7 @@ export class FakeServer {
     if (path === '/worker/workflow-tasks/poll' || path === '/worker/activity-tasks/poll' || path === '/worker/update-validation-tasks/poll' || path === '/worker/query-tasks/poll') {
       const queue = path.includes('workflow') ? this.workflowTasks : path.includes('activity') ? this.activityTasks : path.includes('query') ? this.queryTasks : this.validationTasks;
       const task = queue.shift() ?? (await this.#wait(init.signal, queue));
-      return this.#json({ task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased' });
+      return this.#json({ task: task ?? null, poll_status: task === undefined ? 'empty' : 'leased', server_time: new Date().toISOString() });
     }
     return this.#json({ outcome: 'ok', recorded: true });
   };

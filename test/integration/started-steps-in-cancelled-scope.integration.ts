@@ -55,6 +55,21 @@ const flow = defineWorkflow(
   { signals: [stop], updates: [cut] },
 );
 
+/** Uses up the task that the Server offers for the delivery, makes a step, and then waits for the step that runs. */
+const shielded = defineWorkflow('left.shielded', async (ctx, kind: string, next: string): Promise<unknown[]> => {
+  let open: PromiseLike<unknown> | undefined;
+  const scope = await ctx.cancellationScope(async (inner) => {
+    open = kind === 'child' ? inner.child(child) : inner.activity(slow, 'a');
+    return inner;
+  });
+  await ctx.sleep(1);
+  scope.cancel('enough');
+  await ctx.cancellationShield(() => ctx.sleep(1));
+  const made = next === 'local activity' ? await ctx.localActivity(quick) : await ctx.sideEffect(() => 'noted');
+  const seen = await Promise.resolve(open).catch((error: unknown) => (error as Error).name);
+  return [made, seen, await ctx.activity(quick)];
+});
+
 /** The outer scope is cancelled while the inner one still waits for its child to stop. */
 const nested = defineWorkflow(
   'left.nested',
@@ -118,6 +133,42 @@ describe('the steps of a cancelled scope that the workflow does not wait for', {
             assert.deepEqual(failed, []);
             assert.ok(ended.every((end) => end.endsWith('stopped')), ended.join(', '));
             const replayed = await replay(flow, recorded.map((event) => ({ ...event, recorded_at: event.timestamp })) as never);
+            assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
+          });
+        });
+      }
+    }
+  }
+
+  for (const kind of ['child', 'activity']) {
+    for (const next of ['local activity', 'side effect']) {
+      for (const stickyCacheSize of [100, 0]) {
+        test(`${kind}, awaited after a shield and a ${next}, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
+          const taskQueue = unique('left');
+          let ran = 0;
+          const { failed, logger } = failedTasks();
+          const activities = [
+            implementActivity(quick, async () => {
+              ran++;
+              return 'went on';
+            }),
+            implementActivity(slow, async (ctx) => {
+              while (!ctx.signal.aborted) {
+                await ctx.heartbeat().catch(() => undefined);
+                await new Promise((resolve) => setTimeout(resolve, 200));
+              }
+              throw ctx.signal.reason;
+            }),
+          ];
+          await withWorker({ taskQueue, workflows: [shielded, child], activities, stickyCacheSize, logger }, async () => {
+            await registered(taskQueue);
+            const handle = await client().start(shielded, { workflowId: taskQueue, taskQueue, args: [kind, next] });
+            const made = next === 'local activity' ? 'went on' : 'noted';
+            assert.deepEqual(await handle.result({ timeoutMs: 20_000 }), [made, 'CancelledError', 'went on']);
+            assert.equal(ran, next === 'local activity' ? 2 : 1);
+            assert.deepEqual(failed, []);
+            const recorded = await history(taskQueue, (await handle.describe()).runId as string);
+            const replayed = await replay(shielded, recorded.map((event) => ({ ...event, recorded_at: event.timestamp })) as never);
             assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
           });
         });

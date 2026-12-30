@@ -36,7 +36,7 @@ import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onReceived, onText, passedSince, settle, watch } from './durable-promise.ts';
+import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onReceived, onText, passedSince, settle, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   type CancellationRequest,
@@ -197,6 +197,13 @@ const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
   'request_scope_cancellation',
 ]);
 
+/** The `call_kind` of the run's delivery where a scope's error leaves the outermost scope. */
+const SCOPE_EXIT = 'cancellation_scope';
+
+function isDeliveryAtExit({ event_type: type, payload }: HistoryEvent): boolean {
+  return type === 'CooperativeCancellationDelivered' && payload['call_kind'] === SCOPE_EXIT;
+}
+
 interface Boundary {
   readonly call_kind: string;
   /** The boundary's sequence, or null for a selection handle, which takes the next authored sequence. */
@@ -220,7 +227,7 @@ type SelectionMode = 'race' | 'any';
 
 interface ScopeState {
   readonly root: boolean;
-  readonly parent: ScopeState | null;
+  parent: ScopeState | null;
   shieldParent: boolean;
   /** Its place in the order in which this run opened scopes and began shields. */
   openedAt: number;
@@ -265,6 +272,8 @@ interface OpState {
   at: number | null;
   /** What a condition wait waits for. */
   condition: ConditionState | null;
+  /** The Server ended this signal wait with a signal that went on to another wait or a handler, because the wait had lost its race. */
+  passedOn?: boolean;
   /** A member that lost its race and that workflow code awaited afterwards: another operation has its promise now. */
   replaced: boolean;
   /** Holds the stack of the call, to name its line. */
@@ -276,9 +285,10 @@ interface DueLocal {
   readonly sequence: number;
   readonly command: Command;
   readonly run: NonNullable<WorkflowTaskRoutes['runLocalActivity']>;
-  /** Hands its outcome to workflow code, once it has run. */
-  end: (() => void) | null;
 }
+
+/** What a task ends by itself: a local activity that it runs, or a condition that is true. */
+type TaskEnd = { readonly local: DueLocal } | { readonly condition: OpState };
 
 interface ConditionState {
   readonly key: string;
@@ -344,7 +354,7 @@ interface CombinatorState {
    */
   decidedUnsent: boolean;
   /** The run's counters before the members were numbered. */
-  before: { authored: number; live: number | null } | null;
+  before: number | null;
   /** A signal took one of its waits, and `SelectionResolved` follows. */
   resolving: boolean;
   /** The condition that was true when the race began: only this member was sent, outside the race. */
@@ -358,14 +368,14 @@ interface CombinatorState {
   /** When history records that the selection was decided. */
   decidedAt: number | null;
   /** Whether it is a member of a selection. */
-  nested: boolean;
+  race: CombinatorState | null;
 }
 
 type Slot =
   | { type: 'op'; op: OpState }
   | { type: 'combinator'; combinator: CombinatorState }
   | { type: 'scope'; scope: ScopeState }
-  | { type: 'request-cancel'; scope: ScopeState; alreadyRequested: boolean }
+  | { type: 'request-cancel'; scope: ScopeState }
   | { type: 'cancel-selection'; combinator: CombinatorState; member: MemberState }
   | {
       type: 'side-effect';
@@ -634,7 +644,14 @@ export interface SelectionResult<T = unknown> {
   readonly key: string;
   /** The winning member's value. */
   readonly value: T;
-  /** Cancels every open losing member. Resolves once the cancellations are decided. */
+  /**
+   * Cancels a losing activity or timer. Resolves once that is decided. A losing
+   * condition needs nothing. A child workflow, a group or a signal can't be
+   * cancelled like this, so the call throws a `TypeError` if one has lost, also
+   * if it has ended. To cancel a child, run the race in `ctx.cancellationScope()`
+   * with `scope.race()` and `scope.child()`, and call `scope.cancel()`. A signal
+   * wait needs no cancellation.
+   */
   cancelLosers(): DurablePromise<void>;
 }
 
@@ -793,7 +810,8 @@ export interface ChildWorkflowOptions {
    * it waits for the child, or the failure of another member in a group with
    * `cancel_remaining`. `try_cancel` (the default, as for an activity)
    * cancels the child, which can clean up. `wait_cancellation_completed`
-   * also waits until it has closed. `abandon` leaves it running.
+   * also waits until it has closed, in a cancelled run at the latest for half
+   * of the cleanup time. `abandon` leaves it running.
    */
   cancellationPolicy?: 'try_cancel' | 'wait_cancellation_completed' | 'abandon';
   /** Caps the child's whole execution, across retries and continue-as-new runs, in whole seconds. */
@@ -1182,6 +1200,9 @@ function isTaskOutcome({ event_type: type }: HistoryEvent): boolean {
   return type === 'UpdateCompleted' || type === 'ConditionWaitSatisfied';
 }
 
+/** What ends a local activity, in history. */
+const LOCAL_ENDS: ReadonlySet<string> = new Set(['ActivityCompleted', 'ActivityFailed', 'ActivityTimedOut', 'ActivityCancelled']);
+
 const DELIVERY_EVENTS: ReadonlySet<string> = new Set(['CancellationScopeDeliveryPrepared', 'CooperativeCancellationDelivered']);
 
 /** A scope's or the run's cancellation, from its request to its delivery. */
@@ -1226,40 +1247,8 @@ export class OutdatedRunError extends Error {
   }
 }
 
-/**
- * What a cancellation of the scope settles beside `boundary`, without the
- * operations in `cancelled`: each may have finished before the delivery.
- */
-function uncertainOperations(scope: ScopeState, boundary: Boundary, cancelled: ReadonlySet<number> | undefined): DurablePromise<unknown>[] {
-  const open = [...scope.ops].filter((op) => op !== boundary.op && op.seq !== null && cancelled?.has(op.seq) !== true).map((op) => op.promise);
-  const nested = [...scope.combinators].filter((combinator) => combinator !== boundary.combinator).map((combinator) => combinator.handle);
-  const uncertain = open.length === 0 ? [] : [...open, ...nested].filter((promise) => !inspect(promise).settled);
-  return [...scope.children].reduce((all, child) => (child.shieldParent ? all : [...all, ...uncertainOperations(child, boundary, cancelled)]), uncertain);
-}
-
-/** The open members of a group or selection, nested groups included, unless only one operation is open: its outcome ends the wait. */
-function uncertainMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
-  const operations = (current: CombinatorState): number => current.members.reduce((open, member) => open + (member.group !== null ? operations(member.group) : member.settled ? 0 : 1), 0);
-  return operations(combinator) > 1 ? openMembers(combinator) : [];
-}
-
-function openMembers(combinator: CombinatorState): DurablePromise<unknown>[] {
-  return combinator.members.flatMap((member) => {
-    if (member.settled) {
-      return [];
-    }
-    return member.group !== null ? [member.group.handle, ...openMembers(member.group)] : member.op !== null ? [member.op.promise] : [];
-  });
-}
-
 function article(noun: string): string {
   return `${/^[aeiou]/.test(noun) ? 'an' : 'a'} ${noun}`;
-}
-
-/** Whether `events`, recorded since a run delivered a cancellation, hold an outcome from before the delivery. */
-function overtakenDelivery(events: readonly HistoryEvent[]): boolean {
-  const delivery = events.findIndex((event) => DELIVERY_EVENTS.has(event.event_type));
-  return events.slice(0, Math.max(delivery, 0)).some(isOutsideOutcome);
 }
 
 /** The failed run a redriven run continues, from its `WorkflowStarted`, or null for any other run. */
@@ -1459,6 +1448,8 @@ class RunCore {
   #definition: WorkflowDefinition<readonly unknown[], unknown> | null;
   #history: HistoryEvent[] = [];
   #index = new HistoryIndex();
+  /** The deliveries that history records. */
+  readonly #deliveries: HistoryEvent[] = [];
   #cursor = 0;
   #startIndex = 0;
   /** What `ctx.now()` returns: the latest time of a result the workflow has received, or null while no time is known. */
@@ -1477,15 +1468,10 @@ class RunCore {
    * the cursor has not passed it, workflow code runs where it ran before.
    */
   #horizon = 0;
-  /** Operations that a delivery ended and whose outcome may come before it in history. */
-  #unread: DurablePromise<unknown>[] = [];
-  #unreadObserved = false;
   /** The last event before the Server closed the run by itself, or the end of history. */
   #observable = 0;
-  /** The highest sequence of a step other than an update reply. The next task's steps count from it. */
+  /** The highest sequence of a step other than an update reply. New steps count on from it. */
   #authored = 0;
-  /** The sequence counter of the steps this task sends, or null before its first one. */
-  #live: number | null = null;
   #slots: Slot[] = [];
   #ops = new Map<number, OpState>();
   #opsByPromise = new WeakMap<DurablePromise<unknown>, OpState>();
@@ -1536,12 +1522,17 @@ class RunCore {
   readonly #answers = new Map<string, HistoryEvent>();
   /** Applied updates whose handler the workflow has not set yet. */
   #unhandledUpdates: Array<{ event: HistoryEvent; answer: HistoryEvent | undefined }> = [];
-  /** The conditions that this task found true and named, and that the workflow has not gone on from. */
-  #trueConditions: OpState[] = [];
-  /** The conditions that this task opened and named in one go. */
-  #namedAtOnce: OpState[] = [];
-  /** The recorded ends of conditions by the last event that the task had which found them true. */
-  readonly #foundTrue = new Map<number, HistoryEvent[]>();
+  /**
+   * What this task ends by itself and the workflow hasn't gone on from, in the
+   * order in which the task sends it. That is the order of history, so a
+   * replay goes on in the same one. The workflow sees an end when it waits,
+   * because a replay settles side effects and versions first too.
+   */
+  #taskEnds: TaskEnd[] = [];
+  /** The recorded ends of that kind, with the last event that their task had. */
+  readonly #recordedEnds: Array<{ readonly event: HistoryEvent; readonly seen: number }> = [];
+  /** The recorded ends of local activities since the last recorded end of a condition. */
+  #localEnds: HistoryEvent[] = [];
   /** Waits that settled as they were created and sent nothing: a condition that already held, or a wait that took a signal applied earlier. */
   #heldWaits = new WeakMap<DurablePromise<unknown>, HeldWait>();
   /** Calls made in a scope that was already cancelled: rejected at once, never sent. */
@@ -1560,17 +1551,13 @@ class RunCore {
   readonly #givenToWait = new Set<number>();
   /** The messages applied before the history cursor reached them. */
   readonly #appliedAhead = new Set<number>();
-  /**
-   * Local activities that this task called and workflow code hasn't seen the
-   * end of. It sees them when it waits, because a replay settles the side
-   * effects and versions beside them first too.
-   */
-  #dueLocals: DueLocal[] = [];
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
   /** What to say if text that was made from a step's promise is sent. */
   #madeText: { readonly say: () => string; readonly activation: number } | null = null;
   #localPromises = new Map<DurablePromise<unknown>, { readonly label: string; readonly call: CallSite }>();
+  /** A local activity that doesn't run, because the run's cancellation is delivered in its place. */
+  #replacedLocal: DurablePromise<unknown> | null = null;
   /** Signals sent to other workflows, by sequence, until their recorded outcome settles them. */
   #externalSignals = new Map<number, { promise: DurablePromise<unknown>; label: string; acknowledged: boolean }>();
   #externalPromises = new WeakSet<DurablePromise<unknown>>();
@@ -1583,6 +1570,8 @@ class RunCore {
   readonly #shields = new Set<number>();
   /** How many calls in a row ended at once because their scope was already cancelled. */
   #notStartedSteps = 0;
+  /** Where the error of the run's cancellation is about to leave the outermost scope. Each entry lets one go on. */
+  readonly #exits: Array<() => void> = [];
   /** Steps that start with a scope which can't open in this task, because it requests another scope's cancellation first, or because it is a query's replay. */
   #heldSlots: Slot[] = [];
   #opened = 0;
@@ -1709,7 +1698,6 @@ class RunCore {
       }
       refuseUndeclaredPatches(events, this.#stagedPatches);
     }
-    this.#settleUnread(events.slice(this.#history.length));
     this.#turns = turns;
     this.#turnCursor.load(turns?.turns ?? []);
     this.#checkArrivals(events);
@@ -1718,12 +1706,10 @@ class RunCore {
     this.#taskStart = instant(task?.startedAt) ?? recordedTime(this.#history.at(-1) as HistoryEvent);
     this.#readOnly = task?.readOnly === true;
     this.#fresh = false;
-    this.#trueConditions = [];
-    this.#dueLocals = [];
+    this.#taskEnds = [];
     this.#deliveryHeld = false;
     this.#routes = routes ?? this.#options.routes;
     this.#halt = null;
-    this.#live = null;
     // Replies an earlier task sent are confirmed by events that are not matched.
     this.#outbox = this.#outbox.filter((entry) => entry.auto !== true && entry.unrecorded?.() !== true);
     this.#active = true;
@@ -1762,47 +1748,46 @@ class RunCore {
       if (!(await this.#applyArrivals())) {
         await this.#settleTurn();
       }
-    } else if (this.#heldSlots.length > 0) {
-      // Before anything that history gained since: a replay opens the scope at this point too.
-      this.#slots = [...this.#heldSlots, ...this.#slots];
-      this.#heldSlots = [];
-      await this.#settleTurn();
     }
     for (;;) {
-      if (this.#trueConditions.length > 0 && !this.#poisoned()) {
-        this.#goOnFromCondition(this.#trueConditions.shift() as OpState);
-        await this.#settleTurn();
-        continue;
-      }
-      if (this.#dueLocals.length > 0 && !this.#poisoned() && (this.#heldSlots.length > 0 || !this.#aheadOfLocals())) {
-        if (this.#nameTrueConditions((this.#dueLocals[0] as DueLocal).sequence)) {
-          await this.#settleTurn();
-          continue;
-        }
-        this.#enterTurnOf(undefined);
-        const due = this.#dueLocals[0] as DueLocal;
-        if (!(await this.#runLocals([due]))) {
+      if (this.#leavesScope()) {
+        if (!(await this.#leaveScope())) {
           break;
         }
-        this.#dueLocals.shift();
-        due.end?.();
-        this.#resettle = true;
         await this.#settleTurn();
         continue;
       }
-      if (this.#heldSlots.length > 0) {
-        this.#compareRecorded();
-        break;
-      }
-      if (this.#unreadObserved) {
-        await this.#checkUnread();
+      const end = this.#dueEnd();
+      if (end !== null) {
+        if (!(await end())) {
+          break;
+        }
+        await this.#settleTurn();
+        continue;
       }
       let step: 'stop' | 'settle' | 'next' | 'again' | 'apply' = this.#acknowledgeStep();
+      if (step === 'next' && this.#dueEnd() !== null) {
+        continue; // the steps acknowledged end with what its task had read
+      }
       if (step === 'settle') {
         // The turn that opened the wait ended there; the next one saw it settle.
         this.#turnCursor.enterAfter(this.#cursor);
       }
       const next = this.#history[this.#cursor];
+      if (step === 'next' && next === undefined && this.#taskEnds.length > 0) {
+        continue;
+      }
+      if (step === 'next' && this.#dropHeldScope()) {
+        await this.#settleTurn();
+        continue;
+      }
+      if (step === 'next' && this.#heldSlots.length > 0 && (next === undefined || this.#isStepAhead(next))) {
+        if (!(await this.#openHeldScope(next))) {
+          break;
+        }
+        await this.#settleTurn();
+        continue;
+      }
       if (step === 'next' && next !== undefined && (isArrival(next) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
         continue;
       }
@@ -1816,9 +1801,6 @@ class RunCore {
           continue;
         }
       }
-      if (step === 'next' && this.#goOnFromRecordedCondition()) {
-        step = 'settle';
-      }
       if (step === 'next') {
         step = this.#historyStep();
       }
@@ -1827,7 +1809,7 @@ class RunCore {
       }
       if (step === 'apply') {
         const event = this.#history[this.#cursor++] as HistoryEvent;
-        if (this.#appliedAhead.has(event.sequence) || this.#unseenByReader(event)) {
+        if (this.#appliedAhead.has(event.sequence) || this.#unseenByReader(event) || this.#endedUnseen(event)) {
           continue;
         }
         await this.#chaosHops();
@@ -1995,42 +1977,6 @@ class RunCore {
     }
   }
 
-  /**
-   * Handles the updates that the Server applied while the workflow opened one
-   * scope after the other, each in a task of its own: a task has to answer the
-   * updates it got before it ends. `opening` is what history records for the
-   * next scope, and then these are the updates that were answered before it.
-   */
-  async #answerUpdates(opening: HistoryEvent | undefined): Promise<void> {
-    if (opening === undefined && this.#readOnly) {
-      return;
-    }
-    const answered = (answer: HistoryEvent | undefined): boolean => (opening === undefined ? answer === undefined : answer !== undefined && answer.sequence < opening.sequence);
-    const until = this.#history.slice(this.#cursor, opening?.sequence);
-    const last = until.findLastIndex(({ event_type: type, payload }) => {
-      const id = String(payload['update_id']);
-      return type === 'UpdateApplied' && !this.#handledUpdates.has(id) && answered(this.#answers.get(id));
-    });
-    for (const event of until.slice(0, last + 1)) {
-      if (!isArrival(event) || this.#appliedAhead.has(event.sequence) || this.#takenByWait(event)) {
-        continue;
-      }
-      this.#appliedAhead.add(event.sequence);
-      this.#fresh ||= event.sequence > this.#horizon;
-      this.#enterTurnOf(event);
-      this.#apply(event);
-      await this.#drain();
-      if (this.#poisoned() || this.#disposed) {
-        return;
-      }
-    }
-    if (opening === undefined) {
-      this.#refuseUpdates();
-    } else {
-      this.#unhandledUpdates = this.#unhandledUpdates.filter(({ answer }) => !answered(answer) || !failedUpdate(answer as HistoryEvent));
-    }
-  }
-
   /** The task that applied an update ended before the workflow set a handler for it. */
   #dropUnhandledUpdates(next: HistoryEvent): void {
     if (this.#unhandledUpdates.length === 0 || (!isArrival(next) && !this.#goesOnAfter(next))) {
@@ -2070,16 +2016,13 @@ class RunCore {
   /**
    * At the end of history: names each open condition that is true, and in a
    * race only the first one in member order. The workflow goes on from them in
-   * this task. Before a local activity runs, that's only the conditions opened
-   * `before` it: a replay goes by history. Returns whether it goes on.
+   * this task. Returns whether it goes on.
    */
-  #nameTrueConditions(before = Infinity): boolean {
+  #nameTrueConditions(): boolean {
     if (this.#readOnly || this.#completion !== null || this.#closed || this.#deliveryHeld) {
       return false;
     }
-    this.#trueConditions.push(...this.#namedAtOnce.filter(({ seq }) => (seq as number) < before));
-    this.#namedAtOnce = this.#namedAtOnce.filter(({ seq }) => (seq as number) >= before);
-    const open = [...this.#messageWaits].filter((op) => op.condition !== null && op.seq !== null && op.seq < before && !op.condition.done).sort((left, right) => (left.seq as number) - (right.seq as number));
+    const open = [...this.#messageWaits].filter((op) => op.condition !== null && op.seq !== null && !op.condition.done).sort((left, right) => (left.seq as number) - (right.seq as number));
     const decided = new Set<CombinatorState>();
     const thrown: Array<{ op: OpState; error: unknown }> = [];
     for (const op of open) {
@@ -2100,9 +2043,8 @@ class RunCore {
         decided.add(race);
       }
       this.#nameCondition(op);
-      this.#trueConditions.push(op);
     }
-    if (this.#trueConditions.length > 0) {
+    if (this.#taskEnds.length > 0) {
       this.#fresh = true;
       this.#enterTurnOf(undefined);
       return true;
@@ -2110,24 +2052,24 @@ class RunCore {
     return this.#rejectConditions(thrown);
   }
 
-  /** Tells the Server that the open condition `op` is true. */
+  /** Tells the Server that the open condition `op` is true, from which the workflow then goes on. */
   #nameCondition(op: OpState): void {
     const condition = op.condition as ConditionState;
     condition.done = true;
     this.#pushReply({ type: 'resolve_condition_wait', sequence: op.seq as number });
+    this.#taskEnds.push({ condition: op });
   }
 
   /**
    * Opens a condition that is true when the workflow reaches it. A task that
-   * sends the opening names it right behind, and goes on from it like from the
-   * others that it names: when it has read its history.
+   * sends the opening names it right behind, and goes on from it like from
+   * anything else that it ends: when it has read its history.
    */
   #commitHeld(op: OpState, sequence: number): void {
     const recorded = this.#nextRecord() !== undefined;
     this.#commitOp(op, sequence);
     if (!recorded && !this.#readOnly && !this.#deliveryHeld) {
       this.#nameCondition(op);
-      this.#namedAtOnce.push(op);
     }
   }
 
@@ -2160,24 +2102,44 @@ class RunCore {
     return thrown;
   }
 
-  /** The workflow goes on from a condition that this task found true. The time is the task's. */
-  #goOnFromCondition(op: OpState): void {
-    this.#endCondition(op, true, this.#taskStart);
-  }
-
   /**
-   * Replays what a task did after the last event that it had: it went on from
-   * the next condition it found true, before it saw what ended while it ran.
+   * What a task ended itself and the workflow goes on from now: a local
+   * activity or a true condition. It comes once the workflow has all that its
+   * task had read. In a replay history says how much that was, and what was
+   * recorded while the task ran comes later. In the task itself it's the whole
+   * history. The function returned is false if the task ends there.
    */
-  #goOnFromRecordedCondition(): boolean {
-    const event = this.#foundTrue.get(this.#cursor)?.find(({ sequence }) => !this.#appliedAhead.has(sequence));
-    if (event === undefined || this.#ops.get(event.payload['sequence'] as number)?.condition == null) {
-      return false;
+  #dueEnd(): (() => boolean | Promise<boolean>) | null {
+    if (this.#poisoned()) {
+      return null;
     }
-    this.#appliedAhead.add(event.sequence);
-    this.#enterTurnOf(event);
-    this.#applyConditionSatisfied(event, event.payload['sequence']);
-    return true;
+    while (this.#recordedEnds[0] !== undefined && (this.#recordedEnds[0].event.sequence <= this.#cursor || this.#appliedAhead.has(this.#recordedEnds[0].event.sequence))) {
+      this.#recordedEnds.shift();
+    }
+    const [recorded] = this.#recordedEnds;
+    const sequence = recorded?.event.payload['sequence'] as number;
+    if (recorded !== undefined && recorded.seen <= this.#cursor && (this.#locals.has(sequence) || this.#ops.get(sequence)?.condition != null)) {
+      return () => {
+        this.#appliedAhead.add(recorded.event.sequence);
+        this.#enterTurnOf(recorded.event);
+        this.#apply(recorded.event);
+        return true;
+      };
+    }
+    const [own] = this.#taskEnds;
+    if (own === undefined || this.#cursor < this.#history.length) {
+      return null;
+    }
+    return async () => {
+      this.#enterTurnOf(undefined);
+      if ('condition' in own) {
+        this.#endCondition(own.condition, true, this.#taskStart);
+      } else if (!(await this.#runLocal(own.local))) {
+        return false;
+      }
+      this.#taskEnds.shift();
+      return true;
+    };
   }
 
   /** Ends a condition wait: true for its condition, false for its time limit. */
@@ -2240,7 +2202,7 @@ class RunCore {
    */
   #historyStep(): 'stop' | 'settle' | 'apply' {
     if (this.#poisoned() || this.#cursor >= this.#history.length) {
-      return !this.#poisoned() && (this.#dueLocals.length > 0 || this.#nameTrueConditions()) ? 'settle' : 'stop';
+      return !this.#poisoned() && this.#nameTrueConditions() ? 'settle' : 'stop';
     }
     const event = this.#history[this.#cursor] as HistoryEvent;
     if (this.#isRecord(event)) {
@@ -2322,9 +2284,9 @@ class RunCore {
     this.#messageWaits.clear();
     this.#answers.clear();
     this.#unhandledUpdates = [];
-    this.#trueConditions = [];
-    this.#namedAtOnce = [];
-    this.#foundTrue.clear();
+    this.#taskEnds = [];
+    this.#recordedEnds.length = 0;
+    this.#localEnds = [];
     this.#versions.clear();
     this.#locals.clear();
     this.#externalSignals.clear();
@@ -2364,10 +2326,14 @@ class RunCore {
       if (!isArrival(event) && (writtenByTask(event) || this.#reusedResults.has(event.sequence))) {
         this.#horizon = index + 1;
       }
+      if (LOCAL_ENDS.has(event.event_type) && isLocalRecord(event.payload)) {
+        this.#localEnds.push(event);
+      }
       if (event.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] === 'number') {
         // Its task may have delivered a cancellation before it looked at the conditions.
         const seen = Math.max(event.payload['history_sequence'], this.#index.lastDelivery);
-        this.#foundTrue.set(seen, [...(this.#foundTrue.get(seen) ?? []), event]);
+        const ends = [...this.#localEnds.splice(0).filter(({ sequence }) => sequence > seen), event];
+        this.#recordedEnds.push(...ends.map((end) => ({ event: end, seen })));
       }
       if (event.event_type === 'UpdateCompleted') {
         this.#answers.set(String(event.payload['update_id']), event);
@@ -2379,6 +2345,9 @@ class RunCore {
 
   #append(event: HistoryEvent): void {
     this.#history.push(event);
+    if (DELIVERY_EVENTS.has(event.event_type)) {
+      this.#deliveries.push(event);
+    }
     this.#index.add(event, { isStep: this.#isRecord(event), isDelivery: DELIVERY_EVENTS.has(event.event_type) });
   }
 
@@ -2686,7 +2655,31 @@ class RunCore {
 
   #track<P extends DurablePromise<unknown>>(promise: P): P {
     this.#promises.add(promise);
+    onLateRead(promise, this.#lateRead);
     return promise;
+  }
+
+  /**
+   * Workflow code reads a step that has already failed. If the run's
+   * cancellation stopped it in a scope, and the code reads it outside of every
+   * scope, the error comes out there, as at the end of a scope.
+   */
+  readonly #lateRead = (reason: unknown, goOn: () => void): void => {
+    this.#leaveWith(reason, goOn, this.#outside());
+  };
+
+  /** Whether the workflow has left every scope. */
+  #outside(): boolean {
+    return this.#scopes.every(({ handle }) => handle === null || inspect(handle).settled);
+  }
+
+  /** Lets the code go on with an error: at once, or with the run's cancellation if the error is `outside` of every scope and comes from it. */
+  #leaveWith(error: unknown, goOn: () => void, outside: boolean): void {
+    if (outside && this.#runCancellationWaits() && this.#comesFromRun(error)) {
+      this.#exits.push(goOn);
+    } else {
+      goOn();
+    }
   }
 
   #delivered(scope: ScopeState): boolean {
@@ -2822,7 +2815,7 @@ class RunCore {
       id: null,
       winner: null,
       decidedAt: null,
-      nested: false,
+      race: null,
       done: false,
     };
     this.#slots.push({ type: 'combinator', combinator });
@@ -2877,7 +2870,7 @@ class RunCore {
       id: null,
       winner: null,
       decidedAt: null,
-      nested: false,
+      race: null,
       done: false,
     };
     const handle = this.#track(
@@ -3102,9 +3095,8 @@ class RunCore {
         this.#waitables.delete(waitable);
       }
     }
-    group.scope.combinators.delete(group);
     state.group = group;
-    group.nested = true;
+    group.race = combinator;
     listen(group.handle, (fulfilled, value) => this.#memberSettled(combinator, state, fulfilled, value));
   }
 
@@ -3140,21 +3132,20 @@ class RunCore {
     if (combinator.winner === null) {
       throw new TypeError(`${combinator.label}.cancelLosers() needs a resolved selection`);
     }
+    // Also if it has ended or wasn't started: the workflow must not go another way for that.
+    const kinds = combinator.members.filter(({ index }) => index !== combinator.winner).map(({ held, heldKind, group, op }) => (held ? heldKind : group !== null ? 'group' : op?.kind));
+    if (kinds.some((kind) => kind === 'child' || kind === 'group' || kind === 'signal')) {
+      throw new TypeError(
+        `${combinator.label}.cancelLosers() can cancel activities and timers, but not a losing child workflow, group or signal. To cancel a child, run the race in ctx.cancellationScope() with scope.${combinator.mode}() and scope.child(), and call scope.cancel(). A signal wait needs no cancellation`,
+      );
+    }
     for (const member of combinator.decidedUnsent ? [] : combinator.members) {
       const op = member.op;
-      if (member.group !== null && member.index !== combinator.winner && !member.settled) {
-        throw new TypeError(`${combinator.label}.cancelLosers() cancels activity and timer losers; Native does not cancel a losing child group`);
-      }
       if (member.index === combinator.winner || op === null || op.cancelRequested || inspect(op.promise).settled) {
         continue;
       }
       if (op.kind !== 'activity' && op.kind !== 'timer') {
-        if (op.kind === 'condition' || (op.kind === 'signal' && combinator.done)) {
-          // A losing condition is never evaluated again, and a losing signal
-          // wait stays open for the next signal of its name.
-          continue;
-        }
-        throw new TypeError(`${combinator.label}.cancelLosers() cancels activity and timer losers; Native does not cancel a losing ${op.label}`);
+        continue; // a losing condition is never evaluated again
       }
       if (op.seq === null) {
         // A condition that already held won, so this member was never sent.
@@ -3179,9 +3170,12 @@ class RunCore {
     }
     const handle = this.#track(new DurablePromise<T>());
     parent = this.#target(parent);
+    while (options.shieldParent === true && parent.parent !== null && this.#delivered(parent)) {
+      parent = parent.parent; // the Server opens no scope in a cancelled one
+    }
     if (this.#delivered(parent)) {
       this.#countNotStarted(parent);
-      settle(handle as DurablePromise<unknown>, false, this.#interrupts(new CancelledError('the parent cancellation scope was cancelled', parent.id, parent.reason), this.#cancelledByRun(parent)));
+      settle(handle as DurablePromise<unknown>, false, this.#cancelled('the parent cancellation scope was cancelled', parent.id, parent.reason, this.#cancelledByRun(parent)));
       return handle;
     }
     // Only a shield that began in the parent scope is between the two. A scope
@@ -3202,10 +3196,22 @@ class RunCore {
         settle(handle as DurablePromise<unknown>, true, value);
       },
       (error: unknown) => {
-        settle(handle as DurablePromise<unknown>, false, error);
+        this.#leaveWith(error, () => settle(handle as DurablePromise<unknown>, false, error), scope.parent?.root === true);
       },
     );
     return handle;
+  }
+
+  /** Whether the run's request raised `error`, or an error that it names as its cause. */
+  #comesFromRun(error: unknown): boolean {
+    const seen = new Set<unknown>();
+    for (let current = error; current instanceof Error && !seen.has(current); current = current.cause) {
+      if (this.#interruptions.has(current)) {
+        return true;
+      }
+      seen.add(current);
+    }
+    return false;
   }
 
   #newScope(parent: ScopeState | null, shieldParent: boolean): ScopeState {
@@ -3258,24 +3264,12 @@ class RunCore {
       return;
     }
     scope.cancelCalled = true;
-    const alreadyRequested = scope.requested || this.#requestedAhead(scope);
-    if (!alreadyRequested) {
+    if (!scope.requested) {
       scope.requested = true;
       scope.reason = reason ?? null;
       scope.cleanupTimeoutSeconds = seconds ?? null;
     }
-    this.#slots.push({ type: 'request-cancel', scope, alreadyRequested });
-  }
-
-  /**
-   * Whether history requests the scope's cancellation ahead of the cursor, but
-   * before a message that the workflow has seen already. A replay applies the
-   * messages of tasks without a step together. The run that got them one by
-   * one knew of the request, so its `cancel()` was no step.
-   */
-  #requestedAhead(scope: ScopeState): boolean {
-    const request = this.#index.all('CancellationScopeRequested', scope.id).find(({ sequence }) => sequence > this.#cursor);
-    return request !== undefined && [...this.#appliedAhead].some((sequence) => sequence > request.sequence);
+    this.#slots.push({ type: 'request-cancel', scope });
   }
 
   refuseOperation(message: string): never {
@@ -3413,6 +3407,9 @@ class RunCore {
       this.#givenToWait.add(event.sequence);
       this.#receive(op, args);
       return;
+    }
+    if (op !== undefined) {
+      op.passedOn = true;
     }
     const handler = this.#signalHandlers.get(name);
     if (handler !== undefined) {
@@ -3870,7 +3867,7 @@ class RunCore {
    * place of the step the scope waits on.
    */
   #deliveredAhead(event: HistoryEvent): boolean {
-    return (event.event_type === 'CooperativeCancellationDelivered' && this.#runRequest?.delivered !== true) || this.#replacesStep(event) || this.#preparedElsewhere(event) !== null;
+    return (event.event_type === 'CooperativeCancellationDelivered' && this.#runRequest?.delivered !== true) || this.#replacesStep(event) || this.#preparedEarlier(event) !== null;
   }
 
   /** Whether `event` records a scope delivery at a step of the outbox, which was then never sent. */
@@ -3886,18 +3883,11 @@ class RunCore {
 
   /**
    * The sequence of the next step. Replay takes it from the event that
-   * records the step. A new step counts on within its task.
+   * records the step. A new step counts on.
    */
   #allocate(): number {
     this.#notStartedSteps = 0;
-    let sequence: number;
-    const at = this.#nextRecord()?.payload['sequence'];
-    if (typeof at === 'number') {
-      sequence = at;
-    } else {
-      this.#live = (this.#live ?? this.#authored) + 1;
-      sequence = this.#live;
-    }
+    const sequence = this.#peekSequence();
     this.#authored = Math.max(this.#authored, sequence);
     return sequence;
   }
@@ -3975,8 +3965,7 @@ class RunCore {
       return false;
     }
     this.#outbox.splice(at, span);
-    this.#authored = before.authored;
-    this.#live = before.live === null ? null : Math.max(before.live, this.#authored);
+    this.#authored = before;
     this.#selections.delete(race.id as string);
     race.base = null;
     race.id = null;
@@ -4272,7 +4261,7 @@ class RunCore {
       scope.requested = true;
       scope.accepted = true;
       scope.requestId = requestId;
-      scope.reason ??= recordedReason(payload);
+      scope.reason = recordedReason(payload) ?? scope.reason;
     }
   }
 
@@ -4300,7 +4289,7 @@ class RunCore {
       const block = payload['cancellation_scope'];
       const scopeId = block !== null && typeof block === 'object' ? text((block as Record<string, unknown>)['scope_id']) : null;
       const scope = this.#scopes.find(({ id }) => id === scopeId) ?? op.scope;
-      this.#cancelOp(op, this.#interrupts(new CancelledError(`${op.label} was cancelled`, scopeId ?? op.scope.id, op.scope.reason), this.#cancelledByRun(scope)));
+      this.#cancelOp(op, this.#cancelled(`${op.label} was cancelled`, scopeId ?? op.scope.id, op.scope.reason, this.#cancelledByRun(scope)));
     }
   }
 
@@ -4313,9 +4302,7 @@ class RunCore {
       return;
     }
     // A task can end after it has named the condition, and before the workflow goes on from it.
-    const named = this.#namedAtOnce.includes(op);
-    this.#namedAtOnce = this.#namedAtOnce.filter((other) => other !== op);
-    if (named || !condition.done) {
+    if (!inspect(op.promise).settled) {
       this.#endCondition(op, true, instant(text(event.payload['resolved_at'])));
     }
   }
@@ -4350,7 +4337,7 @@ class RunCore {
     } else if (type === 'ActivityFailed' || type === 'ActivityTimedOut') {
       settle(local.promise, false, recordedActivityFailure(type, payload, local.activityType, (value) => this.#recordedValue(value, event)));
     } else {
-      settle(local.promise, false, this.#interrupts(new CancelledError(`${local.label} was cancelled`, 'root', null), this.#runRequest !== null));
+      settle(local.promise, false, this.#cancelled(`${local.label} was cancelled`, 'root', null, this.#runRequest !== null));
     }
   }
 
@@ -4373,7 +4360,7 @@ class RunCore {
    * losing member's result doesn't count.
    */
   #advanceTo(combinator: CombinatorState): void {
-    if (!combinator.nested) {
+    if (combinator.race === null) {
       this.#advanceOn(combinator.handle, this.#settledAt(combinator));
     }
   }
@@ -4448,7 +4435,7 @@ class RunCore {
         settle(op.promise, false, serviceOperationFailure(event, op));
         break;
       default:
-        settle(op.promise, false, this.#interrupts(new CancelledError(`${op.label} was cancelled`, op.scope.id, op.scope.reason), !op.cancelRequested && this.#cancelledByRun(op.scope)));
+        settle(op.promise, false, this.#cancelled(`${op.label} was cancelled`, op.scope.id, op.scope.reason, !op.cancelRequested && this.#cancelledByRun(op.scope)));
         break;
     }
   }
@@ -4536,8 +4523,9 @@ class RunCore {
   }
 
   /**
-   * Keeps a scope that opens in the next task, and every step behind it: a
-   * replay opens the scope first. Only the answers to updates go out now.
+   * Keeps a scope, and every step behind it, until all that history has before
+   * it has reached the workflow, and all that this task ends itself. Only the
+   * answers to updates go out before.
    */
   #hold(slots: readonly Slot[]): void {
     for (const slot of slots) {
@@ -4547,6 +4535,71 @@ class RunCore {
         return;
       }
     }
+  }
+
+  /** Whether a cancellation has ended a step that was held, so it's never sent. */
+  #endedUnsent(scope: ScopeState, promise: DurablePromise<unknown>): boolean {
+    return inspect(promise).settled && this.#delivered(scope);
+  }
+
+  /** Whether history has a new step next, and not a delivery at one that the workflow made before. */
+  #isStepAhead(event: HistoryEvent): boolean {
+    return this.#isRecord(event) && !DELIVERY_EVENTS.has(event.event_type) && this.#unsentSteps().length === 0;
+  }
+
+  /**
+   * Whether history delivers the scope's cancellation at an earlier step,
+   * before it could have the step that comes now. What ended before the
+   * delivery let the workflow go on. Native admits no step to the scope any
+   * more, so this one isn't sent and ends with the delivery.
+   */
+  #deliveredFirst(scope: ScopeState): boolean {
+    for (let index = this.#cursor; index < this.#history.length; index++) {
+      const event = this.#history[index] as HistoryEvent;
+      if (this.#isRecord(event) && event.payload['sequence'] === this.#authored + 1) {
+        return false;
+      }
+      const prepared = this.#preparedEarlier(event);
+      if (prepared !== null && isWithin(scope, prepared)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Leaves out the scope that is held if its cancellation was delivered
+   * meanwhile. Native opens none in a scope whose cancellation was delivered.
+   */
+  #dropHeldScope(): boolean {
+    const [held] = this.#heldSlots;
+    if (held?.type !== 'scope' || !this.#delivered(held.scope)) {
+      return false;
+    }
+    this.#slots = [...this.#heldSlots.splice(0).slice(1), ...this.#slots];
+    return true;
+  }
+
+  /**
+   * Opens the scope that was held, where history has it or at the end of
+   * history. False if that is for the next task. If the cancellation of the
+   * scope around it was delivered meanwhile, it has `shieldParent` and opens in
+   * the next one out.
+   */
+  async #openHeldScope(recorded: HistoryEvent | undefined): Promise<boolean> {
+    const { scope } = this.#heldSlots[0] as Extract<Slot, { type: 'scope' }>;
+    while (this.#delivered(scope.parent as ScopeState)) {
+      scope.parent?.children.delete(scope);
+      scope.parent = (scope.parent as ScopeState).parent;
+      scope.parent?.children.add(scope);
+    }
+    if ((recorded === undefined && this.#opensInNextTask()) || this.#cannotOpen()) {
+      return false;
+    }
+    this.#slots = [...this.#heldSlots.splice(0).slice(1), ...this.#slots];
+    this.#enterTurnOf(recorded);
+    await this.#commitScope(scope);
+    return true;
   }
 
   async #commit(): Promise<void> {
@@ -4564,28 +4617,24 @@ class RunCore {
       return;
     }
     for (const [index, slot] of slots.entries()) {
-      if (slot.type === 'scope') {
-        const recorded = this.#lookahead('CancellationScopeOpened', this.#peekSequence());
-        const later = this.#opensInNextTask();
-        if (later || recorded !== undefined) {
-          await this.#answerUpdates(recorded);
-        }
-        if (later || this.#cannotOpen()) {
-          this.#hold([...slots.slice(index), ...this.#slots.splice(0)]);
-          return;
-        }
-        if (!(await this.#runLocals(this.#dueLocals))) {
-          this.#dueLocals = [];
-          return;
-        }
-        await this.#commitScope(slot.scope);
+      if (slot.type !== 'update' && this.#replacedLocal !== null && !inspect(this.#replacedLocal).settled) {
+        // The cancellation is delivered first, here as on replay.
+        this.#slots.push(slot);
         continue;
+      }
+      if (slot.type === 'scope') {
+        this.#hold([...slots.slice(index), ...this.#slots.splice(0)]);
+        return;
       }
       if (slot.type === 'local') {
         if (!this.#commitLocal(slot)) {
           return;
         }
         continue;
+      }
+      const undecided = slot.type === 'side-effect' ? this.#undecided() : null;
+      if (undecided !== null) {
+        await this.#recordNow(undecided);
       }
       if (!this.#commitSlot(slot)) {
         return;
@@ -4654,6 +4703,9 @@ class RunCore {
   #commitSlot(slot: Exclude<Slot, { type: 'scope' | 'local' }>): boolean {
     switch (slot.type) {
       case 'op':
+        if (this.#endedUnsent(slot.op.scope, slot.op.promise) || this.#deliveredFirst(slot.op.scope)) {
+          return true;
+        }
         if (this.#refusesNewChild([slot.op])) {
           return false;
         }
@@ -4667,13 +4719,20 @@ class RunCore {
         }
         return true;
       case 'combinator':
+        if (this.#endedUnsent(slot.combinator.scope, slot.combinator.handle) || this.#deliveredFirst(slot.combinator.scope)) {
+          return true;
+        }
         if (this.#refusesNewChild(slot.combinator.members.flatMap((member) => (member.group === null ? [member.op] : member.group.members.map((inner) => inner.op))))) {
           return false;
         }
         this.#commitCombinator(slot.combinator);
         return true;
       case 'request-cancel':
-        if (!slot.alreadyRequested || this.#requestRecorded(slot.scope)) {
+        if (slot.scope.id === null) {
+          return true; // it never opened
+        }
+        // The Server may have the scope's cancellation already, from the run or from a scope around it.
+        if (this.#index.all('CancellationScopeRequested', slot.scope.id).length === 0 || this.#requestRecorded(slot.scope)) {
           this.#commitRequest(slot.scope);
         }
         return true;
@@ -4876,16 +4935,24 @@ class RunCore {
     return this.#runRequest?.rootTimeout === true ? 'timeout_cleanup' : 'cancellation';
   }
 
-  /** Remembers `error` as the run's own interruption if it is `byRun`. */
-  #interrupts(error: CancelledError, byRun: boolean): CancelledError {
+  /** The error of a cancellation. If it is `byRun`, it names the run's request, and counts as the run's own interruption. */
+  #cancelled(message: string, scopeId: string | null, reason: string | null, byRun: boolean): CancelledError {
+    const request = byRun ? this.#runRequest : null;
+    const error = new CancelledError(message, scopeId, reason, request?.cause ?? null, request?.recorded ?? null);
     if (byRun) {
       this.#interruptions.add(error);
     }
     return error;
   }
 
+  /** The error of the run's own cancellation. */
+  #runCancelled(): CancelledError {
+    const { cause, reason } = this.#runRequest as RunRequest;
+    return this.#cancelled(cause === 'timeout' ? "the workflow run's work deadline passed" : 'the workflow run was cancelled', 'root', reason, true);
+  }
+
   #notStartedError(label: string, scope: ScopeState): CancelledError {
-    return this.#interrupts(new CancelledError(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason), this.#cancelledByRun(scope));
+    return this.#cancelled(`${label} was not started: its cancellation scope was cancelled`, scope.id, scope.reason, this.#cancelledByRun(scope));
   }
 
   /**
@@ -5127,7 +5194,7 @@ class RunCore {
       return true;
     }
     const run = this.#routes?.runLocalActivity;
-    if (run !== undefined && this.#cancelledBefore(slot.promise)) {
+    if (this.#cancelledBefore(slot.promise)) {
       this.#commitReplaced(slot, base, match);
       return true;
     }
@@ -5146,14 +5213,14 @@ class RunCore {
     this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), () => {
       local.acknowledged = true;
     });
-    this.#dueLocals.push({ slot, sequence, command: base, run, end: null });
+    this.#taskEnds.push({ local: { slot, sequence, command: base, run } });
     return true;
   }
 
   /** Whether the run's cancellation is to be delivered at a new local activity, which then doesn't run. */
   #cancelledBefore(promise: DurablePromise<unknown>): boolean {
     const requested = this.#runRequest === null && this.#shields.size === 0 && this.#history.slice(this.#cursor).some((event) => event.event_type === 'CooperativeCancellationRequested');
-    return (requested || this.#runCancellationWaits()) && consumed(promise);
+    return (requested || this.#runCancellationWaits()) && this.#completion === null && consumed(promise);
   }
 
   /** Takes the place of a local activity that doesn't run, because the run's cancellation is delivered there. */
@@ -5178,40 +5245,62 @@ class RunCore {
     };
     this.#ops.set(sequence, op);
     this.rootScope.ops.add(op);
+    this.#replacedLocal = slot.promise;
     this.#push({ kind: 'command', sequence, command }, sequence, match(sequence));
   }
 
   /**
-   * Whether this task still has something to apply that history lists before
-   * the outcome of a local activity it runs. A replay applies it first, so the
-   * activity waits for it too.
+   * Whether the Server may refuse that the condition `op` ends its wait: another
+   * member of its race, or its time limit, can have ended while the task runs.
+   * `unsent` are the steps that the Server doesn't have.
    */
-  #aheadOfLocals(): boolean {
-    const rest = this.#history.slice(this.#cursor);
-    if (this.#shields.size === 0 && (this.#runCancellationWaits() || rest.some((event) => event.event_type === 'CooperativeCancellationRequested'))) {
-      return false; // delivered at this step; neither a shielded step nor a scope's cancellation ends a local activity early
-    }
-    return rest.length > 0;
+  #mayBeRefused(op: OpState | undefined, unsent: readonly OutboxEntry[]): boolean {
+    return op !== undefined && (op.combinator !== null || op.fields['timeout_seconds'] !== undefined) && !unsent.some(({ sequence }) => sequence === op.seq);
   }
 
   /**
-   * Runs the local activities that workflow code has called. A scope that
-   * opens behind them needs it: the checkpoint before it carries their
-   * outcomes. Workflow code sees them when it waits, as on replay. False when
-   * the task ends at one of them.
+   * The steps to send by themselves before the task runs more code whose step it
+   * records only afterwards, or null: they name a condition that the Server may
+   * refuse. The task is repeated then, and would run that code again.
    */
-  async #runLocals(locals: readonly DueLocal[]): Promise<boolean> {
-    for (const due of locals) {
-      if (due.end === null && !(await this.#runLocal(due))) {
-        return false;
-      }
-    }
-    return true;
+  #undecided(): OutboxEntry[] | null {
+    const unsent = this.#unrecordedCommands();
+    const running = this.#outbox.findIndex(({ step }) => step.kind === 'command' && step.command.type === 'record_local_activity' && step.command['outcome'] === undefined);
+    const before = running < 0 ? this.#outbox.slice() : this.#outbox.slice(0, running);
+    const named = unsent.some(({ step }) => step.kind === 'command' && step.command.type === 'resolve_condition_wait' && this.#mayBeRefused(this.#ops.get(step.command['sequence'] as number), unsent));
+    return named ? before : null;
   }
 
-  /** Runs a local activity in this process. False when its task ends without going on: the worker stops, or the Server cancelled it. */
-  async #runLocal(due: DueLocal): Promise<boolean> {
-    const { slot, sequence, command, run } = due;
+  /**
+   * Has the Server record `entries` now, if a checkpoint can carry them. It
+   * refuses that if the run was cancelled meanwhile. The task's completion then
+   * brings it what the task ran, and the rest is for the next task.
+   */
+  async #recordNow(entries: readonly OutboxEntry[]): Promise<void> {
+    const commands = this.#unrecordedCommands().flatMap((entry) => (entries.includes(entry) && entry.step.kind === 'command' ? [entry.step.command] : []));
+    if (this.#routes?.checkpoint === undefined || commands.some(({ type }) => NOT_CHECKPOINTABLE.has(type))) {
+      return;
+    }
+    const next = this.#outbox.find((entry) => !entries.includes(entry) && entry.sequence !== null)?.sequence ?? this.#authored + 1;
+    try {
+      await this.#checkpoint(this.#routes, next, entries);
+    } catch (error) {
+      if ((error as { reason?: unknown } | null)?.reason !== 'cancellation_requested') {
+        throw error;
+      }
+    }
+  }
+
+  /**
+   * Runs a local activity in this process, and hands its outcome to workflow
+   * code. False when its task ends there, because the worker stops or the run
+   * was cancelled: the task then sends nothing that the workflow did behind it.
+   */
+  async #runLocal({ slot, sequence, command, run }: DueLocal): Promise<boolean> {
+    const undecided = this.#undecided();
+    if (undecided !== null) {
+      await this.#recordNow(undecided);
+    }
     const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) });
     if (this.#disposed) {
       return false;
@@ -5219,17 +5308,18 @@ class RunCore {
     const fields = report === null ? {} : localReportFields(report);
     Object.assign(command, fields);
     if (report === null || report.cancelled === true) {
-      const last = report === null ? sequence - 1 : sequence;
+      const last = this.#outbox.findIndex((entry) => entry.sequence === sequence) - (report === null ? 1 : 0);
       this.#cut = true;
       this.#closed = true;
-      this.#outbox = this.#outbox.filter((entry) => entry.sequence === null || entry.sequence <= last);
+      this.#completion = null;
+      this.#outbox = this.#outbox.filter((entry, index) => index <= last || isAnswer(entry));
       return false;
     }
     if (fields['outcome'] === 'completed') {
-      due.end = () => settle(slot.promise, true, this.#recordedValue(fields['result']));
+      settle(slot.promise, true, this.#recordedValue(fields['result']));
     } else {
       const eventType = fields['outcome'] === 'timed_out' ? 'ActivityTimedOut' : 'ActivityFailed';
-      due.end = () => settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType, (value) => this.#recordedValue(value)));
+      settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType, (value) => this.#recordedValue(value)));
     }
     return true;
   }
@@ -5506,7 +5596,7 @@ class RunCore {
           return;
         }
         this.#slots.push({ type: 'combinator', combinator: group });
-        group.scope.combinators.add(group);
+        group.race = null;
         this.#waitables.add({ promise: group.handle, label: group.label, waitsFor: group });
       },
       () => undefined,
@@ -5536,7 +5626,7 @@ class RunCore {
         );
       }
     }
-    combinator.before = { authored: this.#authored, live: this.#live };
+    combinator.before = this.#authored;
     const next = this.#nextRecord();
     const base = this.#allocate();
     const size = sent.length;
@@ -5570,6 +5660,7 @@ class RunCore {
         const leaves = member.group !== null ? member.group.members.map((leaf) => leaf.op as OpState) : [member.op as OpState];
         if (member.group !== null) {
           member.group.base = memberBase;
+          member.group.span = width;
           member.group.id = `${groupPrefix('child')}:${memberBase}:${width}`;
         }
         leaves.forEach((op, offset) => {
@@ -5703,8 +5794,7 @@ class RunCore {
       throw new Error('opening a cancellation scope after other steps needs the checkpoint route');
     }
     const commands = prefix.map((entry) => (entry.step as Extract<Step, { kind: 'command' }>).command);
-    const checkpointId = `ts:scope-prefix:${start}`;
-    await routes.checkpoint({ checkpoint_id: checkpointId, start_sequence: start, commands });
+    await routes.checkpoint({ start_sequence: start, commands });
     for (const entry of prefix) {
       entry.checkpointed = true;
     }
@@ -5712,7 +5802,6 @@ class RunCore {
       step: {
         kind: 'route',
         route: 'cancellation-scopes/checkpoint',
-        checkpoint_id: checkpointId,
         start_sequence: start,
         commands: prefix.map((entry) => ({ sequence: entry.sequence, command: (entry.step as Extract<Step, { kind: 'command' }>).command })),
       },
@@ -5738,24 +5827,10 @@ class RunCore {
   /**
    * Whether a scope has to wait for the next task: this one requests the
    * cancellation of another scope, which a checkpoint cannot carry. The task
-   * ends with the request, and Native then creates the next one, unless that
-   * scope's cancellation was requested before (server#2100).
+   * ends with the request, and Native then creates the next one.
    */
   #opensInNextTask(): boolean {
-    const request = this.#unrecordedCommands().find((entry) => entry.step.kind === 'command' && entry.step.command.type === 'request_scope_cancellation');
-    if (request === undefined) {
-      return false;
-    }
-    const scopeId = (request.step as Extract<Step, { kind: 'command' }>).command['scope_id'];
-    if (this.#index.all('CancellationScopeRequested', scopeId).length > 0) {
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_operation',
-          `a cancellation scope was opened right after scope.cancel() on a scope whose cancellation was already requested, which leaves the run without a next task on Native. Open the scope before scope.cancel(), or after waiting for an activity or a timer`,
-        ),
-      );
-    }
-    return true;
+    return this.#unrecordedCommands().some((entry) => entry.step.kind === 'command' && entry.step.command.type === 'request_scope_cancellation');
   }
 
   /**
@@ -5878,9 +5953,15 @@ class RunCore {
     this.#outbox.push({ step: { kind: 'command', sequence: null, command }, sequence: null, activation: this.#activation, auto: true, match: () => null });
   }
 
-  /** Whether this task ended a condition wait, which the Server has open until it gets the task's commands. */
-  #resolvesCondition(): boolean {
-    return this.#outbox.some((entry) => entry.auto === true && !isSent(entry) && entry.step.kind === 'command' && entry.step.command.type === 'resolve_condition_wait');
+  /** Where the outbox has the last step that this task ended by itself, which the Server doesn't know until it gets the task's commands. -1 if there is none. */
+  #lastEnd(): number {
+    return this.#outbox.findLastIndex(
+      (entry) =>
+        entry.activation === this.#activation &&
+        !isSent(entry) &&
+        entry.step.kind === 'command' &&
+        (entry.step.command.type === 'resolve_condition_wait' || (entry.step.command.type === 'record_local_activity' && entry.step.command['outcome'] !== undefined)),
+    );
   }
 
   /** The steps that the Server may not have, without the replies. */
@@ -5927,21 +6008,6 @@ class RunCore {
     return entry.sequence === null ? undefined : this.#history.slice(this.#cursor).find((event) => this.#isRecord(event) && event.payload['sequence'] === entry.sequence);
   }
 
-  /**
-   * Compares the steps that history has further on. A cold replay that holds a
-   * scope back for the next task ends before it reaches them.
-   */
-  #compareRecorded(): void {
-    for (const entry of this.#outbox) {
-      const event = this.#recordOf(entry);
-      const mismatch = event === undefined ? null : entry.match(event);
-      if (event !== undefined && mismatch !== null) {
-        this.#nondeterministic(mismatch, entry.sequence, event.event_type);
-        return;
-      }
-    }
-  }
-
   // ----------------------------------------------------- scope delivery
 
   /**
@@ -5962,7 +6028,7 @@ class RunCore {
     };
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        const boundary = op.condition?.done === true ? null : opBoundary(op, awaited);
+        const boundary = op.condition?.done === true || op.passedOn === true ? null : opBoundary(op, awaited);
         if (boundary !== null) {
           consider(op.seq as number, boundary);
         }
@@ -5989,7 +6055,7 @@ class RunCore {
   /** The sequence a new authored step would take, without taking it. */
   #peekSequence(): number {
     const recorded = this.#nextRecord()?.payload['sequence'];
-    return typeof recorded === 'number' ? recorded : (this.#live ?? this.#authored) + 1;
+    return typeof recorded === 'number' ? recorded : this.#authored + 1;
   }
 
   #boundaryFields(boundary: Boundary, sequence: number): Pick<DeliverScopeStep, 'sequence' | 'call_kind' | 'sequence_span' | 'operation_sequence' | 'operation_sequence_span'> {
@@ -6005,19 +6071,6 @@ class RunCore {
       fields.operation_sequence_span = boundary.operation_sequence_span;
     }
     return fields;
-  }
-
-  /**
-   * `boundary` at the place where history records its delivery. A member can
-   * have failed while the task that delivered was running, which didn't know.
-   */
-  #asRecorded(boundary: Boundary, payload: Record<string, unknown>): Boundary {
-    const { combinator } = boundary;
-    if (combinator === null || combinator.alone !== null) {
-      return boundary;
-    }
-    const recorded = placesIn(combinator).find((place) => this.#boundaryMatches(payload, { ...boundary, ...place }, place.sequence ?? (payload['sequence'] as number)));
-    return recorded === undefined ? boundary : { ...boundary, ...recorded };
   }
 
   /** Whether a recorded preparation or delivery names this boundary. */
@@ -6037,11 +6090,14 @@ class RunCore {
 
   /**
    * Whether the scope's cancellation is still to be delivered and no shield
-   * that began in the scope holds it back. A delivery that history records is
-   * replayed where it is, also in a shield.
+   * that began after the scope holds it back. Once the workflow has left the
+   * scope, a shield is no longer in it, and doesn't hold back what the scope's
+   * own `cancel()` stops. A delivery that history records is replayed where it
+   * is, also in a shield.
    */
   #scopeCancellationWaits(scope: ScopeState): boolean {
-    return this.#scopePending(scope) && ![...this.#shields].some((shield) => shield > scope.openedAt);
+    const leftAndCancelled = scope.cancelCalled && scope.handle !== null && inspect(scope.handle).settled;
+    return this.#scopePending(scope) && (leftAndCancelled || ![...this.#shields].some((shield) => shield > scope.openedAt));
   }
 
   /** Whether `event`, a cancellation fence, belongs to the run delivery recorded right after it. */
@@ -6088,9 +6144,6 @@ class RunCore {
    * delivers, unless there are steps that can't be sent by themselves before.
    */
   #deliversInPlace(): boolean {
-    if (this.#resolvesCondition()) {
-      return false;
-    }
     for (const scope of this.#scopes) {
       const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
       if (waiting !== null && waiting.at >= 0) {
@@ -6108,32 +6161,48 @@ class RunCore {
    * somewhere else or for nothing in it. Its cancellation is delivered at the
    * first of these steps, so that the Server stops them. One whose steps all
    * have the policy `abandon` has nothing to stop.
+   *
+   * If the workflow waits for one of them, it is delivered there. The Server
+   * offers no other task for that before the step has ended, so a task with
+   * other steps can't leave it to the next one. A race that the workflow waits
+   * for has no sequence, so one of its members stands for it.
    */
   #leftRunning(): { scope: ScopeState; boundary: Boundary } | null {
     for (const scope of this.#scopes) {
-      if (!this.#scopeCancellationWaits(scope) || this.#boundary(scope, true) !== null) {
+      const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
+      if (!this.#scopeCancellationWaits(scope) || (waiting !== null && waiting.at >= 0)) {
         continue;
       }
-      const boundary = this.#boundary(scope, true, false);
-      if (boundary !== null && openOps(scope).some((op) => op.fields['cancellation_policy'] !== 'abandon')) {
+      const boundary = waiting !== null && waiting.boundary.sequence !== null ? waiting.boundary : this.#boundary(scope, true, false);
+      if (boundary !== null && (waiting !== null || openOps(scope).some((op) => op.fields['cancellation_policy'] !== 'abandon'))) {
         return { scope, boundary };
       }
     }
     return null;
   }
 
-  /** The scope whose cancellation `event` prepares at a step that the workflow doesn't wait for. */
-  #preparedElsewhere(event: HistoryEvent): ScopeState | null {
+  /** The scope whose cancellation `event` prepares at a step that the workflow made before. */
+  #preparedEarlier(event: HistoryEvent): ScopeState | null {
     if (event.event_type !== 'CancellationScopeDeliveryPrepared' || !this.#atEarlierStep(event)) {
       return null;
     }
     const scope = this.#scopes.find((candidate) => candidate.id === event.payload['scope_id']);
-    if (scope === undefined || !this.#scopePending(scope)) {
+    return scope !== undefined && this.#scopePending(scope) ? scope : null;
+  }
+
+  /** The scope whose cancellation `event` prepares at a step that the workflow didn't wait for, or not only for that one. */
+  #preparedElsewhere(event: HistoryEvent): ScopeState | null {
+    const scope = this.#preparedEarlier(event);
+    if (scope === null) {
       return null;
     }
     // Steps that history has only after it: the workflow didn't wait there yet when the task delivered.
-    const before = this.#unsentSteps().length > 0 && !this.#replacesStep(event);
-    return before || this.#boundary(scope, true) === null ? scope : null;
+    if (this.#unsentSteps().length > 0) {
+      return this.#replacesStep(event) ? null : scope;
+    }
+    const waiting = this.#boundary(scope, true);
+    const { sequence } = event.payload;
+    return waiting === null || (waiting.sequence !== sequence && hasStep(scope, sequence as number)) ? scope : null;
   }
 
   /** Whether a recorded preparation is at a step that the workflow made before it. */
@@ -6144,7 +6213,7 @@ class RunCore {
   /** Delivers the cancellation of a scope whose steps run on, behind every step of this task. */
   async #deliverLeftRunning(): Promise<Delivery> {
     const left = this.#leftRunning();
-    if (left === null || this.#resolvesCondition() || this.#dueLocals.length > 0) {
+    if (left === null) {
       return 'none';
     }
     const unsent = this.#outbox.filter((entry) => !isSent(entry));
@@ -6152,7 +6221,7 @@ class RunCore {
       if (unsent.some((entry) => entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type))) {
         return 'none';
       }
-      await this.#checkpointBeforeDelivery((this.#live ?? this.#authored) + 1, this.#outbox.slice());
+      await this.#checkpointBeforeDelivery(this.#authored + 1, this.#outbox.slice());
     }
     return await this.#deliverElsewhere(left.scope, left.boundary, null);
   }
@@ -6169,10 +6238,7 @@ class RunCore {
         return 'none';
       }
       const answer = await this.#askForDelivery(scope, boundary);
-      const read = this.#routes?.recordedSince;
-      if (read !== undefined) {
-        // The step that the workflow waits for may have ended just before. A replay goes on from it first, so this task does too.
-        await this.#appendRecorded(read);
+      if (await this.#readRecorded()) {
         return 'recorded';
       }
       scope.owed = answer?.delivered === false ? boundary : null;
@@ -6181,7 +6247,8 @@ class RunCore {
     }
     // A recorded delivery is what history has next. A new one comes behind what the Server has already.
     const following = this.#outbox.splice(recorded === null ? this.#outbox.findLastIndex(isSent) + 1 : 0);
-    this.#cancelScope(scope, boundary, boundary.sequence as number);
+    const waits = this.#unsentSteps().length === 0 && this.#boundary(scope, true) !== null;
+    this.#cancelScope(scope, boundary, boundary.sequence as number, false, waits);
     this.#outbox.push(...following);
     return 'delivered';
   }
@@ -6253,16 +6320,14 @@ class RunCore {
     if (this.#completion !== null || this.#routes === undefined) {
       return 'none';
     }
-    if (this.#resolvesCondition()) {
-      return this.#deliverAfterCondition();
-    }
-    return this.#afterDelivery(this.#unsentSteps().length > 0 ? this.#deliverBeforeSteps() : this.#deliverPending());
+    return this.#afterDelivery(this.#unsentSteps().length > 0 || this.#lastEnd() >= 0 ? this.#deliverBeforeSteps() : this.#deliverPending());
   }
 
-  /** What `delivery` comes to, or else the delivery of a scope that the workflow doesn't wait in. */
+  /** What `delivery` comes to, or else the delivery of a scope whose steps run on. The run's own goes first where the workflow waits for it. */
   async #afterDelivery(delivery: 'none' | Promise<Delivery>): Promise<Delivery> {
     const outcome = await delivery;
-    return outcome === 'none' && !this.#deliveryHeld && !this.#runCancellationWaits() ? this.#deliverLeftRunning() : outcome;
+    const runFirst = this.#runCancellationWaits() && this.#runBoundary() !== null;
+    return outcome === 'none' && !this.#deliveryHeld && !runFirst ? this.#deliverLeftRunning() : outcome;
   }
 
   /**
@@ -6270,9 +6335,11 @@ class RunCore {
    * are unsent. A step that the workflow waits on would only be started to be
    * cancelled, so it isn't sent: the delivery takes its place. Steps before it
    * are sent first, by themselves, and Native then offers another task for the
-   * delivery.
+   * delivery. So is what this task ended itself: the Server doesn't know that
+   * yet, and a replay goes on from it before the delivery.
    */
   #deliverBeforeSteps(): 'none' | Promise<Delivery> {
+    const ended = this.#lastEnd();
     for (const scope of this.#scopes) {
       const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
       if (waiting === null || waiting.at < 0) {
@@ -6283,7 +6350,7 @@ class RunCore {
       if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
         return this.#outbox.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type)) ? 'none' : this.#deliverStarted(scope);
       }
-      if (waiting.before > 0) {
+      if (waiting.before > 0 || ended >= 0) {
         return this.#deliverAfter(scope, waiting);
       }
       return this.#deliverScope(scope, waiting.boundary, null, true);
@@ -6295,9 +6362,12 @@ class RunCore {
     const { boundary, at, before } = waiting;
     if (at < 0) {
       // A selection handle is awaited after every step already authored.
-      return boundary.sequence === null ? 'none' : this.#deliverRun(boundary, null);
+      return boundary.sequence === null || ended >= 0 ? 'none' : this.#deliverRun(boundary, null);
     }
-    if (before > 0) {
+    if (at < ended) {
+      return 'none';
+    }
+    if (before > 0 || ended >= 0) {
       return this.#holdFrom(at);
     }
     if (boundary.sequence_span > 1 && this.#outbox.length - at > boundary.sequence_span) {
@@ -6305,25 +6375,6 @@ class RunCore {
       return 'none';
     }
     return this.#deliverRun(boundary, null, true);
-  }
-
-  /**
-   * This task ended a condition, which the Server doesn't know yet. So the
-   * task sends that by itself, and the next one delivers the cancellation in
-   * place of the step that the workflow waits on now. A step that was started
-   * before the condition goes with it, and the next task delivers at that step.
-   */
-  #deliverAfterCondition(): 'none' | Promise<Delivery> {
-    const ended = this.#outbox.findLastIndex((entry) => entry.activation === this.#activation && entry.step.kind === 'command' && entry.step.command.type === 'resolve_condition_wait');
-    const passes = ({ boundary, at }: UnsentBoundary): boolean => at < 0 || boundary.op?.condition?.done === true;
-    for (const scope of this.#scopes) {
-      const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
-      if (waiting !== null && !passes(waiting)) {
-        return waiting.at > ended ? this.#deliverAfter(scope, waiting) : this.#deliverStarted(scope);
-      }
-    }
-    const waiting = this.#runCancellationWaits() ? this.#runBoundary() : null;
-    return waiting === null || passes(waiting) || waiting.at < ended ? 'none' : this.#holdFrom(waiting.at);
   }
 
   /** Sends the steps before the scope's wait first. The next task delivers, or this one if Native won't offer another. */
@@ -6336,7 +6387,7 @@ class RunCore {
     if (!scope.taskUsed || this.#runRequest !== null) {
       return 'none';
     }
-    await this.#checkpointBeforeDelivery((this.#live ?? this.#authored) + 1, this.#outbox.slice());
+    await this.#checkpointBeforeDelivery(this.#authored + 1, this.#outbox.slice());
     const boundary = this.#boundary(scope, true);
     return boundary === null ? 'none' : await this.#deliverScope(scope, boundary, null);
   }
@@ -6379,16 +6430,13 @@ class RunCore {
   }
 
   /**
-   * The recorded delivery that the workflow observed instead of `event`, an
-   * outcome that history lists first. Native accepts a delivery at a wait
-   * that closed after the request, so the outcome can be recorded while the
-   * task that delivers is running and can't see it. A delivery names the wait
-   * the workflow was held at, so an outcome that would have ended that wait
-   * was never seen. Any other outcome keeps its place in history: the
-   * workflow may have read one member of a group that was still open.
+   * The recorded delivery at the wait that would take the signal `event`. The
+   * Server hands out a signal together with a cancellation that was requested
+   * before, and the workflow saw the cancellation there. So that comes first,
+   * and the signal goes to the next wait.
    */
   #deliveryBefore(event: HistoryEvent | undefined): HistoryEvent | null {
-    if (event === undefined || !this.#endsWait(event)) {
+    if (event === undefined || !isArrival(event) || !this.#takenByWait(event)) {
       return null;
     }
     // The run's delivery stands before the steps that its task sent, but behind a scope that the task opened.
@@ -6405,6 +6453,34 @@ class RunCore {
       }
     }
     return null;
+  }
+
+  /**
+   * Whether a later delivery names the step or the group that `event` ends.
+   * The Server delivers there if the step was still open when the cancellation
+   * was requested. The task that delivered didn't know of the end, so the step
+   * stays open until the delivery. Any other outcome keeps its place in
+   * history: the workflow may have read one member of a group that was open.
+   */
+  #endedUnseen(event: HistoryEvent): boolean {
+    return isOutsideOutcome(event) && this.#deliveries.some((delivery) => delivery.sequence > event.sequence && this.#endsNamed(delivery, event));
+  }
+
+  /** Whether `event` ends the step or the group that `delivery` names. */
+  #endsNamed({ payload }: HistoryEvent, event: HistoryEvent): boolean {
+    const [first, span] = typeof payload['operation_sequence'] === 'number' ? [payload['operation_sequence'], payload['operation_sequence_span']] : [payload['sequence'], payload['sequence_span']];
+    if (payload['call_kind'] === 'parallel' || payload['call_kind'] === 'selection_handle') {
+      const named = [this.rootScope, ...this.#scopes].flatMap(({ combinators }) => [...combinators]).find((combinator) => combinator.base === first && combinator.span === (span ?? 1) && !combinator.done);
+      if (named !== undefined) {
+        return this.#outcomeOf(named, event) !== null;
+      }
+      // The handle of a race can also stand for its loser alone.
+    }
+    if (event.event_type !== 'SelectionResolved') {
+      return event.payload['sequence'] === first;
+    }
+    const race = this.#selections.get(String(event.payload['selection_group_id']));
+    return race?.members[event.payload['member_index'] as number]?.op?.seq === first;
   }
 
   /**
@@ -6508,8 +6584,7 @@ class RunCore {
       const scope = this.#scopes.find((candidate) => candidate.id === payload['scope_id']);
       boundary = scope !== undefined && this.#scopePending(scope) ? this.#boundary(scope, true) : null;
     }
-    const named = boundary === null ? null : this.#asRecorded(boundary, payload);
-    return named !== null && this.#boundaryMatches(payload, named, named.sequence ?? (payload['sequence'] as number)) ? named : null;
+    return boundary !== null && this.#boundaryMatches(payload, boundary, boundary.sequence ?? (payload['sequence'] as number)) ? boundary : null;
   }
 
   /** Whether `event` would end the wait at `boundary`. */
@@ -6583,6 +6658,97 @@ class RunCore {
     return scope === undefined || waiting === null || waiting.at < 0 || waiting.before > 0 ? 'none' : this.#deliverScope(scope, waiting.boundary, event, true);
   }
 
+  /** Whether an error of the run's cancellation leaves the outermost scope now. The local activities that were called before end first. */
+  #leavesScope(): boolean {
+    return (
+      this.#exits.length > 0 &&
+      this.#completion === null &&
+      this.#heldSlots.length === 0 &&
+      !this.#poisoned() &&
+      !this.#disposed &&
+      ![...this.#locals.values()].some(({ promise }) => !inspect(promise).settled)
+    );
+  }
+
+  /**
+   * Lets an error of the run's cancellation leave the outermost scope. The
+   * run's own cancellation is delivered with it, so the code outside gets one
+   * error for both, and its next step is a cleanup step. If the workflow is in
+   * a shield or already waits outside every scope, it's delivered there. False
+   * if the task ends here.
+   */
+  async #leaveScope(): Promise<boolean> {
+    if (this.#runCancellationWaits() && this.#boundary(this.rootScope, false) === null) {
+      const recorded = this.#nextRecord();
+      if (recorded === undefined ? !(await this.#deliverAtExit()) : !this.#recordedAtExit(recorded)) {
+        return false;
+      }
+      const sequence = this.#allocate();
+      this.#push({ kind: 'route', route: 'deliver-cancellation', sequence, call_kind: SCOPE_EXIT }, sequence, (event) =>
+        isDeliveryAtExit(event) && event.payload['sequence'] === sequence ? null : `the workflow delivered the run's cancellation at the exit of a scope, where history records ${event.event_type}`,
+      );
+      (this.#runRequest as RunRequest).delivered = true;
+      this.rootScope.controller.abort(this.#runCancelled());
+      this.#passSignalsOn();
+      if (recorded !== undefined) {
+        this.#enterTurnOf(recorded);
+      }
+    }
+    this.#exits.shift()?.();
+    return true;
+  }
+
+  /** Whether history has the run's delivery here. Any other step is one that this workflow didn't make. */
+  #recordedAtExit(event: HistoryEvent): boolean {
+    if (isDeliveryAtExit(event)) {
+      return true;
+    }
+    const { sequence } = event.payload;
+    this.#nondeterministic(
+      `the run's cancellation arrives where the error leaves the outermost scope, and history records ${recordedLabel(event)} there`,
+      typeof sequence === 'number' ? sequence : null,
+      event.event_type,
+    );
+    return false;
+  }
+
+  /** Asks the Server to deliver the run's cancellation at the exit of a scope, behind the steps that this task made before. False if the task ends first. */
+  async #deliverAtExit(): Promise<boolean> {
+    const routes = this.#routes;
+    const elsewhere = this.#history.slice(this.#cursor).find((event) => event.event_type === 'CooperativeCancellationDelivered');
+    if (elsewhere !== undefined) {
+      return this.#recordedAtExit(elsewhere);
+    }
+    if (routes?.deliverRunCancellation === undefined) {
+      return false;
+    }
+    if (this.#unrecordedCommands().some(({ step }) => step.kind === 'command' && NOT_CHECKPOINTABLE.has(step.command.type))) {
+      // Only the end of a task can send that. The next task delivers.
+      this.#deliveryHeld = true;
+      return false;
+    }
+    const sequence = this.#peekSequence();
+    await this.#checkpoint(routes, sequence);
+    if (await this.#deliverOwed()) {
+      this.#halt = 'released'; // the scope's own delivery comes first, and still waits for a step to stop
+      return false;
+    }
+    const { delivered } = await routes.deliverRunCancellation({
+      request_id: (this.#runRequest as RunRequest).requestId,
+      sequence,
+      call_kind: SCOPE_EXIT,
+      sequence_span: 1,
+      operation_sequence: null,
+      operation_sequence_span: 1,
+    });
+    if (delivered) {
+      await this.#readRecorded();
+    } else {
+      this.#halt = 'released';
+    }
+    return delivered;
+  }
+
   /** Replays a recorded run delivery, which must find the run's pending cancellation waiting. */
   #deliverRecordedRun(event: HistoryEvent): 'none' | Promise<Delivery> {
     const at = this.#runCancellationWaits() ? this.#runBoundary() : null;
@@ -6618,8 +6784,7 @@ class RunCore {
   }
 
   /** Delivers a scope's cancellation. `unsent` says that the outbox holds the steps of `boundary`, which the delivery replaces. */
-  async #deliverScope(scope: ScopeState, waiting: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
-    const boundary = recorded === null ? waiting : this.#asRecorded(waiting, recorded.payload);
+  async #deliverScope(scope: ScopeState, boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
     const scopeId = scope.id as string;
     const sequence = boundary.sequence ?? this.#peekSequence();
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
@@ -6637,7 +6802,7 @@ class RunCore {
     if (!delivered) {
       // A preparation history recorded without its delivery waits for a
       // child; delivering again reuses it.
-      if (recorded !== null && this.#cursor + 1 < this.#history.length && this.#resolvesCondition()) {
+      if (recorded !== null && this.#cursor + 1 < this.#history.length && this.#lastEnd() >= 0) {
         return 'none';
       }
       if (this.#routes === undefined) {
@@ -6653,7 +6818,7 @@ class RunCore {
         }
         return 'waiting';
       }
-      if (recorded === null && !unsent && (await this.#readRecorded(uncertainOperations(scope, boundary, answer?.cancelled)))) {
+      if (recorded === null && (await this.#readRecorded())) {
         return 'recorded';
       }
     }
@@ -6681,8 +6846,8 @@ class RunCore {
     });
   }
 
-  /** Lets the workflow see the scope's cancellation, delivered at `boundary`. */
-  #cancelScope(scope: ScopeState, boundary: Boundary, sequence: number, unsent = false): void {
+  /** Lets the workflow see the scope's cancellation, delivered at `boundary`, a step that the workflow waits for if it is `awaited`. */
+  #cancelScope(scope: ScopeState, boundary: Boundary, sequence: number, unsent = false, awaited = true): void {
     const scopeId = scope.id as string;
     if (boundary.sequence === null) {
       // A selection-handle boundary takes the next authored sequence.
@@ -6700,9 +6865,17 @@ class RunCore {
           ? null
           : `the workflow delivered the cancellation of scope ${scopeId} at sequence ${sequence}, where history records ${event.event_type}`,
     );
-    const reason = this.#interrupts(new CancelledError(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason), this.#cancelledByRun(scope));
-    const deliver = (current: ScopeState): void => {
+    const reason = this.#cancelled(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason, this.#cancelledByRun(scope));
+    const mark = (current: ScopeState): void => {
       current.delivered = true;
+      for (const child of current.children) {
+        if (!child.shieldParent) {
+          mark(child);
+        }
+      }
+    };
+    mark(scope);
+    const deliver = (current: ScopeState): void => {
       for (const combinator of current.combinators) {
         if (!combinator.done) {
           combinator.done = true;
@@ -6719,7 +6892,6 @@ class RunCore {
         }
       }
     };
-    deliver(scope);
     // Listeners on scope signals run last, after every promise has settled.
     const abort = (current: ScopeState): void => {
       current.controller.abort(reason);
@@ -6729,13 +6901,17 @@ class RunCore {
         }
       }
     };
-    abort(scope);
-    this.#passSignalsOn();
+    const goOn = (): void => {
+      deliver(scope);
+      abort(scope);
+      this.#passSignalsOn();
+    };
+    // If the workflow waits for the step outside of every scope, the scope's error comes out there.
+    this.#leaveWith(reason, goOn, awaited && this.#outside());
   }
 
   /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */
-  async #deliverRun(waiting: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
-    const boundary = recorded === null ? waiting : this.#asRecorded(waiting, recorded.payload);
+  async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
     const request = this.#runRequest as RunRequest;
     const sequence = boundary.sequence ?? (recorded === null ? this.#peekSequence() : (recorded.payload['sequence'] as number));
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
@@ -6751,7 +6927,6 @@ class RunCore {
       if (routes?.deliverRunCancellation === undefined) {
         throw new Error("delivering the run's cancellation needs workflow-task routes");
       }
-      const uncertain = unsent || boundary.combinator === null ? [] : uncertainMembers(boundary.combinator);
       const answer = await routes.deliverRunCancellation({
         request_id: request.requestId,
         sequence,
@@ -6763,13 +6938,12 @@ class RunCore {
       if (!answer.delivered) {
         return 'released';
       }
-      if (await this.#readRecorded(uncertain)) {
+      if (await this.#readRecorded()) {
         return 'recorded';
       }
     }
     if (boundary.sequence === null) {
       // A selection-handle boundary takes the next authored sequence.
-      this.#live = recorded === null ? sequence : this.#live;
       this.#authored = Math.max(this.#authored, sequence);
     }
     if (unsent) {
@@ -6788,50 +6962,24 @@ class RunCore {
     );
     this.#outbox.push(...following);
     request.delivered = true;
-    const reason = this.#interrupts(
-      new CancelledError(
-        request.cause === 'timeout' ? "the workflow run's work deadline passed" : 'the workflow run was cancelled',
-        'root',
-        request.reason,
-        request.cause,
-        request.recorded,
-      ),
-      true,
-    );
-    this.#cancelAtBoundary(boundary, reason, unsent);
+    const reason = this.#runCancelled();
+    this.#cancelAtBoundary(boundary, reason);
     this.rootScope.controller.abort(reason);
     this.#passSignalsOn();
     return 'delivered';
   }
 
   /**
-   * Reads what Native recorded while this task ran, once the task delivered a
-   * cancellation, and adds it to the run's history. The run then replays it,
-   * the delivery included, so it takes the path that every later replay takes.
-   * Needed only if workflow code observes one of the `uncertain` operations by
-   * itself, as its outcome may come before the delivery. While no code does,
-   * the read waits until it does, or until the next task brings the history.
+   * Reads what the Server recorded while this task ran, once the task delivered
+   * a cancellation, and adds it to the run's history. The run goes on from
+   * there, the delivery included, so it takes the path that every later replay
+   * takes. False without a route for it, as in a test.
    */
-  async #readRecorded(uncertain: readonly DurablePromise<unknown>[]): Promise<boolean> {
+  async #readRecorded(): Promise<boolean> {
     const read = this.#routes?.recordedSince;
-    if (uncertain.length === 0 || read === undefined) {
+    if (read === undefined) {
       return false;
     }
-    if (!uncertain.some(consumed)) {
-      this.#unread.push(...uncertain);
-      for (const promise of uncertain) {
-        watch(promise, () => {
-          this.#unreadObserved = true;
-        });
-      }
-      return false;
-    }
-    await this.#appendRecorded(read);
-    return true;
-  }
-
-  /** Adds what the Server recorded since this task's history, the delivery that the task made included. */
-  async #appendRecorded(read: NonNullable<WorkflowTaskRoutes['recordedSince']>): Promise<void> {
     const events = await read.call(this.#routes, this.#history.length);
     for (const event of events) {
       if (event.sequence !== this.#history.length + 1 || typeof event.event_type !== 'string') {
@@ -6843,24 +6991,7 @@ class RunCore {
     if (!events.some((event) => DELIVERY_EVENTS.has(event.event_type))) {
       throw new Error('history does not record the cancellation that this task delivered');
     }
-  }
-
-  /** Workflow code looks at an operation whose outcome may come before a delivery: replays cold if one does. */
-  async #checkUnread(): Promise<void> {
-    const events = (await this.#routes?.recordedSince?.(this.#history.length)) ?? [];
-    this.#settleUnread(events);
-  }
-
-  /** Compares what was recorded since a delivery with what this run made of it. */
-  #settleUnread(events: readonly HistoryEvent[]): void {
-    if (this.#unread.length > 0 && overtakenDelivery(events)) {
-      throw new OutdatedRunError();
-    }
-    for (const promise of this.#unread) {
-      watch(promise, null);
-    }
-    this.#unread = [];
-    this.#unreadObserved = false;
+    return true;
   }
 
   /**
@@ -6888,33 +7019,28 @@ class RunCore {
     this.#outbox = this.#outbox.filter((entry) => isSent(entry) || !goes(entry));
     if (this.#unsentSteps().every(isSent)) {
       this.#authored = last;
-      this.#live = null;
     }
   }
 
   /** Cancels what the run's cancellation is delivered at: Native fences only the boundary; other calls keep running. */
-  #cancelAtBoundary(boundary: Boundary, reason: CancelledError, unsent: boolean): void {
-    if (boundary.combinator !== null) {
-      boundary.combinator.done = true;
-      this.#keepUnread(boundary.combinator);
-      settle(boundary.combinator.handle, false, reason);
-      for (const member of boundary.combinator.members) {
-        if (member.op !== null) {
-          this.#cancelOp(member.op, reason);
-        }
-        if (unsent && member.group !== null) {
-          // Its children were never started, so nothing else ends the group.
-          member.group.done = true;
-          settle(member.group.handle, false, reason);
-          for (const child of member.group.members) {
-            if (child.op !== null) {
-              this.#cancelOp(child.op, reason);
-            }
-          }
-        }
+  #cancelAtBoundary({ combinator, op }: Boundary, reason: CancelledError): void {
+    if (combinator !== null) {
+      this.#cancelCombinator(combinator, reason);
+    } else if (op !== null) {
+      this.#cancelOp(op, reason);
+    }
+  }
+
+  #cancelCombinator(combinator: CombinatorState, reason: CancelledError): void {
+    combinator.done = true;
+    this.#keepUnread(combinator);
+    settle(combinator.handle, false, reason);
+    for (const { op, group } of combinator.members) {
+      if (group !== null) {
+        this.#cancelCombinator(group, reason);
+      } else if (op !== null) {
+        this.#cancelOp(op, reason);
       }
-    } else if (boundary.op !== null) {
-      this.#cancelOp(boundary.op, reason);
     }
   }
 
@@ -6971,6 +7097,9 @@ class RunCore {
       return { outcome: 'released', steps: [] };
     }
     const steps = this.#taskSteps();
+    if (this.#heldSlots.length > 0) {
+      return { outcome: 'open', steps }; // the end of the workflow is one of the steps for the next task
+    }
     if (this.#completion?.kind === 'continued') {
       return { outcome: 'continued', steps };
     }
@@ -7021,14 +7150,15 @@ class RunCore {
   }
 
   /**
-   * The steps this task sends, the answers to updates first. Native creates no task for a completion of
+   * The steps this task sends, the answers to updates first. A replay that
+   * ends before the end of history leaves out what history has. Native creates no task for a completion of
    * only side effects and version markers, which would strand the run, so
    * those wait for the next task's blocking or terminal command. Items of a
    * workflow stream go out at once, because someone is reading along.
    */
   #taskSteps(): Step[] {
     const entries = answersFirst(this.#outbox).filter(
-      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && (this.#heldSlots.length === 0 || this.#recordOf(entry) === undefined),
+      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && this.#recordOf(entry) === undefined,
     );
     if (
       this.#completion === null &&
@@ -7136,7 +7266,7 @@ function forgotten(op: OpState): boolean {
       return false;
     }
   }
-  return op.combinator === null ? !consumed(op.promise) : !op.combinator.nested && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
+  return op.combinator === null ? !consumed(op.promise) : op.combinator.race === null && !consumed(op.combinator.handle) && !misuse(op.combinator.handle).ignored;
 }
 
 /** The scope, for a message. It has no ID before the Server has opened it. */
@@ -7270,13 +7400,17 @@ function isSent(entry: OutboxEntry): boolean {
   return entry.step.kind !== 'command' || entry.checkpointed === true;
 }
 
-/** The boundary at an op workflow code awaits: a standalone call, or a losing member awaited after its selection resolved. Without `awaited`, also at one that it only started. */
+/**
+ * The boundary at an op workflow code awaits: a standalone call, one whose
+ * group has already failed, or a losing member awaited after its selection
+ * resolved. Without `awaited`, also at one that it only started.
+ */
 function opBoundary(op: OpState, awaited = true): Boundary | null {
   if (op.seq === null || op.replaced || inspect(op.promise).settled || (awaited && !consumed(op.promise))) {
     return null;
   }
-  if (op.role === 'standalone' || (!awaited && op.combinator?.type === 'selection')) {
-    return { ...opFields(op), op, combinator: null };
+  if (op.role === 'standalone' || (op.combinator?.type === 'group' && op.combinator.done) || (!awaited && op.combinator?.type === 'selection')) {
+    return { call_kind: CALL_KIND[op.kind], sequence: op.seq, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1, op, combinator: null };
   }
   if (op.combinator?.type === 'selection' && op.combinator.winner !== null) {
     // A losing member awaited after its selection resolved.
@@ -7304,8 +7438,11 @@ function waitsForOther({ mode, winner, members, done }: CombinatorState): boolea
   return mode === 'any' && !done && first?.settled === true && !first.fulfilled;
 }
 
-/** The boundary at a committed combinator workflow code awaits. */
+/** The boundary at a committed combinator workflow code awaits. A group in a race is one of its own once the race is over. */
 function combinatorBoundary(combinator: CombinatorState, awaited = true): Boundary | null {
+  if (awaited && combinator.race?.done === false) {
+    return null;
+  }
   if (combinator.base === null || combinator.done || (awaited && !consumed(combinator.handle))) {
     return null;
   }
@@ -7315,40 +7452,10 @@ function combinatorBoundary(combinator: CombinatorState, awaited = true): Bounda
   if (!awaited && combinator.type === 'selection') {
     return null; // its members are looked at by themselves
   }
-  const at = isDecided(combinator) ? openMember(combinator) : null;
-  return { ...(at ?? wholeBoundary(combinator)), op: null, combinator };
-}
-
-type BoundaryFields = Omit<Boundary, 'op' | 'combinator'>;
-
-function wholeBoundary({ type, base, span }: CombinatorState): BoundaryFields {
+  const { type, base, span } = combinator;
   return type === 'group'
-    ? { call_kind: 'parallel', sequence: base, sequence_span: span, operation_sequence: null, operation_sequence_span: 1 }
-    : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: base, operation_sequence_span: span };
-}
-
-/**
- * Whether Native takes the combinator as decided although the workflow still
- * waits for it: a member of an `any` or of an `allSettled` has failed. Native
- * refuses a cancellation there each time.
- */
-function isDecided({ type, mode, policy, members }: CombinatorState): boolean {
-  return (type === 'selection' ? mode === 'any' : policy === 'settle') && members.some(({ settled, fulfilled }) => settled && !fulfilled);
-}
-
-/** The first member that is still open, where Native delivers a cancellation instead. */
-function openMember({ members }: CombinatorState): BoundaryFields | null {
-  const open = members.find(({ settled, op, group }) => !settled && (group !== null || (op !== null && op.seq !== null)));
-  return open === undefined ? null : open.group === null ? opFields(open.op as OpState) : wholeBoundary(open.group);
-}
-
-function opFields({ kind, seq }: OpState): BoundaryFields {
-  return { call_kind: CALL_KIND[kind], sequence: seq, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1 };
-}
-
-/** Every place at which Native can have recorded a delivery to the combinator. */
-function placesIn(combinator: CombinatorState): BoundaryFields[] {
-  return [wholeBoundary(combinator), ...combinator.members.flatMap(({ op, group }) => (group !== null ? [wholeBoundary(group)] : op === null || op.seq === null ? [] : [opFields(op)]))];
+    ? { call_kind: 'parallel', sequence: base, sequence_span: span, operation_sequence: null, operation_sequence_span: 1, op: null, combinator }
+    : { call_kind: 'selection_handle', sequence: null, sequence_span: 1, operation_sequence: base, operation_sequence_span: span, op: null, combinator };
 }
 
 /** The boundary that a recorded preparation names, without the step: it may have ended since the workflow last saw it. */
@@ -7368,6 +7475,15 @@ function recordedBoundary(payload: Record<string, unknown>): Boundary {
 /** Whether `scope` is `outer`, or a scope in it that is cancelled with it. */
 function isWithin(scope: ScopeState, outer: ScopeState): boolean {
   return scope === outer || (!scope.shieldParent && scope.parent !== null && isWithin(scope.parent, outer));
+}
+
+/** Whether a step or a group with this sequence is in the scope, or in one that is cancelled with it. */
+function hasStep(scope: ScopeState, sequence: number): boolean {
+  return (
+    [...scope.ops].some((op) => op.seq === sequence) ||
+    [...scope.combinators].some((combinator) => combinator.base === sequence) ||
+    [...scope.children].some((child) => !child.shieldParent && hasStep(child, sequence))
+  );
 }
 
 /** The open steps of a scope and of the scopes in it that are cancelled with it. */
@@ -7933,20 +8049,21 @@ export class WorkflowContext {
    *     await scope.activity(ship, orderId);
    *   });
    * } catch (error) {
-   *   await ctx.cancellationShield(() => ctx.activity(releaseStock, orderId));
+   *   await ctx.activity(releaseStock, orderId);
    *   throw error;
    * }
    * ```
    *
-   * A cleanup after a scope needs {@link WorkflowContext.cancellationShield}. If
-   * the run itself is cancelled while the workflow waits in the scope, the scope
-   * rejects with its own {@link CancelledError}, and the next step outside it gets
-   * the run's, whose `scopeId` is `'root'`. Without the shield, that is the first
-   * step of the cleanup, and it never starts. {@link WorkflowContext.saga} has a
-   * shield of its own.
+   * If the run itself is cancelled while the workflow waits in the scope, the
+   * scope rejects with the same {@link CancelledError}, once, and every step
+   * after it is a cleanup step. So check `ctx.signal.aborted` before you go on
+   * with other work: no later step tells you. The error's `cancellationCause`
+   * and `request` say why the run was cancelled, and are null if only the scope
+   * was.
    *
-   * Before Server 3.79.0, a scope can't open after a signal or condition wait
-   * in the same workflow task.
+   * If code in the scope catches the error and doesn't throw it again, the next
+   * step outside the scope gets the run's cancellation. An error that names the
+   * caught one as its `cause` counts as the same.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,
@@ -8303,8 +8420,10 @@ export class WorkflowContext {
   }
 
   /**
-   * Runs `fn` once and records its result. Replay returns the recorded value
-   * without calling `fn` again. `fn` must return its value synchronously. If it
+   * Runs `fn` and records its result. Replay returns the recorded value
+   * without calling `fn` again. A worker lost before the task completes calls
+   * it again, so `fn` should only make a value: work that has an effect belongs
+   * in an activity. `fn` must return its value synchronously. If it
    * throws, the call rejects with an {@link ApplicationFailure} that has the
    * error's message and, as its `type`, the error's name.
    *
@@ -8539,33 +8658,36 @@ export class WorkflowContext {
 
   /**
    * Runs `body` with the run's cancellation held back, so that a cleanup can
-   * finish, and resolves with its result. Use it to clean up around a
-   * cancellation scope: when the run is cancelled while the workflow waits in
-   * the scope, the wait receives the scope's cancellation, and the first call
-   * after the scope would receive the run's own.
+   * finish, and resolves with its result. Use it for steps that must not be
+   * interrupted, and to clean up inside a cancellation scope:
    *
    * ```ts
-   * try {
-   *   await ctx.cancellationScope((scope) => scope.activity(ship, orderId));
-   * } catch (error) {
-   *   if (error instanceof CancelledError) {
+   * await ctx.cancellationScope(async (scope) => {
+   *   try {
+   *     await scope.activity(ship, orderId);
+   *   } catch (error) {
    *     await ctx.cancellationShield(() => ctx.activity(releaseStock, orderId));
+   *     throw error;
    *   }
-   *   throw error;
-   * }
+   * });
    * ```
    *
-   * The run's cancellation arrives at the first wait after `body`, if it
-   * hasn't yet. A scope opened while `body` runs isn't cancelled with the run
-   * or the scope around the shield either; its own `cancel()` works as always.
+   * A cleanup outside the scope needs no shield.
    *
-   * In a scope that is already cancelled, the calls of `body` go to the nearest
-   * scope around it that isn't, or to the run, also when they are made through
-   * the cancelled scope's context. If a scope is cancelled while a
-   * shield in it runs, the steps made through the scope finish too, and the
-   * cancellation arrives at the scope's first wait after the shield. That takes
-   * Server 3.79.0. With an older one such a step is cancelled at once, so start
-   * the steps with `ctx` there.
+   * - While the workflow is in a shield, the cancellation of the run and of
+   *   the scopes around the shield waits.
+   * - Once the workflow has left a scope, that scope's own `cancel()` reaches
+   *   its steps, also when they are awaited in a shield, and also when the run
+   *   was cancelled before.
+   * - After the shield, a waiting cancellation arrives at the next wait and
+   *   stops all open steps it covers, including those started in the shield. A
+   *   step that must outlive it belongs in a scope with `shieldParent: true`.
+   *
+   * A scope opened while `body` runs isn't cancelled with the run or the scope
+   * around the shield either; its own `cancel()` works as always. In a scope
+   * that is already cancelled, the calls of `body` go to the nearest scope
+   * around it that isn't, or to the run, also when they are made through the
+   * cancelled scope's context.
    *
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */

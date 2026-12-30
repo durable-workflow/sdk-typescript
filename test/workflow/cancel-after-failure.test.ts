@@ -1,6 +1,6 @@
 // A member of an `any` or an `allSettled` has failed, and the workflow still
-// waits for the others when it is cancelled. Native refuses a delivery at the
-// whole group then, so the engine names a member that is still open.
+// waits for the others when it is cancelled. The delivery is at the whole group
+// all the same, so that every open member stops.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -15,14 +15,14 @@ const child = defineWorkflow('test.child', async () => 'child');
 
 type Asked = Parameters<NonNullable<WorkflowTaskRoutes['deliverRunCancellation']>>[0];
 
-const waits: Record<string, { wait: (ctx: WorkflowContext) => PromiseLike<unknown>; whole: [string, number]; open: [string, number] }> = {
-  allSettled: { wait: (ctx) => ctx.allSettled([ctx.activity(step, 'fails'), ctx.activity(step, 'a'), ctx.sleep(600)]), whole: ['parallel', 1], open: ['activity', 2] },
-  any: { wait: (ctx) => ctx.any({ failed: ctx.activity(step, 'fails'), open: ctx.sleep(600) }), whole: ['selection_handle', 3], open: ['timer', 2] },
-  'any with a group': { wait: (ctx) => ctx.any({ open: ctx.condition('never', () => false), failed: ctx.all([ctx.child(child), ctx.child(child)]) }), whole: ['selection_handle', 4], open: ['condition', 1] },
+const waits: Record<string, { wait: (ctx: WorkflowContext) => PromiseLike<unknown>; whole: [string, number] }> = {
+  allSettled: { wait: (ctx) => ctx.allSettled([ctx.activity(step, 'fails'), ctx.activity(step, 'a'), ctx.sleep(600)]), whole: ['parallel', 1] },
+  any: { wait: (ctx) => ctx.any({ failed: ctx.activity(step, 'fails'), open: ctx.sleep(600) }), whole: ['selection_handle', 3] },
+  'any with a group': { wait: (ctx) => ctx.any({ open: ctx.condition('never', () => false), failed: ctx.all([ctx.child(child), ctx.child(child)]) }), whole: ['selection_handle', 4] },
 };
 
 describe('a run cancelled after a member has failed', () => {
-  for (const [name, { wait, whole, open }] of Object.entries(waits)) {
+  for (const [name, { wait, whole }] of Object.entries(waits)) {
     for (const mode of ['warm', 'cold'] as const) {
       for (const failure of ['before', 'after'] as const) {
         test(`${name}, the failure ${failure} the request, ${mode}`, async () => {
@@ -46,7 +46,7 @@ describe('a run cancelled after a member has failed', () => {
           };
           const { results, history } = await drive(definition, failure === 'before' ? [fails, (h) => h.requestRunCancellation('stop')] : [(h) => h.requestRunCancellation('stop')], options({ routes }), mode);
           assert.equal(results.at(-1)?.outcome, 'failed', JSON.stringify(results));
-          assert.deepEqual(asked.map(({ call_kind, sequence }) => [call_kind, sequence]), [failure === 'before' ? open : whole]);
+          assert.deepEqual(asked.map(({ call_kind, sequence }) => [call_kind, sequence]), [whole]);
           assert.equal((await replay(definition, history.events)).outcome, 'failed');
           if (failure === 'after') {
             // The member fails while the task delivers, which can't know of it: history has the failure first.

@@ -674,12 +674,12 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
           return reading.send;
         });
         assert.deepEqual(steps, shape.look === 'never' ? ['cleanup'] : ['undo', 'cleanup'], shape.name);
-        assert.equal(reads(), shape.look === 'never' ? 0 : 1, `${shape.name}: history reads after the delivery`);
+        assert.equal(reads(), 1, `${shape.name}: history reads after the delivery`);
       }),
     );
   });
 
-  test('a cancellation that overlaps no outcome reads no history', async () => {
+  test('a cancellation that overlaps no outcome reads the history once too', async () => {
     await Promise.all(
       finishing.map(async (shape) => {
         let reads = () => 0;
@@ -689,8 +689,7 @@ describe('signal and condition waits against a real Native Server', { skip }, ()
           return reading.send;
         });
         assert.deepEqual(steps, ['cleanup'], shape.name);
-        // The Server's answer for a run doesn't say what the delivery cancelled.
-        assert.equal(reads(), shape.scoped || shape.look === 'never' ? 0 : 1, `${shape.name}: history reads after the delivery`);
+        assert.equal(reads(), 1, `${shape.name}: history reads after the delivery`);
       }),
     );
   });

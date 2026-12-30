@@ -282,20 +282,66 @@ describe('refused wait shapes', () => {
     }
   });
 
-  test('cancelLosers() refuses a losing child, which Native does not cancel', async () => {
-    const { results } = await drive(
-      workflow(async (ctx) => {
-        const won = await ctx.race({ work: ctx.child(child), go: ctx.waitForSignal(first) });
-        try {
-          won.cancelLosers();
-        } catch (error) {
-          return (error as Error).message;
-        }
-        return 'no error';
-      }),
-      [(h) => h.signal('test.first', ['now'])],
-    );
-    assert.match(String(value(results[1])), /activity and timer losers/);
+  for (const [what, members] of [
+    ['child', (ctx: WorkflowContext) => ({ work: ctx.child(child), go: ctx.waitForSignal(first) })],
+    ['group of children', (ctx: WorkflowContext) => ({ work: ctx.all([(m) => m.child(child), (m) => m.child(child)]), go: ctx.waitForSignal(first) })],
+    ['signal', (ctx: WorkflowContext) => ({ work: ctx.waitForSignal(second), go: ctx.waitForSignal(first) })],
+    ['child that never started', (ctx: WorkflowContext) => ({ work: ctx.child(child), go: ctx.condition('ready', () => true) })],
+  ] as const) {
+    for (const ended of [false, true]) {
+      if (ended && !what.includes('child')) {
+        continue;
+      }
+      test(`cancelLosers() refuses a losing ${what}${ended ? ' that has ended since' : ''}, and the workflow can catch that`, async () => {
+        const definition = workflow(async (ctx) => {
+          await ctx.sleep(1);
+          const won = await ctx.race(members(ctx));
+          await ctx.sleep(1);
+          try {
+            won.cancelLosers();
+          } catch (error) {
+            return `${(error as Error).name}: ${(error as Error).message}`;
+          }
+          return 'no error';
+        });
+        const timer = (h: History): unknown => h.fire(h.events.findLast(({ event_type: type }) => type === 'TimerScheduled')?.payload['sequence'] as number);
+        await both(
+          definition,
+          [
+            timer,
+            (h) => (what === 'child that never started' ? undefined : h.signal('test.first', ['now'])),
+            (h) => {
+              if (ended && what !== 'child that never started') {
+                for (const { payload } of h.events.filter(({ event_type: type }) => type === 'ChildWorkflowScheduled')) {
+                  h.childCompleted(payload['sequence'] as number, 'done');
+                }
+              }
+              timer(h);
+            },
+          ],
+          (results) => {
+            assert.match(String(value(results.at(-1))), /^TypeError: .*activities and timers.*scope\.cancel\(\)/);
+          },
+        );
+      });
+    }
+  }
+
+  test('a losing child is cancelled with the scope of the race, as cancelLosers() says', async () => {
+    const definition = workflow(async (ctx) => {
+      const key = await ctx.cancellationScope(async (scope) => {
+        const won = await scope.race({ work: scope.child(child), go: scope.waitForSignal(first) });
+        scope.cancel('not needed');
+        return won.key;
+      });
+      await ctx.activity(a);
+      return key;
+    });
+    const finish = (h: History): unknown => h.complete(h.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number, 'done');
+    await both(definition, [(h) => h.signal('test.first', ['now']), () => undefined, finish], (results, history) => {
+      assert.equal(value(results.at(-1)), 'go');
+      assert.ok(history.events.some(({ event_type: type, payload }) => type === 'CancellationScopeDelivered' && payload['call_kind'] === 'child' && payload['sequence'] === 2), JSON.stringify(history.events));
+    });
   });
 });
 

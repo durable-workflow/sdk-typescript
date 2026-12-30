@@ -133,7 +133,6 @@ describe('cancellation scopes', () => {
     assert.deepEqual(first[0], {
       kind: 'route',
       route: 'cancellation-scopes/checkpoint',
-      checkpoint_id: 'ts:scope-prefix:1',
       start_sequence: 1,
       commands: [{ sequence: 1, command: { type: 'start_timer', delay_seconds: 5 } }],
     });

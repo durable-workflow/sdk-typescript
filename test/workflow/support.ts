@@ -47,7 +47,7 @@ export async function drive(
     for (const entry of script) {
       history.record(result.steps);
       entry(history, result);
-      if (mode === 'cold') {
+      if (mode === 'cold' || run.closed) {
         run.dispose();
         run = new WorkflowRun(definition, runOptions);
       }

@@ -94,8 +94,6 @@ export interface CheckpointStep {
   kind: 'route';
   /** Always `cancellation-scopes/checkpoint`. */
   route: 'cancellation-scopes/checkpoint';
-  /** The checkpoint's idempotency id. */
-  checkpoint_id: string;
   /** The sequence of the first step the checkpoint carries, or of the next one. */
   start_sequence: number;
   /** The commands the checkpoint carried, in order. */
@@ -296,7 +294,6 @@ export interface WorkflowTaskRoutes {
   historyBudget?(): HistoryBudgetFigures;
   /** Commits the commands authored before a scope opens. Needed only when a task authors steps before a scope. */
   checkpoint?(request: {
-    checkpoint_id: string;
     start_sequence: number;
     commands: Command[];
   }): Promise<void> | void;
@@ -315,9 +312,9 @@ export interface WorkflowTaskRoutes {
   }): Promise<DeliveryAnswer> | DeliveryAnswer;
   /**
    * The events recorded after the first `known` ones, while this task held
-   * its claim. The engine reads them after it delivered a cancellation beside
-   * other open operations, whose outcomes may have been recorded first.
-   * Without this route it assumes that there were none.
+   * its claim. The engine reads them after it delivered a cancellation, because
+   * the outcomes of other operations may have been recorded first. Without
+   * this route it assumes that there were none.
    */
   recordedSince?(known: number): Promise<HistoryEvent[]> | HistoryEvent[];
 }
@@ -326,8 +323,6 @@ export interface WorkflowTaskRoutes {
 export interface DeliveryAnswer {
   /** False while Native holds the delivery, or when it released the task. */
   delivered: boolean;
-  /** Sequences of the operations the delivery is known to have cancelled. */
-  cancelled?: ReadonlySet<number>;
 }
 
 /** Fields that place a command in an all-group or a selection. */
