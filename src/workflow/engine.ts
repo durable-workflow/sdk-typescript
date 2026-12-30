@@ -5462,10 +5462,8 @@ class RunCore {
     if (recorded === undefined) {
       op = conditions.find((candidate) => (candidate.condition as ConditionState).held || predicateHolds(candidate.condition as ConditionState));
     } else {
-      // A cancellation that comes next was delivered at an earlier step, or at the one behind this condition.
-      const opening = DELIVERY_EVENTS.has(recorded.event_type) ? this.#lookahead('ConditionWaitOpened', this.#authored + 1) : recorded;
-      if (opening?.event_type === 'ConditionWaitOpened' && opening.payload['parallel_group_path'] === undefined && this.#openedAndNamed(opening)) {
-        op = conditions.find((candidate) => conditionWaitMismatch(candidate, opening.payload) === null);
+      if (recorded.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && this.#openedAndNamed(recorded)) {
+        op = conditions.find((candidate) => conditionWaitMismatch(candidate, recorded.payload) === null);
       }
     }
     if (op === undefined) {
@@ -5582,14 +5580,11 @@ class RunCore {
    * such as a query's.
    */
   #cannotOpen(): boolean {
-    if (this.#routes !== undefined && this.#authored + 1 > this.#index.lastStep) {
-      return false;
-    }
     const sequence = this.#authored + 1;
-    if (this.#lookahead('CancellationScopeOpened', sequence) !== undefined) {
+    const recorded = this.#nextRecord();
+    if (recorded?.event_type === 'CancellationScopeOpened') {
       return false;
     }
-    const recorded = this.#nextRecord();
     if (recorded !== undefined) {
       this.#nondeterministic(`the workflow opened a cancellation scope at sequence ${sequence}, where history records ${recorded.event_type}`, sequence, recorded.event_type);
     }
