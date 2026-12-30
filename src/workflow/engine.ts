@@ -1224,6 +1224,9 @@ const OUTSIDE_OUTCOMES: ReadonlySet<string> = new Set([
   'SelectionResolved',
 ]);
 
+/** What became of a signal to another workflow. The task that sends it records it too, and the next one goes on from it. */
+const EXTERNAL_SIGNAL_ENDS: ReadonlySet<string> = new Set(['ExternalSignalDelivered', 'ExternalSignalFailed']);
+
 /** What ends an activity or a timer. */
 const OPERATION_OUTCOMES: ReadonlySet<string> = new Set(['ActivityCompleted', 'ActivityFailed', 'ActivityTimedOut', 'ActivityCancelled', 'TimerFired', 'TimerCancelled']);
 
@@ -1948,7 +1951,7 @@ class RunCore {
       return;
     }
     const recorded = this.#history.findLastIndex((event) => this.#recordedByTask(event));
-    const wentOn = (event: HistoryEvent): boolean => (isArrival(event) ? this.#givenToWait.has(event.sequence) : isOutsideOutcome(event));
+    const wentOn = (event: HistoryEvent): boolean => (isArrival(event) ? this.#givenToWait.has(event.sequence) : isOutsideOutcome(event) || this.#reusedResults.has(event.sequence) || EXTERNAL_SIGNAL_ENDS.has(event.event_type));
     if (!this.#history.slice(recorded + 1).some(wentOn)) {
       return;
     }
