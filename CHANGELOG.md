@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.0 - 2026-12-26
+## 0.9.0 - 2026-12-30
 
 This version needs Durable Workflow Server 3.81.0 or later. Let the open runs finish, stop the
 workers, update the Server, then start the workers with this version. A run that was cancelled in a

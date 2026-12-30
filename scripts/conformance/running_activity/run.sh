@@ -12,8 +12,8 @@
 # Set RA_CONTAINER_PREFIX to name the Native container.
 set -euo pipefail
 
-# Native Server 3.79.0, on SQLite.
-image=ghcr.io/durable-workflow/server@sha256:42393ce6e002282a0b77a548f76b19d808958965d630a72533511bfd454f419f
+# Native Server 3.81.0, on SQLite.
+image=ghcr.io/durable-workflow/server@sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19
 outage_seconds=40
 
 if [[ $# -ne 1 ]]; then
