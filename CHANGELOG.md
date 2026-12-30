@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-31
+
+This version needs Durable Workflow Server 3.82.0 or later. Let the open runs finish, stop the
+workers, update the Server, then start the workers with this version.
 
 ### Removed
 
