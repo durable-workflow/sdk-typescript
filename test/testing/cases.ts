@@ -731,9 +731,11 @@ const UNPLACED = ['ActivityStarted', 'ChildRunCancelled'];
 
 /** The same result, wherever the events in `UNPLACED` stand: they are counted. */
 export function comparable(result: CaseResult): unknown {
+  // The Server records the race that a child's end decides right behind that end.
+  const placed = (type: string, index: number, events: string[]): boolean => !UNPLACED.includes(type) && !(type === 'SelectionResolved' && events[index - 1] === 'ChildRunCancelled');
   const list = (events: string[]): unknown => ({
-    order: events.filter((type) => !UNPLACED.includes(type)),
-    counts: UNPLACED.map((type) => events.filter((each) => each === type).length),
+    order: events.filter(placed),
+    counts: [...UNPLACED, 'SelectionResolved'].map((type) => events.filter((each) => each === type).length),
   });
   return { ...result, events: list(result.events), ...(result.child === undefined ? {} : { child: { ...result.child, events: list(result.child.events) } }) };
 }
