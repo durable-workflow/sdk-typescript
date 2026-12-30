@@ -528,7 +528,7 @@ workflow is told next, in the first run as in a replay:
 **When the workflow ends,** the Server stops its open activities and timers, but a
 child or a service call goes on. So if one still runs in a cancelled scope, the
 task first sends its steps, the request among them, and delivers. Then it ends the
-run (`#deliverBeforeEnd()`). Workflow code hears nothing of that delivery, because
+run (`#leftRunning()`). Workflow code hears nothing of that delivery, because
 it could start another step. `WorkflowTestEnvironment` doesn't do this yet if the
 task that ends the workflow also makes the request.
 
