@@ -3758,15 +3758,10 @@ class RunCore {
     return event.event_type === 'CancellationScopeDeliveryPrepared' && this.#outbox.some((entry) => !isSent(entry) && entry.sequence === event.payload['sequence']);
   }
 
-  /**
-   * The sequence of the next step. Replay takes it from the event that
-   * records the step. A new step counts on.
-   */
+  /** Takes the number of the next step. */
   #allocate(): number {
     this.#notStartedSteps = 0;
-    const sequence = this.#peekSequence();
-    this.#authored = Math.max(this.#authored, sequence);
-    return sequence;
+    return ++this.#authored;
   }
 
   #recordedArgs(payload: unknown, event?: HistoryEvent): unknown[] {
@@ -5472,7 +5467,7 @@ class RunCore {
       op = conditions.find((candidate) => (candidate.condition as ConditionState).held || predicateHolds(candidate.condition as ConditionState));
     } else {
       // A cancellation that comes next was delivered at an earlier step, or at the one behind this condition.
-      const opening = DELIVERY_EVENTS.has(recorded.event_type) ? this.#lookahead('ConditionWaitOpened', this.#peekSequence()) : recorded;
+      const opening = DELIVERY_EVENTS.has(recorded.event_type) ? this.#lookahead('ConditionWaitOpened', this.#authored + 1) : recorded;
       if (opening?.event_type === 'ConditionWaitOpened' && opening.payload['parallel_group_path'] === undefined && this.#openedAndNamed(opening)) {
         op = conditions.find((candidate) => conditionWaitMismatch(candidate, opening.payload) === null);
       }
@@ -5591,10 +5586,10 @@ class RunCore {
    * such as a query's.
    */
   #cannotOpen(): boolean {
-    if (this.#routes !== undefined && this.#peekSequence() > this.#index.lastStep) {
+    if (this.#routes !== undefined && this.#authored + 1 > this.#index.lastStep) {
       return false;
     }
-    const sequence = this.#peekSequence();
+    const sequence = this.#authored + 1;
     if (this.#lookahead('CancellationScopeOpened', sequence) !== undefined) {
       return false;
     }
@@ -5612,7 +5607,7 @@ class RunCore {
    * once, and the worker sees that with its next task.
    */
   #requestRecorded(scope: ScopeState): boolean {
-    const sequence = this.#peekSequence();
+    const sequence = this.#authored + 1;
     return this.#lookahead('ScopeCancellationRequested', sequence, (payload) => payload['scope_id'] === scope.id) !== undefined;
   }
 
@@ -5796,12 +5791,6 @@ class RunCore {
     };
     visit(scope);
     return best;
-  }
-
-  /** The sequence a new authored step would take, without taking it. */
-  #peekSequence(): number {
-    const recorded = this.#nextRecord()?.payload['sequence'];
-    return typeof recorded === 'number' ? recorded : this.#authored + 1;
   }
 
   #boundaryFields(boundary: Boundary, sequence: number): Pick<DeliverScopeStep, 'sequence' | 'call_kind' | 'sequence_span' | 'operation_sequence' | 'operation_sequence_span'> {
@@ -6362,7 +6351,7 @@ class RunCore {
     if (routes?.deliverRunCancellation === undefined) {
       return false;
     }
-    const sequence = this.#peekSequence();
+    const sequence = this.#authored + 1;
     await this.#checkpoint(routes, sequence);
     if (await this.#deliverOwed()) {
       this.#halt = 'released'; // the scope's own delivery comes first, and still waits for a step to stop
@@ -6401,7 +6390,7 @@ class RunCore {
   /** Delivers a scope's cancellation. `unsent` says that the outbox holds the steps of `boundary`, which the delivery replaces. */
   async #deliverScope(scope: ScopeState, boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
     const scopeId = scope.id as string;
-    const sequence = boundary.sequence ?? this.#peekSequence();
+    const sequence = boundary.sequence ?? this.#authored + 1;
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
       this.#nondeterministic(
         `the workflow would deliver the cancellation of scope ${scopeId} at a ${boundary.call_kind} await at sequence ${sequence}, where history records a ${String(recorded.payload['call_kind'])} boundary at sequence ${String(recorded.payload['sequence'])}`,
@@ -6451,7 +6440,7 @@ class RunCore {
       return { delivered: false };
     }
     return await (this.#routes as WorkflowTaskRoutes).deliverScope({
-      sequence: boundary.sequence ?? this.#peekSequence(),
+      sequence: boundary.sequence ?? this.#authored + 1,
       scope_id: scope.id as string,
       request_id: scope.requestId as string,
       call_kind: boundary.call_kind,
@@ -6528,7 +6517,7 @@ class RunCore {
   /** Delivers the run's cancellation. `unsent` says that the outbox starts with the steps of `boundary`. */
   async #deliverRun(boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
     const request = this.#runRequest as RunRequest;
-    const sequence = boundary.sequence ?? (recorded === null ? this.#peekSequence() : (recorded.payload['sequence'] as number));
+    const sequence = boundary.sequence ?? (recorded === null ? this.#authored + 1 : (recorded.payload['sequence'] as number));
     if (recorded !== null && !this.#boundaryMatches(recorded.payload, boundary, sequence)) {
       this.#nondeterministic(
         `the workflow would deliver the run's cancellation at a ${boundary.call_kind} await at sequence ${sequence}, where history records a ${String(recorded.payload['call_kind'])} boundary at sequence ${String(recorded.payload['sequence'])}`,
