@@ -96,6 +96,24 @@ cancellation scope before the update can fail its replay as nondeterministic.
 - **A worker that stood still starts nothing that another worker already has.** If its process was
   paused for longer than a lease, for example with a virtual machine, it could start an activity or
   a local activity once more after it woke up. Now it looks first whether the lease still lasts.
+- **Two checkpoints of one task no longer stop the run.** If a task answered an update or passed a
+  condition, delivered the cancellation of a scope and then opened another scope, it sent two
+  checkpoints with the same ID. The Server refused the second one on every attempt, and the run
+  stood still.
+- **A cancellation isn't delivered at a signal wait that has ended.** If two waits for the same signal
+  raced, a second signal ended the wait that had lost. If the workflow then cancelled the scope and
+  went on in a shield, the worker delivered the cancellation at that wait, and the Server refused
+  the task.
+- **An update that arrives while a scope waits for its child no longer blocks the run.** The worker gave
+  the task back without the update's answer, which the Server doesn't take. The run then waited
+  until the task's lease was over. Now the worker keeps the task and waits for the child.
+- **A local activity beside a race with a condition no longer runs twice.** If the race's other member
+  ended while the task ran the activity, the Server refused the task. The next one ran the activity
+  again, and the other member had won. Now the worker has the condition recorded before the activity
+  starts.
+- **A cleanup in `scope.cancellationScope(…, { shieldParent: true })` runs also in a scope that is
+  cancelled already.** It got the scope's cancellation again, and nothing in it ran. It opens in the
+  nearest scope around it that isn't cancelled now.
 - **After an outage, a worker is back within 5 seconds.** While the Server didn't answer, a
   worker waited up to 30 seconds between two attempts, so it could stay idle that long after
   the Server was back ([#248](https://github.com/durable-workflow/sdk-typescript/issues/248)).

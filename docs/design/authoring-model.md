@@ -418,8 +418,9 @@ contract, as the other SDKs do.
 `cancellation-scopes/open`. If the task already authored commands before the
 scope, Native requires them committed first
 (`cancellation_scope_sequence_mismatch` otherwise), so the engine sends them
-through `cancellation-scopes/checkpoint` (`checkpoint_id`
-`ts:scope-prefix:<first sequence>`) and leaves them out of the completion. A
+through `cancellation-scopes/checkpoint` and leaves them out of the completion.
+Each checkpoint has a random `checkpoint_id`: two of one task can start at the
+same sequence, because the answer to an update takes none. A
 scope that would open after a signal or condition wait or a
 terminal command in the same task cannot be checkpointed and is refused with
 `unsupported_operation`.
@@ -683,6 +684,12 @@ in the Server). A task then runs in this order:
 - A wait ends with the first of these in history: `ConditionWaitSatisfied`, the
   `TimerFired` of its time limit, the `SelectionResolved` of a race it lost, or
   a cancellation.
+- A member of its race or its time limit can end while the task still runs. The
+  Server then refuses `resolve_condition_wait` and the whole task. So the engine
+  sends a condition of an earlier task through `cancellation-scopes/checkpoint`
+  before the task runs a local activity or a side effect. Otherwise the next
+  task would run that code again. If a step before it can't go into a checkpoint,
+  such as the request to cancel a scope, all go into the completion.
 - `ConditionWaitSatisfied.history_sequence` is the last event that the task knew
   when it named the condition. An outcome recorded while the task ran stands
   between the two, and replay goes on from the condition first, as the task did.
@@ -976,7 +983,8 @@ runs whose cancellation was already delivered at that point.
 **A shield in a scope that is already cancelled.** Native admits no step there,
 and a call without a shield ends at once with the scope's cancellation. A call
 in a shield that began in the cancelled scope goes to the nearest scope around
-it that isn't cancelled, or to the run.
+it that isn't cancelled, or to the run. A scope with `shieldParent` opens there
+too, also without a shield.
 
 **The wait after a shield in a cancelled scope.** Native offers one task for the
 delivery of a scope's cancellation. If the workflow waits in a shield then, that

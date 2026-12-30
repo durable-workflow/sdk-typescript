@@ -272,6 +272,8 @@ interface OpState {
   at: number | null;
   /** What a condition wait waits for. */
   condition: ConditionState | null;
+  /** The Server ended this signal wait with a signal that went on to another wait or a handler, because the wait had lost its race. */
+  passedOn?: boolean;
   /** A member that lost its race and that workflow code awaited afterwards: another operation has its promise now. */
   replaced: boolean;
   /** Holds the stack of the call, to name its line. */
@@ -3168,6 +3170,9 @@ class RunCore {
     }
     const handle = this.#track(new DurablePromise<T>());
     parent = this.#target(parent);
+    while (options.shieldParent === true && parent.parent !== null && this.#delivered(parent)) {
+      parent = parent.parent; // the Server opens no scope in a cancelled one
+    }
     if (this.#delivered(parent)) {
       this.#countNotStarted(parent);
       settle(handle as DurablePromise<unknown>, false, this.#cancelled('the parent cancellation scope was cancelled', parent.id, parent.reason, this.#cancelledByRun(parent)));
@@ -3402,6 +3407,9 @@ class RunCore {
       this.#givenToWait.add(event.sequence);
       this.#receive(op, args);
       return;
+    }
+    if (op !== undefined) {
+      op.passedOn = true;
     }
     const handler = this.#signalHandlers.get(name);
     if (handler !== undefined) {
@@ -4624,6 +4632,10 @@ class RunCore {
         }
         continue;
       }
+      const undecided = slot.type === 'side-effect' ? this.#undecided() : null;
+      if (undecided !== null) {
+        await this.#recordNow(undecided);
+      }
       if (!this.#commitSlot(slot)) {
         return;
       }
@@ -5238,11 +5250,57 @@ class RunCore {
   }
 
   /**
+   * Whether the Server may refuse that the condition `op` ends its wait: another
+   * member of its race, or its time limit, can have ended while the task runs.
+   * `unsent` are the steps that the Server doesn't have.
+   */
+  #mayBeRefused(op: OpState | undefined, unsent: readonly OutboxEntry[]): boolean {
+    return op !== undefined && (op.combinator !== null || op.fields['timeout_seconds'] !== undefined) && !unsent.some(({ sequence }) => sequence === op.seq);
+  }
+
+  /**
+   * The steps to send by themselves before the task runs more code whose step it
+   * records only afterwards, or null: they name a condition that the Server may
+   * refuse. The task is repeated then, and would run that code again.
+   */
+  #undecided(): OutboxEntry[] | null {
+    const unsent = this.#unrecordedCommands();
+    const running = this.#outbox.findIndex(({ step }) => step.kind === 'command' && step.command.type === 'record_local_activity' && step.command['outcome'] === undefined);
+    const before = running < 0 ? this.#outbox.slice() : this.#outbox.slice(0, running);
+    const named = unsent.some(({ step }) => step.kind === 'command' && step.command.type === 'resolve_condition_wait' && this.#mayBeRefused(this.#ops.get(step.command['sequence'] as number), unsent));
+    return named ? before : null;
+  }
+
+  /**
+   * Has the Server record `entries` now, if a checkpoint can carry them. It
+   * refuses that if the run was cancelled meanwhile. The task's completion then
+   * brings it what the task ran, and the rest is for the next task.
+   */
+  async #recordNow(entries: readonly OutboxEntry[]): Promise<void> {
+    const commands = this.#unrecordedCommands().flatMap((entry) => (entries.includes(entry) && entry.step.kind === 'command' ? [entry.step.command] : []));
+    if (this.#routes?.checkpoint === undefined || commands.some(({ type }) => NOT_CHECKPOINTABLE.has(type))) {
+      return;
+    }
+    const next = this.#outbox.find((entry) => !entries.includes(entry) && entry.sequence !== null)?.sequence ?? this.#authored + 1;
+    try {
+      await this.#checkpoint(this.#routes, next, entries);
+    } catch (error) {
+      if ((error as { reason?: unknown } | null)?.reason !== 'cancellation_requested') {
+        throw error;
+      }
+    }
+  }
+
+  /**
    * Runs a local activity in this process, and hands its outcome to workflow
    * code. False when its task ends there, because the worker stops or the run
    * was cancelled: the task then sends nothing that the workflow did behind it.
    */
   async #runLocal({ slot, sequence, command, run }: DueLocal): Promise<boolean> {
+    const undecided = this.#undecided();
+    if (undecided !== null) {
+      await this.#recordNow(undecided);
+    }
     const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) });
     if (this.#disposed) {
       return false;
@@ -5736,8 +5794,7 @@ class RunCore {
       throw new Error('opening a cancellation scope after other steps needs the checkpoint route');
     }
     const commands = prefix.map((entry) => (entry.step as Extract<Step, { kind: 'command' }>).command);
-    const checkpointId = `ts:scope-prefix:${start}`;
-    await routes.checkpoint({ checkpoint_id: checkpointId, start_sequence: start, commands });
+    await routes.checkpoint({ start_sequence: start, commands });
     for (const entry of prefix) {
       entry.checkpointed = true;
     }
@@ -5745,7 +5802,6 @@ class RunCore {
       step: {
         kind: 'route',
         route: 'cancellation-scopes/checkpoint',
-        checkpoint_id: checkpointId,
         start_sequence: start,
         commands: prefix.map((entry) => ({ sequence: entry.sequence, command: (entry.step as Extract<Step, { kind: 'command' }>).command })),
       },
@@ -5972,7 +6028,7 @@ class RunCore {
     };
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        const boundary = op.condition?.done === true ? null : opBoundary(op, awaited);
+        const boundary = op.condition?.done === true || op.passedOn === true ? null : opBoundary(op, awaited);
         if (boundary !== null) {
           consider(op.seq as number, boundary);
         }
@@ -8364,8 +8420,10 @@ export class WorkflowContext {
   }
 
   /**
-   * Runs `fn` once and records its result. Replay returns the recorded value
-   * without calling `fn` again. `fn` must return its value synchronously. If it
+   * Runs `fn` and records its result. Replay returns the recorded value
+   * without calling `fn` again. A worker lost before the task completes calls
+   * it again, so `fn` should only make a value: work that has an effect belongs
+   * in an activity. `fn` must return its value synchronously. If it
    * throws, the call rejects with an {@link ApplicationFailure} that has the
    * error's message and, as its `type`, the error's name.
    *

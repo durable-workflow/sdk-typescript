@@ -3023,7 +3023,7 @@ export class Worker {
     turns: WorkflowTurns | undefined,
     warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
-    const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
+    const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task, rawHistory), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
     let run: WorkflowRun | undefined = warmRun;
     const workflow = { workflowType: task.workflow_type, workflowId: task.workflow_id, runId: task.run_id };
     const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, { startedAt: task.started_at ?? null }, routes, turns));
@@ -3037,6 +3037,8 @@ export class Worker {
           }
           this.#logger.debug?.('warm run could not take the task; replaying cold', { runId: task.run_id, error: String(error) });
           run.dispose();
+          // The warm run may have had steps recorded already; the replay must not send them again.
+          await this.#recordedSince(task, rawHistory, history, history.length);
         }
       }
       for (;;) {
@@ -3229,7 +3231,8 @@ export class Worker {
   }
 
   /** The synchronous routes the engine calls while it holds this task's claim. */
-  #taskRoutes(task: WorkflowTask): WorkflowTaskRoutes {
+  #taskRoutes(task: WorkflowTask, history: readonly HistoryEvent[]): WorkflowTaskRoutes {
+    const answered = new Set<unknown>();
     const send = async (operation: string, path: string, body: Record<string, unknown>, signal?: AbortSignal, timeoutMs = TASK_ROUTE_TIMEOUT_MS): Promise<Record<string, unknown>> =>
       this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
         plane: 'worker',
@@ -3244,6 +3247,11 @@ export class Worker {
       this.#deliver(operation, this.#claimEnds(task), { runId: task.run_id }, (signal) => send(operation, path, body, signal));
     const pending = (error: unknown): boolean =>
       error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
+    const owesAnswer = (): boolean => {
+      const ids = (type: string): unknown[] => history.filter((event) => event.event_type === type).map(({ payload }) => payload['update_id']);
+      const closed = new Set([...answered, ...ids('UpdateCompleted')]);
+      return ids('UpdateApplied').some((id) => !closed.has(id));
+    };
     return {
       openScope: async (request) => {
         const answer = await route('open cancellation scope', 'cancellation-scopes/open', request);
@@ -3255,11 +3263,17 @@ export class Worker {
       },
       checkpoint: async (request) => {
         const commands = request.commands.map((command) => toWireCommand(command, streamIdentity(task)));
-        const body: Record<string, unknown> = { checkpoint_id: request.checkpoint_id, start_sequence: request.start_sequence, commands };
+        // One task can send several checkpoints from the same sequence, because
+        // the answer to an update takes none. The Server refuses an ID that it
+        // knows with other commands, so each has its own. A repeat keeps it.
+        const body: Record<string, unknown> = { checkpoint_id: `ts:${randomUUID()}`, start_sequence: request.start_sequence, commands };
         await this.#offloadCommands(body, commands);
         const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body).catch((error: unknown) => {
           throw this.#undeclaredPatch(error, commands) ?? error;
         });
+        for (const { update_id: id } of commands) {
+          answered.add(id);
+        }
         const steps = request.commands.filter(({ type }) => !REPLIES.has(type)).length;
         if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + steps) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
@@ -3268,26 +3282,36 @@ export class Worker {
       deliverScope: async (request) => {
         // The Server then also records when the cleanup time really ends. The deadline in history can be a year away.
         const body = { ...request, accepts_cleanup_ends_at: true };
-        try {
-          await route('prepare scope delivery', 'cancellation-scopes/prepare', body);
-          const expires = task.lease_expires_at === undefined || task.lease_expires_at === null ? Number.NaN : Date.parse(task.lease_expires_at);
-          const deadline = Number.isFinite(expires) ? expires - STOP_PENDING_LEASE_MARGIN_MS : Date.now() + STOP_PENDING_BUDGET_MS;
-          for (let attempt = 0; ; attempt++) {
+        const expires = task.lease_expires_at === undefined || task.lease_expires_at === null ? Number.NaN : Date.parse(task.lease_expires_at);
+        const deadline = Number.isFinite(expires) ? expires - STOP_PENDING_LEASE_MARGIN_MS : Date.now() + STOP_PENDING_BUDGET_MS;
+        let prepared = false;
+        /** Why the Server doesn't deliver yet, or null once it has. */
+        const ask = async (): Promise<unknown> => {
+          try {
+            if (!prepared) {
+              await route('prepare scope delivery', 'cancellation-scopes/prepare', body);
+              prepared = true;
+            }
             const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', body);
-            if (answer['delivered'] === true) {
-              return { delivered: true };
+            return answer['delivered'] === true ? null : answer['reason'];
+          } catch (error) {
+            if (pending(error)) {
+              return (error as ServerError).reason;
             }
-            if (answer['reason'] !== STOP_PENDING || Date.now() >= deadline) {
-              this.#logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason: answer['reason'] });
-              return { delivered: false };
-            }
-            await sleep(Math.min(100 * 2 ** attempt, 1_000));
+            throw error;
           }
-        } catch (error) {
-          if (pending(error)) {
+        };
+        for (let attempt = 0; ; attempt++) {
+          const reason = await ask();
+          if (reason === null) {
+            return { delivered: true };
+          }
+          // The Server takes no task back that owes the answer to an update, so this one goes on asking.
+          if ((reason !== STOP_PENDING && !owesAnswer()) || Date.now() >= deadline) {
+            this.#logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason });
             return { delivered: false };
           }
-          throw error;
+          await sleep(Math.min(100 * 2 ** attempt, 1_000));
         }
       },
       historyBudget: () => ({

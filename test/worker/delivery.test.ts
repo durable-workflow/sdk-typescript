@@ -10,6 +10,7 @@ import {
   ActivityOutcomesLostError,
   ActivityStopped,
   defineActivity,
+  defineSignal,
   defineUpdate,
   defineWorkflow,
   encodeArguments,
@@ -17,8 +18,10 @@ import {
   implementActivity,
   Worker,
   type WorkerOptions,
+  WorkflowRun,
   type WorkflowContext,
 } from '../../src/index.ts';
+import { History } from '../workflow/support.ts';
 import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
 
 type Answer = { status: number; body: unknown } | undefined;
@@ -1244,4 +1247,104 @@ describe('Poll backoff after an outage', () => {
     }
     assert.ok(new Set(saturated).size > 1, `poll waits should keep random jitter: ${JSON.stringify(saturated)}`);
   });
+});
+
+describe('A true condition before a local activity', () => {
+  const go = defineSignal<[]>('test.go');
+  const flow = defineWorkflow(
+    'test.confirmed',
+    async (ctx) => {
+      let gone = false;
+      ctx.setSignalHandler(go, () => {
+        gone = true;
+      });
+      await ctx.condition('gone', () => gone, { timeout: 600 });
+      await ctx.localActivity(charge);
+      return ctx.cancellationScope(async () => 'done');
+    },
+    { signals: [go] },
+  );
+  const start = async (server: FakeServer): Promise<void> => {
+    server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+    const history = new History();
+    const run = new WorkflowRun(flow, {});
+    history.record((await run.activate(history.events, history.handOut())).steps);
+    run.dispose();
+    history.signal(go.name);
+    history.handOut();
+    server.workflowTasks.push({ ...workflowTask({ run: 'r1', type: flow.name, arguments: encodeArguments([]), events: history.events.map(({ event_type, payload }) => [event_type, event_type === 'SignalReceived' ? { ...payload, arguments: encodeArguments([]) } : payload]) }), lease_expires_at: inMs(60_000) });
+  };
+  const checkpoint = '/cancellation-scopes/checkpoint';
+
+  test('is recorded first, and the checkpoint after the activity has an ID of its own', async () => {
+    const server = new FakeServer();
+    const accepted = (next_sequence: number) => () => ({ status: 200, body: { checkpointed: true, next_sequence } });
+    script(server, checkpoint, accepted(2), lost, accepted(3));
+    server.handlers.set('/cancellation-scopes/open', () => ({ status: 200, body: { opened: true, scope_id: 's1', sequence: 3 } }));
+    await start(server);
+    const { subject, starts } = worker(server, { workflows: [flow] });
+    await running(subject, async () => {
+      await server.until('/complete', 1, 6_000);
+    });
+    const sent = server.calls(checkpoint).map(({ body }) => body);
+    assert.deepEqual(
+      sent.map((body) => [body['start_sequence'], (body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type)]),
+      [[2, ['resolve_condition_wait']], [2, ['record_local_activity']], [2, ['record_local_activity']]],
+    );
+    assert.notEqual(sent[1]?.['checkpoint_id'], sent[0]?.['checkpoint_id']);
+    assert.deepEqual(sent[2], sent[1]);
+    assert.deepEqual([starts(), server.calls('/fail').length], [1, 0]);
+  });
+
+  test('that the Server refuses fails the task before the activity runs', async () => {
+    const server = new FakeServer();
+    server.handlers.set(checkpoint, () => outage(409, { reason: 'condition_wait_not_open' }));
+    await start(server);
+    const { subject, starts } = worker(server, { workflows: [flow] });
+    await running(subject, async () => {
+      await server.until('/fail', 1, 6_000);
+    });
+    assert.match(JSON.stringify(server.calls('/fail')[0]?.body['failure']), /condition_wait_not_open/);
+    assert.equal(starts(), 0);
+  });
+});
+
+describe("A scope's delivery that waits for a child to stop", () => {
+  const update = defineUpdate<[], number>('test.add');
+  const flow = defineWorkflow(
+    'test.owed',
+    async (ctx) => {
+      ctx.setUpdateHandler(update, () => 1);
+      return ctx.cancellationScope(async (scope) => scope.sleep(600)).catch(() => 'stopped');
+    },
+    { updates: [update] },
+  );
+  const scope: Array<[string, Record<string, unknown>]> = [
+    ['WorkflowStarted', {}],
+    ['CancellationScopeOpened', { scope_id: 's1', parent_scope_id: 'root', sequence: 1 }],
+    ['CancellationScopeRequested', { scope_id: 's1', parent_scope_id: 'root', request_id: 'c1', reason: 'stop' }],
+    ['TimerScheduled', { sequence: 2, timer_id: 't1', delay_seconds: 600, cancellation_scope_id: 's1' }],
+  ];
+  const added: Array<[string, Record<string, unknown>]> = [
+    ['UpdateAccepted', { update_id: 'u1', update_name: 'test.add', arguments: encodeArguments([]) }],
+    ['UpdateApplied', { update_id: 'u1', update_name: 'test.add', arguments: encodeArguments([]), sequence: 3 }],
+  ];
+  for (const [name, events, waits] of [
+    ['gives the task back', scope, false],
+    ["keeps a task that owes an update's answer, which the Server doesn't take back", [...scope, ...added], true],
+  ] as const) {
+    test(name, async () => {
+      const server = new FakeServer();
+      const pending = (): Answer => outage(409, { reason: 'cancellation_scope_child_completion_not_established' });
+      script(server, '/cancellation-scopes/prepare', pending, pending, () => ({ status: 200, body: { prepared: true, delivered: false } }));
+      server.handlers.set('/cancellation-scopes/deliver', () => ({ status: 200, body: { prepared: true, delivered: true } }));
+      server.workflowTasks.push({ ...workflowTask({ run: 'r1', type: flow.name, arguments: encodeArguments([]), events: [...events] }), lease_expires_at: inMs(60_000) });
+      const { subject } = worker(server, { workflows: [flow] });
+      await running(subject, async () => {
+        await server.until(waits ? '/cancellation-scopes/deliver' : '/fail', 1, 6_000);
+      });
+      assert.equal(server.calls('/cancellation-scopes/prepare').length, waits ? 3 : 1);
+      assert.equal(server.calls('/cancellation-scopes/deliver').length, waits ? 1 : 0);
+    });
+  }
 });

@@ -726,11 +726,14 @@ export async function playHere(entry: Case, keep?: Keep): Promise<CaseResult> {
   return await play(entry, handle as unknown as CaseHandle, (id) => env.handle(id), reached, events, keep);
 }
 
-/**
- * The same result, whatever the order in which a Server hands out the
- * activities of a group: their starts are counted, not placed.
- */
+/** Events that a Server records when a worker or a child gets to it, so their place differs from run to run. */
+const UNPLACED = ['ActivityStarted', 'ChildRunCancelled'];
+
+/** The same result, wherever the events in `UNPLACED` stand: they are counted. */
 export function comparable(result: CaseResult): unknown {
-  const list = (events: string[]): unknown => ({ order: events.filter((type) => type !== 'ActivityStarted'), starts: events.filter((type) => type === 'ActivityStarted').length });
+  const list = (events: string[]): unknown => ({
+    order: events.filter((type) => !UNPLACED.includes(type)),
+    counts: UNPLACED.map((type) => events.filter((each) => each === type).length),
+  });
   return { ...result, events: list(result.events), ...(result.child === undefined ? {} : { child: { ...result.child, events: list(result.child.events) } }) };
 }

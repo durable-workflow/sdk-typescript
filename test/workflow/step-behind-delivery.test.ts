@@ -52,8 +52,8 @@ describe('a step starts in a scope whose cancellation was delivered just before'
             history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id, ...request }]);
             return { scope_id };
           },
-          checkpoint: ({ checkpoint_id, start_sequence, commands }) => {
-            history.record([{ kind: 'route', route: 'cancellation-scopes/checkpoint', checkpoint_id, start_sequence, commands: commands.map((command, index) => ({ sequence: start_sequence + index, command })) }]);
+          checkpoint: ({ start_sequence, commands }) => {
+            history.record([{ kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence, commands: commands.map((command, index) => ({ sequence: start_sequence + index, command })) }]);
           },
           deliverScope: ({ sequence, scope_id, call_kind }) => {
             const kept = history.events.findLast(({ event_type: type }) => type === 'ActivityScheduled');

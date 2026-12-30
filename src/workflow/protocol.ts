@@ -94,8 +94,6 @@ export interface CheckpointStep {
   kind: 'route';
   /** Always `cancellation-scopes/checkpoint`. */
   route: 'cancellation-scopes/checkpoint';
-  /** The checkpoint's idempotency id. */
-  checkpoint_id: string;
   /** The sequence of the first step the checkpoint carries, or of the next one. */
   start_sequence: number;
   /** The commands the checkpoint carried, in order. */
@@ -296,7 +294,6 @@ export interface WorkflowTaskRoutes {
   historyBudget?(): HistoryBudgetFigures;
   /** Commits the commands authored before a scope opens. Needed only when a task authors steps before a scope. */
   checkpoint?(request: {
-    checkpoint_id: string;
     start_sequence: number;
     commands: Command[];
   }): Promise<void> | void;

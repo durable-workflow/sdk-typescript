@@ -563,7 +563,8 @@ claim (see [authoring-model.md](authoring-model.md#cancellation)):
   backoff until five seconds before the claim's `lease_expires_at` (25 s when
   the task names none); a held delivery, or a 409
   `cancellation_scope_child_completion_not_established`, ends the task with
-  no steps;
+  no steps. The Server takes no task back that owes the answer to an update
+  (`update_not_answered`), so such a task repeats the request until then too;
 - `deliver-cancellation` for the run's own cooperative cancellation. A
   `delivered: false` answer means Native released the claim, and nothing is
   reported.
