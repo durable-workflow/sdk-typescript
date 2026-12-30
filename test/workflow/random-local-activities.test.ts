@@ -3,7 +3,9 @@
 // cancelled at random moments, also while a local activity runs and while a
 // cancellation is delivered. After every task, a replay of the history has to
 // do what the workflow did. In a second set, steps wait behind a scope and then
-// join a race or a group. DW_PROGRAMS and DW_PROGRAMS_FROM say which seeds run.
+// join a race or a group. In a third one, the workflow leaves a scope with a
+// child in it and cancels the scope, often right before it ends: the child has
+// to hear of it. DW_PROGRAMS and DW_PROGRAMS_FROM say which seeds run.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -39,9 +41,10 @@ const note = defineSignal<[number]>('note');
 const PLAIN = ['local', 'local', 'start local', 'start local', 'await started', 'await started', 'start step', 'activity', 'timer', 'child', 'signal', 'race', 'true condition', 'true race', 'counted', 'side effect', 'patched', 'beside', 'beside'] as const;
 const KINDS = [...PLAIN, 'scope', 'scope', 'shield', 'shield'] as const;
 const JOINING = [...KINDS, ...Array.from({ length: 8 }, () => 'joined' as const)];
+const LEAVING = [...KINDS, ...Array.from({ length: 8 }, () => 'left child' as const)];
 
 interface Part {
-  readonly kind: (typeof JOINING)[number];
+  readonly kind: (typeof JOINING | typeof LEAVING)[number];
   readonly id: number;
   /** What the part's choices are made of, from 0 to 1. */
   readonly choice: number;
@@ -135,6 +138,21 @@ async function joined(at: WorkflowContext | ScopeContext, { id, choice }: Part, 
   await scope;
 }
 
+/** Leaves a scope with a child in it, and cancels the scope. */
+async function leftChild(root: WorkflowContext, { id, choice }: Part, { seen }: Trace): Promise<void> {
+  const { scope } = await root.cancellationScope(async (scope) => {
+    scope.child(kid).ignore();
+    return { scope };
+  });
+  if (choice < 0.6) {
+    seen.push([id, await root.activity(work, 'before the cancellation')]);
+  }
+  scope.cancel('left');
+  if (choice % 0.2 < 0.1) {
+    seen.push([id, await root.activity(work, 'behind the cancellation')]);
+  }
+}
+
 async function run(root: WorkflowContext, at: WorkflowContext | ScopeContext, parts: readonly Part[], trace: Trace): Promise<void> {
   const { seen, started } = trace;
   for (const part of parts) {
@@ -183,6 +201,9 @@ async function run(root: WorkflowContext, at: WorkflowContext | ScopeContext, pa
         break;
       case 'joined':
         await joined(at, part, trace);
+        break;
+      case 'left child':
+        await leftChild(root, part, trace);
         break;
       case 'shield':
         await root.cancellationShield(async () => {
@@ -280,6 +301,17 @@ class Outside {
         this.history.signal('note', [++this.#notes]);
       }
     }
+  }
+
+  /** The open children whose cancelled scope, or one around it, was never delivered. */
+  unaware(): number[] {
+    const { events } = this.history;
+    const inner = new Map(events.filter(({ event_type }) => event_type === 'CancellationScopeOpened').map(({ payload }) => [payload['scope_id'], payload['parent_scope_id']]));
+    const has = (type: string, id: unknown): boolean => id !== undefined && (events.some(({ event_type, payload }) => event_type === type && payload['scope_id'] === id) || has(type, inner.get(id)));
+    const scopes = new Map(events.filter(({ event_type }) => event_type === 'ChildWorkflowScheduled').map(({ payload }) => [payload['sequence'], payload['cancellation_scope_id']]));
+    return this.#running()
+      .map(({ sequence }) => sequence)
+      .filter((sequence) => has('CancellationScopeRequested', scopes.get(sequence)) && !has('CancellationScopeDeliveryPrepared', scopes.get(sequence)));
   }
 
   /** Something that brings the next task. */
@@ -430,6 +462,7 @@ async function check(seed: number, kinds: ReadonlyArray<Part['kind']>): Promise<
       assert.ok(replayed.startsWith(live) || (result.outcome === 'open' && live.startsWith(replayed)), `task ${task} did ${live}\nand its replay ${replayed}`);
       if (result.outcome !== 'open' && !goesOn) {
         assert.equal(again.outcome, result.outcome);
+        assert.deepEqual(outside.unaware(), [], 'a child runs on although its scope was cancelled');
         return result.outcome;
       }
       if (goesOn || (kept as WorkflowRun | null)?.closed === true || random() < 0.4) {
@@ -452,6 +485,7 @@ async function check(seed: number, kinds: ReadonlyArray<Part['kind']>): Promise<
 for (const [what, kinds, completed, refused] of [
   ['with local activities', KINDS, 1 / 2, 1 / 50],
   ['whose steps join a race or a group behind a scope', JOINING, 1 / 5, 1 / 2],
+  ['that leave a child in a cancelled scope', LEAVING, 1 / 2, 1 / 50],
 ] as const) {
   test(`${PROGRAMS} random programs ${what} do the same when they are replayed`, async (t) => {
     const ends: Record<string, number> = {};
