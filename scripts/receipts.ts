@@ -1,9 +1,8 @@
-// What the receipts of a release have to hold. A check that never ran leaves
-// a receipt that is missing or incomplete, and must not look like one that
-// passed: the release gate (check-release.ts, release-candidate.ts) and the
-// unit tests refuse such a receipt.
+// What the receipt of a release candidate has to hold. A check that never ran
+// leaves a receipt that is missing or incomplete, and must not look like one
+// that passed: check-release.ts and release-candidate.ts refuse it.
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -23,14 +22,6 @@ export const DECODE_CASES: Readonly<Record<string, 'pass' | 'not_supported'>> = 
 };
 /** The workflows that `release_replay/run.sh` records and replays. */
 export const REPLAY_CASES = ['single-activity', 'signal-wait', 'condition-timeout', 'update-wait', 'version-marker', 'saga-compensation'] as const;
-/** The cases of `worker_lifecycle/run-lifecycle.sh`. */
-export const LIFECYCLE_CASES = [
-  'sigterm_drain', 'terminal_report', 'shutdown_deregistration', 'shutdown_expiry',
-  'fenced_worker_release', 'stale_report', 'cancellation_latency',
-] as const;
-/** The same for a worker that confirms its activities: from Server 3.79.0 on, two cases stand for two others. */
-const CONFIRMING: Record<string, string> = { shutdown_deregistration: 'shutdown_provisional_delivery', shutdown_expiry: 'shutdown_provisional_expiry' };
-
 type Json = Record<string, unknown>;
 
 function record(value: unknown): Json {
@@ -88,41 +79,4 @@ export function comparisonProblems(comparison: unknown): string[] {
     }
   }
   return problems;
-}
-
-/** The cases that a lifecycle receipt lacks, of the set that it belongs to. */
-export function lifecycleProblems(receipt: unknown): string[] {
-  const ran = Object.keys(record(record(receipt)['cases']));
-  const confirming = Object.values(CONFIRMING).some((name) => ran.includes(name));
-  return LIFECYCLE_CASES.map((name) => (confirming ? (CONFIRMING[name] ?? name) : name))
-    .filter((name) => !ran.includes(name))
-    .map((name) => `worker lifecycle: ${name} did not run`);
-}
-
-/** Everything the receipts of a published release lack; empty when they are complete and passed. */
-export function releaseReceiptProblems(directory: string, version: string): string[] {
-  const decode = join(directory, 'decode-recovery');
-  const lifecycle = readJson(join(directory, 'worker-lifecycle.json'));
-  const comparison = readJson(join(directory, 'release-replay', 'comparison.json'));
-  const problems = [
-    ...decodeRecoveryProblems(decodeRecoveryStatuses(decode)),
-    ...comparisonProblems(comparison),
-    ...lifecycleProblems(lifecycle),
-  ];
-  for (const [check, named] of [
-    ['payload decode recovery', readJson(join(decode, 'sdk.json'))?.['version']],
-    ['release replay', record(comparison?.['candidate'])['version']],
-    ['worker lifecycle', record(lifecycle?.['sdk'])['version']],
-  ] as const) {
-    if (named !== version) {
-      problems.push(`${check}: the receipt is for ${JSON.stringify(named ?? null)}, not ${version}`);
-    }
-  }
-  return problems;
-}
-
-/** The versions that have a directory in `conformance/receipts`. */
-export function receiptVersions(root: string): string[] {
-  const directory = join(root, 'conformance', 'receipts');
-  return existsSync(directory) ? readdirSync(directory).filter((name) => /^\d+\.\d+\.\d+$/.test(name)) : [];
 }
