@@ -176,11 +176,17 @@ async function historyPage(workflowId: string, runId: string): Promise<Record<st
   });
 }
 
+/** Why a worker of this process ended by itself. What waits for that worker ends with it. */
+let workerError: { readonly error: unknown } | undefined;
+
 async function until<T>(what: string, deadline: number, check: () => Promise<T | undefined>, intervalMs = 80): Promise<T> {
   for (;;) {
     const value = await check();
     if (value !== undefined) {
       return value;
+    }
+    if (workerError !== undefined) {
+      throw workerError.error;
     }
     if (Date.now() > deadline) {
       throw new Error(`timed out waiting for ${what}`);
@@ -198,12 +204,11 @@ async function scheduled(workflowId: string, runId: string, deadline: number): P
 }
 
 /** Runs a worker until `stop()`; `stop()` resolves once it has deregistered. */
-function background(options: WorkerOptions): { worker: Worker; stop: () => Promise<void>; failed: () => unknown } {
+function background(options: WorkerOptions): { worker: Worker; stop: () => Promise<void> } {
   const worker = new Worker(options);
   const controller = new AbortController();
-  let failure: unknown;
   const running = worker.run({ signal: controller.signal }).catch((error: unknown) => {
-    failure = error;
+    workerError ??= { error };
   });
   return {
     worker,
@@ -211,7 +216,6 @@ function background(options: WorkerOptions): { worker: Worker; stop: () => Promi
       controller.abort();
       await running;
     },
-    failed: () => failure,
   };
 }
 
@@ -1037,10 +1041,7 @@ async function negotiation(): Promise<Record<string, boolean>> {
   const queue = queueName('negotiation');
   let offered = false;
   let confirmed = false;
-  let registered!: () => void;
-  const seen = new Promise<void>((resolve) => {
-    registered = resolve;
-  });
+  let registered = false;
   const observing: FetchFunction = async (url, init) => {
     const { response, bytes } = await exchange(url, init);
     if (apiPath(url) === '/api/worker/register' && response.ok) {
@@ -1049,7 +1050,7 @@ async function negotiation(): Promise<Record<string, boolean>> {
       const answer = parseJson(bytes);
       const delivery = record(record(answer['server_capabilities'])?.['activity_delivery_release_v1']);
       confirmed = delivery?.['supported'] === true && delivery['version'] === 1;
-      registered();
+      registered = true;
     }
     return rebuild(response, bytes);
   };
@@ -1063,12 +1064,7 @@ async function negotiation(): Promise<Record<string, boolean>> {
     activities: [implementActivity(recoveryActivity, async () => REPLACEMENT_RESULT) as ActivityImplementation<readonly never[], unknown>],
   });
   try {
-    await Promise.race([
-      seen,
-      sleep(15_000).then(() => {
-        throw new Error('the worker did not register');
-      }),
-    ]);
+    await until('the worker to register', Date.now() + 15_000, async () => registered || undefined);
   } finally {
     await worker.stop();
   }
