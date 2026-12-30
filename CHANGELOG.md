@@ -10,6 +10,9 @@
 - **A step that waits behind a scope and then joins a race or a group is sent once.** That can happen if
   the workflow starts a scope and then a step, and in the same task goes on with something else that has
   ended. The step was sent twice, and the run then stood still.
+- **A child in a cancelled scope is always cancelled, also if the workflow then ends.** The child ran on
+  if the workflow had left the scope and then ended right after `scope.cancel()`, or as soon as its last
+  step had ended. A return, an error and continue-as-new all did this.
 
 ## 0.10.0 - 2026-12-30
 

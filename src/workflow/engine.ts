@@ -1190,6 +1190,9 @@ const LOCAL_ENDS: ReadonlySet<string> = new Set(['ActivityCompleted', 'ActivityF
 
 const DELIVERY_EVENTS: ReadonlySet<string> = new Set(['CancellationScopeDeliveryPrepared', 'CooperativeCancellationDelivered']);
 
+/** The commands that close the run. A checkpoint takes none of them. */
+const END_COMMANDS: ReadonlySet<string> = new Set(['complete_workflow', 'fail_workflow', 'continue_as_new']);
+
 /** A scope's or the run's cancellation, from its request to its delivery. */
 const CANCELLATION_EVENTS: ReadonlySet<string> = new Set([...DELIVERY_EVENTS, 'CancellationScopeRequested', 'CancellationScopeDelivered', 'CooperativeCancellationRequested']);
 
@@ -1782,7 +1785,7 @@ class RunCore {
       }
       await this.#settleTurn();
     }
-    if (this.#routes !== undefined && this.#halt === null && this.#completion === null && !this.#poisoned() && !this.#disposed) {
+    if (this.#routes !== undefined && this.#halt === null && !this.#poisoned() && !this.#disposed) {
       await this.#deliverOwed();
     }
   }
@@ -5873,6 +5876,31 @@ class RunCore {
   }
 
   /**
+   * Delivers the cancellation of a scope with a child or a service call that
+   * still runs, before the run closes. Those would go on; the Server stops
+   * everything else with the run.
+   */
+  async #deliverBeforeEnd(): Promise<Delivery> {
+    if (this.#heldScope() !== null) {
+      return 'none'; // it ends with the next task
+    }
+    const unsent = this.#unrecordedCommands().filter(({ step }) => step.kind === 'command' && !END_COMMANDS.has(step.command.type));
+    // A request that history doesn't have yet. An earlier checkpoint of this task may have sent it.
+    const requested = (scope: ScopeState): boolean => this.#outbox.some(({ step }) => step.kind === 'command' && step.command.type === 'request_scope_cancellation' && step.command['scope_id'] === scope.id);
+    const scope = this.#scopes.find((scope) => (this.#scopePending(scope) || requested(scope)) && openOps(scope).some(outlivesRun));
+    if (scope === undefined) {
+      return 'none';
+    }
+    if (unsent.length > 0 || requested(scope)) {
+      // The Server needs the step and the request first. History then has the request's ID.
+      const known = this.#history.length;
+      await this.#checkpoint(this.#routes as WorkflowTaskRoutes, this.#authored + 1, unsent);
+      return (await this.#readRecorded(false)) && this.#history.length > known ? 'recorded' : 'none';
+    }
+    return await this.#deliverElsewhere(scope, this.#boundary(scope, true, false) as Boundary, null);
+  }
+
+  /**
    * Delivers a scope's cancellation at a step that the workflow doesn't wait
    * for. The workflow goes on meanwhile, so it sees the cancellation where
    * history has the preparation, also if a step takes its time to stop. Then
@@ -5958,8 +5986,11 @@ class RunCore {
       return this.#deliverRecorded(event);
     }
     // The frontier. A query replays without routes and leaves the delivery to a task.
-    if (this.#completion !== null || this.#routes === undefined) {
+    if (this.#routes === undefined) {
       return 'none';
+    }
+    if (this.#completion !== null) {
+      return await this.#deliverBeforeEnd();
     }
     const outcome = await this.#deliverPending();
     return outcome === 'none' ? await this.#deliverLeftRunning() : outcome;
@@ -6208,7 +6239,7 @@ class RunCore {
     }
     const scope = this.#deliveryAhead(event);
     const waiting = this.#recordedWait(event);
-    if (scope !== null && waiting !== null) {
+    if (scope !== null && waiting !== null && this.#completion === null) {
       return scope.root ? this.#deliverRun(waiting.boundary, event, waiting.at >= 0) : this.#deliverScope(scope, waiting.boundary, event, waiting.at >= 0);
     }
     const { sequence, call_kind: kind, scope_id: id } = event.payload;
@@ -6395,6 +6426,9 @@ class RunCore {
       }
     };
     mark(scope);
+    if (this.#completion !== null) {
+      return; // the workflow has ended and hears nothing
+    }
     const deliver = (current: ScopeState): void => {
       for (const combinator of current.combinators) {
         if (!combinator.done) {
@@ -6967,6 +7001,11 @@ function isWithin(scope: ScopeState, outer: ScopeState): boolean {
 function openOps(scope: ScopeState): OpState[] {
   const own = [...scope.ops].filter((op) => op.seq !== null && !inspect(op.promise).settled);
   return [...scope.children].reduce((all, child) => (child.shieldParent ? all : [...all, ...openOps(child)]), own);
+}
+
+/** Whether the step goes on when its run closes, although its scope is cancelled. */
+function outlivesRun({ kind, fields }: OpState): boolean {
+  return (kind === 'child' || kind === 'service') && fields['cancellation_policy'] !== 'abandon';
 }
 
 /** The calls that `boundary` waits for, those of nested groups included. */
