@@ -5925,11 +5925,7 @@ class RunCore {
     } else {
       scope.owed = this.#deliveryRecorded(scope) ? null : boundary;
     }
-    // A recorded delivery is what history has next. A new one comes behind what the Server has already.
-    const following = this.#outbox.splice(recorded === null ? this.#outbox.findLastIndex(isSent) + 1 : 0);
-    const waits = this.#unsentSteps().length === 0 && this.#boundary(scope, true) !== null;
-    this.#cancelScope(scope, boundary, boundary.sequence as number, false, waits);
-    this.#outbox.push(...following);
+    this.#cancelScope(scope, boundary, recorded, boundary.sequence as number);
     return 'delivered';
   }
 
@@ -6417,7 +6413,7 @@ class RunCore {
         return 'recorded';
       }
     }
-    this.#cancelScope(scope, boundary, sequence, unsent);
+    this.#cancelScope(scope, boundary, recorded, sequence, unsent);
     return 'delivered';
   }
 
@@ -6441,8 +6437,9 @@ class RunCore {
     });
   }
 
-  /** Lets the workflow see the scope's cancellation, delivered at `boundary`, a step that the workflow waits for if it is `awaited`. */
-  #cancelScope(scope: ScopeState, boundary: Boundary, sequence: number, unsent = false, awaited = true): void {
+  /** Lets the workflow see the scope's cancellation, delivered at `boundary`. */
+  #cancelScope(scope: ScopeState, boundary: Boundary, recorded: HistoryEvent | null, sequence: number, unsent = false): void {
+    const awaited = this.#boundary(scope, true) !== null;
     const scopeId = scope.id as string;
     if (boundary.sequence === null) {
       // A selection-handle boundary takes the next authored sequence.
@@ -6452,6 +6449,8 @@ class RunCore {
       // Native counts every member of a group that a scope's delivery replaces.
       this.#withdraw(boundary, sequence + boundary.sequence_span - 1);
     }
+    // A recorded delivery is what history has next. A new one comes behind what the Server has already.
+    const following = this.#outbox.splice(recorded === null ? this.#outbox.findLastIndex(isSent) + 1 : 0);
     this.#push(
       { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: scopeId, ...this.#boundaryFields(boundary, sequence) },
       sequence,
@@ -6460,6 +6459,7 @@ class RunCore {
           ? null
           : `the workflow delivered the cancellation of scope ${scopeId} at sequence ${sequence}, where history records ${event.event_type}`,
     );
+    this.#outbox.push(...following);
     const reason = this.#cancelled(`cancellation scope ${scopeId} was cancelled`, scopeId, scope.reason, this.#cancelledByRun(scope));
     const mark = (current: ScopeState): void => {
       current.delivered = true;
