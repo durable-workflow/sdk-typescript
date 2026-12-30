@@ -75,12 +75,16 @@ describe('A local activity is recorded before its task fails', () => {
   }
 });
 
-/** Hands out a task of the run, and the next one when that has failed, up to `tries`. Returns how often the activity ran. */
-async function charges(run: (ctx: WorkflowContext) => Promise<unknown>, { tries, until, storage }: { tries: number; until: (server: FakeServer) => Promise<unknown>; storage?: ExternalStorage }): Promise<number> {
+/**
+ * Hands out a task for each of `runs`, the next one when the last has failed,
+ * and then waits with `until`. Returns how often the activity ran.
+ */
+async function charges(run: (ctx: WorkflowContext) => Promise<unknown>, { runs, until, storage }: { runs: readonly string[]; until: (server: FakeServer) => Promise<unknown>; storage?: ExternalStorage }): Promise<number> {
   let charged = 0;
   const flow = defineWorkflow('test.flow', run);
   const server = new FakeServer();
   server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+  server.handlers.set('/cancellation-scopes/checkpoint', () => ({ status: 200, body: { checkpointed: true, next_sequence: 2 } }));
   const activities = [
     implementActivity(charge, async () => {
       charged += 1;
@@ -91,13 +95,13 @@ async function charges(run: (ctx: WorkflowContext) => Promise<unknown>, { tries,
   const controller = new AbortController();
   const done = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch, logger: {}, workflows: [flow], activities }).run({ signal: controller.signal });
   try {
-    for (let attempt = 1; attempt <= tries + 1; attempt++) {
+    for (const [index, id] of runs.entries()) {
       server.workflowTasks.push({
-        ...workflowTask({ run: 'r1', type: 'test.flow', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]], attempt }),
+        ...workflowTask({ run: id, type: 'test.flow', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]], attempt: index + 1 }),
         lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
       });
-      if (attempt <= tries) {
-        await server.until('/fail', attempt, 6_000);
+      if (index < runs.length - 1) {
+        await server.until('/fail', index + 1, 6_000);
       }
     }
     await until(server);
@@ -118,7 +122,7 @@ test('A local activity does not run if a step before it can not be sent', async 
     const [failure] = await server.until('/fail', 3, 6_000);
     assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'unsupported_value_type');
   };
-  assert.equal(await charges(run, { tries: 2, until: failed }), 0);
+  assert.equal(await charges(run, { runs: ['r1', 'r1', 'r1'], until: failed }), 0);
 });
 
 test('A local activity runs once if the external storage refuses the value of a step before it for a while', async () => {
@@ -132,5 +136,29 @@ test('A local activity runs once if the external storage refuses the value of a 
     const [completion] = await server.until('/complete', 1, 6_000);
     assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_side_effect', 'record_local_activity', 'complete_workflow']);
   };
-  assert.equal(await charges(run, { tries: 2, until: completed, storage }), 1);
+  assert.equal(await charges(run, { runs: ['r1', 'r1', 'r1'], until: completed, storage }), 1);
+});
+
+describe('The worker keeps the outcome of a local activity', () => {
+  test('only until the Server has recorded it', async () => {
+    const run = async (ctx: WorkflowContext): Promise<void> => {
+      await ctx.localActivity(charge);
+      await ctx.waitForSignal(undeclared);
+    };
+    // The second task's history doesn't have the record, so the activity runs again.
+    assert.equal(await charges(run, { runs: ['r1', 'r1'], until: (server) => server.until('/fail', 2, 6_000) }), 2);
+  });
+
+  test('for the last 100 runs', async () => {
+    const storage = new ExternalStorage();
+    storage.uploadRefusals = Array.from({ length: 1_000 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
+    const run = async (ctx: WorkflowContext): Promise<void> => {
+      await ctx.sideEffect(() => 'y'.repeat(5000));
+      await ctx.localActivity(charge);
+    };
+    const others = Array.from({ length: 99 }, (_, index) => `other-${index}`);
+    const count = (runs: readonly string[]): Promise<number> => charges(run, { runs, until: (server) => server.until('/fail', runs.length, 6_000), storage });
+    assert.equal(await count(['r1', ...others, 'r1']), 100);
+    assert.equal(await count(['r1', ...others, 'one more', 'r1']), 102);
+  });
 });

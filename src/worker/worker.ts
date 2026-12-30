@@ -548,7 +548,7 @@ const GOODBYE_AFTER_LOSS_MS = 2_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
 /** For how many steps the worker remembers that it warned about their arguments. */
 const MAX_WARNED_ARGUMENTS = 10_000;
-/** For how many runs the worker keeps outcomes of local activities that no completion has recorded yet. */
+/** For how many runs the worker keeps outcomes of local activities that the Server hasn't recorded yet. */
 const MAX_KEPT_LOCAL_RUNS = 100;
 /** What is reported for an activity that the end of the shutdown time interrupted. */
 const WORKER_LOST: FailureReport = {
@@ -1153,12 +1153,12 @@ export class Worker {
   /** The steps that `changedArguments: 'warn'` has logged, as run ID and sequence. */
   readonly #warnedArguments = new Set<string>();
   /**
-   * How local activities ended, by run ID and then by sequence and call, until
-   * the Server has taken a completion of the run. The outcome can't always be
-   * recorded: the task's lease can run out first, or the external storage can
-   * refuse a value of a step before it. The next try would then run it again.
+   * How local activities ended, by run ID and sequence, until the Server has
+   * recorded it. Sometimes a task ends before that: its lease runs out, or the
+   * external storage refuses a value of a step before the activity. The next
+   * try would then run the activity again.
    */
-  readonly #localOutcomes = new Map<string, Map<string, LocalActivityReport>>();
+  readonly #localOutcomes = new Map<string, Map<number, { readonly call: string; readonly report: LocalActivityReport }>>();
   /** Set while the worker runs with a registration. */
   #refusals: TokenRefusals | null = null;
   readonly #options: WorkerOptions;
@@ -3085,6 +3085,12 @@ export class Worker {
         if (answer['checkpointed'] !== true) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
         }
+        const kept = this.#localOutcomes.get(task.run_id);
+        for (const sequence of kept?.keys() ?? []) {
+          if (sequence < Number(answer['next_sequence'])) {
+            kept?.delete(sequence);
+          }
+        }
       },
       deliverScope: async (request) => {
         // The Server then also records when the cleanup time really ends. The deadline in history can be a year away.
@@ -3206,8 +3212,9 @@ export class Worker {
 
   /** Runs a local activity, or returns how it ended in an earlier task of the run that the Server has no outcome from. */
   async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
-    const call = JSON.stringify([request.sequence, request.activity_type, encodeArguments(request.arguments)]);
-    const kept = this.#localOutcomes.get(task.run_id)?.get(call);
+    const call = JSON.stringify([request.activity_type, encodeArguments(request.arguments)]);
+    const last = this.#localOutcomes.get(task.run_id)?.get(request.sequence);
+    const kept = last?.call === call ? last.report : undefined;
     const report = kept ?? (await this.#localAttempts(task, request, claim));
     if (report === null) {
       return null;
@@ -3222,8 +3229,8 @@ export class Worker {
 
   /** Keeps how a local activity ended until its workflow task has recorded it. */
   #keepLocalOutcome(task: WorkflowTask, request: LocalActivityRequest, call: string, report: LocalActivityReport): void {
-    const outcomes = this.#localOutcomes.get(task.run_id) ?? new Map<string, LocalActivityReport>();
-    outcomes.set(call, report);
+    const outcomes = this.#localOutcomes.get(task.run_id) ?? new Map<number, { call: string; report: LocalActivityReport }>();
+    outcomes.set(request.sequence, { call, report });
     this.#localOutcomes.delete(task.run_id);
     this.#localOutcomes.set(task.run_id, outcomes);
     const oldest = this.#localOutcomes.size > MAX_KEPT_LOCAL_RUNS ? this.#localOutcomes.keys().next().value : undefined;
