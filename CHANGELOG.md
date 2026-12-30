@@ -7,6 +7,9 @@
 - **A local activity no longer runs again on every try of a task that fails after it.** That happened if
   the workflow then waited for a signal it doesn't declare, ended without awaiting a step, passed an
   argument that can't be sent, or left a rejected promise behind. The result is now recorded first.
+- **A step that waits behind a scope and then joins a race or a group is sent once.** That can happen if
+  the workflow starts a scope and then a step, and in the same task goes on with something else that has
+  ended. The step was sent twice, and the run then stood still.
 
 ## 0.10.0 - 2026-12-30
 
