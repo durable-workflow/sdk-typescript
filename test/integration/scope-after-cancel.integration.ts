@@ -98,16 +98,19 @@ describe('a scope opened right after scope.cancel()', { skip }, () => {
 // The task that opens the second scope has to deliver the first one's
 // cancellation too, because the Server offers no other task for that. Before
 // Server 3.82.0 it couldn't send what stands in between.
-const between: Record<string, (ctx: WorkflowContext, inner: ScopeContext) => void> = {
+const between: Record<string, (ctx: WorkflowContext, inner: ScopeContext, race: { cancelLosers(): { ignore(): void } }) => void> = {
   'scope.cancel()': (_, inner) => inner.cancel('this one too'),
+  'cancelLosers()': (_, __, race) => race.cancelLosers().ignore(),
   'signalExternalWorkflow()': (ctx) => ctx.signalExternalWorkflow(`${ctx.workflowId}-nobody`, go).ignore(),
   'startServiceOperation()': (ctx) => ctx.startServiceOperation(missing).ignore(),
 };
 const twice = defineWorkflow('it.reopen.twice', async (ctx, what: string) => {
+  const race = ctx.race({ work: ctx.activity(step, 'work'), late: ctx.sleep(600) });
+  await race;
   const outcome = await ctx
     .cancellationScope(async (outer) => {
       outer.cancel('enough');
-      await ctx.cancellationScope(async (inner) => between[what]?.(ctx, inner));
+      await ctx.cancellationScope(async (inner) => between[what]?.(ctx, inner, race));
       return await outer.activity(step, 'next');
     })
     .catch((error: unknown) => (error instanceof CancelledError ? 'cancelled' : String(error)));
@@ -125,7 +128,7 @@ describe('a second scope in a cancelled one, and a step in it before the first o
         await withWorker({ taskQueue, workflows: [twice], activities, stickyCacheSize, logger }, async () => {
           const handle = await client().start(twice, { workflowId: taskQueue, taskQueue, args: [what] });
           assert.equal(await handle.result({ timeoutMs: 40_000 }), 'cancelled, cleanup');
-          assert.deepEqual(ran, ['cleanup']);
+          assert.deepEqual(ran, ['work', 'cleanup']);
           assert.deepEqual(failed, []);
         });
       });

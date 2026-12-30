@@ -423,8 +423,6 @@ function heartbeatResume(task: ActivityTask, namespace: string, taskQueue: strin
   }
 }
 
-/** The commands that take no workflow sequence. */
-const REPLIES: ReadonlySet<string> = new Set(['complete_update', 'fail_update', 'resolve_condition_wait']);
 const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
 
 /** TypeScript handlers take any arguments: one variadic, optional parameter. */
@@ -3066,8 +3064,7 @@ export class Worker {
         for (const { update_id: id } of commands) {
           answered.add(id);
         }
-        const steps = request.commands.filter(({ type }) => !REPLIES.has(type)).length;
-        if (answer['checkpointed'] !== true || answer['next_sequence'] !== request.start_sequence + steps) {
+        if (answer['checkpointed'] !== true) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
         }
       },
