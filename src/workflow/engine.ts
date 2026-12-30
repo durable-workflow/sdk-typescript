@@ -222,9 +222,6 @@ interface ScopeState {
   /** Whether the request for its cancellation is among the steps so far. `cancel()` sets `requested` before the steps called earlier are sent. */
   /** Whether workflow code has called `cancel()` on it. */
   cancelCalled: boolean;
-  requestSent: boolean;
-  /** Whether the task that Native offered for delivering its cancellation went to opening another scope. */
-  taskUsed: boolean;
   readonly controller: AbortController;
   /** What `ctx.cancellationScope()` returned; null for the root scope. */
   handle: DurablePromise<unknown> | null;
@@ -1753,7 +1750,7 @@ class RunCore {
       if (step === 'next' && next !== undefined && (isArrival(next) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
         continue;
       }
-      if (step === 'next' && (this.#unsentSteps().length === 0 || this.#cancellationAhead() || (next === undefined ? this.#deliversInPlace() || this.#leftRunning() !== null : this.#replacesStep(next) || this.#preparedElsewhere(next) !== null))) {
+      if (step === 'next') {
         const recorded = this.#deliveryBefore(next) ?? next;
         step = this.#deliveryStep(await (this.#deliverOvertaken(next) ?? this.#deliverCancellation(recorded)));
         if (step === 'again') {
@@ -3132,8 +3129,6 @@ class RunCore {
       parent,
       shieldParent,
       openedAt: ++this.#opened,
-      requestSent: false,
-      taskUsed: false,
       controller: new AbortController(),
       handle: null,
       ops: new Set(),
@@ -5522,9 +5517,6 @@ class RunCore {
   }
 
   async #commitScope(scope: ScopeState): Promise<void> {
-    for (const other of this.#scopes) {
-      other.taskUsed ||= other.requestSent && !other.delivered;
-    }
     const sequence = this.#allocate();
     scope.seq = sequence;
     const parent = scope.parent as ScopeState;
@@ -5649,7 +5641,6 @@ class RunCore {
   }
 
   #commitRequest(scope: ScopeState): void {
-    scope.requestSent = true;
     const sequence = this.#allocate();
     const command: Command = { type: 'request_scope_cancellation', scope_id: scope.id };
     if (scope.reason !== null) {
@@ -5911,52 +5902,15 @@ class RunCore {
   }
 
   /**
-   * Whether a cancellation is to be delivered before the steps of this task.
-   * The workflow sees the run's cancellation before it starts anything else,
-   * in the root as in a scope. The Server also offers the task for a scope's
-   * delivery only once, so if that task opened a scope, the delivery can't
-   * wait for another one.
-   */
-  #cancellationAhead(): boolean {
-    return this.#runCancellationWaits() || this.#scopes.some((scope) => (this.#runRequest !== null || scope.taskUsed) && this.#scopeCancellationWaits(scope));
-  }
-
-  /**
-   * Whether the workflow went on in a cancelled scope, for example after a
-   * shield, and waits there for a step that isn't sent yet. The Server offers
-   * no other task for the delivery before that step has ended, so this one
-   * delivers.
-   */
-  #deliversInPlace(): boolean {
-    for (const scope of this.#scopes) {
-      const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
-      if (waiting !== null && waiting.at >= 0) {
-        scope.taskUsed = true;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /**
    * A cancelled scope with steps that still run, while the workflow waits
    * somewhere else or for nothing in it. Its cancellation is delivered at the
    * first of these steps, so that the Server stops them. One whose steps all
    * have the policy `abandon` has nothing to stop.
-   *
-   * If the workflow waits for one of them, it is delivered there. The Server
-   * offers no other task for that before the step has ended, so a task with
-   * other steps can't leave it to the next one. A race that the workflow waits
-   * for has no sequence, so one of its members stands for it.
    */
   #leftRunning(): { scope: ScopeState; boundary: Boundary } | null {
     for (const scope of this.#scopes) {
-      const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
-      if (!this.#scopeCancellationWaits(scope) || (waiting !== null && waiting.at >= 0)) {
-        continue;
-      }
-      const boundary = waiting !== null && waiting.boundary.sequence !== null ? waiting.boundary : this.#boundary(scope, true, false);
-      if (boundary !== null && (waiting !== null || openOps(scope).some((op) => op.fields['cancellation_policy'] !== 'abandon'))) {
+      const boundary = this.#scopeCancellationWaits(scope) && this.#boundary(scope, true) === null ? this.#boundary(scope, true, false) : null;
+      if (boundary !== null && openOps(scope).some((op) => op.fields['cancellation_policy'] !== 'abandon')) {
         return { scope, boundary };
       }
     }
@@ -5998,8 +5952,7 @@ class RunCore {
     if (left === null) {
       return 'none';
     }
-    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, this.#authored + 1);
-    return await this.#deliverElsewhere(left.scope, left.boundary, null);
+    return (await this.#sendBefore(this.#authored + 1)) ? 'recorded' : await this.#deliverElsewhere(left.scope, left.boundary, null);
   }
 
   /**
@@ -6084,9 +6037,8 @@ class RunCore {
 
   /**
    * Delivers a pending cancellation where history records it, or at the
-   * frontier when workflow code waits at a boundary. The delivery precedes
-   * the task's steps, as Native records it. A scope's cancellation is
-   * delivered only while no step of this task is outstanding.
+   * frontier when workflow code waits at a boundary. The steps that this task
+   * made before go out first, in a checkpoint.
    */
   async #deliverCancellation(event: HistoryEvent | undefined): Promise<Delivery> {
     if (event !== undefined) {
@@ -6096,100 +6048,47 @@ class RunCore {
     if (this.#completion !== null || this.#routes === undefined) {
       return 'none';
     }
-    if (this.#mayHaveEndedAtAdmission() && (await this.#readRecorded(false))) {
-      return 'recorded';
-    }
-    return this.#afterDelivery(this.#unsentSteps().length > 0 || this.#lastEnd() >= 0 ? this.#deliverBeforeSteps() : this.#deliverPending());
+    const outcome = await this.#deliverPending();
+    return outcome === 'none' ? await this.#deliverLeftRunning() : outcome;
   }
 
   /**
-   * Whether a cancellation waits while a checkpoint of this task has sent a
-   * service call. Such a call can end with its admission, and nothing can be
-   * delivered at it then. Only history has that.
+   * Sends `entries`, the steps before a delivery. A service call among the
+   * steps that this task sent can end with its admission, and nothing can be
+   * delivered at it then. Only history has that, so the task reads it, and
+   * returns whether it did.
    */
-  #mayHaveEndedAtAdmission(): boolean {
-    const sent = this.#outbox.some(({ step, checkpointed }) => checkpointed === true && step.kind === 'command' && step.command.type === 'start_service_operation');
-    return sent && (this.#runCancellationWaits() || this.#scopes.some((scope) => this.#scopeCancellationWaits(scope)));
+  async #sendBefore(next: number, entries?: readonly OutboxEntry[]): Promise<boolean> {
+    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, next, entries);
+    return this.#outbox.some(({ step, checkpointed }) => checkpointed === true && step.kind === 'command' && step.command.type === 'start_service_operation') && (await this.#readRecorded(false));
   }
 
-  /** What `delivery` comes to, or else the delivery of a scope whose steps run on. The run's own goes first where the workflow waits for it. */
-  async #afterDelivery(delivery: 'none' | Promise<Delivery>): Promise<Delivery> {
-    const outcome = await delivery;
-    const runFirst = this.#runCancellationWaits() && this.#runBoundary() !== null;
-    return outcome === 'none' && !this.#deliveryHeld && !runFirst ? this.#deliverLeftRunning() : outcome;
-  }
-
-  /**
-   * At the frontier, delivers the run's cancellation while steps of this task
-   * are unsent. A step that the workflow waits on would only be started to be
-   * cancelled, so it isn't sent: the delivery takes its place. Steps before it
-   * are sent first, by themselves, and Native then offers another task for the
-   * delivery. So is what this task ended itself: the Server doesn't know that
-   * yet, and a replay goes on from it before the delivery.
-   */
-  #deliverBeforeSteps(): 'none' | Promise<Delivery> {
-    const ended = this.#lastEnd();
+  /** At the frontier, delivers the first cancellation of a scope that waits, else the run's. */
+  #deliverPending(): 'none' | Promise<Delivery> {
     for (const scope of this.#scopes) {
       const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
-      if (waiting === null || waiting.at < 0) {
-        continue;
+      if (waiting !== null) {
+        return this.#deliverAfterSteps(waiting, () => this.#boundary(scope, true), (boundary, unsent) => this.#deliverScope(scope, boundary, null, unsent));
       }
-      // Steps of the scope that follow the wait would have to go with it, so all are sent.
-      if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
-        return this.#deliverStarted(scope);
-      }
-      if (waiting.before > 0 || ended >= 0) {
-        return this.#deliverAfter(scope, waiting);
-      }
-      return this.#deliverScope(scope, waiting.boundary, null, true);
     }
     const waiting = this.#runCancellationWaits() ? this.#runBoundary() : null;
-    if (waiting === null) {
-      return 'none';
-    }
-    const { boundary, at, before } = waiting;
-    if (at < 0) {
-      // A selection handle is awaited after every step already authored.
-      return boundary.sequence === null || ended >= 0 ? 'none' : this.#deliverRun(boundary, null);
-    }
-    if (at < ended) {
-      return 'none';
-    }
-    if (before > 0 || ended >= 0) {
-      return this.#holdFrom(at);
-    }
-    if (boundary.sequence_span > 1 && this.#outbox.length - at > boundary.sequence_span) {
-      // Native counts an unsent group as one step, which would renumber the steps after it.
-      return 'none';
-    }
-    return this.#deliverRun(boundary, null, true);
+    return waiting === null ? 'none' : this.#deliverAfterSteps(waiting, () => this.#boundary(this.rootScope, false), (boundary, unsent) => this.#deliverRun(boundary, null, unsent));
   }
 
-  /** Sends the steps before the scope's wait first. The next task delivers, or this one if Native won't offer another. */
-  #deliverAfter(scope: ScopeState, waiting: UnsentBoundary): 'none' | Promise<Delivery> {
-    return scope.taskUsed && this.#runRequest === null ? this.#deliverAfterCheckpoint(scope, waiting) : this.#holdFrom(waiting.at);
-  }
-
-  /** Sends every step of the task. The next one delivers at the wait, or this one if Native won't offer another. */
-  async #deliverStarted(scope: ScopeState): Promise<Delivery> {
-    if (!scope.taskUsed || this.#runRequest !== null) {
-      return 'none';
+  /**
+   * Sends the steps before the wait and delivers there. A step that the
+   * workflow waits for would only be started to be cancelled, so the delivery
+   * takes its place, unless other steps follow it: they have their numbers.
+   */
+  async #deliverAfterSteps({ boundary, at }: UnsentBoundary, waiting: () => Boundary | null, deliver: (boundary: Boundary, unsent: boolean) => Promise<Delivery>): Promise<Delivery> {
+    if (at >= 0 && this.#outbox.length - at <= boundary.sequence_span) {
+      return (await this.#sendBefore(boundary.sequence as number, this.#outbox.slice(0, at))) ? 'recorded' : await deliver(boundary, true);
     }
-    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, this.#authored + 1);
-    const boundary = this.#boundary(scope, true);
-    return boundary === null ? 'none' : await this.#deliverScope(scope, boundary, null);
-  }
-
-  /** Sends the steps before the wait by themselves and delivers in this task, because Native won't offer another one. */
-  async #deliverAfterCheckpoint(scope: ScopeState, { boundary, at }: UnsentBoundary): Promise<Delivery> {
-    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, boundary.sequence as number, this.#outbox.slice(0, at));
-    return await this.#deliverScope(scope, boundary, null, true);
-  }
-
-  /** Keeps the steps from `at` on for the next task, which delivers in their place. */
-  #holdFrom(at: number): 'none' {
-    this.#holdSteps(this.#outbox.slice(at));
-    return 'none';
+    if (await this.#sendBefore(this.#authored + 1)) {
+      return 'recorded';
+    }
+    const started = waiting();
+    return started === null ? 'none' : await deliver(started, false);
   }
 
   /** Keeps `entries` for the next task, except for answers. */
@@ -6528,26 +6427,6 @@ class RunCore {
     return this.#deliverRun(at.boundary, event, at.at >= 0);
   }
 
-  /** At the frontier, delivers the first pending scope cancellation that is waiting, else the run's. */
-  #deliverPending(): 'none' | Promise<Delivery> {
-    for (const scope of this.#scopes) {
-      if (!this.#scopeCancellationWaits(scope)) {
-        continue;
-      }
-      const boundary = this.#boundary(scope, true);
-      if (boundary !== null) {
-        return this.#deliverScope(scope, boundary, null);
-      }
-    }
-    if (this.#runCancellationWaits()) {
-      const boundary = this.#boundary(this.rootScope, false);
-      if (boundary !== null) {
-        return this.#deliverRun(boundary, null);
-      }
-    }
-    return 'none';
-  }
-
   /** Delivers a scope's cancellation. `unsent` says that the outbox holds the steps of `boundary`, which the delivery replaces. */
   async #deliverScope(scope: ScopeState, boundary: Boundary, recorded: HistoryEvent | null, unsent = false): Promise<Delivery> {
     const scopeId = scope.id as string;
@@ -6715,8 +6594,6 @@ class RunCore {
       // Native counts the run's delivery as one step, whatever its span.
       this.#withdraw(boundary, sequence);
     }
-    // Behind what the Server already has from this task, such as a scope's delivery.
-    const following = this.#outbox.splice(this.#outbox.findLastIndex(isSent) + 1);
     this.#push(
       { kind: 'route', route: 'deliver-cancellation', ...this.#boundaryFields(boundary, sequence) },
       sequence,
@@ -6725,7 +6602,6 @@ class RunCore {
           ? null
           : `the workflow delivered the run's cancellation at sequence ${sequence}, where history records ${event.event_type}`,
     );
-    this.#outbox.push(...following);
     request.delivered = true;
     const reason = this.#runCancelled();
     this.#cancelAtBoundary(boundary, reason);
@@ -6930,8 +6806,8 @@ class RunCore {
       // The Server has another task for a cancelled run.
       !this.#cut &&
       entries.length > 0 &&
-      // Native offers another task for a cancellation the run has yet to observe.
-      !(this.#deliveryHeld && this.#cancellationAhead()) &&
+      // Native offers another task for a delivery that waits.
+      !this.#deliveryHeld &&
       !entries.some((entry) => entry.step.kind === 'command' && entry.step.command['workflow_stream'] !== undefined) &&
       entries.every((entry) => entry.step.kind === 'command' && NON_BLOCKING_COMMANDS.has(entry.step.command.type))
     ) {

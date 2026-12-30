@@ -642,9 +642,8 @@ describe('the cancellation of a run at a local activity', () => {
         await ctx.sideEffect(() => 1);
         await ctx.localActivity(charge, 1);
       });
-      const { results } = await drive(definition, [() => undefined], runOptions(localRoutes(never)), mode, (h) => h.requestRunCancellation());
-      assert.deepEqual(sent(results[0]), ['1 record_side_effect']);
-      assert.deepEqual(sent(results[1]), ['2 deliver-cancellation local_activity', '3 schedule_activity test.ship']);
+      const { results } = await drive(definition, [], runOptions(localRoutes(never)), mode, (h) => h.requestRunCancellation());
+      assert.deepEqual(sent(results[0]), ['cancellation-scopes/checkpoint', '2 deliver-cancellation local_activity', '3 schedule_activity test.ship']);
     });
   }
 
@@ -675,9 +674,8 @@ describe('the cancellation of a run at a local activity', () => {
       await ctx.cancellationShield(() => ctx.localActivity(charge, 1));
       await ctx.sleep(1);
     });
-    const { results } = await drive(definition, [() => undefined], runOptions(routes), 'warm', (h) => h.requestRunCancellation());
+    const { results } = await drive(definition, [], runOptions(routes), 'warm', (h) => h.requestRunCancellation());
     assert.equal(routes.requests[0]?.shielded, true);
-    assert.deepEqual(sent(results[0]), ['1 record_local_activity test.charge']);
-    assert.deepEqual(sent(results[1]), ['2 deliver-cancellation timer', '3 schedule_activity test.ship']);
+    assert.deepEqual(sent(results[0]), ['cancellation-scopes/checkpoint', '2 deliver-cancellation timer', '3 schedule_activity test.ship']);
   });
 });

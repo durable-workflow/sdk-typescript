@@ -63,7 +63,7 @@ for (const mode of ['warm', 'cold'] as const) {
         const caught = await started.catch((error: unknown) => error instanceof CancelledError);
         return [caught, await ctx.activity(work, 'cleanup')];
       }, mode);
-      assert.deepEqual(sent(results[1]), ['schedule_activity 2', 'open_condition_wait 3', 'resolve_condition_wait']);
+      assert.deepEqual(sent(results[1]), ['cancellation-scopes/checkpoint', 'deliver-cancellation', 'schedule_activity 4']);
       assert.deepEqual(result, [true, 'done']);
     });
 
@@ -100,14 +100,15 @@ for (const mode of ['warm', 'cold'] as const) {
     });
 
     test('the task that got an update answers it', async () => {
-      const { results, result } = await run(async (ctx) => {
+      const { history, result } = await run(async (ctx) => {
         ctx.setUpdateHandler(ask, (value) => value);
         await ctx.activity(work, 'first');
         await ctx.sideEffect(() => 1);
         const caught = await ctx.condition('never', () => false).catch((error: unknown) => error instanceof CancelledError);
         return [caught, await ctx.activity(work, 'cleanup')];
       }, mode, (history) => history.update('test.ask', ['hello']));
-      assert.ok(results.slice(0, 2).some((task) => sent(task).includes('complete_update')), JSON.stringify(results.map(sent)));
+      const types = history.events.map(({ event_type }) => event_type);
+      assert.ok(types.indexOf('UpdateCompleted') > 0 && types.indexOf('UpdateCompleted') < types.indexOf('CooperativeCancellationDelivered'), types.join(' '));
       assert.deepEqual(result, [true, 'done']);
     });
 

@@ -14,6 +14,11 @@
   works that way. `workerSessions` still takes `maxConcurrentSessions` (default 10) and `capabilities`,
   and `externalPayloads` still takes `thresholdBytes` and `cacheBytes`.
 
+### Changed
+
+- **A cancellation arrives one workflow task sooner** if the workflow has just started other steps, for
+  example a side effect. The task sends them and delivers the cancellation itself. Before, the next one did.
+
 ### Fixed
 
 - **Activities in a worker session run on a worker with default settings.** Before, every task of the
