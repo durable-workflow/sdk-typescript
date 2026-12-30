@@ -111,7 +111,8 @@ export class TaskRoutes implements WorkflowTaskRoutes {
     toWireCommands(this.#task, unrecorded);
     const claim: LocalClaim = {
       renew: async () => {
-        claim.cancelled ||= await this.#renew();
+        const cancelled = await this.#renew(); // also once the run was cancelled: a shielded activity goes on
+        claim.cancelled ||= cancelled;
       },
       cancelled: false,
       stops: () => claim.cancelled && request.shielded !== true,
