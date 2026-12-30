@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **A signal or update that arrives behind `await ctx.startServiceOperation()` or
+  `await ctx.signalExternalWorkflow()` keeps its place in a replay.** If the workflow had gone on without
+  a new step, a replay gave it the later message first, and could then take another path.
 - **A local activity could run twice behind a condition that ended a race.** That happened if the
   same task cancelled a scope or the losers of a race, sent a signal to another workflow or called a
   service between the two, and another member of the race ended while the activity ran.
