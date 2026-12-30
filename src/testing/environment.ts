@@ -715,7 +715,11 @@ export class WorkflowTestEnvironment {
       checkpoint: () => undefined,
       deliverScope: (request) => this.#deliverCancellation(run, request.scope_id, request),
       deliverRunCancellation: (request) => this.#deliverCancellation(run, null, request),
-      runLocalActivity: (request) => this.#localActivity(run, request),
+      runLocalActivity: (request, unrecorded) => {
+        // As in a worker: a step that can't be sent fails the task before the activity runs.
+        unrecorded.forEach((command) => toWireCommand(command));
+        return this.#localActivity(run, request);
+      },
     };
   }
 

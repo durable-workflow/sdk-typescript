@@ -1687,6 +1687,7 @@ class RunCore {
         // An engine or payload-decoding error fails the task. The run may
         // have applied part of the history, so it is never reused: the next
         // task replays cold.
+        await this.recordFinished();
         this.#active = false;
         this.dispose();
         throw error;
@@ -1697,7 +1698,20 @@ class RunCore {
     if (this.#disposed) {
       throw new Error('the workflow run was disposed during the task');
     }
+    if (this.#refusal !== null) {
+      await this.recordFinished();
+    }
     return this.#result();
+  }
+
+  /**
+   * Has the Server record what this task did up to the last local activity
+   * that has run. A task that fails calls it first, or the next try would run
+   * the activity again. If that fails too, the task's own error still counts.
+   */
+  async recordFinished(): Promise<void> {
+    const last = this.#outbox.findLastIndex(({ step }) => step.kind === 'command' && step.command.type === 'record_local_activity' && step.command['outcome'] !== undefined);
+    await this.#recordNow(this.#outbox.slice(0, last + 1)).catch(() => undefined);
   }
 
   /** Starts the workflow on its first task, then replays history and settles until the task has nothing left to do. */
@@ -5119,7 +5133,8 @@ class RunCore {
     if (undecided !== null) {
       await this.#recordNow(undecided);
     }
-    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) });
+    const unrecorded = this.#unrecordedCommands().map((entry) => (entry.step as Extract<Step, { kind: 'command' }>).command);
+    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) }, unrecorded);
     if (this.#disposed) {
       return false;
     }
@@ -8390,6 +8405,15 @@ export class WorkflowRun {
    */
   messageStreamProgress(): MessageStreamProgress {
     return this.#core.messageStreamProgress();
+  }
+
+  /**
+   * Has the Server record what the last activation did up to the last local
+   * activity that has run. A worker that fails the task calls it first, or the
+   * next try would run the activity again.
+   */
+  recordFinished(): Promise<void> {
+    return this.#core.recordFinished();
   }
 
   /** Releases the run. Pending durable promises are dropped without running workflow code. */

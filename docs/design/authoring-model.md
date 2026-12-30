@@ -867,7 +867,11 @@ history this SDK produced never holds a started attempt without its outcome.
 A worker lost before that completion leaves nothing recorded: the task's
 lease expires, Native's repair reclaims the task, and the next task runs the
 activity again from attempt 1. A local activity must therefore be
-idempotent. The contract's rule for a started attempt with no terminal event
+idempotent. A task that fails, for example because the workflow waits for
+an undeclared signal, first records what it did up to its last local activity
+that has run (`recordFinished`), so the next try doesn't run that again. Before
+an activity runs, the worker builds the steps in front of it. If one of them
+can't be sent, the task fails and the activity doesn't run. The contract's rule for a started attempt with no terminal event
 (a retry with `retry_reason: cold_replay`) belongs to attempts started
 through the prepared routes. History like that is refused with
 `unsupported_history_event`, because continuing it needs those routes.

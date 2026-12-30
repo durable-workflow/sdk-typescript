@@ -52,6 +52,7 @@ import {
   validStickyIdentity,
 } from '../workflow/sticky.ts';
 import type {
+  Command,
   HistoryEvent,
   LocalActivityAttemptReport,
   LocalActivityHeartbeatReport,
@@ -547,7 +548,7 @@ const GOODBYE_AFTER_LOSS_MS = 2_000;
 const MAX_RETRY_AFTER_SECONDS = 60;
 /** For how many steps the worker remembers that it warned about their arguments. */
 const MAX_WARNED_ARGUMENTS = 10_000;
-/** For how many runs the worker keeps outcomes of local activities that no completion has recorded yet. */
+/** For how many runs the worker keeps outcomes of local activities that the Server hasn't recorded yet. */
 const MAX_KEPT_LOCAL_RUNS = 100;
 /** What is reported for an activity that the end of the shutdown time interrupted. */
 const WORKER_LOST: FailureReport = {
@@ -1073,6 +1074,25 @@ function reachingEnd(events: HistoryEvent[], expectedLast: number | null): Histo
   return events;
 }
 
+/** A step of a workflow has a value that no payload can hold. */
+class UnsendableStep extends Error {
+  readonly refusal: CodecError;
+
+  constructor(refusal: CodecError) {
+    super(refusal.message);
+    this.refusal = refusal;
+  }
+}
+
+/** The steps of a task as they go to the Server. */
+function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
+  try {
+    return commands.map((command) => toWireCommand(command, streamIdentity(task)));
+  } catch (error) {
+    throw error instanceof CodecError ? new UnsendableStep(error) : error;
+  }
+}
+
 /** The failure of a task whose workflow code the SDK refuses. No kind is a reason for which the Server takes the run for one that cannot be replayed. */
 function refusalFault({ kind, message }: { readonly kind: RefusalKind; readonly message: string }): WorkflowTaskFault {
   return { type: `WorkflowRefusal:${kind}`, message, reason: kind };
@@ -1133,12 +1153,12 @@ export class Worker {
   /** The steps that `changedArguments: 'warn'` has logged, as run ID and sequence. */
   readonly #warnedArguments = new Set<string>();
   /**
-   * How local activities ended, by run ID and then by sequence and call, until
-   * their workflow task ends. If its lease ran out first, the outcome stays for
-   * the next task of the run. An activity that blocks the event loop for longer
-   * than the lease would otherwise run again and again.
+   * How local activities ended, by run ID and sequence, until the Server has
+   * recorded it. Sometimes a task ends before that: its lease runs out, or the
+   * external storage refuses a value of a step before the activity. The next
+   * try would then run the activity again.
    */
-  readonly #localOutcomes = new Map<string, Map<string, LocalActivityReport>>();
+  readonly #localOutcomes = new Map<string, Map<number, { readonly call: string; readonly report: LocalActivityReport }>>();
   /** Set while the worker runs with a registration. */
   #refusals: TokenRefusals | null = null;
   readonly #options: WorkerOptions;
@@ -2734,9 +2754,6 @@ export class Worker {
     try {
       await this.#processWorkflowTask(task);
     } finally {
-      if (performance.now() < this.#claimEnds(task)) {
-        this.#localOutcomes.delete(task.run_id);
-      }
       this.#activeWorkflowTasks--;
     }
   }
@@ -2869,6 +2886,7 @@ export class Worker {
         }
       }
     } catch (error) {
+      await run?.recordFinished();
       run?.dispose();
       throw error;
     }
@@ -2927,15 +2945,13 @@ export class Worker {
   ): Promise<void> {
     let commands: Record<string, unknown>[];
     try {
-      commands = result.steps.filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => toWireCommand(step.command, streamIdentity(task)));
+      commands = toWireCommands(task, result.steps.flatMap((step) => (step.kind === 'command' ? [step.command] : [])));
     } catch (error) {
+      await run.recordFinished();
       run.dispose();
       this.#sticky.delete(task.run_id);
-      if (error instanceof CodecError) {
-        await this.#failWorkflowTask(task, { type: 'PayloadEncodeFailure', message: error.message, reason: error.code });
-        return;
-      }
-      throw error;
+      await this.#failWorkflowTask(task, await this.#workflowTaskFault(error, rawHistory));
+      return;
     }
     if (commands.length === 0 && result.outcome === 'open') {
       // The workflow waits on something history has not recorded yet. Tell
@@ -2966,6 +2982,7 @@ export class Worker {
     try {
       await this.#offloadCommands(completion, commands);
     } catch (error) {
+      await run.recordFinished();
       run.dispose();
       this.#sticky.delete(task.run_id);
       if (error instanceof ExternalPayloadError) {
@@ -3014,6 +3031,7 @@ export class Worker {
       }
       throw error;
     }
+    this.#localOutcomes.delete(task.run_id);
     const runStatus = typeof answer?.['run_status'] === 'string' ? answer['run_status'] : null;
     if (result.outcome === 'open' && (runStatus === null || !TERMINAL_RUN_STATUSES.has(runStatus))) {
       this.#rememberWarmRun(task, run, rawHistory);
@@ -3054,7 +3072,7 @@ export class Worker {
         return { scope_id: scopeId };
       },
       checkpoint: async (request) => {
-        const commands = request.commands.map((command) => toWireCommand(command, streamIdentity(task)));
+        const commands = toWireCommands(task, request.commands);
         // One task can send several checkpoints from the same sequence, because
         // the answer to an update takes none. The Server refuses an ID that it
         // knows with other commands, so each has its own. A repeat keeps it.
@@ -3066,6 +3084,12 @@ export class Worker {
         }
         if (answer['checkpointed'] !== true) {
           throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
+        }
+        const kept = this.#localOutcomes.get(task.run_id);
+        for (const sequence of kept?.keys() ?? []) {
+          if (sequence < Number(answer['next_sequence'])) {
+            kept?.delete(sequence);
+          }
         }
       },
       deliverScope: async (request) => {
@@ -3116,7 +3140,8 @@ export class Worker {
         const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
         return { delivered: answer['delivered'] === true };
       },
-      runLocalActivity: async (request) => {
+      runLocalActivity: async (request, unrecorded) => {
+        toWireCommands(task, unrecorded);
         // A refused renewal ends the claim. Without an answer, the local
         // activity goes on while the lease lasts that was confirmed last.
         const renew = async (): Promise<void> => {
@@ -3185,10 +3210,11 @@ export class Worker {
 
   // ---------------------------------------------------------- local activities
 
-  /** Runs a local activity, or returns how it ended in an earlier task of the run whose lease ran out before the Server had the outcome. */
+  /** Runs a local activity, or returns how it ended in an earlier task of the run that the Server has no outcome from. */
   async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
-    const call = JSON.stringify([request.sequence, request.activity_type, encodeArguments(request.arguments)]);
-    const kept = this.#localOutcomes.get(task.run_id)?.get(call);
+    const call = JSON.stringify([request.activity_type, encodeArguments(request.arguments)]);
+    const last = this.#localOutcomes.get(task.run_id)?.get(request.sequence);
+    const kept = last?.call === call ? last.report : undefined;
     const report = kept ?? (await this.#localAttempts(task, request, claim));
     if (report === null) {
       return null;
@@ -3203,8 +3229,8 @@ export class Worker {
 
   /** Keeps how a local activity ended until its workflow task has recorded it. */
   #keepLocalOutcome(task: WorkflowTask, request: LocalActivityRequest, call: string, report: LocalActivityReport): void {
-    const outcomes = this.#localOutcomes.get(task.run_id) ?? new Map<string, LocalActivityReport>();
-    outcomes.set(call, report);
+    const outcomes = this.#localOutcomes.get(task.run_id) ?? new Map<number, { call: string; report: LocalActivityReport }>();
+    outcomes.set(request.sequence, { call, report });
     this.#localOutcomes.delete(task.run_id);
     this.#localOutcomes.set(task.run_id, outcomes);
     const oldest = this.#localOutcomes.size > MAX_KEPT_LOCAL_RUNS ? this.#localOutcomes.keys().next().value : undefined;
@@ -3417,6 +3443,9 @@ export class Worker {
     }
     if (error instanceof UnhandledWorkflowRejection) {
       return { type: 'UnhandledRejection', message: error.message, reason: 'unhandled_rejection' };
+    }
+    if (error instanceof UnsendableStep) {
+      return { type: 'PayloadEncodeFailure', message: error.message, reason: error.refusal.code };
     }
     if (error instanceof HistoryPayloadError) {
       return {
