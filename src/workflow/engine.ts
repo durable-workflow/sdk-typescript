@@ -219,7 +219,6 @@ interface ScopeState {
   shieldParent: boolean;
   /** Its place in the order in which this run opened scopes and began shields. */
   openedAt: number;
-  /** Whether the request for its cancellation is among the steps so far. `cancel()` sets `requested` before the steps called earlier are sent. */
   /** Whether workflow code has called `cancel()` on it. */
   cancelCalled: boolean;
   readonly controller: AbortController;
