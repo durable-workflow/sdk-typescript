@@ -710,7 +710,8 @@ export class ExternalPayloads {
    * Go, PHP and Rust SDKs:
    *
    * 0. In a namespace without storage nothing changes, and the Server
-   *    refuses what is too large.
+   *    refuses what is too large. If the policy can't be read, only a
+   *    payload over 2 MiB fails.
    * 1. A payload larger than the storage maximum is refused
    *    (`external_payload_oversized`).
    * 2. Every payload larger than the threshold, or than the per-payload
@@ -732,7 +733,15 @@ export class ExternalPayloads {
     if (candidates.length === 0) {
       return;
     }
-    const policy = await this.policy();
+    let policy: PayloadPolicy;
+    try {
+      policy = await this.policy();
+    } catch (error) {
+      if (candidates[0]!.blob.length <= DEFAULT_REQUEST_BYTES) {
+        return; // it fits inline, so the request doesn't depend on the policy
+      }
+      throw error;
+    }
     if (!policy.configured) {
       return;
     }

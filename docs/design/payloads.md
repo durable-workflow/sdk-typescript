@@ -106,7 +106,8 @@ A failed read fails the work, not the run:
 has external storage, as in PHP, Python and Rust. In a namespace without storage
 every payload stays inline, and the Server refuses what is too large. Both read
 the namespace's policy from `GET /api/cluster/info`, at most once a minute and
-only before a request that carries a payload. A threshold of its own takes the
+only before a request that carries a payload. If that read fails, a payload of up
+to 2 MiB still goes inline. A threshold of its own takes the
 place of the namespace's `threshold_bytes`:
 
 ```ts

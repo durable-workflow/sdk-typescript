@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { encodePayload, ExternalPayloadError, fromEnvelope, HttpTransport, isExternalEnvelope, parseExternalPayloadReference, toEnvelope } from '../../src/index.ts';
+import { encodePayload, ExternalPayloadError, fromEnvelope, HttpTransport, isExternalEnvelope, parseExternalPayloadReference, ServerError, toEnvelope } from '../../src/index.ts';
 import { ExternalPayloads, payloadPolicy } from '../../src/transport/external-payload.ts';
 import { ExternalStorage, json, REFERENCE_SCHEMA, sha256 } from './external-storage.ts';
 
@@ -182,6 +182,16 @@ describe('storing external payloads', () => {
     await payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' });
     assert.equal(storage.uploads.length, 0);
     assert.ok('blob' in (body['input'] as object));
+  });
+
+  test('if the policy cannot be read, only a payload that does not fit inline fails', async () => {
+    const payloads = new ExternalPayloads(new HttpTransport({ endpoint: 'http://server', fetch: async () => json(404, { reason: 'not_found' }) }));
+    const body: Record<string, unknown> = { input: toEnvelope([big]) };
+    const slots = [{ holder: body, key: 'input' }];
+    await payloads.offload(body, slots, 'request', { kind: 'client' });
+    assert.ok('blob' in (body['input'] as object));
+    body['input'] = toEnvelope(['x'.repeat(2 * 1024 * 1024)]);
+    await assert.rejects(payloads.offload(body, slots, 'request', { kind: 'client' }), ServerError);
   });
 
   test('a payload over the namespace threshold is uploaded with its metadata and replaced by the reference', async () => {
