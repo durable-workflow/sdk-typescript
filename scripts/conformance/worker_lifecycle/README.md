@@ -14,8 +14,8 @@ is what [`install.sh`](../install.sh) printed: the version, the source
 commit, the tarball's SHA-256 and a digest of the
 installed files, which `install.sh` checks against the tarball before any
 driver runs. `runtime` is Native Server
-3.81.0, image index
-`sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19`.
+3.82.0, image index
+`sha256:702fee9ca408b63f3946654f71b8239bb55de9af6f39e6bb9a1e5db2914d9d2e`.
 
 ## Running
 
@@ -41,7 +41,7 @@ case can be run on its own, after `install.sh`, with
 
 The [Worker lifecycle workflow](../../../.github/workflows/worker-lifecycle.yml)
 runs every case on pull requests that change these drivers, the installer
-or `src/`, and on dispatch. It packs the checked-out commit, runs Native Server 3.81.0 by
+or `src/`, and on dispatch. It packs the checked-out commit, runs Native Server 3.82.0 by
 digest as a service container and retains the checked receipt.
 
 ## Cases
