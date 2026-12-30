@@ -2,24 +2,22 @@
 // the steps that follow.
 
 import { CodecError } from '../codec/errors.ts';
-import { randomUUID } from '../random.ts';
-import { ExternalPayloadError, type PayloadSlot } from '../transport/external-payload.ts';
-import { segment, ServerError, TransportError } from '../transport/http.ts';
+import { ExternalPayloadError } from '../transport/external-payload.ts';
+import { segment, ServerError } from '../transport/http.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
 import { provedStart } from '../workflow/clock.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError, type RefusalKind, WorkflowShapeError } from '../workflow/errors.ts';
-import type { Command, HistoryEvent, WorkflowTaskRoutes } from '../workflow/protocol.ts';
+import type { HistoryEvent } from '../workflow/protocol.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import { TERMINAL_RUN_STATUSES } from '../workflow/sticky.ts';
-import { registrationLost, unanswered, undelivered } from './answers.ts';
-import { leaseEnd } from './claims.ts';
-import { PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
-import { LOCAL_LEASE_MARGIN_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
-import { sleep } from './sleep.ts';
+import { registrationLost, undelivered } from './answers.ts';
+import { REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
+import { type LocalActivities, LocalClaimLost } from './local-activities.ts';
 import type { WarmRuns } from './warm-runs.ts';
-import { refuseLargeAnswer, toWireCommand } from './wire.ts';
+import { TaskRoutes } from './task-routes.ts';
+import { offloadSteps, toWireCommands, UnsendableStep } from './wire.ts';
 import { UnhandledWorkflowRejection, type WorkflowCode } from './workflow-code.ts';
 
 export interface WorkflowTask {
@@ -71,12 +69,6 @@ export const TARGET_BUILD_PROTOCOL_VERSION = '1.21';
 /** Native's retryable refusal of a promoted target build when the task queue has none. */
 const PROMOTED_BUILD_UNAVAILABLE = 'promoted_build_unavailable';
 const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
-/**
- * How long a request may take that a workflow task makes before it completes.
- * A cancelled scope has 30 seconds by default, and these requests are part of
- * them, so a lost answer must leave time for another attempt.
- */
-const TASK_ROUTE_TIMEOUT_MS = 10_000;
 /** For how many steps the worker remembers that it warned about their arguments. */
 const MAX_WARNED_ARGUMENTS = 10_000;
 /** Refusals that mean this workflow task claim is no longer the current one. */
@@ -89,30 +81,6 @@ function claimLost(error: unknown): boolean {
 /** Whether a refused completion means that the task isn't this worker's to report: another claim holds it, or it's already settled. */
 function taskSettled(error: ServerError): boolean {
   return claimLost(error) || registrationLost(error) || error.reason === 'task_not_leased' || error.reason === 'conflicting_completion';
-}
-
-/** What stays the same when a task's completion is sent again: the command that made the task, or the task itself. */
-function streamIdentity(task: WorkflowTask): string {
-  return task.workflow_command_id ?? task.task_id;
-}
-
-/** A step of a workflow has a value that no payload can hold. */
-class UnsendableStep extends Error {
-  readonly refusal: CodecError;
-
-  constructor(refusal: CodecError) {
-    super(refusal.message);
-    this.refusal = refusal;
-  }
-}
-
-/** The steps of a task as they go to the Server. */
-function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
-  try {
-    return commands.map((command) => toWireCommand(command, streamIdentity(task)));
-  } catch (error) {
-    throw error instanceof CodecError ? new UnsendableStep(error) : error;
-  }
 }
 
 /** The failure of a task whose workflow code the SDK refuses. No kind is a reason for which the Server takes the run for one that cannot be replayed. */
@@ -245,7 +213,7 @@ export class WorkflowTasks {
     history: HistoryEvent[],
     warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
-    const routes: WorkflowTaskRoutes = { ...this.#routes(task, rawHistory), recordedSince: (known) => this.#warmRuns.recordedSince(task, rawHistory, history, known) };
+    const routes = new TaskRoutes(this.#worker, this.#warmRuns, this.#localActivities, task, rawHistory, history);
     let run: WorkflowRun | undefined = warmRun;
     const workflow = { workflowType: task.workflow_type, workflowId: task.workflow_id, runId: task.run_id };
     const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#code.run(current, workflow, () => current.activate(history, { startedAt: task.started_at ?? null }, routes));
@@ -353,7 +321,7 @@ export class WorkflowTasks {
       }
     }
     try {
-      await this.#offloadCommands(completion, commands);
+      await offloadSteps(this.#worker, completion, commands);
     } catch (error) {
       await run.recordFinished();
       run.dispose();
@@ -412,169 +380,6 @@ export class WorkflowTasks {
       run.dispose();
       this.#warmRuns.forget(task.run_id);
     }
-  }
-
-  /** The synchronous routes the engine calls while it holds this task's claim. */
-  #routes(task: WorkflowTask, history: readonly HistoryEvent[]): WorkflowTaskRoutes {
-    const answered = new Set<unknown>();
-    const send = async (operation: string, path: string, body: Record<string, unknown>, signal?: AbortSignal, timeoutMs = TASK_ROUTE_TIMEOUT_MS): Promise<Record<string, unknown>> =>
-      this.#worker.transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
-        plane: 'worker',
-        timeoutMs,
-        body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#worker.token(), ...body },
-        ...(signal === undefined ? {} : { signal }),
-      });
-    // Native records a repeat once. Without the repeat the task would start
-    // again, and with it the local activities that it ran.
-    const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
-      this.#worker.claims.deliver(operation, this.#worker.claims.ends(task), { runId: task.run_id }, (signal) => send(operation, path, body, signal));
-    const pending = (error: unknown): boolean =>
-      error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
-    const owesAnswer = (): boolean => {
-      const ids = (type: string): unknown[] => history.filter((event) => event.event_type === type).map(({ payload }) => payload['update_id']);
-      const closed = new Set([...answered, ...ids('UpdateCompleted')]);
-      return ids('UpdateApplied').some((id) => !closed.has(id));
-    };
-    return {
-      openScope: async (request) => {
-        const answer = await route('open cancellation scope', 'cancellation-scopes/open', request);
-        const scopeId = answer['scope_id'];
-        if (answer['opened'] !== true || typeof scopeId !== 'string' || scopeId === '' || answer['sequence'] !== request.sequence) {
-          throw new TransportError('open cancellation scope', 'invalid_response', 'the Server did not confirm the scope opening');
-        }
-        return { scope_id: scopeId };
-      },
-      checkpoint: async (request) => {
-        const commands = toWireCommands(task, request.commands);
-        // One task can send several checkpoints from the same sequence, because
-        // the answer to an update takes none. The Server refuses an ID that it
-        // knows with other commands, so each has its own. A repeat keeps it.
-        const body: Record<string, unknown> = { checkpoint_id: `ts:${randomUUID()}`, start_sequence: request.start_sequence, commands };
-        await this.#offloadCommands(body, commands);
-        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
-        for (const { update_id: id } of commands) {
-          answered.add(id);
-        }
-        if (answer['checkpointed'] !== true) {
-          throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
-        }
-        this.#localActivities.recorded(task.run_id, Number(answer['next_sequence']));
-      },
-      deliverScope: async (request) => {
-        // The Server then also records when the cleanup time really ends. The deadline in history can be a year away.
-        const body = { ...request, accepts_cleanup_ends_at: true };
-        const ends = this.#worker.claims.ends(task);
-        let prepared = false;
-        /** Why the Server doesn't deliver yet, or null once it has. */
-        const ask = async (): Promise<unknown> => {
-          try {
-            if (!prepared) {
-              await route('prepare scope delivery', 'cancellation-scopes/prepare', body);
-              prepared = true;
-            }
-            const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', body);
-            return answer['delivered'] === true ? null : answer['reason'];
-          } catch (error) {
-            if (pending(error)) {
-              return (error as ServerError).reason;
-            }
-            throw error;
-          }
-        };
-        for (let attempt = 0; ; attempt++) {
-          const reason = await ask();
-          if (reason === null) {
-            return { delivered: true };
-          }
-          // The Server gives the run its next task once the scope's steps have stopped.
-          // It takes no task back that owes the answer to an update, so that one goes on asking.
-          if (!owesAnswer() || performance.now() >= ends) {
-            this.#worker.logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason });
-            return { delivered: false };
-          }
-          await sleep(Math.min(100 * 2 ** attempt, 1_000));
-        }
-      },
-      historyBudget: () => ({
-        total_history_events: task.total_history_events,
-        last_history_sequence: task.last_history_sequence,
-        history_size_bytes: task.history_size_bytes,
-        history_fan_out: task.history_fan_out,
-        continue_as_new_recommended: task.continue_as_new_recommended,
-        history_budget_pressure: task.history_budget_pressure,
-        history_budget_pressure_dimensions: task.history_budget_pressure_dimensions,
-      }),
-      deliverRunCancellation: async (request) => {
-        const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
-        return { delivered: answer['delivered'] === true };
-      },
-      runLocalActivity: async (request, unrecorded) => {
-        toWireCommands(task, unrecorded);
-        // A refused renewal ends the claim. Without an answer, the local
-        // activity goes on while the lease lasts that was confirmed last.
-        const renew = async (): Promise<void> => {
-          let answer: Record<string, unknown>;
-          const sentAt = performance.now();
-          const ends = this.#worker.claims.ends(task) - LOCAL_LEASE_MARGIN_MS;
-          try {
-            answer = await send('heartbeat workflow task', 'heartbeat', {}, undefined, Math.min(TASK_ROUTE_TIMEOUT_MS, Math.max(Math.round(ends - sentAt), LOCAL_LEASE_MARGIN_MS)));
-          } catch (error) {
-            if (unanswered(error) && performance.now() < ends) {
-              return;
-            }
-            throw new LocalClaimLost(`the workflow task lease could not be renewed: ${error instanceof Error ? error.message : String(error)}`);
-          }
-          if (answer['renewed'] !== true) {
-            throw new LocalClaimLost('the Server did not renew the workflow task lease');
-          }
-          this.#worker.claims.hold(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time']));
-          const requested = answer['cancellation_request'];
-          const carried = task.cancellation_request;
-          if (requested !== undefined && requested !== null && (carried === undefined || carried === null)) {
-            claim.cancelled = true;
-          }
-        };
-        const claim: LocalClaim = { renew, cancelled: false, stops: () => claim.cancelled && request.shielded !== true };
-        const report = await this.#localActivities.run(task, request, claim);
-        return report !== null && claim.cancelled ? { ...report, cancelled: true } : report;
-      },
-    };
-  }
-
-  /**
-   * Stores the command payloads the policy keeps by reference: the results of
-   * workflows, updates and side effects, the arguments of activities, and both
-   * of a local activity. It fails an update whose answer the Server wouldn't
-   * take: the task would fail with it each time, and the caller would wait.
-   */
-  async #offloadCommands(body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
-    const slots: PayloadSlot[] = [];
-    for (const command of commands) {
-      switch (command['type']) {
-        case 'complete_update':
-          refuseLargeAnswer(command);
-          slots.push({ holder: command, key: 'result' });
-          break;
-        case 'complete_workflow':
-        case 'record_side_effect':
-          slots.push({ holder: command, key: 'result' });
-          break;
-        case 'schedule_activity':
-          slots.push({ holder: command, key: 'arguments' });
-          break;
-        case 'start_child_workflow':
-        case 'continue_as_new':
-        case 'signal_external_workflow':
-          slots.push({ holder: command, key: 'arguments', inline: true });
-          break;
-        case 'record_local_activity':
-          slots.push({ holder: command, key: 'arguments' }, { holder: command, key: 'result' });
-          break;
-        default:
-          break;
-      }
-    }
-    await this.#worker.claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#worker.payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
   }
 
   /**
