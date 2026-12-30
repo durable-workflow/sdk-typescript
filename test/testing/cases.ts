@@ -623,6 +623,9 @@ cases.push(
     }, { signals: [add] }),
     act: async (handle, reached) => {
       await reached('ChildRunStarted', shape === 'group' ? 2 : 1);
+      if (shape === 'group') {
+        await reached('ActivityStarted');
+      }
       await (what === 'the run' ? handle.cancel('stop') : handle.signal(add.name, 1));
     },
   }))),
