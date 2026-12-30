@@ -1451,6 +1451,7 @@ class RunCore {
   #observable = 0;
   /** The highest sequence of a step other than an update reply. New steps count on from it. */
   #authored = 0;
+  /** The steps that the workflow called and that have no place yet, in the order of the calls. */
   #slots: Slot[] = [];
   #ops = new Map<number, OpState>();
   #opsByPromise = new WeakMap<DurablePromise<unknown>, OpState>();
@@ -1546,8 +1547,6 @@ class RunCore {
   #notStartedSteps = 0;
   /** Where the error of the run's cancellation is about to leave the outermost scope. Each entry lets one go on. */
   readonly #exits: Array<() => void> = [];
-  /** Steps that start with a scope which can't open in this task, because it requests another scope's cancellation first, or because it is a query's replay. */
-  #heldSlots: Slot[] = [];
   #opened = 0;
   #closed = false;
   /** The run was cancelled while a local activity ran, so this task ends in front of it, or behind its outcome. The next one replays cold. */
@@ -1754,7 +1753,7 @@ class RunCore {
         await this.#settleTurn();
         continue;
       }
-      if (step === 'next' && this.#heldSlots.length > 0 && (next === undefined || this.#isStepAhead(next))) {
+      if (step === 'next' && this.#heldScope() !== null && (next === undefined || this.#isStepAhead(next))) {
         if (!(await this.#openHeldScope(next))) {
           break;
         }
@@ -4358,21 +4357,6 @@ class RunCore {
     return entry.step.kind === 'command' && entry.step.command.type === 'cancel_selection_operation' && this.#history.slice(this.#cursor).some((event) => entry.match(event) === null);
   }
 
-  /**
-   * Keeps a scope, and every step behind it, until all that history has before
-   * it has reached the workflow, and all that this task ends itself. Only the
-   * answers to updates go out before.
-   */
-  #hold(slots: readonly Slot[]): void {
-    for (const slot of slots) {
-      if (slot.type !== 'update') {
-        this.#heldSlots.push(slot);
-      } else if (!this.#commitUpdate(slot)) {
-        return;
-      }
-    }
-  }
-
   /** Whether a cancellation has ended a step that was held, so it's never sent. */
   #endedUnsent(scope: ScopeState, promise: DurablePromise<unknown>): boolean {
     return inspect(promise).settled && this.#delivered(scope);
@@ -4408,12 +4392,23 @@ class RunCore {
    * meanwhile. Native opens none in a scope whose cancellation was delivered.
    */
   #dropHeldScope(): boolean {
-    const [held] = this.#heldSlots;
-    if (held?.type !== 'scope' || !this.#delivered(held.scope)) {
+    const scope = this.#heldScope();
+    if (scope === null || !this.#delivered(scope)) {
       return false;
     }
-    this.#slots = [...this.#heldSlots.splice(0).slice(1), ...this.#slots];
+    this.#slots.shift();
     return true;
+  }
+
+  /** The scope that the workflow opens next, once it has all that comes before. Every step behind it waits. */
+  #heldScope(): ScopeState | null {
+    const [slot] = this.#slots;
+    return slot?.type === 'scope' && !this.#replacesLocal() ? slot.scope : null;
+  }
+
+  /** Whether the run's cancellation is still to be delivered in place of a local activity. That comes before every later step, here as on replay. */
+  #replacesLocal(): boolean {
+    return this.#replacedLocal !== null && !inspect(this.#replacedLocal).settled;
   }
 
   /**
@@ -4423,7 +4418,7 @@ class RunCore {
    * the next one out.
    */
   async #openHeldScope(recorded: HistoryEvent | undefined): Promise<boolean> {
-    const { scope } = this.#heldSlots[0] as Extract<Slot, { type: 'scope' }>;
+    const scope = this.#heldScope() as ScopeState;
     while (this.#delivered(scope.parent as ScopeState)) {
       scope.parent?.children.delete(scope);
       scope.parent = (scope.parent as ScopeState).parent;
@@ -4432,11 +4427,17 @@ class RunCore {
     if ((recorded === undefined && this.#opensInNextTask()) || this.#cannotOpen()) {
       return false;
     }
-    this.#slots = [...this.#heldSlots.splice(0).slice(1), ...this.#slots];
+    this.#slots.shift();
     await this.#commitScope(scope);
     return true;
   }
 
+  /**
+   * Gives the steps that the workflow called their places, in order. A scope
+   * opens only once all that history has before it has reached the workflow, and
+   * all that this task ends itself. Until then it stays, with every step behind
+   * it. The answers to updates always go out.
+   */
   async #commit(): Promise<void> {
     if (this.#poisoned() || this.#disposed) {
       this.#slots = [];
@@ -4447,19 +4448,11 @@ class RunCore {
     }
     const slots = this.#slots;
     this.#slots = [];
-    if (this.#heldSlots.length > 0) {
-      this.#hold(slots);
-      return;
-    }
-    for (const [index, slot] of slots.entries()) {
-      if (slot.type !== 'update' && this.#replacedLocal !== null && !inspect(this.#replacedLocal).settled) {
-        // The cancellation is delivered first, here as on replay.
-        this.#slots.push(slot);
+    const kept: Slot[] = [];
+    for (const slot of slots) {
+      if (slot.type === 'scope' || (slot.type !== 'update' && (kept.length > 0 || this.#replacesLocal()))) {
+        kept.push(slot);
         continue;
-      }
-      if (slot.type === 'scope') {
-        this.#hold([...slots.slice(index), ...this.#slots.splice(0)]);
-        return;
       }
       if (slot.type === 'local') {
         if (!this.#commitLocal(slot)) {
@@ -4475,6 +4468,7 @@ class RunCore {
         return;
       }
     }
+    this.#slots = [...kept, ...this.#slots];
   }
 
   /** Checks the slots before any is committed; false, with the slots dropped, when the run was refused. */
@@ -6248,7 +6242,7 @@ class RunCore {
     return (
       this.#exits.length > 0 &&
       this.#completion === null &&
-      this.#heldSlots.length === 0 &&
+      this.#heldScope() === null &&
       !this.#poisoned() &&
       !this.#disposed &&
       ![...this.#locals.values()].some(({ promise }) => !inspect(promise).settled)
@@ -6627,7 +6621,7 @@ class RunCore {
       return { outcome: 'released', steps: [] };
     }
     const steps = this.#taskSteps();
-    if (this.#heldSlots.length > 0) {
+    if (this.#heldScope() !== null) {
       return { outcome: 'open', steps }; // the end of the workflow is one of the steps for the next task
     }
     if (this.#completion?.kind === 'continued') {
