@@ -1134,9 +1134,9 @@ export class Worker {
   readonly #warnedArguments = new Set<string>();
   /**
    * How local activities ended, by run ID and then by sequence and call, until
-   * their workflow task ends. If its lease ran out first, the outcome stays for
-   * the next task of the run. An activity that blocks the event loop for longer
-   * than the lease would otherwise run again and again.
+   * the Server has taken a completion of the run. If a task fails or its lease
+   * runs out before the outcome is recorded, the next try would otherwise run
+   * the activity again.
    */
   readonly #localOutcomes = new Map<string, Map<string, LocalActivityReport>>();
   /** Set while the worker runs with a registration. */
@@ -2734,9 +2734,6 @@ export class Worker {
     try {
       await this.#processWorkflowTask(task);
     } finally {
-      if (performance.now() < this.#claimEnds(task)) {
-        this.#localOutcomes.delete(task.run_id);
-      }
       this.#activeWorkflowTasks--;
     }
   }
@@ -3017,6 +3014,7 @@ export class Worker {
       }
       throw error;
     }
+    this.#localOutcomes.delete(task.run_id);
     const runStatus = typeof answer?.['run_status'] === 'string' ? answer['run_status'] : null;
     if (result.outcome === 'open' && (runStatus === null || !TERMINAL_RUN_STATUSES.has(runStatus))) {
       this.#rememberWarmRun(task, run, rawHistory);
@@ -3188,7 +3186,7 @@ export class Worker {
 
   // ---------------------------------------------------------- local activities
 
-  /** Runs a local activity, or returns how it ended in an earlier task of the run whose lease ran out before the Server had the outcome. */
+  /** Runs a local activity, or returns how it ended in an earlier task of the run that the Server has no outcome from. */
   async #runLocalActivity(task: WorkflowTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
     const call = JSON.stringify([request.sequence, request.activity_type, encodeArguments(request.arguments)]);
     const kept = this.#localOutcomes.get(task.run_id)?.get(call);

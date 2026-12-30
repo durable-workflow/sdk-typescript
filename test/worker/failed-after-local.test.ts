@@ -72,4 +72,31 @@ describe('A local activity is recorded before its task fails', () => {
       });
     }
   }
+
+  test('or stays with the worker if a step before it can not be sent, so the next try does not run it again', async () => {
+    let charged = 0;
+    const flow = defineWorkflow('test.flow', async (ctx) => {
+      const unsendable = ctx.activity(send, () => 1);
+      await ctx.localActivity(charge);
+      await unsendable;
+    });
+    const server = new FakeServer();
+    server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+    const controller = new AbortController();
+    const activities = [implementActivity(charge, async () => `charged ${(charged += 1)}`)];
+    const done = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch: server.fetch, logger: {}, workflows: [flow], activities }).run({ signal: controller.signal });
+    try {
+      for (const attempt of [1, 2, 3]) {
+        server.workflowTasks.push({
+          ...workflowTask({ run: 'r1', type: 'test.flow', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]], attempt }),
+          lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        });
+        await server.until('/fail', attempt, 6_000);
+      }
+    } finally {
+      controller.abort();
+      await done;
+    }
+    assert.equal(charged, 1);
+  });
 });
