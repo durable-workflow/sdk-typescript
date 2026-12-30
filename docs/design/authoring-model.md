@@ -488,11 +488,9 @@ scope. In replay the delivery happens exactly at the recorded
 
 Native holds a delivery while a `wait_cancellation_completed` activity has
 not acknowledged its stop (`cancellation_scope_activity_stop_not_acknowledged`)
-or a child's close is not established. The worker retries a held activity
-delivery within its claim until five seconds before the lease expires, as Go
-does. If the claim ends first, the task ends with no steps. A child's close
-wakes the run to deliver again, and so does the end of the Server's wait. It
-ends with the stop, with the activity's lease or one of its time limits, or at
+or a child's close is not established. The task then ends with no steps. The
+activity's stop or the child's close wakes the run to deliver again, and so
+does the end of the Server's wait. It ends with the stop, with the activity's lease or one of its time limits, or at
 the limit in the Server's `docs/contracts/worker-cancellation.md`. So a replay
 takes any `evidence_source` of `ActivityCancellationAcknowledged`, and a
 delivery behind a child without `ChildCancellationResolved`. An `abandon` activity is not fenced

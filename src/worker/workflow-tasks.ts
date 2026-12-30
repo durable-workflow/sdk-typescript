@@ -79,17 +79,6 @@ const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
 const TASK_ROUTE_TIMEOUT_MS = 10_000;
 /** For how many steps the worker remembers that it warned about their arguments. */
 const MAX_WARNED_ARGUMENTS = 10_000;
-/** The delivery-pending reasons after which a scope delivery is retried within the claim. */
-const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
-/**
- * How long a scope delivery waits within one claim for an activity to
- * acknowledge its stop when the claim names no lease expiry. With one, it
- * waits until five seconds before the lease expires, as Go does: Native does
- * not wake a run whose held scope delivery is acknowledged after the claim
- * ended (durable-workflow/server#1946).
- */
-const STOP_PENDING_BUDGET_MS = 25_000;
-const STOP_PENDING_LEASE_MARGIN_MS = 5_000;
 /** Refusals that mean this workflow task claim is no longer the current one. */
 const CLAIM_LOST = new Set(['workflow_task_attempt_mismatch', 'lease_owner_mismatch', 'lease_expired', 'stale_worker_registration', 'run_closed', 'task_not_found']);
 
@@ -474,8 +463,7 @@ export class WorkflowTasks {
       deliverScope: async (request) => {
         // The Server then also records when the cleanup time really ends. The deadline in history can be a year away.
         const body = { ...request, accepts_cleanup_ends_at: true };
-        const expires = task.lease_expires_at === undefined || task.lease_expires_at === null ? Number.NaN : Date.parse(task.lease_expires_at);
-        const deadline = Number.isFinite(expires) ? expires - STOP_PENDING_LEASE_MARGIN_MS : Date.now() + STOP_PENDING_BUDGET_MS;
+        const ends = this.#worker.claims.ends(task);
         let prepared = false;
         /** Why the Server doesn't deliver yet, or null once it has. */
         const ask = async (): Promise<unknown> => {
@@ -498,8 +486,9 @@ export class WorkflowTasks {
           if (reason === null) {
             return { delivered: true };
           }
-          // The Server takes no task back that owes the answer to an update, so this one goes on asking.
-          if ((reason !== STOP_PENDING && !owesAnswer()) || Date.now() >= deadline) {
+          // The Server gives the run its next task once the scope's steps have stopped.
+          // It takes no task back that owes the answer to an update, so that one goes on asking.
+          if (!owesAnswer() || performance.now() >= ends) {
             this.#worker.logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason });
             return { delivered: false };
           }
