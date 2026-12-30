@@ -12,6 +12,8 @@
 
 import { CodecError } from '../codec/errors.ts';
 import { randomUUID } from '../random.ts';
+import { backoff, permanentPollRefusal, REGISTRATION_LOST, registrationLost, registrationRefused, repeatDelay, retryable, transient, unanswered, undelivered, workerUnknown } from './answers.ts';
+import { Claims, leaseEnd, UNKNOWN_LEASE_MS } from './claims.ts';
 import { sha256Hex } from './digest.ts';
 import { LOCAL_LEASE_MARGIN_MS, LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
 import { sleep } from './sleep.ts';
@@ -412,7 +414,6 @@ const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
 const VARIADIC_PARAMETERS = [
   { name: 'input', position: 0, required: false, variadic: true, default_available: false, default: null, type: '', allows_null: true },
 ];
-const MAX_BACKOFF_MS = 30_000;
 /** Cap failed poll waits so workers return quickly once an outage ends. */
 const MAX_POLL_BACKOFF_MS = 5_000;
 const MIN_HEARTBEAT_SECONDS = 1;
@@ -444,23 +445,6 @@ function processMetrics(host: { process?: { pid?: unknown }; performance?: { tim
   });
 }
 
-function backoff(attempt: number, maxMs = MAX_BACKOFF_MS): number {
-  const base = Math.min(maxMs, 250 * 2 ** Math.min(attempt, 10));
-  // Jitter only spreads retries out; it identifies nothing and need not be unpredictable.
-  return base / 2 + Math.random() * (base / 2); // NOSONAR: retry jitter, not a security value
-}
-
-/** Whether a request failure is worth retrying (network, 5xx, 429). */
-function retryable(error: unknown): boolean {
-  if (error instanceof TransportError) {
-    return error.code !== 'aborted';
-  }
-  if (error instanceof ServerError) {
-    return error.status >= 500 || error.status === 429 || error.status === 408;
-  }
-  return false;
-}
-
 /** How long a request that only needs a short answer may take: a worker heartbeat, or a lease renewal. */
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 /**
@@ -489,8 +473,6 @@ const POLL_ANSWER_MARGIN_MS = 15_000;
 const ADMISSION_TIMEOUT_MS = 3_000;
 /** The registration capability of a worker that confirms an activity before it runs it. */
 const ACTIVITY_DELIVERY = 'activity_delivery_release_v1';
-/** How long a report is sent again when the claim names no lease expiry, and for a query or a validation, whose caller is waiting. */
-const UNKNOWN_LEASE_MS = 60_000;
 const CALLER_WAITS_MS = 10_000;
 /** How long a payload transfer is tried again before the task fails. */
 const PAYLOAD_RETRY_MS = 30_000;
@@ -500,17 +482,10 @@ const STOP_RETRY_MS = 60_000;
 const STOP_CONFIRM_MS = 5_000;
 /** How long running activities may finish at shutdown. Kubernetes gives a container 30 seconds, and the worker still has to report. */
 const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
-/** The least time a stopping worker keeps trying to deliver a report. */
-const MIN_REPORT_DRAIN_MS = 5_000;
-/** How long one request about a claimed task may take while the worker stops. */
-const STOPPING_REQUEST_TIMEOUT_MS = 10_000;
-/** The longest pause between two of those requests while the worker stops. */
-const STOPPING_PAUSE_MS = 1_000;
 /** How long a stopping worker waits for the answer when it closes a session or deregisters. */
 const GOODBYE_TIMEOUT_MS = 5_000;
 /** The same after an outcome got lost: the Server doesn't answer, and the platform soon kills the process. */
 const GOODBYE_AFTER_LOSS_MS = 2_000;
-const MAX_RETRY_AFTER_SECONDS = 60;
 /** For how many steps the worker remembers that it warned about their arguments. */
 const MAX_WARNED_ARGUMENTS = 10_000;
 /** What is reported for an activity that the end of the shutdown time interrupted. */
@@ -520,66 +495,11 @@ const WORKER_LOST: FailureReport = {
   non_retryable: false,
   details: toEnvelope({ reason: 'worker_lost', cause: 'worker_shutdown' }),
 };
-/** Reasons that name an outage rather than a refusal of the request. */
-const OUTAGE_REASONS: ReadonlySet<string> = new Set(['request_refused', 'server_error', 'storage_unavailable', 'backend_unavailable']);
-
-/**
- * Whether the same request can be sent again after this failure: the network
- * lost it, or the Server or a proxy before it was briefly unavailable. A 503
- * decides nothing about the request, whatever reason it names, unless it says
- * that it isn't `retryable`. Any other refusal that names its own reason is
- * final unless it says `retryable`.
- */
-function transient(error: unknown): boolean {
-  if (error instanceof TransportError) {
-    return error.code === 'request_failed';
-  }
-  if (error instanceof ExternalPayloadError) {
-    // Without a cause, the namespace has no storage: trying again changes nothing.
-    return error.retryable && error.cause !== undefined;
-  }
-  if (!(error instanceof ServerError) || (error.status < 500 && error.status !== 429 && error.status !== 408)) {
-    return false;
-  }
-  const said = error.body?.['retryable'];
-  return typeof said === 'boolean' ? said : error.status === 503 || OUTAGE_REASONS.has(error.reason);
-}
-
-/** The wait before the nth repeat: random, up to 250 ms doubling to 4 seconds, and at least what the Server asked for. The other SDKs share it. */
-function repeatDelay(failures: number, error: unknown): number {
-  const ceiling = Math.min(4_000, 250 * 2 ** Math.min(failures - 1, 4));
-  const asked = error instanceof ServerError || error instanceof ExternalPayloadError ? (error.retryAfterSeconds ?? 0) : 0;
-  return Math.max(ceiling * Math.random(), Math.min(asked, MAX_RETRY_AFTER_SECONDS) * 1_000); // NOSONAR: retry jitter, not a security value
-}
-
-/**
- * When a lease ends, on this process's monotonic clock: the time left between
- * two times of the Server's clock, counted from when the request was sent.
- * Null when the answer names no usable expiry.
- */
-function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number | null {
-  const parse = (value: unknown): number => (typeof value === 'string' ? Date.parse(value) : Number.NaN);
-  const now = parse(serverTime);
-  const left = parse(expires) - (Number.isFinite(now) ? now : Date.now());
-  return Number.isFinite(left) && left > 0 ? sentAt + left : null;
-}
 
 /** Whether the Server only reserves an activity for a worker that confirms it. */
 function reservesActivities(served: Record<string, unknown> | null): boolean {
   const delivery = objectBlock(served?.[ACTIVITY_DELIVERY]);
   return delivery?.['supported'] === true && delivery['version'] === 1;
-}
-
-/** Whether a request about a claimed task is repeated after this failure. */
-const undecided = (error: unknown): boolean => transient(error) || tokenRefused(error);
-
-/**
- * Whether the Server didn't decide about a request of a running or stopped
- * activity: the network lost it, the Server or a proxy before it failed, or
- * the token was refused.
- */
-function unanswered(error: unknown): boolean {
-  return transient(error) || tokenRefused(error) || (error instanceof ServerError && (error.status >= 500 || error.status === 429 || error.status === 408));
 }
 
 /** The lease of a running activity, which the worker renews. */
@@ -609,27 +529,6 @@ function stopRequest(answer: Record<string, unknown>): StopRequest | null {
   }
   const left = typeof deadline === 'string' ? Date.parse(deadline) - Date.now() : Number.NaN;
   return { id, ends: performance.now() + (Number.isFinite(left) ? Math.max(left, STOP_CONFIRM_MS) : STOP_RETRY_MS) };
-}
-
-/** Settles as `request` does, but rejects when `signal` aborts, also if the request takes no notice of it. */
-async function unlessAborted<T>(operation: string, request: Promise<T>, signal: AbortSignal): Promise<T> {
-  const ended = Promise.withResolvers<never>();
-  const onAbort = (): void => ended.reject(new TransportError(operation, 'aborted', 'the request was given up', signal.reason));
-  if (signal.aborted) {
-    onAbort();
-  } else {
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
-  try {
-    return await Promise.race([request, ended.promise]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
-}
-
-/** Whether a report failed without the Server deciding about it. */
-function undelivered(error: unknown): boolean {
-  return transient(error) || tokenRefused(error) || (error instanceof TransportError && error.code === 'aborted');
 }
 
 /** Whether a refusal answers the repeat of a report the Server had already recorded for this attempt. */
@@ -683,16 +582,6 @@ async function waitForSlot(inflight: ReadonlySet<Promise<void>>, slots: number, 
   while (inflight.size >= slots && !stop.aborted) {
     await Promise.race([...inflight, new Promise<void>((resolve) => stop.addEventListener('abort', () => resolve(), { once: true }))]);
   }
-}
-
-/** Whether a poll failure is a refusal that will not change: the protocol. For a refused token, {@link TokenRefusals} decides. */
-function permanentPollRefusal(error: unknown): boolean {
-  return error instanceof ServerError && !retryable(error) && error.status !== 409 && error.status !== 404 && error.reason === 'unsupported_protocol_version';
-}
-
-/** Whether the Server itself refuses a registration, so that trying again changes nothing. A proxy's answer names no reason. */
-function registrationRefused(error: unknown): boolean {
-  return error instanceof ServerError && !retryable(error) && !tokenRefused(error) && error.reason !== 'request_refused';
 }
 
 /** A validation rejection for a failure of this worker rather than of the update. */
@@ -753,21 +642,6 @@ function verdictFailure(verdict: ReturnType<WorkflowRun['validateUpdate']>, name
 function stopReason(controller: AbortController): ActivityStopped | undefined {
   const reason: unknown = controller.signal.aborted ? controller.signal.reason : undefined;
   return reason instanceof ActivityStopped ? reason : undefined;
-}
-
-/**
- * Heartbeat refusals that mean this worker has to register again. Any other
- * 404, such as a proxy's while the Server is down, does not.
- */
-const REGISTRATION_LOST = new Set(['stale_worker_registration', 'lease_credential_mismatch', 'worker_not_registered', 'worker_registration_superseded']);
-
-function registrationLost(error: unknown): boolean {
-  return error instanceof ServerError && REGISTRATION_LOST.has(error.reason);
-}
-
-/** Whether the Server has no record of this worker, for example because its database is empty. */
-function workerUnknown(error: unknown): boolean {
-  return error instanceof ServerError && error.reason === 'worker_not_registered';
 }
 
 /** Refusals that mean this workflow task claim is no longer the current one. */
@@ -948,6 +822,7 @@ export class Worker {
   readonly #workflows = new Map<string, WorkflowDefinition<readonly unknown[], unknown>>();
   readonly #activities = new Map<string, ActivityImplementation<readonly unknown[], unknown>>();
   readonly #logger: WorkerLogger;
+  readonly #claims: Claims;
   readonly #localActivities: LocalActivities;
   readonly #cache: RunCache;
   readonly #sticky = new StickyState({
@@ -1007,8 +882,6 @@ export class Worker {
   readonly #runOwners = new WeakMap<WorkflowRun, { owner: RejectionOwner; left: UnhandledWorkflowRejection | null }>();
   #activeWorkflowTasks = 0;
   #activeActivityTasks = 0;
-  /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
-  readonly #leases = new WeakMap<object, number>();
   /** Running activities whose lease the worker renews. */
   readonly #renewals = new Map<ActivityTask, LeaseRenewal>();
   /** Activities whose last heartbeat or lease renewal got no answer. */
@@ -1065,6 +938,11 @@ export class Worker {
     this.#workerSessionsConfig = normalizeWorkerSessionsOptions(options.workerSessions);
     this.#sessions = new WorkerSessionManager(this.#workerSessionsConfig.maxConcurrentSessions);
     this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
+    this.#claims = new Claims({
+      logger: this.#logger,
+      stopping: () => this.#stop?.signal,
+      stopEnds: () => this.#stopEnds,
+    });
     this.#localActivities = new LocalActivities({
       implementations: this.#activities,
       namespace: this.#transport.namespace,
@@ -1072,7 +950,7 @@ export class Worker {
       longs: options.longs ?? 'number',
       logger: this.#logger,
       graceOver: () => this.#graceOver,
-      claimEnds: (task) => this.#claimEnds(task),
+      claimEnds: (task) => this.#claims.ends(task),
       runAttempt: (implementation, context, args, controller) => this.#runAttempt(implementation, context, args, controller),
     });
   }
@@ -1923,101 +1801,8 @@ export class Worker {
    * because the Server refuses it.
    */
   #leased<T extends WorkflowTask | ActivityTask>(task: T, receivedAt: number, answer: Record<string, unknown>): T {
-    this.#holdLease(task, leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']));
+    this.#claims.hold(task, leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']));
     return task;
-  }
-
-  #holdLease(task: object, ends: number | null): void {
-    if (ends !== null) {
-      this.#leases.set(task, ends);
-    }
-  }
-
-  /**
-   * Sends one request about a claimed task, and sends it again after a
-   * transient failure until `ends`. A worker that is stopping gives up when
-   * the shutdown grace period is over, but tries for 5 seconds at least, and
-   * gives one request at most 10 seconds.
-   * `send` gets the signal to pass on and whether this is a repeat. Throws
-   * the last failure.
-   */
-  async #deliver<T>(
-    operation: string,
-    ends: number,
-    fields: Record<string, unknown>,
-    send: (signal: AbortSignal, repeated: boolean) => Promise<T>,
-    repeatable: (error: unknown) => boolean = undecided,
-  ): Promise<T> {
-    const over = new AbortController();
-    const stop = this.#stop?.signal;
-    const began = performance.now();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let attempt = new AbortController();
-    let attemptTimer: ReturnType<typeof setTimeout> | undefined;
-    const limitAttempt = (): void => {
-      const current = attempt;
-      attemptTimer = setTimeout(() => current.abort(), STOPPING_REQUEST_TIMEOUT_MS);
-    };
-    const onStop = (): void => {
-      timer ??= setTimeout(
-        () => {
-          over.abort();
-        },
-        Math.max(began + MIN_REPORT_DRAIN_MS, this.#stopEnds) - performance.now(),
-      );
-      limitAttempt();
-    };
-    if (stop?.aborted === true) {
-      onStop();
-    } else {
-      stop?.addEventListener('abort', onStop, { once: true });
-    }
-    let last: unknown;
-    try {
-      for (let failures = 0; ; ) {
-        try {
-          const signal = AbortSignal.any([over.signal, attempt.signal]);
-          return await unlessAborted(operation, send(signal, failures > 0), signal);
-        } catch (failure) {
-          if (over.signal.aborted) {
-            throw last ?? failure;
-          }
-          const error = attempt.signal.aborted ? new TransportError(operation, 'request_failed', `no answer within ${STOPPING_REQUEST_TIMEOUT_MS / 1000} s while the worker stops`) : failure;
-          if (!repeatable(error)) {
-            throw error;
-          }
-          last = error;
-          failures++;
-          const wanted = Math.round(tokenRefused(error) ? backoff(failures) : repeatDelay(failures, error));
-          // A stopping worker has little time, and a longer pause could end after it.
-          const delayMs = stop?.aborted === true ? Math.min(wanted, STOPPING_PAUSE_MS) : wanted;
-          if (performance.now() + delayMs >= ends) {
-            throw error;
-          }
-          if (failures === 1) {
-            this.#logger.warn?.(`could not ${operation}; trying again while the claim lasts`, { ...fields, error: String(error) });
-          }
-          await sleep(delayMs, over.signal);
-          if (over.signal.aborted) {
-            throw error;
-          }
-          clearTimeout(attemptTimer);
-          attempt = new AbortController();
-          if (stop?.aborted === true) {
-            limitAttempt();
-          }
-        }
-      }
-    } finally {
-      clearTimeout(timer);
-      clearTimeout(attemptTimer);
-      stop?.removeEventListener('abort', onStop);
-    }
-  }
-
-  /** Until when requests about a claimed task are repeated. */
-  #claimEnds(task: object): number {
-    return this.#leases.get(task) ?? performance.now() + UNKNOWN_LEASE_MS;
   }
 
   async #pollWorkflowTask(signal: AbortSignal, poll: PollIdentity): Promise<WorkflowTask | null> {
@@ -2066,7 +1851,7 @@ export class Worker {
       return;
     }
     const task = this.#leased(confirmed, delivery.receivedAt, delivery.answer);
-    if (performance.now() >= this.#claimEnds(task)) {
+    if (performance.now() >= this.#claims.ends(task)) {
       this.#logger.warn?.('an activity did not start, because this process stood still until its lease had ended; the Server gives it to a worker again', {
         taskId: task.task_id,
         activityType: task.activity_type,
@@ -2103,7 +1888,7 @@ export class Worker {
     try {
       // An answer that got lost may have started the attempt. The same request again gets that attempt.
       const ends = leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']) ?? receivedAt + UNKNOWN_LEASE_MS;
-      grant = await this.#deliver('confirm an activity', ends, fields, (signal) => send('confirm an activity', 'admit', signal), unanswered);
+      grant = await this.#claims.deliver('confirm an activity', ends, fields, (signal) => send('confirm an activity', 'admit', signal), unanswered);
     } catch (error) {
       this.#logger.info?.('an activity was not confirmed, so this worker does not run it', { ...fields, error: String(error) });
       return null;
@@ -2265,7 +2050,7 @@ export class Worker {
     };
     const fields = { taskId: task.update_validation_task_id };
     try {
-      await this.#deliver(operation, performance.now() + CALLER_WAITS_MS, fields, (signal) =>
+      await this.#claims.deliver(operation, performance.now() + CALLER_WAITS_MS, fields, (signal) =>
         this.#transport.request(operation, `/worker/update-validation-tasks/${segment(task.update_validation_task_id)}/${action}`, {
           plane: 'worker',
           body,
@@ -2296,7 +2081,7 @@ export class Worker {
       ...fields,
     };
     try {
-      await this.#deliver(operation, performance.now() + CALLER_WAITS_MS, { queryTaskId: task.query_task_id }, (signal) =>
+      await this.#claims.deliver(operation, performance.now() + CALLER_WAITS_MS, { queryTaskId: task.query_task_id }, (signal) =>
         this.#transport.request(operation, `/worker/query-tasks/${segment(task.query_task_id)}/${action}`, { plane: 'worker', body, signal, timeoutMs: CALLER_WAITS_MS }),
       );
     } catch (error) {
@@ -2332,7 +2117,7 @@ export class Worker {
         seen.add(token);
         body['next_history_page_token'] = token;
       }
-      const page = await this.#deliver('read workflow task history', this.#claimEnds(task), { runId: task.run_id }, (signal) =>
+      const page = await this.#claims.deliver('read workflow task history', this.#claims.ends(task), { runId: task.run_id }, (signal) =>
         this.#transport.request<Record<string, unknown>>('read workflow task history', `/worker/workflow-tasks/${segment(task.task_id)}/history`, {
           plane: 'worker',
           body,
@@ -2787,7 +2572,7 @@ export class Worker {
     let answer: Record<string, unknown> | undefined;
     try {
       // Native answers a repeat of the completion it recorded as `already_completed`.
-      answer = await this.#deliver('complete workflow task', this.#claimEnds(task), { runId: task.run_id }, (signal) =>
+      answer = await this.#claims.deliver('complete workflow task', this.#claims.ends(task), { runId: task.run_id }, (signal) =>
         this.#transport.request<Record<string, unknown>>('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
           plane: 'worker',
           body: completion,
@@ -2846,7 +2631,7 @@ export class Worker {
     // Native records a repeat once. Without the repeat the task would start
     // again, and with it the local activities that it ran.
     const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
-      this.#deliver(operation, this.#claimEnds(task), { runId: task.run_id }, (signal) => send(operation, path, body, signal));
+      this.#claims.deliver(operation, this.#claims.ends(task), { runId: task.run_id }, (signal) => send(operation, path, body, signal));
     const pending = (error: unknown): boolean =>
       error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
     const owesAnswer = (): boolean => {
@@ -2934,7 +2719,7 @@ export class Worker {
         const renew = async (): Promise<void> => {
           let answer: Record<string, unknown>;
           const sentAt = performance.now();
-          const ends = this.#claimEnds(task) - LOCAL_LEASE_MARGIN_MS;
+          const ends = this.#claims.ends(task) - LOCAL_LEASE_MARGIN_MS;
           try {
             answer = await send('heartbeat workflow task', 'heartbeat', {}, undefined, Math.min(TASK_ROUTE_TIMEOUT_MS, Math.max(Math.round(ends - sentAt), LOCAL_LEASE_MARGIN_MS)));
           } catch (error) {
@@ -2946,7 +2731,7 @@ export class Worker {
           if (answer['renewed'] !== true) {
             throw new LocalClaimLost('the Server did not renew the workflow task lease');
           }
-          this.#holdLease(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time']));
+          this.#claims.hold(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time']));
           const requested = answer['cancellation_request'];
           const carried = task.cancellation_request;
           if (requested !== undefined && requested !== null && (carried === undefined || carried === null)) {
@@ -2964,7 +2749,7 @@ export class Worker {
   async #resolvePayloads<T extends object>(task: T, fields: readonly (keyof T & string)[]): Promise<void> {
     for (const field of fields) {
       if (task[field] !== undefined && task[field] !== null) {
-        task[field] = await this.#deliver('read an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#payloads.resolve(task[field]));
+        task[field] = await this.#claims.deliver('read an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#payloads.resolve(task[field]));
       }
     }
   }
@@ -2992,7 +2777,7 @@ export class Worker {
           break;
       }
     }
-    await this.#deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
+    await this.#claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
   }
 
   /**
@@ -3095,7 +2880,7 @@ export class Worker {
       registration_token: this.#token(),
       failure: report,
     };
-    await this.#deliver('fail workflow task', this.#claimEnds(task), { runId: task.run_id }, async (signal, repeated) => {
+    await this.#claims.deliver('fail workflow task', this.#claims.ends(task), { runId: task.run_id }, async (signal, repeated) => {
       try {
         await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
           plane: 'worker',
@@ -3367,7 +3152,7 @@ export class Worker {
       if (task.namespace !== undefined && task.namespace.toLowerCase() !== this.#transport.namespace.toLowerCase()) {
         throw new ExternalPayloadError('upload activity result', 'external_payload_completion_invalid', `the activity claim names namespace ${task.namespace}, not this worker's`);
       }
-      await this.#deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, { taskId: task.task_id, activityType: task.activity_type }, () =>
+      await this.#claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, { taskId: task.task_id, activityType: task.activity_type }, () =>
         this.#payloads.offload(body, [{ holder: body, key: 'result' }], 'request', {
           kind: 'activity',
           taskId: task.task_id,
@@ -3460,7 +3245,7 @@ export class Worker {
       this.#stopActivityForReason(controller, heldSession, reason, `the attempt can no longer continue (${reason})`);
       return;
     }
-    this.#holdLease(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time'] ?? answer['last_heartbeat_at']));
+    this.#claims.hold(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time'] ?? answer['last_heartbeat_at']));
     if (heldSession !== null) {
       // Both also renew the session lease on the Server.
       heldSession.renewedAtMs = startedAt;
@@ -3485,7 +3270,7 @@ export class Worker {
   }
 
   /** Plans the next renewal. A heartbeat plans it anew, because its lease can be shorter than the one before. */
-  #renewLater(task: ActivityTask, delayMs = Math.min((this.#claimEnds(task) - performance.now()) / 3, LEASE_RENEWAL_MS)): void {
+  #renewLater(task: ActivityTask, delayMs = Math.min((this.#claims.ends(task) - performance.now()) / 3, LEASE_RENEWAL_MS)): void {
     const renewal = this.#renewals.get(task);
     if (renewal !== undefined) {
       clearTimeout(renewal.timer);
@@ -3495,10 +3280,10 @@ export class Worker {
 
   async #renewLease(task: ActivityTask, renewal: LeaseRenewal): Promise<void> {
     const { controller, heldSession } = renewal;
-    const lease = this.#leases.get(task);
+    const lease = this.#claims.lease(task);
     const startedAt = Date.now();
     const sentAt = performance.now();
-    const left = this.#claimEnds(task) - sentAt;
+    const left = this.#claims.ends(task) - sentAt;
     let answer: Record<string, unknown>;
     try {
       answer = await this.#transport.request<Record<string, unknown>>('renew activity lease', `/worker/activity-tasks/${segment(task.task_id)}/renew-lease`, {
@@ -3522,12 +3307,12 @@ export class Worker {
       this.#missedHeartbeat(task, controller, 'lease renewal', error);
       renewal.failures++;
       const wanted = tokenRefused(error) ? backoff(renewal.failures) : repeatDelay(renewal.failures, error);
-      this.#renewLater(task, Math.min(wanted, this.#claimEnds(task) - performance.now()));
+      this.#renewLater(task, Math.min(wanted, this.#claims.ends(task) - performance.now()));
       return;
     }
     renewal.failures = 0;
     // A heartbeat was answered in the meantime: its lease may be the later one, and it planned the next renewal.
-    if (this.#renewals.get(task) === renewal && this.#leases.get(task) === lease) {
+    if (this.#renewals.get(task) === renewal && this.#claims.lease(task) === lease) {
       this.#heldAttempt(task, controller, heldSession, answer, sentAt, startedAt);
     }
   }
@@ -3543,7 +3328,7 @@ export class Worker {
   async #acknowledgeStop(task: ActivityTask): Promise<void> {
     const named = { taskId: task.task_id, activityType: task.activity_type };
     const send = async (operation: string, route: string, ends: number, fields: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
-      await this.#deliver(
+      await this.#claims.deliver(
         operation,
         ends,
         named,
@@ -3557,7 +3342,7 @@ export class Worker {
         unanswered,
       );
     try {
-      const request = stopRequest(await send('read activity status', 'status', Math.max(this.#claimEnds(task), performance.now() + STOP_RETRY_MS)));
+      const request = stopRequest(await send('read activity status', 'status', Math.max(this.#claims.ends(task), performance.now() + STOP_RETRY_MS)));
       if (request !== null) {
         await send('acknowledge activity cancellation', 'acknowledge-cancellation', request.ends, { request_id: request.id });
       }
@@ -3571,7 +3356,7 @@ export class Worker {
    * activity goes on until the lease ends that the Server last confirmed.
    */
   #missedHeartbeat(task: ActivityTask, controller: AbortController, request: 'heartbeat' | 'lease renewal', error: unknown): void {
-    if (performance.now() >= this.#claimEnds(task)) {
+    if (performance.now() >= this.#claims.ends(task)) {
       this.#stopActivity(controller, 'lease_lost', `the Server answered no ${request} until the lease ended (${String(error)})`);
       return;
     }
@@ -3650,7 +3435,7 @@ export class Worker {
     let body = { ...this.#activityFence(task), ...fields };
     let refused = false;
     try {
-      await this.#deliver(operation, this.#claimEnds(task), named, async (signal, repeated) => {
+      await this.#claims.deliver(operation, this.#claims.ends(task), named, async (signal, repeated) => {
         const send = () => this.#transport.request(operation, `/worker/activity-tasks/${segment(task.task_id)}/${action}`, { plane: 'worker', body, signal, timeoutMs: REQUEST_TIMEOUT_MS });
         try {
           await send().catch((error: unknown) => {
