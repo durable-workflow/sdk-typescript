@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineSignal, defineUpdate, defineWorkflow, type ScopeContext, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineUpdate, defineWorkflow, type ScopeContext, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
@@ -12,6 +12,8 @@ import { drive, History, options } from './support.ts';
 const child = defineWorkflow('test.child', async () => 'child');
 const cancel = defineUpdate<[], number>('cancel');
 const count = defineUpdate<[], number>('count');
+const near = defineUpdate<[], number>('near');
+const nearby = defineActivity<[], string>('test.nearby');
 const late = defineUpdate<[], number>('late');
 const bump = defineSignal<[]>('bump');
 
@@ -24,6 +26,10 @@ const flow = defineWorkflow(
       calls += 10;
     });
     ctx.setUpdateHandler(count, () => ++calls);
+    ctx.setUpdateHandler(near, () => {
+      ctx.localActivity(nearby).ignore();
+      return ++calls;
+    });
     ctx.setUpdateHandler(cancel, () => {
       scopes[0]?.cancel('outer');
       return ++calls;
@@ -45,7 +51,7 @@ const flow = defineWorkflow(
       .catch(() => undefined);
     return calls;
   },
-  { signals: [bump], updates: [cancel, count, late] },
+  { signals: [bump], updates: [cancel, count, near, late] },
 );
 
 describe('updates while a scope waits for its child to stop', () => {
@@ -56,6 +62,8 @@ describe('updates while a scope waits for its child to stop', () => {
       ['one behind it is still answered', ['cancel', 'count'], ['count'], 2],
       ['one in front of it too', ['count', 'cancel'], ['count'], 2],
       ['one without a handler stays open, and what is behind it', ['late', 'count'], [], 2],
+      ['one that starts a local activity stays open, and the activity runs once, after the delivery', ['near'], [], 1],
+      ['one behind that is still answered', ['near', 'count'], ['count'], 2],
       ['a signal in front counts', ['bump', 'count'], ['count'], 11],
     ] as Array<[string, string[], string[], number]>) {
       test(`${name}, ${mode}`, async () => {
@@ -68,14 +76,21 @@ describe('updates while a scope waits for its child to stop', () => {
           }
           asked = null;
         };
+        const ran: string[] = [];
+        let delivered = false;
         const routes: WorkflowTaskRoutes = {
           ...stubRoutes(),
+          runLocalActivity: async () => {
+            ran.push(delivered ? 'after the delivery' : 'before it');
+            return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
+          },
           deliverScope: (request) => {
             asked = waits ? request : null;
             if (!waits) {
               history.meanwhile = (h) => h.deliverPrepared(request.scope_id);
             }
-            return { delivered: !waits };
+            delivered = !waits;
+            return { delivered };
           },
         };
         const names = new Map<string, string>();
@@ -111,6 +126,7 @@ describe('updates while a scope waits for its child to stop', () => {
           history,
         );
         assert.deepEqual(early, answered);
+        assert.deepEqual(ran, arrive.includes('near') ? ['after the delivery'] : []);
         const last = results.at(-1);
         assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(results), arrive.includes('cancel') ? calls : calls + 1);
         assert.equal(completed().length, names.size);
