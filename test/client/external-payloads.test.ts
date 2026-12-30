@@ -6,7 +6,7 @@ import { ExternalStorage, json } from '../transport/external-storage.ts';
 
 const big = 'x'.repeat(5000);
 
-function setup(routes: Record<string, (body: Record<string, unknown>) => unknown>, options: { offload?: boolean } = {}) {
+function setup(routes: Record<string, (body: Record<string, unknown>) => unknown>) {
   const storage = new ExternalStorage();
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
   const fetch = storage.wrap(async (url, init) => {
@@ -16,13 +16,13 @@ function setup(routes: Record<string, (body: Record<string, unknown>) => unknown
     const route = routes[`${String(init.method)} ${path}`];
     return route === undefined ? json(404, { reason: 'not_found' }) : json(200, route(body));
   });
-  const client = new Client({ endpoint: 'http://server', token: 'tok', fetch, ...(options.offload === true ? { externalPayloads: { offload: true } } : {}) });
+  const client = new Client({ endpoint: 'http://server', token: 'tok', fetch });
   return { storage, calls, client };
 }
 
 describe('Client external payloads', () => {
   test('start stores a large input by reference and keeps a small one inline', async () => {
-    const { storage, calls, client } = setup({ 'POST /workflows': (body) => ({ workflow_id: body['workflow_id'], run_id: 'run-1' }) }, { offload: true });
+    const { storage, calls, client } = setup({ 'POST /workflows': (body) => ({ workflow_id: body['workflow_id'], run_id: 'run-1' }) });
     await client.start('big', { workflowId: 'w-1', taskQueue: 'q', args: [big] });
     await client.start('small', { workflowId: 'w-1', taskQueue: 'q', args: ['tiny'] });
     const [large, small] = calls.filter((call) => call.path === '/workflows');
@@ -41,7 +41,6 @@ describe('Client external payloads', () => {
         'POST /workflows/w-1/query/look': () => ({ result_envelope: toEnvelope('ok') }),
         'POST /workflows/w-1/update/change': () => ({ update_status: 'completed', update_id: 'u', result_envelope: toEnvelope('done') }),
       },
-      { offload: true },
     );
     await client.signalWithStart('wf', 'go', { workflowId: 'w-1', taskQueue: 'q', args: [big], signalArgs: [`${big}!`] });
     const handle = client.handle('w-1');
@@ -102,10 +101,13 @@ describe('Client external payloads', () => {
     assert.equal(fromEnvelope(history[0]!.payload.result), big);
   });
 
-  test('without offloading a large input stays inline and no discovery is made', async () => {
+  test('in a namespace without storage a large input stays inline, and the policy is read once', async () => {
     const { storage, calls, client } = setup({ 'POST /workflows': (body) => ({ workflow_id: body['workflow_id'], run_id: 'run-1' }) });
+    Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null });
     await client.start('big', { workflowId: 'w-1', taskQueue: 'q', args: [big] });
-    assert.equal(storage.discoveries, 0);
-    assert.ok(!isExternalEnvelope(calls[0]?.body['input']));
+    await client.start('big', { workflowId: 'w-2', taskQueue: 'q', args: [big] });
+    assert.equal(storage.discoveries, 1);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every((call) => !isExternalEnvelope(call.body['input'])));
   });
 });

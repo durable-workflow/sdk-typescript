@@ -175,17 +175,17 @@ describe('fetching external payloads', () => {
 });
 
 describe('storing external payloads', () => {
-  test('nothing is stored unless offloading is on', async () => {
-    const { storage, payloads } = setup();
+  test('in a namespace without storage every payload stays inline, whatever its size', async () => {
+    const { storage, payloads } = setup({ thresholdBytes: 10 });
+    Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null, maxPayloadBytes: 100 });
     const body: Record<string, unknown> = { input: toEnvelope([big]) };
     await payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' });
-    assert.equal(storage.discoveries, 0);
     assert.equal(storage.uploads.length, 0);
     assert.ok('blob' in (body['input'] as object));
   });
 
   test('a payload over the namespace threshold is uploaded with its metadata and replaced by the reference', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     const small = toEnvelope('small');
     const body: Record<string, unknown> = { input: toEnvelope([big]), signal_input: small };
     await payloads.offload(
@@ -211,7 +211,7 @@ describe('storing external payloads', () => {
     assert.deepEqual(fromEnvelope(await payloads.resolve(body['input'])), [big]);
   });
 
-  test('thresholdBytes replaces the namespace threshold and turns offloading on', async () => {
+  test('thresholdBytes replaces the namespace threshold', async () => {
     const { storage, payloads } = setup({ thresholdBytes: 10 });
     storage.threshold = 1_000_000;
     const body: Record<string, unknown> = { input: toEnvelope(['twenty characters..']) };
@@ -220,7 +220,7 @@ describe('storing external payloads', () => {
   });
 
   test('identical payloads are uploaded once', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     const body: Record<string, unknown> = { a: toEnvelope([big]), b: toEnvelope([big]) };
     await payloads.offload(
       body,
@@ -236,7 +236,7 @@ describe('storing external payloads', () => {
   });
 
   test('the largest payloads are stored while the body is over the request limit', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     storage.threshold = 1_000_000;
     storage.maxPayloadBytes = 6000;
     const body: Record<string, unknown> = { a: toEnvelope('a'.repeat(3000)), b: toEnvelope('b'.repeat(2000)), c: toEnvelope('c') };
@@ -248,7 +248,7 @@ describe('storing external payloads', () => {
   });
 
   test('refusals: oversized, too large even by reference, and no available storage, leaving every slot inline', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     const original = toEnvelope([big]);
     const body: Record<string, unknown> = { input: original };
     const slots = [{ holder: body, key: 'input' }];
@@ -256,14 +256,14 @@ describe('storing external payloads', () => {
     await rejectsWith(payloads.offload(body, slots, 'request', { kind: 'client' }), 'external_payload_unavailable');
     assert.equal(body['input'], original);
 
-    const tight = setup({ offload: true });
+    const tight = setup();
     tight.storage.maxPayloadBytes = 50;
     tight.storage.threshold = 1_000_000;
     const padded: Record<string, unknown> = { input: toEnvelope('x'), padding: 'p'.repeat(100) };
     await rejectsWith(tight.payloads.offload(padded, [{ holder: padded, key: 'input' }], 'request', { kind: 'client' }), 'payload_too_large');
     assert.equal(tight.storage.uploads.length, 0);
 
-    const capped = setup({ offload: true });
+    const capped = setup();
     const info = capped.storage.info.bind(capped.storage);
     capped.storage.info = () => {
       const answer = info();
@@ -275,7 +275,7 @@ describe('storing external payloads', () => {
   });
 
   test('without configured storage a body that fits stays inline', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     storage.configured = false;
     storage.status = 'unconfigured';
     const body: Record<string, unknown> = { input: toEnvelope([big]) };
@@ -285,7 +285,7 @@ describe('storing external payloads', () => {
   });
 
   test('an activity result retries a draining refusal once with the completion context of its claim', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     storage.uploadRefusals.push({ status: 503, body: { reason: 'storage_pressure', storage_state: 'draining', request_admitted: false } });
     const body: Record<string, unknown> = { result: toEnvelope([big]) };
     await payloads.offload(body, [{ holder: body, key: 'result' }], 'request', { kind: 'activity', taskId: 'task-1', attemptId: 'attempt-1', leaseOwner: 'worker-1' });
@@ -304,7 +304,7 @@ describe('storing external payloads', () => {
   });
 
   test('a workflow-task upload that meets a draining refusal is refused with external_payload_completion_unsupported', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     storage.uploadRefusals.push({ status: 503, body: { reason: 'storage_pressure', storage_state: 'draining', request_admitted: false } });
     const body: Record<string, unknown> = { result: toEnvelope([big]) };
     const error = await rejectsWith(payloads.offload(body, [{ holder: body, key: 'result' }], 'completion', { kind: 'workflow' }), 'external_payload_completion_unsupported');
@@ -313,7 +313,7 @@ describe('storing external payloads', () => {
   });
 
   test('a client upload keeps the ordinary refusal, and quota refusals keep their retry delay', async () => {
-    const { storage, payloads } = setup({ offload: true });
+    const { storage, payloads } = setup();
     storage.uploadRefusals.push({ status: 503, body: { reason: 'storage_pressure', storage_state: 'draining', request_admitted: false } });
     const body: Record<string, unknown> = { input: toEnvelope([big]) };
     const draining = await rejectsWith(payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' }), 'external_payload_unavailable');
@@ -339,7 +339,7 @@ describe('storing external payloads', () => {
         return answer;
       },
     });
-    const payloads = new ExternalPayloads(transport, { offload: true });
+    const payloads = new ExternalPayloads(transport);
     const body: Record<string, unknown> = { input: toEnvelope([big]) };
     await rejectsWith(payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' }), 'external_payload_integrity_mismatch');
   });

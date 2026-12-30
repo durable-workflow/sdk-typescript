@@ -1064,7 +1064,6 @@ describe('a worker that stops while an activity runs', () => {
       const controller = new AbortController();
       const { subject, lines } = worker(server, {
         activityShutdownGraceMs: 200,
-        externalPayloads: { offload: true },
         fetch: (url, init) => (controller.signal.aborted ? answer(init.signal) : server.fetch(url, init)),
         activities: [
           implementActivity(charge, () => {

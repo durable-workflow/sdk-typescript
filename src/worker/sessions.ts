@@ -1,5 +1,5 @@
 // Worker-side session tracking and option validation for worker sessions
-// (protocol 1.8+). A worker that opts in via WorkerOptions.workerSessions
+// (protocol 1.8+). Every worker
 // registers `worker_sessions` and its session capabilities, renews leases of
 // held sessions at half their lease duration, reports available session slots
 // on fleet heartbeats, and closes held sessions on activity request or
@@ -92,21 +92,10 @@ export function validateSessionCapability(capability: unknown): string {
   return checked;
 }
 
-/** Validates and normalizes `WorkerOptions.workerSessions`. Returns `null` when disabled. */
-export function normalizeWorkerSessionsOptions(
-  option: boolean | WorkerSessionsOptions | undefined,
-): NormalizedWorkerSessionsConfig | null {
-  if (option === undefined || option === false) {
-    return null;
-  }
-  if (option === true) {
-    return Object.freeze({
-      capabilities: Object.freeze([]),
-      maxConcurrentSessions: DEFAULT_MAX_CONCURRENT_WORKER_SESSIONS,
-    });
-  }
+/** Validates `WorkerOptions.workerSessions` and fills in the defaults. */
+export function normalizeWorkerSessionsOptions(option: WorkerSessionsOptions = {}): NormalizedWorkerSessionsConfig {
   if (option === null || typeof option !== 'object') {
-    throw new TypeError('workerSessions must be a boolean or an options object');
+    throw new TypeError('workerSessions must be an options object');
   }
   const maxSessions = option.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_WORKER_SESSIONS;
   if (!Number.isSafeInteger(maxSessions) || maxSessions < 1 || maxSessions > MAX_CONCURRENT_WORKER_SESSIONS) {

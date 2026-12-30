@@ -71,9 +71,8 @@ their size and SHA-256. Any other shape is refused with `CodecError`
 `payload_envelope_unsupported`. `longs: 'bigint'` on the worker decodes every
 `LongValue` as a `bigint`.
 
-With `externalPayloads: { offload: true }` (or a `thresholdBytes`), large
-activity results and workflow command payloads follow the namespace storage
-policy and are uploaded and sent as references. An activity result whose
+In a namespace with external storage, large activity results and workflow
+command payloads are uploaded and sent as references. An activity result whose
 upload meets a draining refusal is retried once under the advertised
 completion context of its live claim. [Payloads](payloads.md) has the
 rules, the payloads each side stores, and what stays inline.
@@ -141,8 +140,7 @@ an operator can switch off: failure causes, external payloads and Avro JSON.
   workflow type (and unsupported otherwise), `sticky_execution` supported with
   `minimum_protocol_version: 1.18` when the worker runs any workflow type and
   `stickyCacheSize > 0` (and unsupported otherwise), `worker_sessions` supported
-  with `minimum_protocol_version: 1.18` when `workerSessions` is enabled (and
-  unsupported otherwise),
+  with `minimum_protocol_version: 1.18`,
   `parallel_group_policies` version 1 with `propagate`, `cancel_remaining`
   and `settle` (Native refuses a policy-carrying group from a worker that
   does not declare it), and, when the worker runs any workflow type,
@@ -161,8 +159,8 @@ an operator can switch off: failure causes, external payloads and Avro JSON.
   its queue declares it), `sticky_execution` when the worker runs a workflow
   type with `stickyCacheSize > 0`, and `sticky_history_suffix` with it,
   `worker_sessions` plus any configured
-  session capability labels (and `max_concurrent_worker_sessions`, default 10)
-  when `workerSessions` is enabled, and `activity_heartbeat_resume` when the
+  session capability labels (and `max_concurrent_worker_sessions`, default 10),
+  and `activity_heartbeat_resume` when the
   worker runs activities (see [Heartbeat resume](#heartbeat-resume));
 - `workflow_definition_fingerprints`: `revision:v1:<revision>` for each
   workflow type defined with a `revision`, the fingerprint a Go worker
@@ -709,13 +707,12 @@ An activity reference configured with `workerSession` (`defineActivity` or
 (1 to 86,400, default 120), `ttl_seconds` (1 to 2,592,000, default 1,800),
 `max_concurrent_activities` (1 to 1,000, default 1), `create_if_missing`
 (`!mustExist`), and `allow_reacquire_after_failure` (`!noReacquire`). Local
-activities refuse `workerSession`. Scheduling a new session activity requires
-`workerSessions` on the workflow worker; replaying a recorded session activity works on any worker.
+activities refuse `workerSession`.
 
-A worker configured with `workerSessions` (`true` or
-`{ capabilities, maxConcurrentSessions }`) registers `worker_sessions` (manifest
-floor 1.18), its session capability labels, and `max_concurrent_worker_sessions`
-(default 10). When an activity claim carries an active `worker_session` owned
+Every worker registers `worker_sessions` (manifest floor 1.18) and
+`max_concurrent_worker_sessions`. The option
+`workerSessions: { capabilities, maxConcurrentSessions }` adds the labels of what
+its machine offers and changes the number (default 10). When an activity claim carries an active `worker_session` owned
 by this worker, the worker tracks it, renews its lease once half of `lease_seconds`,
 less the second Native's whole-second expiry may cut off, has passed
 via `POST /api/worker/sessions/{id}/heartbeat` with `registration_token`,

@@ -144,6 +144,18 @@ function crashyFetch(): typeof fetch {
 }
 
 describe('worker sessions against a real Native Server', { skip }, () => {
+  test('a worker for the workflow and another for the activity need no option', async () => {
+    const queue = unique('ts-it-sess-default');
+    const remote = defineWorkflow('it.session.remote', async (ctx, sessionId: string) =>
+      await ctx.activity(withActivityOptions(step, { taskQueue: `${queue}-activities`, startToCloseTimeout: 30, workerSession: { id: sessionId } }), 'one'));
+    await withWorker({ taskQueue: queue, workflows: [remote] }, async () => {
+      await withWorker({ taskQueue: `${queue}-activities`, activities: [implementActivity(step, (ctx, label) => `${ctx.info.workerSessionId}:${label}`)] }, async () => {
+        const handle = await client().start(remote, { workflowId: unique('wf-sess-default'), taskQueue: queue, args: ['sess'] });
+        assert.equal(await handle.result({ signal: AbortSignal.timeout(15_000) }), 'sess:one');
+      });
+    });
+  });
+
   test('two activities in one session run on the session holder while a non-session worker is never offered them', async () => {
     const taskQueue = unique('ts-it-sess-affinity');
     const sessionId = unique('sess-aff');
@@ -160,11 +172,11 @@ describe('worker sessions against a real Native Server', { skip }, () => {
       return `holder:${label}`;
     });
 
-    // Worker without workerSessions runs first on the same queue.
+    // A worker without the label runs first on the same queue.
     await withWorker(
       { taskQueue, workerId: `${taskQueue}-plain`, activities: [nonSessionActivity] },
       async () => {
-        // Session-capable workflow + activity worker with matching gpu:l4 capability.
+        // The worker with the label gpu:l4.
         await withWorker(
           {
             taskQueue,
@@ -181,7 +193,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
             });
             const result = await handle.result({ signal: AbortSignal.timeout(15_000) });
             assert.deepEqual(result, { first: 'holder:one', second: 'holder:two' });
-            assert.deepEqual(nonSessionCalls, [], 'worker without workerSessions must never be offered session activities');
+            assert.deepEqual(nonSessionCalls, [], 'a worker without the label must never be offered these activities');
             assert.deepEqual(holderCalls, [`${sessionId}:one`, `${sessionId}:two`]);
 
             // Diagnostics via client.workerSession() and client.workerSessions().
@@ -216,7 +228,6 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         workerId: `${taskQueue}-w1`,
         workflows: [takeoverWorkflow],
         activities: [implementActivity(step, (_ctx, label) => `w1:${label}`)],
-        workerSessions: true,
         fetch: crashyFetch(),
       },
       async () => {
@@ -241,7 +252,6 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         workerId: `${taskQueue}-w2`,
         workflows: [takeoverWorkflow],
         activities: [implementActivity(step, (_ctx, label) => `w2:${label}`)],
-        workerSessions: true,
       },
       async () => {
         const handle = c.handle<{ first: string; second: string | null; timedOut: boolean }>(wfAllowId);
@@ -260,7 +270,6 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         workerId: `${taskQueue}-w3`,
         workflows: [takeoverWorkflow],
         activities: [implementActivity(step, (_ctx, label) => `w3:${label}`)],
-        workerSessions: true,
         fetch: crashyFetch(),
       },
       async () => {
@@ -284,7 +293,6 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         workerId: `${taskQueue}-w4`,
         workflows: [takeoverWorkflow],
         activities: [implementActivity(step, (_ctx, label) => `w4:${label}`)],
-        workerSessions: true,
       },
       async () => {
         const handle = c.handle<{ first: string; second: string | null; timedOut: boolean }>(wfRefuseId);
@@ -317,7 +325,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
       statusAtEnd = `${session.status}:${Date.parse(session.leaseExpiresAt ?? '') > leased ? 'renewed' : 'not renewed'}`;
       return `done:${label}`;
     });
-    await withWorker({ taskQueue, workflows: [short], activities: [slow], workerSessions: true, activityShutdownGraceMs: 30_000 }, async () => {
+    await withWorker({ taskQueue, workflows: [short], activities: [slow], activityShutdownGraceMs: 30_000 }, async () => {
       await c.start(short, { workflowId: unique('wf-sess-drain'), taskQueue, args: [sessionId] });
       await started;
       // Leaving stops the worker, which waits for the running activity.
@@ -343,7 +351,6 @@ describe('worker sessions against a real Native Server', { skip }, () => {
           }),
           implementActivity(step, (_ctx, label) => `unexpected:${label}`),
         ],
-        workerSessions: true,
       },
       async () => {
         const handle = await c.start(closeThenCallWorkflow, {

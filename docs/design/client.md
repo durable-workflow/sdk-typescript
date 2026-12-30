@@ -105,12 +105,10 @@ workflow, or upserted memo or search attributes before it failed
 A result, query answer or update answer stored by reference
 (`{"codec":"avro","external_payload":…}`) is fetched from
 `/api/external-payloads/v1/{reference_id}`, checked against the reference's
-size and SHA-256 with Web Crypto, and then decoded. With
-`externalPayloads: { offload: true }` (or a `thresholdBytes`), the inputs of
-`start`, `signalWithStart`, signals, queries and updates follow the
-namespace storage policy: large ones are uploaded and sent as references,
-and a request that cannot be sent is refused before anything goes out.
-Offloading is off by default. `client.resolveExternalPayloads(value)`
+size and SHA-256 with Web Crypto, and then decoded. In a
+namespace with external storage, large inputs of `start`, `signalWithStart`,
+signals, queries and updates are uploaded and sent as references,
+and a request that cannot be sent is refused before anything goes out. `client.resolveExternalPayloads(value)`
 inlines the references in any other value, such as a history read for an
 offline replay. Failures are `ExternalPayloadError` with a stable `code`.
 [Payloads](payloads.md) has the rules.

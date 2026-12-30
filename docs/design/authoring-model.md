@@ -215,8 +215,7 @@ The refusal kinds are:
 - `step_never_awaited`
 - `operation_outside_activation`
 - `operation_after_completion`
-- `unsupported_capability`: a session activity on a worker without
-  `workerSessions`, or something the test environment doesn't have
+- `unsupported_capability`: something the test environment doesn't have
 - `unsupported_operation`
 - `unsupported_history_event`
 - `undeclared_signal`: a new wait or handler for a signal that isn't in the

@@ -2,8 +2,8 @@
 // task execution, and graceful shutdown through an AbortSignal.
 //
 // Payloads stored by reference are fetched and verified before a task runs,
-// and large results are stored by reference when `externalPayloads` turns
-// offloading on.
+// and large results are stored by reference in a namespace with external
+// storage.
 //
 // It uses only global `fetch` and Web APIs (AbortController, setTimeout,
 // crypto.randomUUID). The codec runs at the wire boundary: workflow inputs,
@@ -53,7 +53,6 @@ import {
 } from '../workflow/sticky.ts';
 import type {
   HistoryEvent,
-  HostFeature,
   LocalActivityAttemptReport,
   LocalActivityHeartbeatReport,
   LocalActivityReport,
@@ -192,17 +191,15 @@ export interface WorkerOptions extends TransportOptions {
    */
   logger?: WorkerLogger;
   /**
-   * Opts this worker into worker sessions (protocol 1.8+). Pass `true` for
-   * defaults (`maxConcurrentSessions: 10`, no extra capability labels) or an
-   * options object with `capabilities` and/or `maxConcurrentSessions`.
+   * How many worker sessions this worker holds at once (default 10), and the
+   * labels of what its machine offers. Every worker takes sessions.
    */
-  workerSessions?: boolean | WorkerSessionsOptions;
+  workerSessions?: WorkerSessionsOptions;
   /**
    * External payload storage. Task arguments, history payloads, signal and
    * update arguments stored by reference are always fetched and verified.
-   * With `offload` or `thresholdBytes`, large activity results and workflow
-   * command payloads follow the namespace storage policy and are stored by
-   * reference.
+   * Large activity results and workflow command payloads are stored by
+   * reference if the namespace has external storage.
    */
   externalPayloads?: ExternalPayloadOptions;
 }
@@ -1158,8 +1155,8 @@ export class Worker {
   });
   readonly #stickyCapacity: number;
   readonly #stickyTtlSeconds: number;
-  readonly #workerSessionsConfig: NormalizedWorkerSessionsConfig | null;
-  readonly #sessions: WorkerSessionManager | null;
+  readonly #workerSessionsConfig: NormalizedWorkerSessionsConfig;
+  readonly #sessions: WorkerSessionManager;
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
   #registering: Promise<Registration> | null = null;
@@ -1266,7 +1263,7 @@ export class Worker {
       this.#sticky.noteCapacityEviction(evictedRunId);
     });
     this.#workerSessionsConfig = normalizeWorkerSessionsOptions(options.workerSessions);
-    this.#sessions = this.#workerSessionsConfig === null ? null : new WorkerSessionManager(this.#workerSessionsConfig.maxConcurrentSessions);
+    this.#sessions = new WorkerSessionManager(this.#workerSessionsConfig.maxConcurrentSessions);
     this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
   }
 
@@ -1389,7 +1386,7 @@ export class Worker {
       // Activities still run while the worker drains, so their sessions'
       // leases are renewed until the last one has finished.
       const drained = new AbortController();
-      const renewals = this.#sessions === null ? null : this.#sessionRenewalLoop(drained.signal);
+      const renewals = this.#sessionRenewalLoop(drained.signal);
       const failures: unknown[] = [];
       await Promise.all(
         loops.map((loop) =>
@@ -1420,7 +1417,7 @@ export class Worker {
         await this.#deregister();
       } else {
         // The registration belongs to the other process now.
-        this.#sessions?.clear();
+        this.#sessions.clear();
         this.#registration = null;
       }
       rejections?.close();
@@ -1516,11 +1513,6 @@ export class Worker {
     this.#reservesActivities = reservesActivities(objectBlock(objectBlock(info['worker_protocol'])?.['server_capabilities']));
   }
 
-  /** What workflow code can't use on this worker. */
-  #missing(): readonly HostFeature[] {
-    return this.#workerSessionsConfig === null ? ['worker_sessions'] : [];
-  }
-
   #stickyEnabled(): boolean {
     return this.#workflows.size > 0 && this.#stickyCapacity > 0;
   }
@@ -1548,24 +1540,20 @@ export class Worker {
         'activity_cancellation_acknowledgement',
         'memo_upserts',
         'typed_search_attributes',
+        'worker_sessions',
+        ...this.#workerSessionsConfig.capabilities,
         ...(this.#activities.size > 0 && this.#reservesActivities ? [ACTIVITY_DELIVERY] : []),
       ],
+      max_concurrent_worker_sessions: this.#workerSessionsConfig.maxConcurrentSessions,
       workflow_command_contracts: this.#commandContracts(),
       capability_manifest: {
         // A worker that runs workflows can run their local activities.
         local_activities: { supported: this.#workflows.size > 0, minimum_protocol_version: LOCAL_ACTIVITIES_PROTOCOL_VERSION },
-        worker_sessions:
-          this.#workerSessionsConfig !== null
-            ? { supported: true, minimum_protocol_version: WORKER_SESSIONS_PROTOCOL_VERSION }
-            : { supported: false },
+        worker_sessions: { supported: true, minimum_protocol_version: WORKER_SESSIONS_PROTOCOL_VERSION },
         sticky_execution: stickyEnabled ? { supported: true, minimum_protocol_version: STICKY_EXECUTION_PROTOCOL_VERSION } : { supported: false },
         parallel_group_policies: { supported: true, version: 1, policies: ['propagate', 'cancel_remaining', 'settle'] },
       },
     };
-    if (this.#workerSessionsConfig !== null) {
-      (body['capabilities'] as string[]).push('worker_sessions', ...this.#workerSessionsConfig.capabilities);
-      body['max_concurrent_worker_sessions'] = this.#workerSessionsConfig.maxConcurrentSessions;
-    }
     if (stickyEnabled) {
       (body['capabilities'] as string[]).push('sticky_execution', 'sticky_history_suffix');
     }
@@ -1755,7 +1743,7 @@ export class Worker {
     }
     this.#cache.clear();
     this.#sticky.clear();
-    this.#sessions?.clear();
+    this.#sessions.clear();
     const { registrationToken } = await this.#register(signal).catch((error: unknown) => {
       if (registrationRefused(error)) {
         this.#registrationRefusal = error;
@@ -1866,9 +1854,7 @@ export class Worker {
       task_queues: [this.taskQueue],
       active_slots: this.#activeWorkflowTasks + this.#activeActivityTasks,
     };
-    if (this.#sessions !== null) {
-      body['available_worker_session_slots'] = this.#sessions.availableSlots();
-    }
+    body['available_worker_session_slots'] = this.#sessions.availableSlots();
     try {
       await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
     } catch (error) {
@@ -1882,16 +1868,12 @@ export class Worker {
   }
 
   async #sessionRenewalLoop(signal: AbortSignal): Promise<void> {
-    const sessions = this.#sessions;
-    if (sessions === null) {
-      return;
-    }
     while (!signal.aborted) {
       await sleep(WORKER_SESSION_RENEWAL_CHECK_MS, signal);
       if (signal.aborted || this.#registration === null) {
         return;
       }
-      for (const held of sessions.due(Date.now())) {
+      for (const held of this.#sessions.due(Date.now())) {
         if (signal.aborted || this.#registration === null) {
           return;
         }
@@ -1902,7 +1884,7 @@ export class Worker {
 
   async #renewHeldSession(held: HeldWorkerSession, signal: AbortSignal): Promise<void> {
     const registration = this.#registration;
-    if (registration === null || this.#sessions === null) {
+    if (registration === null) {
       return;
     }
     const startedAt = Date.now();
@@ -1960,8 +1942,8 @@ export class Worker {
 
   async #closeHeldSession(held: HeldWorkerSession, reason: string): Promise<void> {
     const registration = this.#registration;
-    if (registration === null || this.#sessions === null) {
-      this.#sessions?.drop(held);
+    if (registration === null) {
+      this.#sessions.drop(held);
       return;
     }
     const timeout = new AbortController();
@@ -1993,11 +1975,7 @@ export class Worker {
   }
 
   async #closeAllHeldSessions(): Promise<void> {
-    const sessions = this.#sessions;
-    if (sessions === null) {
-      return;
-    }
-    for (const held of sessions.all()) {
+    for (const held of this.#sessions.all()) {
       await this.#closeHeldSession(held, 'worker_shutdown');
     }
   }
@@ -2359,7 +2337,6 @@ export class Worker {
       await this.#resolvePayloads(task, ['workflow_arguments', 'query_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
-        missing: this.#missing(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
         startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
@@ -2430,7 +2407,6 @@ export class Worker {
       await this.#resolvePayloads(task, ['workflow_arguments', 'update_arguments', 'history_events']);
       run = new WorkflowRun(definition, {
         input: decodeArguments(task.workflow_arguments, { longs }),
-        missing: this.#missing(),
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
         startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
@@ -2724,7 +2700,6 @@ export class Worker {
     const longs = this.#options.longs ?? 'number';
     return new WorkflowRun(definition, {
       input: decodeArguments(task.arguments, { longs }),
-      missing: this.#missing(),
       decodePayload: (payload) => fromEnvelope(payload, { longs }),
       workflowId: task.workflow_id,
       runId: task.run_id,
@@ -3191,9 +3166,6 @@ export class Worker {
    * children and continue-as-new.
    */
   async #offloadCommands(body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
-    if (!this.#payloads.offloads) {
-      return;
-    }
     const slots: PayloadSlot[] = [];
     for (const command of commands) {
       switch (command['type']) {
@@ -3612,11 +3584,11 @@ export class Worker {
     }
     // The claim admitted the session, so it is held from here on, even when
     // the attempt fails before its function runs.
-    const claimedSession = this.#sessions === null ? null : parseClaimedWorkerSession(task.worker_session);
-    const heldSession = this.#sessions === null ? null : this.#sessions.begin(claimedSession, this.workerId);
+    const claimedSession = parseClaimedWorkerSession(task.worker_session);
+    const heldSession = this.#sessions.begin(claimedSession, this.workerId);
     let sessionEnded = false;
     const finishSession = async (): Promise<void> => {
-      if (sessionEnded || heldSession === null || this.#sessions === null) {
+      if (sessionEnded || heldSession === null) {
         return;
       }
       sessionEnded = true;
@@ -3670,7 +3642,7 @@ export class Worker {
         return resume.checkpoint;
       },
       closeWorkerSession: (reason?: string): void => {
-        if (this.#sessions === null || heldSession === null) {
+        if (heldSession === null) {
           throw new NoWorkerSessionError();
         }
         let normalizedReason: string | undefined;
@@ -3803,7 +3775,7 @@ export class Worker {
   async #offloadActivityResult(task: ActivityTask, body: Record<string, unknown>): Promise<boolean> {
     this.#reported.add(task);
     try {
-      if (task.namespace !== undefined && task.namespace.toLowerCase() !== this.#transport.namespace.toLowerCase() && this.#payloads.offloads) {
+      if (task.namespace !== undefined && task.namespace.toLowerCase() !== this.#transport.namespace.toLowerCase()) {
         throw new ExternalPayloadError('upload activity result', 'external_payload_completion_invalid', `the activity claim names namespace ${task.namespace}, not this worker's`);
       }
       await this.#deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, { taskId: task.task_id, activityType: task.activity_type }, () =>
@@ -3835,7 +3807,7 @@ export class Worker {
   #stopActivityForReason(controller: AbortController, heldSession: HeldWorkerSession | null, reason: string, fallbackMessage: string): void {
     if (SESSION_LOST_REASONS.has(reason)) {
       if (heldSession !== null) {
-        this.#sessions?.drop(heldSession);
+        this.#sessions.drop(heldSession);
       }
       this.#stopActivity(controller, 'session_lost', `the activity worker session was lost (${reason})`);
       return;

@@ -102,13 +102,14 @@ A failed read fails the work, not the run:
 
 ### Writing
 
-Writing is off by default: every payload stays inline, as in Go. The
-`externalPayloads` option of `Client` and `Worker` turns it on:
+`Client` and `Worker` store large payloads by reference in every namespace that
+has external storage, as in PHP, Python and Rust. In a namespace without storage
+every payload stays inline, and the Server refuses what is too large. Both read
+the namespace's policy from `GET /api/cluster/info`, at most once a minute and
+only before a request that carries a payload. A threshold of its own takes the
+place of the namespace's `threshold_bytes`:
 
 ```ts
-const client = new Client({ endpoint, token, externalPayloads: { offload: true } });
-const worker = new Worker({ endpoint, token, taskQueue, workflows, activities, externalPayloads: { offload: true } });
-// Or with a threshold of its own, in place of the namespace's threshold_bytes:
 new Client({ endpoint, token, externalPayloads: { thresholdBytes: 64 * 1024 } });
 ```
 
@@ -128,9 +129,8 @@ them, following the Go, PHP and Rust SDKs:
    requests and activity results, and
    `limits.max_workflow_task_completion_bytes` for a workflow-task
    completion or scope checkpoint.
-4. When the namespace has no configured storage and everything fits,
-   nothing changes. A payload that must be stored without available storage
-   is refused with `external_payload_unavailable`. Nothing falls back to
+4. A payload that must be stored while the storage isn't available is
+   refused with `external_payload_unavailable`. Nothing falls back to
    inline, and on any refusal every payload keeps its inline envelope.
 
 The body is measured with each stored payload replaced by a reference of its

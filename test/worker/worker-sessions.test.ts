@@ -318,7 +318,7 @@ describe('Worker session registration, renewal, close and limits', () => {
       return 'done';
     });
     server.activityTasks.push(sessionTask('drain', 'sess.work'));
-    await running(createWorker(server, { activities: [activity], workerSessions: true, activityShutdownGraceMs: 10_000 }), async (stop) => {
+    await running(createWorker(server, { activities: [activity], activityShutdownGraceMs: 10_000 }), async (stop) => {
       await started;
       const stopping = stop();
       const before = server.calls('/worker/sessions/sess-drain/heartbeat').length;
@@ -336,7 +336,7 @@ describe('Worker session registration, renewal, close and limits', () => {
     const server = new FakeServer();
     withSessionsClusterInfo(server, true);
     server.activityTasks.push(sessionTask('unknown', 'sess.not-registered'));
-    await running(createWorker(server, { workerSessions: true }), async (stop) => {
+    await running(createWorker(server), async (stop) => {
       await server.until('/at-unknown/fail');
       await stop();
       assert.equal(server.calls('/worker/sessions/sess-unknown').filter((call) => call.method === 'DELETE').length, 1);
@@ -386,7 +386,7 @@ describe('Worker session registration, renewal, close and limits', () => {
       },
     );
 
-    await running(createWorker(server, { activities: [activity], workerSessions: true }), async () => {
+    await running(createWorker(server, { activities: [activity] }), async () => {
       await server.until('/at-plain-1/complete');
       await server.until('/at-close-1/complete');
       assert.equal(plainThrewNoSession, true);
@@ -428,7 +428,7 @@ describe('Worker session registration, renewal, close and limits', () => {
       },
     });
 
-    await running(createWorker(server, { activities: [activity], workerSessions: true }), async () => {
+    await running(createWorker(server, { activities: [activity] }), async () => {
       await server.until('/at-lost-1/heartbeat');
       await new Promise((resolve) => setTimeout(resolve, 40));
       assert.equal(stopReason, 'session_lost');

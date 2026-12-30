@@ -2,7 +2,7 @@
 // place of an inline `blob`. The namespace runtime stores the encoded bytes
 // (the base64 text of the Avro frame) and hands out a reference with their
 // size and SHA-256. The SDK fetches and verifies the bytes before it decodes
-// them, and uploads large encoded payloads when offloading is turned on.
+// them, and uploads large encoded payloads in a namespace with external storage.
 //
 // It follows the Server's `runtime_external_payload_transport` capability
 // and the namespace storage policy in `GET /api/cluster/info`, as the Go,
@@ -64,20 +64,9 @@ export interface ExternalPayloadEnvelope {
 /** Options for external payload storage: the `externalPayloads` option of the client and the worker. */
 export interface ExternalPayloadOptions {
   /**
-   * Store large payloads by reference (default false, which keeps every
-   * payload inline). When true, an encoded payload larger than the
-   * namespace's `threshold_bytes`, or one that would push its request over
-   * the Server's body limit, is uploaded and sent as a reference. The
-   * request is refused, before anything is sent, with
-   * `external_payload_oversized`, `payload_too_large` or
-   * `external_payload_unavailable` when it cannot be sent; it never falls
-   * back to inline.
-   */
-  offload?: boolean;
-  /**
-   * Store every encoded payload larger than this many bytes by reference,
-   * in place of the namespace's `threshold_bytes`. Setting it turns
-   * offloading on.
+   * Store every encoded payload larger than this many bytes by reference
+   * (default: the namespace's `threshold_bytes`). It matters only in a
+   * namespace with external storage.
    */
   thresholdBytes?: number;
   /** The most bytes of fetched payloads kept for reuse (default 16 MiB; 0 keeps none). */
@@ -549,7 +538,6 @@ async function eachLimited<T>(items: readonly T[], limit: number, run: (item: T)
  */
 export class ExternalPayloads {
   readonly #transport: HttpTransport;
-  readonly #offload: boolean;
   readonly #threshold: number | undefined;
   readonly #cache: BlobCache;
   readonly #inflight = new Map<string, Promise<string>>();
@@ -566,14 +554,8 @@ export class ExternalPayloads {
     }
     this.#transport = transport;
     this.#threshold = options.thresholdBytes;
-    this.#offload = options.offload === true || options.thresholdBytes !== undefined;
     this.#cache = new BlobCache(options.cacheBytes ?? DEFAULT_CACHE_BYTES);
     this.#now = now;
-  }
-
-  /** Whether large payloads are stored by reference. */
-  get offloads(): boolean {
-    return this.#offload;
   }
 
   /** The Server's external payload policy, read at most once a minute. */
@@ -727,23 +709,21 @@ export class ExternalPayloads {
    * request limit, or the workflow-task completion limit. It follows the
    * Go, PHP and Rust SDKs:
    *
+   * 0. In a namespace without storage nothing changes, and the Server
+   *    refuses what is too large.
    * 1. A payload larger than the storage maximum is refused
    *    (`external_payload_oversized`).
    * 2. Every payload larger than the threshold, or than the per-payload
    *    request limit, is stored.
    * 3. While the body is over its limit, the largest remaining payload is
    *    stored too; if none is left, `payload_too_large`.
-   * 4. When storage is not configured and everything fits, nothing changes.
-   *    A payload that must be stored without available storage is refused
-   *    (`external_payload_unavailable`). Nothing falls back to inline.
+   * 4. A payload that must be stored while the storage isn't available is
+   *    refused (`external_payload_unavailable`). Nothing falls back to inline.
    *
    * Nothing is uploaded until the plan fits. On failure every slot keeps its
    * inline envelope.
    */
   async offload(body: unknown, slots: readonly PayloadSlot[], limit: 'request' | 'completion', owner: UploadOwner): Promise<void> {
-    if (!this.#offload) {
-      return;
-    }
     const operation = 'store external payload';
     const candidates = slots
       .map((slot) => ({ slot, original: slot.holder[slot.key], blob: inlineBlob(slot.holder[slot.key]) }))
@@ -753,6 +733,9 @@ export class ExternalPayloads {
       return;
     }
     const policy = await this.policy();
+    if (!policy.configured) {
+      return;
+    }
     if (candidates[0]!.blob.length > policy.maxBytes) {
       throw new ExternalPayloadError(operation, 'external_payload_oversized', `an encoded payload of ${candidates[0]!.blob.length} bytes is larger than the Server's limit of ${policy.maxBytes}`);
     }
@@ -760,16 +743,13 @@ export class ExternalPayloads {
     const perPayload = policy.requestBytes;
     const threshold = this.#threshold ?? policy.threshold;
     const size = (): number => utf8Length(JSON.stringify(body));
-    if (!policy.configured && candidates[0]!.blob.length <= perPayload && size() <= bodyLimit) {
-      return;
-    }
     try {
       const selected = selectForReference(candidates, threshold, perPayload, size, bodyLimit);
       if (selected === 0) {
         return;
       }
       if (!policy.available || !policy.uploadable) {
-        throw new ExternalPayloadError(operation, 'external_payload_unavailable', 'a payload must be stored by reference, but the namespace has no available external payload storage', { retryable: true });
+        throw new ExternalPayloadError(operation, 'external_payload_unavailable', 'a payload must be stored by reference, but the external payload storage of the namespace is not available', { retryable: true });
       }
       await this.#storeByReference(candidates.slice(0, selected), owner);
     } catch (error) {
