@@ -15,6 +15,10 @@
   step had ended. A return, an error and continue-as-new all did this.
 - **`WorkflowTestEnvironment` shows that cancellation too,** because it now records a scope, a checkpoint
   and a delivery while the task runs, as a Server does.
+- **A run no longer stands still for good after a value with more than 1,048,576 values and map keys.**
+  The worker sent it, for example as the result of an activity, and then couldn't read it back from
+  history. Now the encoder refuses it with `avro_value_limit_exceeded`, so the activity or the workflow
+  task fails instead.
 
 ## 0.10.0 - 2026-12-30
 

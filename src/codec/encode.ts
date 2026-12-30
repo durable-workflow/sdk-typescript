@@ -27,7 +27,7 @@ import {
   isWellFormed,
   utf8Bytes,
 } from './frame.ts';
-import { MAX_DEPTH } from './limits.ts';
+import { DEFAULT_MAX_VALUES, MAX_DEPTH } from './limits.ts';
 import { doubleOf } from './value.ts';
 
 const objectPrototype = Object.prototype;
@@ -89,7 +89,8 @@ function describe(prototype: object): string {
  *   order.
  *
  * Every other value is refused with a {@link CodecError} whose `code` names
- * the reason.
+ * the reason. So is one that a worker couldn't read back: with more than
+ * 1,048,576 values and map keys, or nested more than 1,024 levels deep.
  */
 export function encodeValue(value: unknown): Uint8Array {
   const writer = new ByteWriter();
@@ -97,9 +98,15 @@ export function encodeValue(value: unknown): Uint8Array {
   const stack: Container[] = [];
   const open = new Set<object>();
   let current: unknown = value === undefined ? null : value;
+  // Counted as the decoder does: every value and every map key.
+  let values = 1;
   for (;;) {
     const container = writeValue(writer, current, stack, open);
     if (container !== null) {
+      values += container.items.length * (container.keys === null ? 1 : 2);
+      if (values > DEFAULT_MAX_VALUES) {
+        throw new CodecError('avro_value_limit_exceeded', `a payload holds at most ${DEFAULT_MAX_VALUES} values and map keys`, pathOf(stack));
+      }
       stack.push(container);
       open.add(container.object);
     }

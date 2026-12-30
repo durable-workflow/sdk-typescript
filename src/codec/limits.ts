@@ -1,7 +1,10 @@
 // Decode limits shared by every Durable Workflow SDK; see "Decode limits" in
 // docs/architecture/polyglot-codec-roundtrip.md (durable-workflow/workflow).
 
-/** Default limit on the values one binary payload decodes to. It can be raised or lowered. */
+/**
+ * Default limit on the values one binary payload decodes to. It can be raised
+ * or lowered. The encoder always keeps the default, since workers read with it.
+ */
 export const DEFAULT_MAX_VALUES = 1_048_576;
 
 /**
