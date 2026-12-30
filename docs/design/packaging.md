@@ -293,16 +293,17 @@ downloaded tarball without them. It lists every problem and exits 1 unless:
   it again (`the candidate run's artifact is missing or expired`).
 
 After the release is published, record its set from the npm tarball with
-`run.sh OUTPUT <version> <predecessor>`, retain it in `.github`, add its
-receipts under `conformance/receipts/<version>/release-replay/` and move
-`corpus_revision` to the commit that retained it, as the
+`run.sh OUTPUT <version> <predecessor>` and retain it in `.github`. Then move
+`corpus_revision` to the commit that retained it, and the predecessor's Server to
+the one it was recorded on, as the
 [release comparison](../../scripts/conformance/release_replay/README.md)
-describes. The receipts of the decode-recovery and worker-lifecycle checks of
-the npm tarball go next to them, and the previous release's receipts are
-removed. `scripts/receipts.ts` says which cases each receipt must have. The
-unit tests fail while the last release's receipts are incomplete or an older
-release still has some, so the next release can't be prepared before the last
-one has its receipts.
+describes. The next candidate is compared with this set, and its run fails while
+the set isn't there.
+
+Nothing else is recorded after publishing. The candidate run has already made the
+comparison and the decode-recovery check with the same bytes, and the worker
+lifecycle check runs on every pull request that changes `src/`. Only `release.yml`
+reads the candidate receipt, so the pull request for the next version removes it.
 
 On every change, the CI `Publish dry run` job packs the package with an
 unpublishable prerelease version (npm refuses a dry run over the published
