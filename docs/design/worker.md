@@ -4,6 +4,24 @@ The worker connects the replay engine (see [authoring-model.md](authoring-model.
 to a Native Server over worker protocol 1.20. It follows the same protocol
 choices as the Go and Rust SDKs.
 
+## Modules
+
+`Worker` in `src/worker/worker.ts` has the options, the polls and the
+shutdown. Its parts share a `WorkerContext` (`context.ts`):
+
+| Module | What it does |
+| --- | --- |
+| `registration.ts` | Registers the worker, sends its heartbeats and replaces a lost registration |
+| `workflow-tasks.ts` | Runs workflow tasks and sends their steps |
+| `warm-runs.ts` | Loads a task's history and keeps runs in memory between their tasks |
+| `workflow-code.ts` | Runs workflow code, and fails its run if it leaves a rejected promise behind |
+| `query-tasks.ts` | Answers queries and checks updates before the Server accepts them |
+| `local-activities.ts` | Runs local activities inside a workflow task |
+| `activity-tasks.ts` | Confirms and runs activities, renews their leases and reports their outcomes |
+| `session-leases.ts` | Renews and closes worker sessions |
+| `claims.ts` | Knows when a task's lease ends, and repeats a request about it until then |
+| `answers.ts` | Says what a failed request means: send it again, give up or register again |
+
 ## Portability
 
 `src/transport`, `src/worker` and `src/client` use only global `fetch`,
