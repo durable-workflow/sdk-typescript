@@ -1312,8 +1312,10 @@ describe("A scope's delivery that waits for a child to stop", () => {
   const update = defineUpdate<[], number>('test.add');
   const flow = defineWorkflow(
     'test.owed',
-    async (ctx) => {
-      ctx.setUpdateHandler(update, () => 1);
+    async (ctx, handles: boolean) => {
+      if (handles) {
+        ctx.setUpdateHandler(update, () => 1);
+      }
       return ctx.cancellationScope(async (scope) => scope.sleep(600)).catch(() => 'stopped');
     },
     { updates: [update] },
@@ -1328,22 +1330,25 @@ describe("A scope's delivery that waits for a child to stop", () => {
     ['UpdateAccepted', { update_id: 'u1', update_name: 'test.add', arguments: encodeArguments([]) }],
     ['UpdateApplied', { update_id: 'u1', update_name: 'test.add', arguments: encodeArguments([]), sequence: 3 }],
   ];
-  for (const [name, events, waits] of [
-    ['gives the task back', scope, false],
-    ["keeps a task that owes an update's answer, which the Server doesn't take back", [...scope, ...added], true],
+  for (const [name, events, handles, waits] of [
+    ['gives the task back', scope, true, false],
+    ["gives the task back once it has sent an update's answer", [...scope, ...added], true, false],
+    ["keeps a task whose update has no handler yet, which the Server doesn't take back without an answer", [...scope, ...added], false, true],
   ] as const) {
     test(name, async () => {
       const server = new FakeServer();
       const pending = (): Answer => outage(409, { reason: 'cancellation_scope_child_completion_not_established' });
       script(server, '/cancellation-scopes/prepare', pending, pending, () => ({ status: 200, body: { prepared: true, delivered: false } }));
       server.handlers.set('/cancellation-scopes/deliver', () => ({ status: 200, body: { prepared: true, delivered: true } }));
-      server.workflowTasks.push({ ...workflowTask({ run: 'r1', type: flow.name, arguments: encodeArguments([]), events: [...events] }), lease_expires_at: inMs(60_000) });
+      server.handlers.set('/cancellation-scopes/checkpoint', () => ({ status: 200, body: { checkpointed: true } }));
+      server.workflowTasks.push({ ...workflowTask({ run: 'r1', type: flow.name, arguments: encodeArguments([handles]), events: [...events] }), lease_expires_at: inMs(60_000) });
       const { subject } = worker(server, { workflows: [flow] });
       await running(subject, async () => {
         await server.until(waits ? '/cancellation-scopes/deliver' : '/fail', 1, 6_000);
       });
       assert.equal(server.calls('/cancellation-scopes/prepare').length, waits ? 3 : 1);
       assert.equal(server.calls('/cancellation-scopes/deliver').length, waits ? 1 : 0);
+      assert.equal(server.calls('/cancellation-scopes/checkpoint').length, events.length > scope.length && handles ? 1 : 0);
     });
   }
 });

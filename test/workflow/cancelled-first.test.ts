@@ -90,15 +90,15 @@ for (const mode of ['warm', 'cold'] as const) {
         let ran = 0;
         const { results } = await drive(
           workflow(wait, (ctx) => ctx.sideEffect(() => ++ran)),
-          [() => undefined, (h) => h.complete(3, 'ok'), (h) => h.complete(4, 'ok')],
+          [(h) => h.complete(3, 'ok'), (h) => h.complete(4, 'ok')],
           undefined,
           mode,
           (h) => h.requestRunCancellation(),
         );
-        // The side effect goes first by itself; the next task delivers.
-        assert.deepEqual(names(results[0]?.steps ?? []), ['record_side_effect']);
-        assert.deepEqual(results[1]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 2, ...boundary });
-        assert.equal(results[3]?.outcome === 'failed' ? results[3].failure.type : JSON.stringify(results[3]), 'CancelledError');
+        // The side effect goes first, in a checkpoint.
+        assert.deepEqual(names(results[0]?.steps ?? []), ['cancellation-scopes/checkpoint', 'deliver-cancellation', 'schedule_activity']);
+        assert.deepEqual(results[0]?.steps[1], { kind: 'route', route: 'deliver-cancellation', sequence: 2, ...boundary });
+        assert.equal(results[2]?.outcome === 'failed' ? results[2].failure.type : JSON.stringify(results[2]), 'CancelledError');
         assert.equal(ran, 1);
       });
     }
@@ -108,15 +108,14 @@ for (const mode of ['warm', 'cold'] as const) {
       test(`${kind}: after a condition that is true at once`, async () => {
         const { results } = await drive(
           workflow(wait, (ctx) => ctx.condition('true', () => true)),
-          [() => undefined, (h) => h.complete(3, 'ok'), (h) => h.complete(4, 'ok')],
+          [(h) => h.complete(3, 'ok'), (h) => h.complete(4, 'ok')],
           undefined,
           mode,
           (h) => h.requestRunCancellation(),
         );
-        // Nothing starts beside the condition; the next task delivers.
-        assert.deepEqual(names(results[0]?.steps ?? []), ['open_condition_wait', 'resolve_condition_wait']);
-        assert.deepEqual(results[1]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 2, ...boundary });
-        assert.equal(results[3]?.outcome === 'failed' ? results[3].failure.type : JSON.stringify(results[3]), 'CancelledError');
+        assert.deepEqual(names(results[0]?.steps ?? []), ['cancellation-scopes/checkpoint', 'deliver-cancellation', 'schedule_activity']);
+        assert.deepEqual(results[0]?.steps[1], { kind: 'route', route: 'deliver-cancellation', sequence: 2, ...boundary });
+        assert.equal(results[2]?.outcome === 'failed' ? results[2].failure.type : JSON.stringify(results[2]), 'CancelledError');
       });
     }
 
@@ -127,14 +126,13 @@ for (const mode of ['warm', 'cold'] as const) {
           await ctx.sleep(600);
           await work;
         }),
-        [() => undefined],
+        [],
         undefined,
         mode,
         (h) => h.requestRunCancellation(),
       );
-      assert.deepEqual(names(results[0]?.steps ?? []), ['schedule_activity']);
-      assert.deepEqual(names(results[1]?.steps ?? []), ['deliver-cancellation', 'schedule_activity']);
-      assert.equal((results[1]?.steps[0] as { sequence: number }).sequence, 2);
+      assert.deepEqual(names(results[0]?.steps ?? []), ['cancellation-scopes/checkpoint', 'deliver-cancellation', 'schedule_activity']);
+      assert.equal((results[0]?.steps[1] as { sequence: number }).sequence, 2);
     });
 
     test('a side effect held from an earlier task does not hold back a delivery at an open wait', async () => {
@@ -155,8 +153,8 @@ for (const mode of ['warm', 'cold'] as const) {
         undefined,
         mode,
       );
-      assert.deepEqual(names(results[2]?.steps ?? []), ['deliver-cancellation', 'record_side_effect', 'schedule_activity']);
-      assert.equal((results[2]?.steps[0] as { sequence: number }).sequence, 1);
+      assert.deepEqual(names(results[2]?.steps ?? []), ['cancellation-scopes/checkpoint', 'deliver-cancellation', 'schedule_activity']);
+      assert.equal((results[2]?.steps[1] as { sequence: number }).sequence, 1);
       assert.equal(results[3]?.outcome === 'completed' ? results[3].result : JSON.stringify(results[3]), 'cleaned up');
     });
   });

@@ -1,7 +1,7 @@
 // A task that got an update delivers a cancellation, and the Server takes the
 // task back before it ends, for example because the run was cancelled in
-// between. History then has the update and the delivery, and no answer. The next
-// attempt has to answer the update, or the Server refuses it each time (#216).
+// between. The answer goes out before the delivery, so the Server has it, and the
+// next attempt goes on from there (#216).
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -51,9 +51,13 @@ describe('a task that is offered again after it delivered a cancellation', () =>
         const run = new WorkflowRun(definition as never, options());
         const first = await run.activate(structuredClone(history.events), start, stubRoutes());
         run.dispose();
-        assert.ok(first.steps.some((step) => step.kind === 'command' && step.command['type'] === 'complete_update'), JSON.stringify(first.steps));
-        // The Server has the delivery of this attempt, and nothing else.
-        history.record(first.steps.filter((step) => step.kind === 'route' && step.route === 'cancellation-scopes/deliver'));
+        const recorded = first.steps.flatMap((step) => (step.kind === 'route' ? [step] : []));
+        assert.deepEqual(
+          recorded.map((step) => [step.route, step.route === 'cancellation-scopes/checkpoint' ? step.commands.map(({ command }) => [command.type, command['result']]) : null]),
+          [['cancellation-scopes/checkpoint', [['complete_update', 5]]], ['cancellation-scopes/deliver', null]],
+        );
+        // The Server has the routes of this attempt, and nothing else.
+        history.record(recorded);
         if (cancelled) {
           history.requestRunCancellation('stop');
         }
@@ -62,8 +66,8 @@ describe('a task that is offered again after it delivered a cancellation', () =>
         const second = await again.activate(structuredClone(history.events), undefined, stubRoutes());
         again.dispose();
         assert.deepEqual(
-          second.steps.flatMap((step) => (step.kind === 'command' ? [step.command['type'], step.command['type'] === 'complete_update' ? step.command['result'] : null] : [])),
-          ['complete_update', 5, 'schedule_activity', null],
+          second.steps.map((step) => (step.kind === 'command' ? step.command['type'] : step.route)),
+          ['schedule_activity'],
           JSON.stringify(second),
         );
       });

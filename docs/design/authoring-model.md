@@ -576,9 +576,14 @@ cancelled. The delivery takes the step's place:
   `parallel` boundary with its member count as `sequence_span`. The delivery
   still takes one sequence, so the first cleanup step comes right after it.
   Go counts the same way; PHP, Python and Rust count every member.
-- Steps before it in the same task, such as a side effect or a call that isn't
-  awaited, are sent first, by themselves. Native then offers another task for
-  the delivery.
+- Steps before it in the same task, such as a side effect, a call that isn't
+  awaited or the answer to an update, go first, in a checkpoint. The same task
+  then delivers.
+- If other steps follow the one that the workflow waits for, all of them have
+  their sequences already. So all are sent, and the delivery is at the started step.
+- A service call in that checkpoint can end with its admission. The task reads
+  that from history before it delivers, because nothing can be delivered at a
+  step that has ended.
 
 After the delivery, the cleanup can use every step
 (https://github.com/durable-workflow/server/issues/2073). The deadline is its only
@@ -688,8 +693,8 @@ in the Server). A task then runs in this order:
   when it named the condition. An outcome recorded while the task ran stands
   between the two, and replay goes on from the condition first, as the task did.
 - If a cancellation of the run is requested, a true condition is still recorded,
-  by itself, and so is a local activity. The next task delivers the cancellation
-  in place of the next step.
+  in a checkpoint, and so is a local activity. The same task then delivers the
+  cancellation in place of the next step.
 
 ## Waits as combinator members
 

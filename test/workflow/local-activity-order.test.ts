@@ -151,9 +151,9 @@ for (const mode of ['warm', 'cold'] as const) {
             await body(ctx);
             await ctx.sleep(60);
           },
-          { script: [() => undefined, () => undefined], during: cancel },
+          { script: [() => undefined], during: cancel },
         );
-        assert.deepEqual(results.map(sent), [['1 record_local_activity'], ['2 open_condition_wait', '2 resolve_condition_wait'], ['deliver-cancellation', '4 schedule_activity']]);
+        assert.deepEqual(results.map(sent), [['1 record_local_activity'], ['cancellation-scopes/checkpoint', 'deliver-cancellation', '4 schedule_activity']]);
         assert.deepEqual(live(), ['cancelled']);
         assert.equal(ran(), 1);
       });
@@ -207,13 +207,10 @@ for (const mode of ['warm', 'cold'] as const) {
             });
             await started.step;
           },
-          { script: [(h) => (cancel(h), h.fire(1)), () => undefined] },
+          { script: [(h) => (cancel(h), h.fire(1))] },
         );
         assert.deepEqual(live(), ['near', 'cancelled']);
-        assert.deepEqual(results.slice(1).map(sent), [
-          [kind === 'timer' ? '2 start_timer' : '2 schedule_activity', '3 record_local_activity'],
-          ['deliver-cancellation', '4 schedule_activity'],
-        ]);
+        assert.deepEqual(results.slice(1).map(sent), [['cancellation-scopes/checkpoint', 'deliver-cancellation', '4 schedule_activity']]);
         assert.equal(ran(), 1);
       });
     }
@@ -233,10 +230,10 @@ for (const mode of ['warm', 'cold'] as const) {
           });
           await started.step;
         },
-        { script: [(h) => (cancel(h), h.fire(1)), () => undefined] },
+        { script: [(h) => (cancel(h), h.fire(1))] },
       );
       assert.deepEqual(live(), ['near', 'cancelled']);
-      assert.deepEqual(sent(results[1]), ['2 start_timer', '3 start_timer', '4 record_local_activity']);
+      assert.deepEqual(sent(results[1]), ['cancellation-scopes/checkpoint', 'deliver-cancellation', '5 schedule_activity']);
     });
   });
 }
@@ -381,10 +378,9 @@ describe('what happens while a local activity runs', () => {
     return live;
   }
 
-  // The task that opens a scope delivers the cancellation itself, and doesn't know that the step has ended.
-  // Without a scope, the next task goes on, and that one knows.
-  for (const [place, expected] of [['a scope', 'cancelled'], ['the workflow itself', 'done']] as const) {
-    test(`a step ends that the cancelled run then awaits in ${place}: it is ${expected} there, also in a replay`, async () => {
+  // The task that ran the local activity delivers the cancellation, and doesn't know that the step has ended.
+  for (const place of ['a scope', 'the workflow itself']) {
+    test(`a step ends that the cancelled run then awaits in ${place}: it is cancelled there, also in a replay`, async () => {
       const live = await play(
         async (ctx, say) => {
           const step = ctx.activity(work, 'started');
@@ -402,7 +398,7 @@ describe('what happens while a local activity runs', () => {
         },
         { script: [(h) => (cancel(h), h.fire(2)), () => undefined], during: (h) => h.complete(1, 'done') },
       );
-      assert.deepEqual(live, [expected]);
+      assert.deepEqual(live, ['cancelled']);
     });
   }
 

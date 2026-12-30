@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-30
+
+This version needs Durable Workflow Server 3.82.0 or later. Let the open runs finish, stop the
+workers, update the Server, then start the workers with this version.
 
 ### Removed
 
@@ -13,6 +16,14 @@
   `externalPayloads: { offload: true }`. Delete them from your code, because every worker and client now
   works that way. `workerSessions` still takes `maxConcurrentSessions` (default 10) and `capabilities`,
   and `externalPayloads` still takes `thresholdBytes` and `cacheBytes`.
+
+### Changed
+
+- **A cancellation arrives one workflow task sooner** if the workflow has just started other steps, for
+  example a side effect. The task sends them and delivers the cancellation itself. Before, the next one did.
+- **A step that ends while the task runs no longer hides a cancellation.** If the workflow then waits
+  for that step, it gets the cancellation instead of the step's result. In a cancellation scope this
+  was already so.
 
 ### Fixed
 
@@ -27,6 +38,8 @@
 - **A local activity could run twice behind a condition that ended a race.** That happened if the
   same task cancelled a scope or the losers of a race, sent a signal to another workflow or called a
   service before the activity, and another member of the race ended while the activity ran.
+- **A race's loser that ends just before it is cancelled no longer fails the workflow task.** If the same
+  task then delivered a cancellation, it reported nondeterminism although nothing had changed.
 - **A cancellation scope can open behind every step.** Behind a signal to another workflow or a service
   call in the same task it was refused with `unsupported_operation`. So was the next step in a cancelled
   scope, if the workflow had just opened a second scope there and cancelled that one too.
