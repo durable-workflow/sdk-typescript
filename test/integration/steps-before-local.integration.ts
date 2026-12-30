@@ -1,7 +1,7 @@
-// A task ends a condition of a race, takes a step that only the end of a task
-// can send, and runs a local activity. Meanwhile the other member of the race
-// ends. The Server refused the task then, whose activity had run already, and
-// the next task ran it a second time.
+// A task ends a condition of a race, takes another step before or after that,
+// and runs a local activity. Meanwhile the other member of the race ends. The
+// Server refused the task then, whose activity had run already, and the next
+// task ran it a second time.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -20,9 +20,12 @@ const child = defineWorkflow('it.behind.child', async (ctx) => void (await ctx.w
 
 const flow = defineWorkflow(
   'it.behind.flow',
-  async (ctx, step: string) => {
+  async (ctx, step: string, inHandler: boolean) => {
     let gone = false;
     ctx.setSignalHandler(go, () => {
+      if (inHandler) {
+        take();
+      }
       gone = true;
     });
     let other: ScopeContext | undefined;
@@ -32,25 +35,35 @@ const flow = defineWorkflow(
     });
     const earlier = ctx.race({ quick: ctx.activity(quick), limit: ctx.sleep(600) });
     await earlier;
+    const take = (): void => {
+      if (step === 'scope.cancel') {
+        other?.cancel('enough');
+      } else if (step === 'cancelLosers') {
+        earlier.cancelLosers().ignore();
+      } else if (step === 'signalExternalWorkflow') {
+        ctx.signalExternalWorkflow(`${ctx.workflowId}-nobody`, note).ignore();
+      } else if (step === 'startServiceOperation') {
+        ctx.startServiceOperation(missing).ignore();
+      }
+    };
     const { key } = await ctx.race({ child: ctx.child(child, { workflowId: `${ctx.workflowId}-child` }), gone: ctx.condition('gone', () => gone) });
-    if (step === 'scope.cancel') {
-      other?.cancel('enough');
-    } else if (step === 'cancelLosers') {
-      earlier.cancelLosers().ignore();
-    } else if (step === 'signalExternalWorkflow') {
-      ctx.signalExternalWorkflow(`${ctx.workflowId}-nobody`, note).ignore();
-    } else if (step === 'startServiceOperation') {
-      ctx.startServiceOperation(missing).ignore();
+    if (!inHandler) {
+      take();
     }
     return `${key}, ${await ctx.localActivity(charge)}`;
   },
   { signals: [go] },
 );
 
-describe('a local activity behind a step that only the end of a task can send', { skip }, () => {
+describe('a local activity behind the end of a condition and another step', { skip }, () => {
   for (const step of ['none', 'scope.cancel', 'cancelLosers', 'signalExternalWorkflow', 'startServiceOperation']) {
-    for (const stickyCacheSize of [100, 0]) {
-      test(`${step}, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
+    for (const [inHandler, stickyCacheSize] of [
+      [false, 100],
+      [false, 0],
+      [true, 100],
+      [true, 0],
+    ] as const) {
+      test(`${step} ${inHandler ? 'before' : 'behind'} the condition's end, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
         const taskQueue = unique('behind');
         const { failed, logger } = failedTasks();
         let runId = '';
@@ -68,7 +81,7 @@ describe('a local activity behind a step that only the end of a task can send', 
           }),
         ];
         await withWorker({ taskQueue, workflows: [flow, child], activities, stickyCacheSize, logger }, async () => {
-          const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [step] });
+          const handle = await client().start(flow, { workflowId: taskQueue, taskQueue, args: [step, inHandler] });
           runId = String(handle.runId);
           await eventually(async () => ((await types()).includes('ChildRunStarted') ? true : undefined), 10_000).catch(async (error) => assert.fail(`${error} ${failed.join(' ')} ${(await types()).join(' ')}`));
           await handle.signal(go);
