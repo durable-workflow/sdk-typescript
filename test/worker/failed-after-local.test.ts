@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, encodeArguments, implementActivity, Worker, type WorkflowContext } from '../../src/index.ts';
+import { ExternalStorage } from '../transport/external-storage.ts';
 import { FakeServer, workflowTask } from './fake-server.ts';
 
 const charge = defineActivity<[], string>('test.charge');
@@ -72,31 +73,64 @@ describe('A local activity is recorded before its task fails', () => {
       });
     }
   }
+});
 
-  test('or stays with the worker if a step before it can not be sent, so the next try does not run it again', async () => {
-    let charged = 0;
-    const flow = defineWorkflow('test.flow', async (ctx) => {
-      const unsendable = ctx.activity(send, () => 1);
-      await ctx.localActivity(charge);
-      await unsendable;
-    });
-    const server = new FakeServer();
-    server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
-    const controller = new AbortController();
-    const activities = [implementActivity(charge, async () => `charged ${(charged += 1)}`)];
-    const done = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch: server.fetch, logger: {}, workflows: [flow], activities }).run({ signal: controller.signal });
-    try {
-      for (const attempt of [1, 2, 3]) {
-        server.workflowTasks.push({
-          ...workflowTask({ run: 'r1', type: 'test.flow', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]], attempt }),
-          lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
-        });
+/** Hands out a task of the run, and the next one when that has failed, up to `tries`. Returns how often the activity ran. */
+async function charges(run: (ctx: WorkflowContext) => Promise<unknown>, { tries, until, storage }: { tries: number; until: (server: FakeServer) => Promise<unknown>; storage?: ExternalStorage }): Promise<number> {
+  let charged = 0;
+  const flow = defineWorkflow('test.flow', run);
+  const server = new FakeServer();
+  server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+  const activities = [
+    implementActivity(charge, async () => {
+      charged += 1;
+      return 'charged';
+    }),
+  ];
+  const fetch = storage?.wrap(server.fetch) ?? server.fetch;
+  const controller = new AbortController();
+  const done = new Worker({ endpoint: 'http://server', token: 'secret', taskQueue: 'q', fetch, logger: {}, workflows: [flow], activities }).run({ signal: controller.signal });
+  try {
+    for (let attempt = 1; attempt <= tries + 1; attempt++) {
+      server.workflowTasks.push({
+        ...workflowTask({ run: 'r1', type: 'test.flow', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]], attempt }),
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+      });
+      if (attempt <= tries) {
         await server.until('/fail', attempt, 6_000);
       }
-    } finally {
-      controller.abort();
-      await done;
     }
-    assert.equal(charged, 1);
-  });
+    await until(server);
+    return charged;
+  } finally {
+    controller.abort();
+    await done;
+  }
+}
+
+test('A local activity does not run if a step before it can not be sent', async () => {
+  const run = async (ctx: WorkflowContext): Promise<void> => {
+    const unsendable = ctx.activity(send, () => 1);
+    await ctx.localActivity(charge);
+    await unsendable;
+  };
+  const failed = async (server: FakeServer): Promise<void> => {
+    const [failure] = await server.until('/fail', 3, 6_000);
+    assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'unsupported_value_type');
+  };
+  assert.equal(await charges(run, { tries: 2, until: failed }), 0);
+});
+
+test('A local activity runs once if the external storage refuses the value of a step before it for a while', async () => {
+  const storage = new ExternalStorage();
+  storage.uploadRefusals = Array.from({ length: 4 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
+  const run = async (ctx: WorkflowContext): Promise<string> => {
+    await ctx.sideEffect(() => 'y'.repeat(5000));
+    return ctx.localActivity(charge);
+  };
+  const completed = async (server: FakeServer): Promise<void> => {
+    const [completion] = await server.until('/complete', 1, 6_000);
+    assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_side_effect', 'record_local_activity', 'complete_workflow']);
+  };
+  assert.equal(await charges(run, { tries: 2, until: completed, storage }), 1);
 });

@@ -5133,7 +5133,8 @@ class RunCore {
     if (undecided !== null) {
       await this.#recordNow(undecided);
     }
-    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) });
+    const unrecorded = this.#unrecordedCommands().map((entry) => (entry.step as Extract<Step, { kind: 'command' }>).command);
+    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) }, unrecorded);
     if (this.#disposed) {
       return false;
     }

@@ -52,6 +52,7 @@ import {
   validStickyIdentity,
 } from '../workflow/sticky.ts';
 import type {
+  Command,
   HistoryEvent,
   LocalActivityAttemptReport,
   LocalActivityHeartbeatReport,
@@ -1073,6 +1074,25 @@ function reachingEnd(events: HistoryEvent[], expectedLast: number | null): Histo
   return events;
 }
 
+/** A step of a workflow has a value that no payload can hold. */
+class UnsendableStep extends Error {
+  readonly refusal: CodecError;
+
+  constructor(refusal: CodecError) {
+    super(refusal.message);
+    this.refusal = refusal;
+  }
+}
+
+/** The steps of a task as they go to the Server. */
+function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
+  try {
+    return commands.map((command) => toWireCommand(command, streamIdentity(task)));
+  } catch (error) {
+    throw error instanceof CodecError ? new UnsendableStep(error) : error;
+  }
+}
+
 /** The failure of a task whose workflow code the SDK refuses. No kind is a reason for which the Server takes the run for one that cannot be replayed. */
 function refusalFault({ kind, message }: { readonly kind: RefusalKind; readonly message: string }): WorkflowTaskFault {
   return { type: `WorkflowRefusal:${kind}`, message, reason: kind };
@@ -1134,9 +1154,9 @@ export class Worker {
   readonly #warnedArguments = new Set<string>();
   /**
    * How local activities ended, by run ID and then by sequence and call, until
-   * the Server has taken a completion of the run. If a task fails or its lease
-   * runs out before the outcome is recorded, the next try would otherwise run
-   * the activity again.
+   * the Server has taken a completion of the run. The outcome can't always be
+   * recorded: the task's lease can run out first, or the external storage can
+   * refuse a value of a step before it. The next try would then run it again.
    */
   readonly #localOutcomes = new Map<string, Map<string, LocalActivityReport>>();
   /** Set while the worker runs with a registration. */
@@ -2925,16 +2945,13 @@ export class Worker {
   ): Promise<void> {
     let commands: Record<string, unknown>[];
     try {
-      commands = result.steps.filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => toWireCommand(step.command, streamIdentity(task)));
+      commands = toWireCommands(task, result.steps.flatMap((step) => (step.kind === 'command' ? [step.command] : [])));
     } catch (error) {
       await run.recordFinished();
       run.dispose();
       this.#sticky.delete(task.run_id);
-      if (error instanceof CodecError) {
-        await this.#failWorkflowTask(task, { type: 'PayloadEncodeFailure', message: error.message, reason: error.code });
-        return;
-      }
-      throw error;
+      await this.#failWorkflowTask(task, await this.#workflowTaskFault(error, rawHistory));
+      return;
     }
     if (commands.length === 0 && result.outcome === 'open') {
       // The workflow waits on something history has not recorded yet. Tell
@@ -3055,7 +3072,7 @@ export class Worker {
         return { scope_id: scopeId };
       },
       checkpoint: async (request) => {
-        const commands = request.commands.map((command) => toWireCommand(command, streamIdentity(task)));
+        const commands = toWireCommands(task, request.commands);
         // One task can send several checkpoints from the same sequence, because
         // the answer to an update takes none. The Server refuses an ID that it
         // knows with other commands, so each has its own. A repeat keeps it.
@@ -3117,7 +3134,8 @@ export class Worker {
         const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
         return { delivered: answer['delivered'] === true };
       },
-      runLocalActivity: async (request) => {
+      runLocalActivity: async (request, unrecorded) => {
+        toWireCommands(task, unrecorded);
         // A refused renewal ends the claim. Without an answer, the local
         // activity goes on while the lease lasts that was confirmed last.
         const renew = async (): Promise<void> => {
@@ -3418,6 +3436,9 @@ export class Worker {
     }
     if (error instanceof UnhandledWorkflowRejection) {
       return { type: 'UnhandledRejection', message: error.message, reason: 'unhandled_rejection' };
+    }
+    if (error instanceof UnsendableStep) {
+      return { type: 'PayloadEncodeFailure', message: error.message, reason: error.refusal.code };
     }
     if (error instanceof HistoryPayloadError) {
       return {
