@@ -5260,15 +5260,14 @@ class RunCore {
 
   /**
    * The steps to send by themselves before the task runs more code whose step it
-   * records only afterwards, or null: they name a condition that the Server may
-   * refuse. The task is repeated then, and would run that code again.
+   * records only afterwards, or null: the last of them ends a condition, which
+   * the Server may refuse. The task is repeated then, and would run that code
+   * again.
    */
   #undecided(): OutboxEntry[] | null {
     const unsent = this.#unrecordedCommands();
-    const running = this.#outbox.findIndex(({ step }) => step.kind === 'command' && step.command.type === 'record_local_activity' && step.command['outcome'] === undefined);
-    const before = running < 0 ? this.#outbox.slice() : this.#outbox.slice(0, running);
-    const named = unsent.some(({ step }) => step.kind === 'command' && step.command.type === 'resolve_condition_wait' && this.#mayBeRefused(this.#ops.get(step.command['sequence'] as number), unsent));
-    return named ? before : null;
+    const last = unsent.findLast(({ step }) => step.kind === 'command' && step.command.type === 'resolve_condition_wait' && this.#mayBeRefused(this.#ops.get(step.command['sequence'] as number), unsent));
+    return last === undefined ? null : this.#outbox.slice(0, this.#outbox.indexOf(last) + 1);
   }
 
   /**

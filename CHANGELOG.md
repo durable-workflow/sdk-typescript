@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A local activity could run twice behind a condition that ended a race.** That happened if the
+  same task cancelled a scope or the losers of a race, sent a signal to another workflow or called a
+  service between the two, and another member of the race ended while the activity ran.
+
 ## 0.9.0 - 2026-12-30
 
 This version needs Durable Workflow Server 3.81.0 or later. Let the open runs finish, stop the
