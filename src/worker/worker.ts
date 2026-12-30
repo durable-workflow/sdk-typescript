@@ -10,45 +10,30 @@
 // activity arguments and results are decoded from and encoded to Avro
 // envelopes here, and the replay engine only sees values.
 
-import { CodecError } from '../codec/errors.ts';
 import { randomUUID } from '../random.ts';
-import { backoff, objectBlock, permanentPollRefusal, registrationLost, registrationRefused, retryable, transient, unanswered, undelivered, workerUnknown } from './answers.ts';
+import { backoff, objectBlock, permanentPollRefusal, registrationLost, registrationRefused, retryable, transient, workerUnknown } from './answers.ts';
 import { type ActivityDelivery, type ActivityTask, ActivityTasks } from './activity-tasks.ts';
-import { HEARTBEAT_TIMEOUT_MS, PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
+import { HEARTBEAT_TIMEOUT_MS, REQUEST_TIMEOUT_MS, type WorkerContext } from './context.ts';
 import { GOODBYE_AFTER_LOSS_MS, GOODBYE_TIMEOUT_MS, SessionLeases } from './session-leases.ts';
-import { describeReason, reasonStack } from './thrown.ts';
-import { Claims, leaseEnd } from './claims.ts';
+import { Claims } from './claims.ts';
+import { positiveInteger } from './options.ts';
+import { QueryTasks, type QueryTask, type UpdateValidationTask } from './query-tasks.ts';
+import { WarmRuns } from './warm-runs.ts';
+import { WorkflowCode } from './workflow-code.ts';
+import { TARGET_BUILD_PROTOCOL_VERSION, type WorkflowTask, WorkflowTasks } from './workflow-tasks.ts';
 import { sha256Hex } from './digest.ts';
-import { LOCAL_LEASE_MARGIN_MS, LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
-import { macrotask, sleep } from './sleep.ts';
-import { toWireCommand } from './wire.ts';
-import { openRejectionScope, RejectionOwner, type RejectionScope } from './rejections.ts';
-import { SDK_IDENTITY, SDK_VERSION } from '../version.ts';
-import { type CauseLimits, causeLimits, classifyFailure } from '../failure.ts';
-import { ExternalPayloadError, ExternalPayloads, type ExternalPayloadOptions, type PayloadSlot } from '../transport/external-payload.ts';
+import { LocalActivities } from './local-activities.ts';
+import { sleep } from './sleep.ts';
+import { openRejectionScope, type RejectionScope } from './rejections.ts';
+import { SDK_IDENTITY } from '../version.ts';
+import { type CauseLimits, causeLimits } from '../failure.ts';
+import { ExternalPayloads, type ExternalPayloadOptions } from '../transport/external-payload.ts';
 import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import { checkServerVersion } from '../transport/version.ts';
-import { decodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
-import { RunCache } from '../workflow/cache.ts';
-import { provedStart } from '../workflow/clock.ts';
-import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
-import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
-import { HistoryPayloadError, type RefusalKind, WorkflowShapeError } from '../workflow/errors.ts';
+import { type LongDecoding } from '../transport/payload.ts';
 import {
-  DEFAULT_STICKY_TTL_SECONDS,
-  FORCED_COLD_REPLAY,
-  isContiguousHistory,
-  isContiguousSuffix,
-  MAX_STICKY_TTL_SECONDS,
-  reconcileFullHistory,
   STICKY_EXECUTION_PROTOCOL_VERSION,
-  STICKY_HIT_EXPECTED,
-  type StickyCacheClaim,
-  StickyState,
-  TERMINAL_RUN_STATUSES,
-  validStickyIdentity,
 } from '../workflow/sticky.ts';
-import type { Command, HistoryEvent, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import { definitionFingerprint, type WorkflowDefinition } from '../workflow/references.ts';
 import {
   type ActivityImplementation,
@@ -187,26 +172,6 @@ export interface WorkerRunOptions {
   signal?: AbortSignal;
 }
 
-/** The failure object of `POST /worker/workflow-tasks/{id}/fail`. */
-interface WorkflowTaskFault {
-  type: string;
-  message: string;
-  /**
-   * What the Server judges the failure by. Without one it searches the message
-   * for words such as "determinism", and the message can quote a name from the
-   * workflow. Only a wait for history, which is no failure, has none.
-   */
-  reason: string | null;
-  sequence?: number;
-  /** The worker protocol version the failure report sends, when it needs a later one. */
-  protocolVersion?: string;
-}
-
-/** The protocol version at which Native reads a continue-as-new target build. */
-const TARGET_BUILD_PROTOCOL_VERSION = '1.21';
-/** Native's retryable refusal of a promoted target build when the task queue has none. */
-const PROMOTED_BUILD_UNAVAILABLE = 'promoted_build_unavailable';
-
 /** What registration returned. */
 export interface Registration {
   /** The worker id that registered. */
@@ -217,81 +182,6 @@ export interface Registration {
   readonly heartbeatIntervalSeconds: number;
 }
 
-interface WorkflowTask {
-  task_id: string;
-  /** When the run started, for `ctx.now()`. Absent when the Server can't prove it. */
-  replay_clock?: unknown;
-  workflow_command_id?: string | null;
-  workflow_id: string;
-  run_id: string;
-  workflow_type: string;
-  workflow_task_attempt: number;
-  lease_owner: string;
-  arguments?: unknown;
-  history_events: HistoryEvent[];
-  next_history_page_token?: string | null;
-  /** When the Server handed out the task: the time after a condition that the task finds true. */
-  started_at?: string | null;
-  lease_expires_at?: string | null;
-  cancellation_request?: unknown;
-  total_history_events?: unknown;
-  last_history_sequence?: unknown;
-  history_size_bytes?: unknown;
-  history_fan_out?: unknown;
-  continue_as_new_recommended?: unknown;
-  history_budget_pressure?: unknown;
-  history_budget_pressure_dimensions?: unknown;
-  sticky_replay_mode?: string | null;
-  history_after_sequence?: number | null;
-  history_last_sequence?: number | null;
-}
-
-interface QueryTask {
-  replay_clock?: unknown;
-  query_task_id: string;
-  query_task_attempt: number;
-  workflow_id?: string;
-  run_id?: string;
-  workflow_type: string;
-  query_name: string;
-  query_arguments?: unknown;
-  workflow_arguments?: unknown;
-  history_events?: HistoryEvent[];
-  lease_owner?: string;
-}
-
-interface UpdateValidationTask {
-  replay_clock?: unknown;
-  task_kind?: string;
-  update_validation_task_id: string;
-  update_validation_attempt: number;
-  update_id?: string;
-  workflow_id?: string;
-  run_id?: string;
-  workflow_type: string;
-  update_name?: string;
-  update_arguments?: unknown;
-  workflow_arguments?: unknown;
-  history_events?: HistoryEvent[];
-  lease_owner?: string;
-  signal_name?: string;
-  protected_update?: unknown;
-  protected_signal?: unknown;
-}
-
-/** Validation completion refusals that mean another attempt or worker owns the task now. */
-const VALIDATION_FENCED = new Set([
-  'update_validation_task_not_found',
-  'duplicate_update_validation_completion',
-  'update_validation_task_not_leased',
-  'update_validation_lease_owner_mismatch',
-  'stale_update_validation_completion',
-  'update_validation_lease_expired',
-  'update_validator_worker_lost',
-]);
-
-const WAITING_FOR_HISTORY = 'WorkflowTaskWaitingForHistory';
-
 /** TypeScript handlers take any arguments: one variadic, optional parameter. */
 const VARIADIC_PARAMETERS = [
   { name: 'input', position: 0, required: false, variadic: true, default_available: false, default: null, type: '', allows_null: true },
@@ -299,16 +189,6 @@ const VARIADIC_PARAMETERS = [
 /** Cap failed poll waits so workers return quickly once an outage ends. */
 const MAX_POLL_BACKOFF_MS = 5_000;
 const MIN_HEARTBEAT_SECONDS = 1;
-
-function positiveInteger(name: string, value: number | undefined, fallback: number, minimum = 1): number {
-  if (value === undefined) {
-    return fallback;
-  }
-  if (!Number.isSafeInteger(value) || value < minimum) {
-    throw new TypeError(`${name} must be an integer of at least ${minimum}`);
-  }
-  return value;
-}
 
 /**
  * This process, as every registration and worker heartbeat names it: the
@@ -328,12 +208,6 @@ function processMetrics(host: { process?: { pid?: unknown }; performance?: { tim
 }
 
 /**
- * How long a request may take that a workflow task makes before it completes.
- * A cancelled scope has 30 seconds by default, and these requests are part of
- * them, so a lost answer must leave time for another attempt.
- */
-const TASK_ROUTE_TIMEOUT_MS = 10_000;
-/**
  * How long a worker that leaves the wait to the Server expects it to hold a
  * poll. The Server's default is 30 seconds, and it doesn't report its setting.
  */
@@ -342,11 +216,8 @@ const MAX_POLL_WAIT_SECONDS = 60;
 const POLL_ANSWER_MARGIN_MS = 15_000;
 /** The registration capability of a worker that confirms an activity before it runs it. */
 const ACTIVITY_DELIVERY = 'activity_delivery_release_v1';
-const CALLER_WAITS_MS = 10_000;
 /** How long running activities may finish at shutdown. Kubernetes gives a container 30 seconds, and the worker still has to report. */
 const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
-/** For how many steps the worker remembers that it warned about their arguments. */
-const MAX_WARNED_ARGUMENTS = 10_000;
 
 /** Whether the Server only reserves an activity for a worker that confirms it. */
 function reservesActivities(served: Record<string, unknown> | null): boolean {
@@ -360,94 +231,11 @@ interface PollIdentity {
   token: string;
 }
 
-/** What stays the same when a task's completion is sent again: the command that made the task, or the task itself. */
-function streamIdentity(task: WorkflowTask): string {
-  return task.workflow_command_id ?? task.task_id;
-}
-
-/**
- * The run identity a query or validation task names, for `ctx.workflowId`
- * and `ctx.runId`. These tasks replay the run without a logger, so
- * `ctx.logger` writes nothing for them.
- */
-function replayIdentity(task: { workflow_id?: unknown; run_id?: unknown }): { workflowId?: string; runId?: string } {
-  return {
-    ...(typeof task.workflow_id === 'string' ? { workflowId: task.workflow_id } : {}),
-    ...(typeof task.run_id === 'string' ? { runId: task.run_id } : {}),
-  };
-}
-
 /** Waits until fewer than `slots` tasks are in flight, or `stop` aborts. */
 async function waitForSlot(inflight: ReadonlySet<Promise<void>>, slots: number, stop: AbortSignal): Promise<void> {
   while (inflight.size >= slots && !stop.aborted) {
     await Promise.race([...inflight, new Promise<void>((resolve) => stop.addEventListener('abort', () => resolve(), { once: true }))]);
   }
-}
-
-/** A validation rejection for a failure of this worker rather than of the update. */
-function validationWorkerFailure(message: string): Record<string, unknown> {
-  return { reason: 'update_validation_worker_failed', message: message.slice(0, 4096) };
-}
-
-/**
- * Replays the run and runs the update's validator: null approves the update,
- * a failure rejects it.
- */
-async function validationOutcome(
-  task: UpdateValidationTask,
-  run: WorkflowRun,
-  name: string,
-  longs: LongDecoding,
-): Promise<Record<string, unknown> | null> {
-  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true });
-  if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
-    const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
-    return validationWorkerFailure(`the run could not be replayed for the validator: ${message}`);
-  }
-  let args: unknown[];
-  try {
-    args = decodeArguments(task.update_arguments, { longs });
-  } catch (error) {
-    return { message: `the update arguments could not be decoded: ${error instanceof Error ? error.message : String(error)}`.slice(0, 4096) };
-  }
-  return verdictFailure(run.validateUpdate(name, args), name);
-}
-
-/** The rejection a validator's verdict asks for, or null to approve the update. */
-function verdictFailure(verdict: ReturnType<WorkflowRun['validateUpdate']>, name: string): Record<string, unknown> | null {
-  if (!verdict.found) {
-    return validationWorkerFailure(`the workflow set no validator for update ${name}`);
-  }
-  if (verdict.fault !== undefined) {
-    return { reason: 'update_validation_worker_failed', type: 'UpdateValidatorError', message: verdict.fault };
-  }
-  if (!('rejection' in verdict)) {
-    return null;
-  }
-  const error = verdict.rejection;
-  const classified = classifyFailure(error);
-  const reported = classified === null ? error : classified.failure;
-  const said = reported instanceof Error ? reported.message : String(reported);
-  const message = said.trim() === '' ? `the validator rejected update ${name}` : said;
-  let type: string | undefined;
-  if (classified !== null) {
-    type = classified.failure.type;
-  } else if (error instanceof Error) {
-    type = error.name;
-  }
-  return { message: message.slice(0, 4096), ...(type === undefined ? {} : { type }) };
-}
-
-/** Refusals that mean this workflow task claim is no longer the current one. */
-const CLAIM_LOST = new Set(['workflow_task_attempt_mismatch', 'lease_owner_mismatch', 'lease_expired', 'stale_worker_registration', 'run_closed', 'task_not_found']);
-
-function claimLost(error: unknown): boolean {
-  return error instanceof LocalClaimLost || (error instanceof ServerError && (error.status === 409 || error.status === 404) && CLAIM_LOST.has(error.reason));
-}
-
-/** Whether a refused completion means that the task isn't this worker's to report: another claim holds it, or it's already settled. */
-function taskSettled(error: ServerError): boolean {
-  return claimLost(error) || registrationLost(error) || error.reason === 'task_not_leased' || error.reason === 'conflicting_completion';
 }
 
 /** The protocol version from which Native accepts `local_activities`. */
@@ -458,65 +246,6 @@ async function registrationLabel(token: string): Promise<string | undefined> {
   return (await sha256Hex(token))?.slice(0, 12);
 }
 
-/** Workflow code left a rejected promise behind that nothing handles. */
-class UnhandledWorkflowRejection extends Error {
-  readonly reason: unknown;
-
-  constructor(reason: unknown) {
-    super(`workflow code left a promise that rejected and that nothing handles: ${describeReason(reason)}`);
-    this.name = 'UnhandledWorkflowRejection';
-    this.reason = reason;
-  }
-}
-
-/** The delivery-pending reasons after which a scope delivery is retried within the claim. */
-const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
-/**
- * How long a scope delivery waits within one claim for an activity to
- * acknowledge its stop when the claim names no lease expiry. With one, it
- * waits until five seconds before the lease expires, as Go does: Native does
- * not wake a run whose held scope delivery is acknowledged after the claim
- * ended (durable-workflow/server#1946).
- */
-const STOP_PENDING_BUDGET_MS = 25_000;
-const STOP_PENDING_LEASE_MARGIN_MS = 5_000;
-
-/**
- * Refuses a history that ends before the claim does: replaying it would run
- * workflow code against a past the Server never recorded.
- */
-function reachingEnd(events: HistoryEvent[], expectedLast: number | null): HistoryEvent[] {
-  const last = events.at(-1)?.sequence ?? 0;
-  if (expectedLast !== null && last < expectedLast) {
-    throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history does not reach the end of the claim');
-  }
-  return events;
-}
-
-/** A step of a workflow has a value that no payload can hold. */
-class UnsendableStep extends Error {
-  readonly refusal: CodecError;
-
-  constructor(refusal: CodecError) {
-    super(refusal.message);
-    this.refusal = refusal;
-  }
-}
-
-/** The steps of a task as they go to the Server. */
-function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
-  try {
-    return commands.map((command) => toWireCommand(command, streamIdentity(task)));
-  } catch (error) {
-    throw error instanceof CodecError ? new UnsendableStep(error) : error;
-  }
-}
-
-/** The failure of a task whose workflow code the SDK refuses. No kind is a reason for which the Server takes the run for one that cannot be replayed. */
-function refusalFault({ kind, message }: { readonly kind: RefusalKind; readonly message: string }): WorkflowTaskFault {
-  return { type: `WorkflowRefusal:${kind}`, message, reason: kind };
-}
-
 /**
  * Stale answers in a row, each after a heartbeat the Server accepted, that
  * make the worker register again after all, so it cannot stay without work.
@@ -524,12 +253,6 @@ function refusalFault({ kind, message }: { readonly kind: RefusalKind; readonly 
 const MAX_CONFIRMED_STALE_POLLS = 10;
 
 const MAX_REREGISTRATION_DELAY_MS = 60_000;
-
-/** What to do about a run that replay can't follow. The Server tries it again from time to time, and when a new worker registers. */
-const CHANGED_CODE_ADVICE =
-  'The workflow code no longer does what this run already did. Keep the old steps for such runs with ctx.patched() (https://durable-workflow.com/docs/features/versioning/) and restart the worker; the run then goes on by itself';
-/** The same if only a step's arguments differ. */
-const CHANGED_ARGUMENTS_ADVICE = 'Deploy workflow code that passes the recorded arguments; the run then goes on by itself';
 
 /**
  * The wait before the nth registration in a row that replaces a lost one:
@@ -568,9 +291,6 @@ export class Worker {
   readonly taskQueue: string;
   readonly #transport: HttpTransport;
   readonly #refusedTokenTimeout: number;
-  readonly #changedArguments: 'off' | 'warn' | 'block';
-  /** The steps that `changedArguments: 'warn'` has logged, as run ID and sequence. */
-  readonly #warnedArguments = new Set<string>();
   /** Set while the worker runs with a registration. */
   #refusals: TokenRefusals | null = null;
   readonly #options: WorkerOptions;
@@ -579,18 +299,13 @@ export class Worker {
   readonly #logger: WorkerLogger;
   readonly #claims: Claims;
   readonly #localActivities: LocalActivities;
-  readonly #cache: RunCache;
-  readonly #sticky = new StickyState({
-    onEvict: (runId) => {
-      this.#cache.evict(runId);
-    },
-  });
-  readonly #stickyCapacity: number;
-  readonly #stickyTtlSeconds: number;
   readonly #workerSessionsConfig: NormalizedWorkerSessionsConfig;
   readonly #context: WorkerContext;
   readonly #sessionLeases: SessionLeases;
   readonly #activityTasks: ActivityTasks;
+  readonly #warmRuns: WarmRuns;
+  readonly #workflowTasks: WorkflowTasks;
+  readonly #queryTasks: QueryTasks;
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
   #registering: Promise<Registration> | null = null;
@@ -623,13 +338,8 @@ export class Worker {
   #runningTasks = 0;
   /** Whether the worker is stopping and its activities had their grace period. */
   #graceOver = false;
-  /** Event types already logged as passed over. */
-  readonly #passedOver = new Set<string>();
   /** Takes the rejections that workflow and activity code leaves behind, while the worker runs. */
   #rejections: RejectionScope | null = null;
-  /** The owner of the promises that each run's workflow code creates, and the first one it left behind. */
-  readonly #runOwners = new WeakMap<WorkflowRun, { owner: RejectionOwner; left: UnhandledWorkflowRejection | null }>();
-  #activeWorkflowTasks = 0;
 
   constructor(options: WorkerOptions) {
     this.#transport = new HttpTransport(options, (operation, status, refusal) => this.#refusals?.note(operation, status, refusal));
@@ -640,8 +350,8 @@ export class Worker {
     this.taskQueue = options.taskQueue;
     this.workerId = options.workerId ?? `ts-${randomUUID()}`;
     this.#logger = options.logger ?? CONSOLE_LOGGER;
-    this.#changedArguments = options.changedArguments ?? 'off';
-    if (!['off', 'warn', 'block'].includes(this.#changedArguments)) {
+    const changedArguments = options.changedArguments ?? 'off';
+    if (!['off', 'warn', 'block'].includes(changedArguments)) {
       throw new TypeError("changedArguments must be 'off', 'warn' or 'block'");
     }
     this.#refusedTokenTimeout = options.refusedTokenTimeout ?? 300;
@@ -671,14 +381,6 @@ export class Worker {
     }
     positiveInteger('maxConcurrentWorkflowTasks', options.maxConcurrentWorkflowTasks, 4);
     positiveInteger('maxConcurrentActivityTasks', options.maxConcurrentActivityTasks, 8);
-    this.#stickyCapacity = positiveInteger('stickyCacheSize', options.stickyCacheSize, 100, 0);
-    this.#stickyTtlSeconds = positiveInteger('stickyCacheTtlSeconds', options.stickyCacheTtlSeconds, DEFAULT_STICKY_TTL_SECONDS, 1);
-    if (this.#stickyTtlSeconds > MAX_STICKY_TTL_SECONDS) {
-      throw new TypeError(`stickyCacheTtlSeconds must be at most ${MAX_STICKY_TTL_SECONDS}`);
-    }
-    this.#cache = new RunCache(this.#stickyCapacity, (evictedRunId) => {
-      this.#sticky.noteCapacityEviction(evictedRunId);
-    });
     this.#workerSessionsConfig = normalizeWorkerSessionsOptions(options.workerSessions);
     this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
     this.#claims = new Claims({
@@ -694,6 +396,7 @@ export class Worker {
       longs: options.longs ?? 'number',
       payloads: this.#payloads,
       claims: this.#claims,
+      workflows: this.#workflows,
       activities: this.#activities,
       token: () => this.#token(),
       stopping: () => this.#stop?.signal,
@@ -711,6 +414,10 @@ export class Worker {
       registrationLost: () => this.#registration?.registrationToken === this.#lostToken,
     });
     this.#localActivities = new LocalActivities(this.#context);
+    this.#warmRuns = new WarmRuns(this.#context, options);
+    const code = new WorkflowCode(this.#context);
+    this.#workflowTasks = new WorkflowTasks(this.#context, code, this.#warmRuns, this.#localActivities, changedArguments);
+    this.#queryTasks = new QueryTasks(this.#context, code);
   }
 
   /** The current registration, once `run()` has registered. */
@@ -792,7 +499,7 @@ export class Worker {
             positiveInteger('maxConcurrentWorkflowTasks', this.#options.maxConcurrentWorkflowTasks, 4),
             stop.signal,
             (signal, poll) => this.#pollWorkflowTask(signal, poll),
-            (task) => this.#handleWorkflowTask(task),
+            (task) => this.#workflowTasks.handle(task),
           ),
         );
       }
@@ -803,7 +510,7 @@ export class Worker {
             2,
             stop.signal,
             (signal, poll) => this.#pollQueryTask(signal, poll),
-            (task) => this.#handleQueryTask(task),
+            (task) => this.#queryTasks.query(task),
           ),
         );
       }
@@ -814,7 +521,7 @@ export class Worker {
             2,
             stop.signal,
             (signal, poll) => this.#pollValidationTask(signal, poll),
-            (task) => this.#handleValidationTask(task),
+            (task) => this.#queryTasks.validate(task),
           ),
         );
       }
@@ -856,8 +563,7 @@ export class Worker {
     } finally {
       this.#refusals = null;
       external?.removeEventListener('abort', onAbort);
-      this.#cache.clear();
-      this.#sticky.clear();
+      this.#warmRuns.clear();
       if (this.#endedByOther() === null) {
         await this.#sessionLeases.closeAll();
         await this.#deregister();
@@ -959,16 +665,8 @@ export class Worker {
     this.#reservesActivities = reservesActivities(objectBlock(objectBlock(info['worker_protocol'])?.['server_capabilities']));
   }
 
-  #stickyEnabled(): boolean {
-    return this.#workflows.size > 0 && this.#stickyCapacity > 0;
-  }
-
-  #stickyBuildId(): string {
-    return this.#options.buildId ?? SDK_IDENTITY;
-  }
-
   #registrationBody(): Record<string, unknown> {
-    const stickyEnabled = this.#stickyEnabled();
+    const stickyEnabled = this.#warmRuns.enabled();
     const body: Record<string, unknown> = {
       worker_id: this.workerId,
       task_queue: this.taskQueue,
@@ -1187,8 +885,7 @@ export class Worker {
     if (signal.aborted) {
       return;
     }
-    this.#cache.clear();
-    this.#sticky.clear();
+    this.#warmRuns.clear();
     this.#sessionLeases.held.clear();
     const { registrationToken } = await this.#register(signal).catch((error: unknown) => {
       if (registrationRefused(error)) {
@@ -1259,7 +956,7 @@ export class Worker {
       registration_token: token,
       process_metrics: PROCESS_METRICS,
       task_queues: [this.taskQueue],
-      active_slots: this.#activeWorkflowTasks + this.#activityTasks.active,
+      active_slots: this.#workflowTasks.active + this.#activityTasks.active,
     };
     body['available_worker_session_slots'] = this.#sessionLeases.held.availableSlots();
     try {
@@ -1456,58 +1153,6 @@ export class Worker {
     return task !== null && typeof task === 'object' ? (task as QueryTask) : null;
   }
 
-  /** Replays the run's history into a fresh run and asks its query handler. */
-  async #handleQueryTask(task: QueryTask): Promise<void> {
-    const fail = async (reason: string, message: string): Promise<void> => {
-      await this.#reportQuery(task, 'fail', { failure: { type: 'QueryFailed', reason, message: message.slice(0, 4096) } });
-    };
-    const definition = this.#workflows.get(task.workflow_type);
-    if (definition === undefined || !definition.queries.includes(task.query_name)) {
-      await fail('rejected_unknown_query', `workflow type ${task.workflow_type} declares no query ${task.query_name}`);
-      return;
-    }
-    const longs = this.#options.longs ?? 'number';
-    let run: WorkflowRun | undefined;
-    try {
-      await resolvePayloads(this.#context, task, ['workflow_arguments', 'query_arguments', 'history_events']);
-      run = new WorkflowRun(definition, {
-        input: decodeArguments(task.workflow_arguments, { longs }),
-        decodePayload: (payload) => fromEnvelope(payload, { longs }),
-        ...replayIdentity(task),
-        startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
-      });
-      const replaying = run;
-      const workflow = { workflowType: task.workflow_type, ...replayIdentity(task) };
-      const replayed = await this.#inRun(replaying, workflow, () =>
-        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }),
-      );
-      if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
-        const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
-        await fail('query_rejected', `the run could not be replayed for the query: ${message}`);
-        return;
-      }
-      this.#reportPassedOver(run);
-      const queryArguments = decodeArguments(task.query_arguments, { longs });
-      const answer = await this.#inRun(replaying, workflow, () => replaying.query(task.query_name, queryArguments), true);
-      if (!answer.found) {
-        await fail('rejected_unknown_query', `the workflow set no handler for query ${task.query_name}`);
-        return;
-      }
-      let envelope: unknown;
-      try {
-        envelope = toEnvelope(answer.value);
-      } catch (error) {
-        await fail('query_rejected', `the query result could not be encoded: ${error instanceof Error ? error.message : String(error)}`);
-        return;
-      }
-      await this.#reportQuery(task, 'complete', { result_envelope: envelope });
-    } catch (error) {
-      await fail('query_rejected', error instanceof Error ? error.message : String(error));
-    } finally {
-      run?.dispose();
-    }
-  }
-
   async #pollValidationTask(signal: AbortSignal, poll: PollIdentity): Promise<UpdateValidationTask | null> {
     const token = this.#token();
     const body = this.#pollBody(poll, token);
@@ -1524,910 +1169,7 @@ export class Worker {
     return task !== null && typeof task === 'object' ? (task as UpdateValidationTask) : null;
   }
 
-  /**
-   * Replays the run's history into a fresh run and runs the update's
-   * validator, which approves the update or rejects it before Native accepts
-   * it. The handler never runs, and nothing the validator changes is kept.
-   */
-  async #handleValidationTask(task: UpdateValidationTask): Promise<void> {
-    const checked = this.#validationTarget(task);
-    if ('failure' in checked) {
-      await this.#reportValidation(task, checked.failure);
-      return;
-    }
-    const { definition, name } = checked;
-    const longs = this.#options.longs ?? 'number';
-    let run: WorkflowRun | undefined;
-    try {
-      await resolvePayloads(this.#context, task, ['workflow_arguments', 'update_arguments', 'history_events']);
-      run = new WorkflowRun(definition, {
-        input: decodeArguments(task.workflow_arguments, { longs }),
-        decodePayload: (payload) => fromEnvelope(payload, { longs }),
-        ...replayIdentity(task),
-        startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
-      });
-      const replaying = run;
-      const outcome = await this.#inRun(
-        replaying,
-        { workflowType: task.workflow_type, ...replayIdentity(task) },
-        () => validationOutcome(task, replaying, name, longs),
-        true,
-      );
-      await this.#reportValidation(task, outcome);
-    } catch (error) {
-      await this.#reportValidation(task, validationWorkerFailure(error instanceof Error ? error.message : String(error)));
-    } finally {
-      run?.dispose();
-    }
-  }
-
-  /** The workflow and update a validation task names, or the failure to reject it with when this worker cannot validate it. */
-  #validationTarget(task: UpdateValidationTask): { definition: WorkflowDefinition<readonly unknown[], unknown>; name: string } | { failure: Record<string, unknown> } {
-    if (task.signal_name !== undefined && task.signal_name !== null) {
-      // Protected signal validation is not advertised, so this is not ours.
-      return { failure: { reason: 'protected_signal_validation_failed', message: 'this worker does not validate protected signals' } };
-    }
-    const name = typeof task.update_name === 'string' ? task.update_name : '';
-    const definition = this.#workflows.get(task.workflow_type);
-    if (definition === undefined || !definition.updateValidators.includes(name)) {
-      return { failure: validationWorkerFailure(`workflow type ${task.workflow_type} declares no validator for update ${name}`) };
-    }
-    if (task.protected_update !== undefined && task.protected_update !== null) {
-      return { failure: validationWorkerFailure('this worker does not read protected update arguments') };
-    }
-    return { definition, name };
-  }
-
-  /** Approves the update (`failure` null) or rejects it. */
-  async #reportValidation(task: UpdateValidationTask, failure: Record<string, unknown> | null): Promise<void> {
-    const action = failure === null ? 'approve' : 'reject';
-    const operation = `${action} update validation task`;
-    const body = {
-      lease_owner: task.lease_owner ?? this.workerId,
-      update_validation_attempt: task.update_validation_attempt,
-      registration_token: this.#token(),
-      ...(failure === null ? {} : { failure }),
-    };
-    const fields = { taskId: task.update_validation_task_id };
-    try {
-      await this.#claims.deliver(operation, performance.now() + CALLER_WAITS_MS, fields, (signal) =>
-        this.#transport.request(operation, `/worker/update-validation-tasks/${segment(task.update_validation_task_id)}/${action}`, {
-          plane: 'worker',
-          body,
-          signal,
-          timeoutMs: CALLER_WAITS_MS,
-        }),
-      );
-    } catch (error) {
-      if (undelivered(error)) {
-        // Not a failure of the validator: the Server never heard its answer.
-        this.#logger.error?.(`could not ${operation}`, { ...fields, error: String(error) });
-        return;
-      }
-      if (error instanceof ServerError && (error.status === 409 || error.status === 404) && VALIDATION_FENCED.has(error.reason)) {
-        this.#logger.debug?.('update validation task was no longer leased', { taskId: task.update_validation_task_id, reason: error.reason });
-        return;
-      }
-      throw error;
-    }
-  }
-
-  async #reportQuery(task: QueryTask, action: 'complete' | 'fail', fields: Record<string, unknown>): Promise<void> {
-    const operation = `${action} query task`;
-    const body = {
-      lease_owner: task.lease_owner ?? this.workerId,
-      query_task_attempt: task.query_task_attempt,
-      registration_token: this.#token(),
-      ...fields,
-    };
-    try {
-      await this.#claims.deliver(operation, performance.now() + CALLER_WAITS_MS, { queryTaskId: task.query_task_id }, (signal) =>
-        this.#transport.request(operation, `/worker/query-tasks/${segment(task.query_task_id)}/${action}`, { plane: 'worker', body, signal, timeoutMs: CALLER_WAITS_MS }),
-      );
-    } catch (error) {
-      if (undelivered(error)) {
-        this.#logger.error?.(`could not ${operation}`, { queryTaskId: task.query_task_id, error: String(error) });
-        return;
-      }
-      if (error instanceof ServerError && (error.status === 409 || error.status === 404)) {
-        this.#logger.debug?.('query task was no longer leased', { queryTaskId: task.query_task_id, reason: error.reason });
-        return;
-      }
-      throw error;
-    }
-  }
-
   // ----------------------------------------------------------- workflow tasks
-
-  /** Reads a claim's remaining history pages. */
-  async #pageHistory(task: WorkflowTask, initial: HistoryEvent[], firstToken: string | null, fetchFirstPage = false): Promise<HistoryEvent[]> {
-    const events = [...initial];
-    const seen = new Set<string>();
-    let token = firstToken;
-    for (let first = fetchFirstPage; first || (typeof token === 'string' && token !== ''); first = false) {
-      const body: Record<string, unknown> = {
-        lease_owner: task.lease_owner,
-        workflow_task_attempt: task.workflow_task_attempt,
-        registration_token: this.#token(),
-      };
-      if (typeof token === 'string' && token !== '') {
-        if (seen.has(token)) {
-          throw new TransportError('read workflow task history', 'invalid_response', 'a history page repeats an earlier next_history_page_token');
-        }
-        seen.add(token);
-        body['next_history_page_token'] = token;
-      }
-      const page = await this.#claims.deliver('read workflow task history', this.#claims.ends(task), { runId: task.run_id }, (signal) =>
-        this.#transport.request<Record<string, unknown>>('read workflow task history', `/worker/workflow-tasks/${segment(task.task_id)}/history`, {
-          plane: 'worker',
-          body,
-          signal,
-          timeoutMs: REQUEST_TIMEOUT_MS,
-        }),
-      );
-      const more = page['history_events'];
-      if (!Array.isArray(more)) {
-        throw new TransportError('read workflow task history', 'invalid_response', 'a history page has no history_events');
-      }
-      events.push(...(more as HistoryEvent[]));
-      const next = page['next_history_page_token'];
-      token = typeof next === 'string' && next !== '' ? next : null;
-    }
-    return events;
-  }
-
-  /**
-   * Loads the claim's complete history from sequence 1 and returns any matching
-   * warm `WorkflowRun` that can be reused for this task.
-   *
-   * On a suffix claim (`history_after_sequence > 0`), the cached history is
-   * joined to the suffix only when the cached entry matches workflow, run,
-   * build id and exact boundary, and the suffix is contiguous. Otherwise the
-   * cached entry is evicted and the whole history is refetched from sequence 1.
-   * On a full claim (`history_after_sequence === 0`), overlapping cached events
-   * are compared under the OpenAPI 107 late `SignalReceived.workflow_sequence`
-   * rule; any other difference drops the cached run and replays cold.
-   */
-  async #loadTaskHistory(task: WorkflowTask): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
-    const rawInitial = Array.isArray(task.history_events) ? task.history_events : [];
-    const initialToken = typeof task.next_history_page_token === 'string' && task.next_history_page_token !== '' ? task.next_history_page_token : null;
-    const after =
-      typeof task.history_after_sequence === 'number' && Number.isSafeInteger(task.history_after_sequence)
-        ? task.history_after_sequence
-        : 0;
-    const expectedLast =
-      typeof task.history_last_sequence === 'number' && Number.isSafeInteger(task.history_last_sequence)
-        ? task.history_last_sequence
-        : typeof task.last_history_sequence === 'number' && Number.isSafeInteger(task.last_history_sequence)
-          ? task.last_history_sequence
-          : null;
-    const forced = task.sticky_replay_mode === FORCED_COLD_REPLAY;
-
-    if (!this.#stickyEnabled()) {
-      const events = after > 0 ? await this.#refetchFullHistory(task, expectedLast) : reachingEnd(await this.#pageHistory(task, rawInitial, initialToken), expectedLast);
-      return { events, warmRun: undefined };
-    }
-
-    const cachedRun = this.#cache.take(task.run_id);
-    try {
-      return await this.#loadStickyHistory(task, cachedRun, { initial: rawInitial, token: initialToken, after, expectedLast, forced });
-    } catch (error) {
-      cachedRun?.dispose();
-      throw error;
-    }
-  }
-
-  /** {@link #loadTaskHistory} for a worker with sticky execution; `cachedRun` is the warm run taken for the task. */
-  async #loadStickyHistory(
-    task: WorkflowTask,
-    cachedRun: WorkflowRun | undefined,
-    claim: { initial: HistoryEvent[]; token: string | null; after: number; expectedLast: number | null; forced: boolean },
-  ): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
-    const { initial: rawInitial, token: initialToken, after, expectedLast, forced } = claim;
-    const record = this.#sticky.take(task.run_id);
-    const buildId = this.#stickyBuildId();
-    const recordUsable =
-      cachedRun !== undefined &&
-      record !== undefined &&
-      record.workflowId === task.workflow_id &&
-      record.buildId === buildId;
-
-    if (after > 0) {
-      const suffixValid =
-        recordUsable &&
-        !forced &&
-        (task.sticky_replay_mode === undefined || task.sticky_replay_mode === null || task.sticky_replay_mode === STICKY_HIT_EXPECTED) &&
-        record.events.length === after &&
-        (expectedLast === null || after <= expectedLast);
-      if (suffixValid) {
-        const suffix = await this.#pageHistory(task, rawInitial, initialToken);
-        if (isContiguousSuffix(suffix, after) && (expectedLast === null || after + suffix.length === expectedLast)) {
-          this.#sticky.recordHit();
-          return { events: [...record.events, ...suffix], warmRun: cachedRun };
-        }
-        // Suffix was discontinuous: drop the cached run and refetch from sequence 1.
-        cachedRun.dispose();
-        this.#sticky.recordForcedColdReplay();
-        return { events: await this.#refetchFullHistory(task, expectedLast), warmRun: undefined };
-      }
-      cachedRun?.dispose();
-      if (forced) {
-        this.#sticky.recordForcedColdReplay();
-      } else {
-        this.#sticky.recordMiss();
-      }
-      return { events: await this.#refetchFullHistory(task, expectedLast), warmRun: undefined };
-    }
-
-    // Full history delivered (after === 0).
-    const fullEvents = reachingEnd(await this.#pageHistory(task, rawInitial, initialToken), expectedLast);
-    if (forced) {
-      cachedRun?.dispose();
-      this.#sticky.recordForcedColdReplay();
-      return { events: fullEvents, warmRun: undefined };
-    }
-    if (recordUsable) {
-      const merged = reconcileFullHistory(record.events, fullEvents);
-      if (merged !== null) {
-        this.#sticky.recordHit();
-        return { events: merged, warmRun: cachedRun };
-      }
-      // Cached history diverged from fresh history: drop warm run and replay cold.
-      cachedRun.dispose();
-      this.#sticky.recordMiss();
-      return { events: fullEvents, warmRun: undefined };
-    }
-    cachedRun?.dispose();
-    this.#sticky.recordMiss();
-    return { events: fullEvents, warmRun: undefined };
-  }
-
-  /** Refetches a task's entire history from sequence 1 after a sticky suffix miss. */
-  async #refetchFullHistory(task: WorkflowTask, expectedLast: number | null): Promise<HistoryEvent[]> {
-    const events = reachingEnd(await this.#pageHistory(task, [], null, true), expectedLast);
-    if (!isContiguousHistory(events)) {
-      throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
-    }
-    return expectedLast !== null && events.length > expectedLast ? events.slice(0, expectedLast) : events;
-  }
-
-  #rememberWarmRun(task: WorkflowTask, run: WorkflowRun, rawHistory: readonly HistoryEvent[]): void {
-    if (!this.#stickyEnabled() || run.disposed || run.closed) {
-      run.dispose();
-      this.#sticky.delete(task.run_id);
-      return;
-    }
-    if (!isContiguousHistory(rawHistory) || !this.#sticky.set(task.workflow_id, task.run_id, this.#stickyBuildId(), rawHistory, this.#stickyTtlSeconds)) {
-      // Without its history the warm run could never be matched to a claim.
-      this.#sticky.delete(task.run_id);
-      run.dispose();
-      return;
-    }
-    this.#cache.set(task.run_id, run);
-  }
-
-  #stickyCompletionClaim(task: WorkflowTask, rawHistory: readonly HistoryEvent[]): StickyCacheClaim | null {
-    if (!this.#stickyEnabled() || !isContiguousHistory(rawHistory) || !this.#sticky.fits(rawHistory)) {
-      return null;
-    }
-    const buildId = this.#stickyBuildId();
-    if (
-      !validStickyIdentity(task.lease_owner) ||
-      !validStickyIdentity(task.workflow_id) ||
-      !validStickyIdentity(task.run_id) ||
-      !validStickyIdentity(buildId)
-    ) {
-      return null;
-    }
-    const claim: StickyCacheClaim = {
-      worker_id: task.lease_owner,
-      workflow_id: task.workflow_id,
-      run_id: task.run_id,
-      build_id: buildId,
-      ttl_seconds: this.#stickyTtlSeconds,
-      metrics: this.#sticky.metrics(),
-    };
-    claim.history_last_sequence = rawHistory.length;
-    return claim;
-  }
-
-  #newRun(definition: WorkflowDefinition<readonly unknown[], unknown>, task: WorkflowTask, history: readonly HistoryEvent[]): WorkflowRun {
-    const longs = this.#options.longs ?? 'number';
-    return new WorkflowRun(definition, {
-      input: decodeArguments(task.arguments, { longs }),
-      decodePayload: (payload) => fromEnvelope(payload, { longs }),
-      workflowId: task.workflow_id,
-      runId: task.run_id,
-      startedAt: provedStart(task.replay_clock, task.run_id, history),
-      logger: this.#logger,
-      ...(this.#changedArguments === 'off' ? {} : { onChangedArguments: (change: ChangedArguments) => this.#argumentsChanged(task, change) }),
-    });
-  }
-
-  /** Warns once about a step with changed arguments, or returns the message that blocks its run. */
-  #argumentsChanged(task: WorkflowTask, change: ChangedArguments): string | null {
-    if (this.#changedArguments === 'block') {
-      return `the arguments of ${changedStep(change)} differ from the recorded ones at ${changedPaths(change)}`;
-    }
-    const step = `${task.run_id}:${change.sequence}`;
-    if (!this.#warnedArguments.has(step)) {
-      const oldest = this.#warnedArguments.size >= MAX_WARNED_ARGUMENTS ? this.#warnedArguments.values().next().value : undefined;
-      if (oldest !== undefined) {
-        this.#warnedArguments.delete(oldest);
-      }
-      this.#warnedArguments.add(step);
-      this.#logger.warn?.(`the arguments of ${changedStep(change)} differ from the recorded ones; the run goes on with the recorded result`, {
-        workflowId: task.workflow_id,
-        runId: task.run_id,
-        workflowType: task.workflow_type,
-        differs: changedPaths(change),
-      });
-    }
-    return null;
-  }
-
-  async #handleWorkflowTask(task: WorkflowTask): Promise<void> {
-    this.#activeWorkflowTasks++;
-    try {
-      await this.#processWorkflowTask(task);
-    } finally {
-      this.#activeWorkflowTasks--;
-    }
-  }
-
-  async #processWorkflowTask(task: WorkflowTask): Promise<void> {
-    const definition = this.#workflows.get(task.workflow_type);
-    if (definition === undefined) {
-      await this.#failWorkflowTask(task, {
-        type: 'WorkflowNotRegistered',
-        message: `workflow type ${task.workflow_type} is not registered on this worker`,
-        reason: 'workflow_not_registered',
-      });
-      return;
-    }
-    let activated: { run: WorkflowRun; result: ActivationResult };
-    let events: HistoryEvent[] = [];
-    let warmRun: WorkflowRun | undefined;
-    try {
-      const loaded = await this.#loadTaskHistory(task);
-      events = loaded.events;
-      warmRun = loaded.warmRun;
-      const history = await this.#payloads.resolve(structuredClone(events));
-      await resolvePayloads(this.#context, task, ['arguments']);
-      activated = await this.#activateRun(definition, task, events, history, warmRun);
-      warmRun = undefined;
-    } catch (error) {
-      warmRun?.dispose();
-      if (claimLost(error)) {
-        // Another attempt holds the task now (a cancellation route found
-        // this claim superseded); it reports the task, so this one does not.
-        this.#logger.debug?.('workflow task claim was superseded', { runId: task.run_id, reason: (error as ServerError).reason });
-        return;
-      }
-      await this.#failWorkflowTask(task, await this.#workflowTaskFault(error, events));
-      return;
-    }
-    const { run, result } = activated;
-    this.#reportPassedOver(run);
-    if (result.outcome === 'released' || result.outcome === 'refused' || result.outcome === 'nondeterminism') {
-      await this.#settleWithoutCommands(task, run, result, events);
-      return;
-    }
-    await this.#completeWorkflowTask(task, run, result, events);
-  }
-
-  /**
-   * Runs `body`, which runs workflow code of `run`, and throws if that code
-   * left a rejected promise behind. Node.js reports it once the microtask
-   * queue is empty. An activation ends later than that; `turn` waits for it
-   * after code that runs at once, such as a query handler.
-   */
-  async #inRun<T>(run: WorkflowRun, workflow: { workflowType: string; workflowId?: string; runId?: string }, body: () => T | Promise<T>, turn = false): Promise<T> {
-    if (this.#rejections === null) {
-      return await body();
-    }
-    let state = this.#runOwners.get(run);
-    if (state === undefined) {
-      const created: { owner: RejectionOwner; left: UnhandledWorkflowRejection | null } = {
-        left: null,
-        owner: new RejectionOwner((reason) => {
-          created.left ??= new UnhandledWorkflowRejection(reason);
-          this.#logger.error?.('workflow code left a promise that rejected and that nothing handles', { ...workflow, error: reasonStack(reason) });
-        }),
-      };
-      state = created;
-      this.#runOwners.set(run, state);
-    }
-    const { owner } = state;
-    const value = await this.#rejections.run(owner, body);
-    if (turn) {
-      await macrotask();
-    }
-    if (state.left !== null) {
-      throw state.left;
-    }
-    return value;
-  }
-
-  /** Logs once per type that replay passed over an event this SDK doesn't know. */
-  #reportPassedOver(run: WorkflowRun): void {
-    for (const type of run.passedOver) {
-      if (!this.#passedOver.has(type)) {
-        this.#passedOver.add(type);
-        this.#logger.warn?.('replay passed over a history event that this SDK does not know; it names no step of the workflow', { eventType: type, sdkVersion: SDK_VERSION });
-      }
-    }
-  }
-
-  /**
-   * Activates the task's warm run, or a fresh run replaying cold. A warm run
-   * that cannot take this history (for example after a task retry) is
-   * dropped, and the task replays cold once. Disposes the run and rethrows
-   * when activation fails.
-   */
-  async #activateRun(
-    definition: WorkflowDefinition<readonly unknown[], unknown>,
-    task: WorkflowTask,
-    rawHistory: HistoryEvent[],
-    history: HistoryEvent[],
-    warmRun?: WorkflowRun,
-  ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
-    const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task, rawHistory), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
-    let run: WorkflowRun | undefined = warmRun;
-    const workflow = { workflowType: task.workflow_type, workflowId: task.workflow_id, runId: task.run_id };
-    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, { startedAt: task.started_at ?? null }, routes));
-    try {
-      if (run !== undefined) {
-        try {
-          return { run, result: await activate(run) };
-        } catch (error) {
-          if (claimLost(error) || error instanceof UnhandledWorkflowRejection) {
-            throw error;
-          }
-          this.#logger.debug?.('warm run could not take the task; replaying cold', { runId: task.run_id, error: String(error) });
-          run.dispose();
-          // The warm run may have had steps recorded already; the replay must not send them again.
-          await this.#recordedSince(task, rawHistory, history, history.length);
-        }
-      }
-      for (;;) {
-        run = this.#newRun(definition, task, history);
-        try {
-          return { run, result: await activate(run) };
-        } catch (error) {
-          // The run delivered a cancellation, which history now records; it replays from there.
-          if (!(error instanceof OutdatedRunError)) {
-            throw error;
-          }
-          run.dispose();
-        }
-      }
-    } catch (error) {
-      await run?.recordFinished();
-      run?.dispose();
-      throw error;
-    }
-  }
-
-  /**
-   * Reads the events Native recorded since the task's history was read, adds
-   * them to that history, as recorded and with their payloads, and returns
-   * those after the first `known`.
-   */
-  async #recordedSince(task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[], known: number): Promise<HistoryEvent[]> {
-    const events = await this.#pageHistory(task, [], null, true);
-    if (!isContiguousHistory(events)) {
-      throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
-    }
-    const added = events.slice(rawHistory.length);
-    const resolved = await this.#payloads.resolve(structuredClone(added));
-    rawHistory.push(...added);
-    history.push(...resolved);
-    return history.slice(known);
-  }
-
-  /** Settles an activation that sends no commands: released, refused or nondeterministic. */
-  async #settleWithoutCommands(
-    task: WorkflowTask,
-    run: WorkflowRun,
-    result: Extract<ActivationResult, { outcome: 'released' | 'refused' | 'nondeterminism' }>,
-    rawHistory: readonly HistoryEvent[],
-  ): Promise<void> {
-    if (result.outcome === 'released') {
-      // Native released the claim while the run's cancellation waits for a
-      // child or an activity; there is nothing to report.
-      this.#rememberWarmRun(task, run, rawHistory);
-      return;
-    }
-    run.dispose();
-    this.#sticky.delete(task.run_id);
-    if (result.outcome === 'refused') {
-      await this.#failWorkflowTask(task, refusalFault(result.refusal));
-      return;
-    }
-    // The Server holds a replay-blocked run for repair instead of retrying it.
-    if (result.nondeterminism.reason === 'changed_arguments') {
-      await this.#failWorkflowTask(task, { type: 'NondeterminismError', message: `${result.nondeterminism.message}. ${CHANGED_ARGUMENTS_ADVICE}`, reason: 'activity_identity_mismatch' });
-      return;
-    }
-    await this.#failWorkflowTask(task, { type: 'NondeterminismError', message: `${result.nondeterminism.message}. ${CHANGED_CODE_ADVICE}`, reason: 'workflow_nondeterministic' });
-  }
-
-  /** Sends the activation's commands as the workflow task's completion, keeping the run warm while it stays open. */
-  async #completeWorkflowTask(
-    task: WorkflowTask,
-    run: WorkflowRun,
-    result: Exclude<ActivationResult, { outcome: 'released' | 'refused' | 'nondeterminism' }>,
-    rawHistory: readonly HistoryEvent[],
-  ): Promise<void> {
-    let commands: Record<string, unknown>[];
-    try {
-      commands = toWireCommands(task, result.steps.flatMap((step) => (step.kind === 'command' ? [step.command] : [])));
-    } catch (error) {
-      await run.recordFinished();
-      run.dispose();
-      this.#sticky.delete(task.run_id);
-      await this.#failWorkflowTask(task, await this.#workflowTaskFault(error, rawHistory));
-      return;
-    }
-    if (commands.length === 0 && result.outcome === 'open') {
-      // The workflow waits on something history has not recorded yet. Tell
-      // the Server, so it releases the claim without an empty completion.
-      this.#rememberWarmRun(task, run, rawHistory);
-      await this.#failWorkflowTask(task, { type: WAITING_FOR_HISTORY, message: 'Workflow task waiting for scheduled history.', reason: null });
-      return;
-    }
-    const completion: Record<string, unknown> = {
-      lease_owner: task.lease_owner,
-      workflow_task_attempt: task.workflow_task_attempt,
-      registration_token: this.#token(),
-      commands,
-    };
-    const streams = run.messageStreamProgress();
-    if (streams.cursors.length > 0) {
-      completion['message_stream_cursors'] = streams.cursors;
-    }
-    if (streams.waits.length > 0) {
-      completion['message_stream_waits'] = streams.waits;
-    }
-    if (result.outcome === 'open' && !run.closed) {
-      const stickyClaim = this.#stickyCompletionClaim(task, rawHistory);
-      if (stickyClaim !== null) {
-        completion['sticky_cache'] = stickyClaim;
-      }
-    }
-    try {
-      await this.#offloadCommands(completion, commands);
-    } catch (error) {
-      await run.recordFinished();
-      run.dispose();
-      this.#sticky.delete(task.run_id);
-      if (error instanceof ExternalPayloadError) {
-        await this.#failWorkflowTask(task, { type: 'ExternalPayloadFailure', message: error.message, reason: error.code });
-        return;
-      }
-      throw error;
-    }
-    const targeted = commands.find((command) => command['type'] === 'continue_as_new' && command['target_build'] !== undefined);
-    let answer: Record<string, unknown> | undefined;
-    try {
-      // Native answers a repeat of the completion it recorded as `already_completed`.
-      answer = await this.#claims.deliver('complete workflow task', this.#claims.ends(task), { runId: task.run_id }, (signal) =>
-        this.#transport.request<Record<string, unknown>>('complete workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/complete`, {
-          plane: 'worker',
-          body: completion,
-          signal,
-          timeoutMs: REQUEST_TIMEOUT_MS,
-          // Native reads a target build only at protocol 1.21 or later.
-          ...(targeted === undefined ? {} : { protocolVersion: TARGET_BUILD_PROTOCOL_VERSION }),
-        }),
-      );
-    } catch (error) {
-      run.dispose();
-      this.#sticky.delete(task.run_id);
-      if (targeted?.['target_build'] === 'promoted' && error instanceof ServerError && error.status === 409 && error.reason === PROMOTED_BUILD_UNAVAILABLE) {
-        // The task queue has no promoted build. Native recorded the refusal;
-        // failing the task with its reason makes the task available again
-        // later, as the Go SDK does.
-        await this.#failWorkflowTask(task, {
-          type: 'PromotedBuildUnavailable',
-          message: 'The promoted build is unavailable for the successor workflow.',
-          reason: PROMOTED_BUILD_UNAVAILABLE,
-          protocolVersion: TARGET_BUILD_PROTOCOL_VERSION,
-        });
-        return;
-      }
-      if (error instanceof ServerError && error.body?.['task_status'] === 'ready') {
-        // A cancellation overtook the task, or a condition's wait ended while
-        // the task ran. The Server recorded nothing and offers it again.
-        this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] ?? error.reason });
-        return;
-      }
-      if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
-        return;
-      }
-      throw error;
-    }
-    this.#localActivities.recorded(task.run_id);
-    const runStatus = typeof answer?.['run_status'] === 'string' ? answer['run_status'] : null;
-    if (result.outcome === 'open' && (runStatus === null || !TERMINAL_RUN_STATUSES.has(runStatus))) {
-      this.#rememberWarmRun(task, run, rawHistory);
-    } else {
-      run.dispose();
-      this.#sticky.delete(task.run_id);
-    }
-  }
-
-  /** The synchronous routes the engine calls while it holds this task's claim. */
-  #taskRoutes(task: WorkflowTask, history: readonly HistoryEvent[]): WorkflowTaskRoutes {
-    const answered = new Set<unknown>();
-    const send = async (operation: string, path: string, body: Record<string, unknown>, signal?: AbortSignal, timeoutMs = TASK_ROUTE_TIMEOUT_MS): Promise<Record<string, unknown>> =>
-      this.#transport.request<Record<string, unknown>>(operation, `/worker/workflow-tasks/${segment(task.task_id)}/${path}`, {
-        plane: 'worker',
-        timeoutMs,
-        body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
-        ...(signal === undefined ? {} : { signal }),
-      });
-    // Native records a repeat once. Without the repeat the task would start
-    // again, and with it the local activities that it ran.
-    const route = async (operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> =>
-      this.#claims.deliver(operation, this.#claims.ends(task), { runId: task.run_id }, (signal) => send(operation, path, body, signal));
-    const pending = (error: unknown): boolean =>
-      error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established';
-    const owesAnswer = (): boolean => {
-      const ids = (type: string): unknown[] => history.filter((event) => event.event_type === type).map(({ payload }) => payload['update_id']);
-      const closed = new Set([...answered, ...ids('UpdateCompleted')]);
-      return ids('UpdateApplied').some((id) => !closed.has(id));
-    };
-    return {
-      openScope: async (request) => {
-        const answer = await route('open cancellation scope', 'cancellation-scopes/open', request);
-        const scopeId = answer['scope_id'];
-        if (answer['opened'] !== true || typeof scopeId !== 'string' || scopeId === '' || answer['sequence'] !== request.sequence) {
-          throw new TransportError('open cancellation scope', 'invalid_response', 'the Server did not confirm the scope opening');
-        }
-        return { scope_id: scopeId };
-      },
-      checkpoint: async (request) => {
-        const commands = toWireCommands(task, request.commands);
-        // One task can send several checkpoints from the same sequence, because
-        // the answer to an update takes none. The Server refuses an ID that it
-        // knows with other commands, so each has its own. A repeat keeps it.
-        const body: Record<string, unknown> = { checkpoint_id: `ts:${randomUUID()}`, start_sequence: request.start_sequence, commands };
-        await this.#offloadCommands(body, commands);
-        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
-        for (const { update_id: id } of commands) {
-          answered.add(id);
-        }
-        if (answer['checkpointed'] !== true) {
-          throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
-        }
-        this.#localActivities.recorded(task.run_id, Number(answer['next_sequence']));
-      },
-      deliverScope: async (request) => {
-        // The Server then also records when the cleanup time really ends. The deadline in history can be a year away.
-        const body = { ...request, accepts_cleanup_ends_at: true };
-        const expires = task.lease_expires_at === undefined || task.lease_expires_at === null ? Number.NaN : Date.parse(task.lease_expires_at);
-        const deadline = Number.isFinite(expires) ? expires - STOP_PENDING_LEASE_MARGIN_MS : Date.now() + STOP_PENDING_BUDGET_MS;
-        let prepared = false;
-        /** Why the Server doesn't deliver yet, or null once it has. */
-        const ask = async (): Promise<unknown> => {
-          try {
-            if (!prepared) {
-              await route('prepare scope delivery', 'cancellation-scopes/prepare', body);
-              prepared = true;
-            }
-            const answer = await route('deliver scope cancellation', 'cancellation-scopes/deliver', body);
-            return answer['delivered'] === true ? null : answer['reason'];
-          } catch (error) {
-            if (pending(error)) {
-              return (error as ServerError).reason;
-            }
-            throw error;
-          }
-        };
-        for (let attempt = 0; ; attempt++) {
-          const reason = await ask();
-          if (reason === null) {
-            return { delivered: true };
-          }
-          // The Server takes no task back that owes the answer to an update, so this one goes on asking.
-          if ((reason !== STOP_PENDING && !owesAnswer()) || Date.now() >= deadline) {
-            this.#logger.debug?.('scope delivery is waiting', { runId: task.run_id, scopeId: request.scope_id, reason });
-            return { delivered: false };
-          }
-          await sleep(Math.min(100 * 2 ** attempt, 1_000));
-        }
-      },
-      historyBudget: () => ({
-        total_history_events: task.total_history_events,
-        last_history_sequence: task.last_history_sequence,
-        history_size_bytes: task.history_size_bytes,
-        history_fan_out: task.history_fan_out,
-        continue_as_new_recommended: task.continue_as_new_recommended,
-        history_budget_pressure: task.history_budget_pressure,
-        history_budget_pressure_dimensions: task.history_budget_pressure_dimensions,
-      }),
-      deliverRunCancellation: async (request) => {
-        const answer = await route('deliver run cancellation', 'deliver-cancellation', request);
-        return { delivered: answer['delivered'] === true };
-      },
-      runLocalActivity: async (request, unrecorded) => {
-        toWireCommands(task, unrecorded);
-        // A refused renewal ends the claim. Without an answer, the local
-        // activity goes on while the lease lasts that was confirmed last.
-        const renew = async (): Promise<void> => {
-          let answer: Record<string, unknown>;
-          const sentAt = performance.now();
-          const ends = this.#claims.ends(task) - LOCAL_LEASE_MARGIN_MS;
-          try {
-            answer = await send('heartbeat workflow task', 'heartbeat', {}, undefined, Math.min(TASK_ROUTE_TIMEOUT_MS, Math.max(Math.round(ends - sentAt), LOCAL_LEASE_MARGIN_MS)));
-          } catch (error) {
-            if (unanswered(error) && performance.now() < ends) {
-              return;
-            }
-            throw new LocalClaimLost(`the workflow task lease could not be renewed: ${error instanceof Error ? error.message : String(error)}`);
-          }
-          if (answer['renewed'] !== true) {
-            throw new LocalClaimLost('the Server did not renew the workflow task lease');
-          }
-          this.#claims.hold(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time']));
-          const requested = answer['cancellation_request'];
-          const carried = task.cancellation_request;
-          if (requested !== undefined && requested !== null && (carried === undefined || carried === null)) {
-            claim.cancelled = true;
-          }
-        };
-        const claim: LocalClaim = { renew, cancelled: false, stops: () => claim.cancelled && request.shielded !== true };
-        const report = await this.#localActivities.run(task, request, claim);
-        return report !== null && claim.cancelled ? { ...report, cancelled: true } : report;
-      },
-    };
-  }
-
-  /**
-   * Stores the command payloads the policy keeps by reference: the results of
-   * workflows, updates and side effects, and the arguments of activities,
-   * children and continue-as-new.
-   */
-  async #offloadCommands(body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
-    const slots: PayloadSlot[] = [];
-    for (const command of commands) {
-      switch (command['type']) {
-        case 'complete_workflow':
-        case 'complete_update':
-        case 'record_side_effect':
-          slots.push({ holder: command, key: 'result' });
-          break;
-        case 'schedule_activity':
-        case 'start_child_workflow':
-        case 'continue_as_new':
-          slots.push({ holder: command, key: 'arguments' });
-          break;
-        default:
-          break;
-      }
-    }
-    await this.#claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
-  }
-
-  /**
-   * The failure a workflow task reports for an error thrown before its
-   * commands were built. A payload this worker cannot decode, or an external
-   * payload whose bytes do not match its reference, is `payload_type_mismatch`
-   * with the history position of the event that carries it, as Go reports;
-   * the message names the codec code and the event, never the payload.
-   */
-  async #workflowTaskFault(error: unknown, events: readonly HistoryEvent[]): Promise<WorkflowTaskFault> {
-    if (error instanceof WorkflowShapeError) {
-      return refusalFault(error);
-    }
-    if (error instanceof UnhandledWorkflowRejection) {
-      return { type: 'UnhandledRejection', message: error.message, reason: 'unhandled_rejection' };
-    }
-    if (error instanceof UnsendableStep) {
-      return { type: 'PayloadEncodeFailure', message: error.message, reason: error.refusal.code };
-    }
-    if (error instanceof HistoryPayloadError) {
-      return {
-        type: 'PayloadDecodeFailure',
-        message: `workflow history payload could not be decoded: ${error.code} in ${error.eventType} at history sequence ${error.sequence}`,
-        reason: 'payload_type_mismatch',
-        sequence: error.sequence,
-      };
-    }
-    if (error instanceof CodecError) {
-      return { type: 'PayloadDecodeFailure', message: `workflow arguments could not be decoded: ${error.code}`, reason: 'payload_type_mismatch' };
-    }
-    if (error instanceof ExternalPayloadError) {
-      if (error.code !== 'external_payload_integrity_mismatch') {
-        return { type: 'ExternalPayloadFailure', message: error.message, reason: error.code };
-      }
-      const event = await this.#unresolvableEvent(events);
-      const fault: WorkflowTaskFault = {
-        type: 'ExternalPayloadFailure',
-        message: `external payload failed verification: ${error.code}${event === null ? '' : ` in ${event.event_type} at history sequence ${event.sequence}`}`,
-        reason: 'payload_type_mismatch',
-      };
-      if (event !== null) {
-        fault.sequence = event.sequence;
-      }
-      return fault;
-    }
-    return { type: 'WorkflowTaskFailure', message: error instanceof Error ? error.message : String(error), reason: 'workflow_task_failure' };
-  }
-
-  /** The first history event whose external payloads do not resolve, or null. Verified payloads are cached, so only the failing one is fetched again. */
-  async #unresolvableEvent(events: readonly HistoryEvent[]): Promise<HistoryEvent | null> {
-    for (const event of events) {
-      try {
-        await this.#payloads.resolve(structuredClone(event));
-      } catch (error) {
-        if (error instanceof ExternalPayloadError) {
-          return event;
-        }
-        throw error;
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Fails a task whose completion the Server refused. The Server recorded
-   * nothing and still leases the task to this worker, so without the report
-   * nobody gets the task until the lease ends, and `/debug` doesn't show why.
-   * A run that is being cancelled may not have that long. False if the Server
-   * refuses the report too.
-   *
-   * The report has a reason of its own, and the Server's is in the message: some
-   * reasons, and without one some words in the message, would block the run.
-   */
-  async #reportRefusal(task: WorkflowTask, refusal: ServerError): Promise<boolean> {
-    try {
-      await this.#failWorkflowTask(task, { type: 'WorkflowTaskCompletionRefused', message: refusal.message, reason: 'workflow_task_completion_refused' });
-      return true;
-    } catch (error) {
-      if (error instanceof ServerError) {
-        return false;
-      }
-      throw error;
-    }
-  }
-
-  async #failWorkflowTask(task: WorkflowTask, failure: WorkflowTaskFault): Promise<void> {
-    // Routine: the run goes on when the event arrives.
-    const level = failure.type === WAITING_FOR_HISTORY ? 'debug' : 'warn';
-    this.#logger[level]?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...failure });
-    const report: Record<string, unknown> = { type: failure.type, message: failure.message === '' ? failure.type : failure.message };
-    if (failure.reason !== null) {
-      report['reason'] = failure.reason;
-    }
-    if (failure.sequence !== undefined) {
-      report['sequence'] = failure.sequence;
-    }
-    const body = {
-      lease_owner: task.lease_owner,
-      workflow_task_attempt: task.workflow_task_attempt,
-      registration_token: this.#token(),
-      failure: report,
-    };
-    await this.#claims.deliver('fail workflow task', this.#claims.ends(task), { runId: task.run_id }, async (signal, repeated) => {
-      try {
-        await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
-          plane: 'worker',
-          ...(failure.protocolVersion === undefined ? {} : { protocolVersion: failure.protocolVersion }),
-          body,
-          signal,
-          timeoutMs: REQUEST_TIMEOUT_MS,
-        });
-      } catch (error) {
-        // The first report ended the claim, or its lease did: either way the task is no longer this worker's.
-        if (!(repeated && error instanceof ServerError && error.status === 409)) {
-          throw error;
-        }
-      }
-    });
-  }
 
   // ----------------------------------------------------------- activity tasks
 

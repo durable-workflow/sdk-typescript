@@ -4,6 +4,7 @@ import type { Logger } from '../logger.ts';
 import type { ExternalPayloads } from '../transport/external-payload.ts';
 import type { HttpTransport } from '../transport/http.ts';
 import type { LongDecoding } from '../transport/payload.ts';
+import type { WorkflowDefinition } from '../workflow/references.ts';
 import type { ActivityImplementation } from './activity.ts';
 import type { Claims } from './claims.ts';
 import type { RejectionScope } from './rejections.ts';
@@ -24,6 +25,7 @@ export interface WorkerContext {
   readonly longs: LongDecoding;
   readonly payloads: ExternalPayloads;
   readonly claims: Claims;
+  readonly workflows: ReadonlyMap<string, WorkflowDefinition<readonly unknown[], unknown>>;
   readonly activities: ReadonlyMap<string, ActivityImplementation<readonly unknown[], unknown>>;
   /** The token of the current registration. Throws without one. */
   token(): string;
