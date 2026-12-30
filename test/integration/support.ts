@@ -7,13 +7,6 @@ export const serverUrl = process.env['DW_SERVER_URL'];
 export const serverToken = process.env['DW_SERVER_TOKEN'] ?? 'dev-token';
 export const skip = serverUrl === undefined || serverUrl === '' ? 'DW_SERVER_URL is not set' : false;
 
-/**
- * With DW_STAGED_PATCHES=1, every worker opts in to staged patches, so the
- * whole suite runs at worker protocol 1.24. The Server needs
- * DW_WORKFLOW_TURN_ENROLLMENT=true.
- */
-export const stagedPatches = process.env['DW_STAGED_PATCHES'] === '1';
-
 let counter = 0;
 
 /** A name unique to this process, for task queues and workflow ids. */
@@ -33,7 +26,6 @@ export async function withWorker<T>(options: Omit<WorkerOptions, 'endpoint' | 't
     token: serverToken,
     pollTimeoutSeconds: 5,
     activityShutdownGraceMs: 1000,
-    ...(stagedPatches ? { supportedPatchIds: [] } : {}),
     ...options,
   });
   const controller = new AbortController();
@@ -126,24 +118,4 @@ export async function closed(workflowId: string, timeoutMs = 30_000): Promise<Re
     const description = await client().handle(workflowId).describe();
     return description.isTerminal ? description.raw : undefined;
   }, timeoutMs);
-}
-
-/**
- * Whether the Server enrolls runs in workflow turns. Discovery advertises
- * staged patches either way; only staging one tells. A test environment that
- * sets DW_WORKFLOW_TURN_ENROLLMENT=true must have a Server that does.
- */
-export async function enrollsTurns(): Promise<boolean> {
-  try {
-    await control().request('stage patch', `/task-queues/${segment(unique('ts-it-enrollment'))}/staged-workflow-patches`, {
-      plane: 'control',
-      body: { change_id: 'enrollment-probe' },
-    });
-    return true;
-  } catch (error) {
-    if (error instanceof ServerError && error.reason === 'workflow_turn_enrollment_disabled' && process.env['DW_WORKFLOW_TURN_ENROLLMENT'] !== 'true') {
-      return false;
-    }
-    throw error;
-  }
 }

@@ -45,10 +45,6 @@ export type RefusalKind =
   | 'step_never_awaited'
   /** A side effect function returned a promise; it must return its value synchronously. */
   | 'side_effect_not_synchronous'
-  /** Workflow code used `getVersion` and a staged `patched` with one change id. */
-  | 'staged_patch_version_conflict'
-  /** Workflow code reached a patch that is staged on the task queue, and the worker's `supportedPatchIds` lacks its id. */
-  | 'staged_patch_undeclared'
   /** Workflow code waited for or handled a signal that is not declared in `defineWorkflow(..., { signals: [...] })`. */
   | 'undeclared_signal';
 
@@ -100,25 +96,6 @@ export class NondeterminismError extends Error {
     this.name = 'NondeterminismError';
     this.atSequence = atSequence;
     this.recordedEventType = recordedEventType;
-  }
-}
-
-/**
- * History records a staged patch decision for a change id this worker or
- * replay does not declare, so it cannot tell which branch the run took. A
- * worker releases the task to one that lists the id in `supportedPatchIds`.
- */
-export class UnsupportedWorkflowPatchError extends Error {
-  /** The staged patch's change id. */
-  readonly changeId: string;
-  /** The recorded decision: 1 for the patched branch, -1 for the old one. */
-  readonly recordedVersion: 1 | -1;
-
-  constructor(changeId: string, recordedVersion: 1 | -1) {
-    super(`history records staged patch ${JSON.stringify(changeId)}, which is not declared as supported`);
-    this.name = 'UnsupportedWorkflowPatchError';
-    this.changeId = changeId;
-    this.recordedVersion = recordedVersion;
   }
 }
 

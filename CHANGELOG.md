@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Removed
+
+- **Staged patches:** `supportedPatchIds` of the worker, `stagedPatchIds` and `turns` of a replay, the
+  types `StagedPatchState`, `WorkflowTaskTurn` and `WorkflowTurns`, and `UnsupportedWorkflowPatchError`.
+  `ctx.patched()`, `ctx.deprecatePatch()` and `ctx.getVersion()` work as before, and a run that has
+  recorded a staged patch keeps its branch. If you use `supportedPatchIds`, let the runs that took the
+  old branch of a patch finish first: one that recorded no decision could take the new branch.
+
 ### Fixed
 
 - **A signal or update that arrives behind `await ctx.startServiceOperation()` or

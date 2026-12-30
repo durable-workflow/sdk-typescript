@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, segment, type WorkflowDefinition, type WorkflowTaskTurn } from '../../src/index.ts';
-import { client, closed, control, enrollsTurns, eventTypes, eventually, history, registered, skip, stagedPatches, start, unique, withWorker } from './support.ts';
+import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, implementActivity, replay, type WorkflowDefinition } from '../../src/index.ts';
+import { client, closed, eventTypes, eventually, history, registered, skip, start, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[string], string>('it.sticky.work');
 const proceed = defineSignal<[string]>('it.sticky.proceed');
@@ -249,15 +249,8 @@ describe('sticky execution against a real Native Server', { skip }, () => {
       const events = (await handle.history()) as unknown as HistoryEvent[];
       const types = events.map((event) => event.event_type);
       assert.ok(types.indexOf('SignalApplied') < types.indexOf('ActivityCompleted'), types.join(' '));
-      // A run whose turns Native tracks replays with the turns of its export.
-      const tracked = stagedPatches && (await enrollsTurns());
-      const path = `/workflows/${segment(handle.workflowId)}/runs/${segment(handle.runId as string)}/history/export`;
-      const exported = await control().request<Record<string, unknown>>('export history', path, { plane: 'control', query: tracked ? { schema_version: '3' } : {} });
-      const turns = exported['workflow_task_turns'] as WorkflowTaskTurn[] | undefined;
-      assert.equal(turns !== undefined, tracked);
       const replayed = await replay(flagged as unknown as WorkflowDefinition<readonly unknown[], unknown>, events, {
         decodePayload: (payload) => fromEnvelope(payload),
-        ...(turns === undefined ? {} : { turns }),
       });
       assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
       assert.deepEqual(replayed.outcome === 'completed' && replayed.result, result);

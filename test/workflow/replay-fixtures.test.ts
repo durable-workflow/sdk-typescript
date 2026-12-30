@@ -14,8 +14,6 @@ interface Fixture {
   description: string;
   workflow_type: string;
   workflow_id: string;
-  /** The staged patches the recording worker declared. */
-  staged_patch_ids?: string[];
   runs: Array<{ run_id: string; input: unknown[]; outcome: 'completed' | 'continued' | 'failed'; history: HistoryEvent[] }>;
   result: unknown;
 }
@@ -38,7 +36,6 @@ describe('recorded Native histories replay offline', () => {
         const records: string[] = [];
         const replayed = await replay(definition, run.history, {
           input: run.input,
-          ...(fixture.staged_patch_ids === undefined ? {} : { stagedPatchIds: fixture.staged_patch_ids }),
           decodePayload: (payload) => fromEnvelope(payload),
           logger: { debug: (m) => records.push(m), info: (m) => records.push(m), warn: (m) => records.push(m), error: (m) => records.push(m) },
         });

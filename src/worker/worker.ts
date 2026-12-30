@@ -36,16 +36,7 @@ import { provedStart } from '../workflow/clock.ts';
 import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
 import { snapshot } from '../workflow/snapshot.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
-import { HistoryPayloadError, type RefusalKind, UnsupportedWorkflowPatchError, WorkflowShapeError } from '../workflow/errors.ts';
-import {
-  checkStagedPatchIds,
-  refuseUndeclaredPatches,
-  type StagedPatchState,
-  undeclaredPatch,
-  WORKFLOW_TURNS_PROTOCOL_VERSION,
-  type WorkflowTaskTurn,
-  type WorkflowTurns,
-} from '../workflow/turns.ts';
+import { HistoryPayloadError, type RefusalKind, WorkflowShapeError } from '../workflow/errors.ts';
 import {
   DEFAULT_STICKY_TTL_SECONDS,
   FORCED_COLD_REPLAY,
@@ -207,20 +198,6 @@ export interface WorkerOptions extends TransportOptions {
    */
   workerSessions?: boolean | WorkerSessionsOptions;
   /**
-   * The change ids of the staged patches this worker's workflow code
-   * supports. `ctx.patched(id)` with one of them follows the rollout an
-   * operator runs on the Server: the old branch until every live workflow worker on
-   * the task queue declares the id and an operator activates it. An empty
-   * list opts the worker in before any patch is staged.
-   *
-   * A Server that does not serve staged patches leaves these patches off: a
-   * run keeps the decision its history records, and otherwise takes the
-   * old branch. An id that is not listed takes the patched branch, unless it
-   * is staged on the task queue: then the run waits for a worker that lists
-   * it, and the failed workflow task names it.
-   */
-  supportedPatchIds?: readonly string[];
-  /**
    * External payload storage. Task arguments, history payloads, signal and
    * update arguments stored by reference are always fetched and verified.
    * With `offload` or `thresholdBytes`, large activity results and workflow
@@ -249,19 +226,10 @@ interface WorkflowTaskFault {
   sequence?: number;
   /** The worker protocol version the failure report sends, when it needs a later one. */
   protocolVersion?: string;
-  /** The recorded staged patch this worker does not support, for its release to another worker. */
-  patch?: UnsupportedWorkflowPatchError;
 }
 
 /** The protocol version at which Native reads a continue-as-new target build. */
 const TARGET_BUILD_PROTOCOL_VERSION = '1.21';
-/** The registration capability that turns on logical workflow turns. */
-const WORKFLOW_TURNS = 'workflow_task_turns';
-/** The registration capability that turns on staged patches, on top of the turns. */
-const STAGED_PATCHES = 'staged_workflow_patches';
-/** The release reason for a recorded staged patch this worker does not support. */
-const UNSUPPORTED_PATCH = 'unsupported_workflow_patch';
-const PATCH_UNREADY = 'staged_workflow_patch_unready';
 /** Native's retryable refusal of a promoted target build when the task queue has none. */
 const PROMOTED_BUILD_UNAVAILABLE = 'promoted_build_unavailable';
 
@@ -302,9 +270,6 @@ interface WorkflowTask {
   sticky_replay_mode?: string | null;
   history_after_sequence?: number | null;
   history_last_sequence?: number | null;
-  workflow_task_turn?: unknown;
-  workflow_task_turns?: unknown;
-  staged_workflow_patch_state?: unknown;
 }
 
 interface QueryTask {
@@ -318,7 +283,6 @@ interface QueryTask {
   query_arguments?: unknown;
   workflow_arguments?: unknown;
   history_events?: HistoryEvent[];
-  workflow_task_turns?: unknown;
   lease_owner?: string;
 }
 
@@ -335,7 +299,6 @@ interface UpdateValidationTask {
   update_arguments?: unknown;
   workflow_arguments?: unknown;
   history_events?: HistoryEvent[];
-  workflow_task_turns?: unknown;
   lease_owner?: string;
   signal_name?: string;
   protected_update?: unknown;
@@ -787,9 +750,8 @@ async function validationOutcome(
   run: WorkflowRun,
   name: string,
   longs: LongDecoding,
-  turns: WorkflowTurns | undefined,
 ): Promise<Record<string, unknown> | null> {
-  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }, undefined, turns);
+  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true });
   if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
     const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
     return validationWorkerFailure(`the run could not be replayed for the validator: ${message}`);
@@ -1092,12 +1054,6 @@ async function renewOrStop(renew: () => Promise<void>, controller: AbortControll
   }
 }
 
-/**
- * Asks for the first history page as it is now. Without a token, a Server with
- * workflow turns answers with the history as it was when the task was claimed.
- */
-const HISTORY_START_TOKEN = 'MA==';
-
 /** The delivery-pending reasons after which a scope delivery is retried within the claim. */
 const STOP_PENDING = 'cancellation_scope_activity_stop_not_acknowledged';
 /**
@@ -1122,16 +1078,9 @@ function reachingEnd(events: HistoryEvent[], expectedLast: number | null): Histo
   return events;
 }
 
-const UNSUPPORTED_PATCH_MESSAGE = 'Worker lacks support for this patch.';
-
 /** The failure of a task whose workflow code the SDK refuses. No kind is a reason for which the Server takes the run for one that cannot be replayed. */
 function refusalFault({ kind, message }: { readonly kind: RefusalKind; readonly message: string }): WorkflowTaskFault {
   return { type: `WorkflowRefusal:${kind}`, message, reason: kind };
-}
-
-/** The failure fields that release a task to a worker that declares the recorded staged patch. */
-function unsupportedPatch(error: UnsupportedWorkflowPatchError): Record<string, unknown> {
-  return { reason: UNSUPPORTED_PATCH, message: UNSUPPORTED_PATCH_MESSAGE, change_id: error.changeId, recorded_version: error.recordedVersion };
 }
 
 /**
@@ -1213,10 +1162,6 @@ export class Worker {
   readonly #sessions: WorkerSessionManager | null;
   readonly #payloads: ExternalPayloads;
   #registration: Registration | null = null;
-  /** The staged patches this worker declares, or null when it did not opt in. */
-  readonly #supportedPatches: ReadonlySet<string> | null;
-  /** Whether the registration negotiated staged patches: workflow tasks then run at protocol 1.24. */
-  #stagedPatches = false;
   #registering: Promise<Registration> | null = null;
   #reregistering: Promise<void> | null = null;
   /** The token of a registration known to be lost; it stays the current one until the worker has registered again. */
@@ -1321,7 +1266,6 @@ export class Worker {
       this.#sticky.noteCapacityEviction(evictedRunId);
     });
     this.#workerSessionsConfig = normalizeWorkerSessionsOptions(options.workerSessions);
-    this.#supportedPatches = options.supportedPatchIds === undefined ? null : checkStagedPatchIds('supportedPatchIds', options.supportedPatchIds);
     this.#sessions = this.#workerSessionsConfig === null ? null : new WorkerSessionManager(this.#workerSessionsConfig.maxConcurrentSessions);
     this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
   }
@@ -1525,13 +1469,6 @@ export class Worker {
       await this.#checkServer(signal);
     }
     const body = this.#registrationBody();
-    const offerPatches = this.#workflows.size > 0 && this.#supportedPatches !== null;
-    if (offerPatches) {
-      const manifest = body['capability_manifest'] as Record<string, unknown>;
-      manifest[WORKFLOW_TURNS] = { supported: true, minimum_protocol_version: WORKFLOW_TURNS_PROTOCOL_VERSION };
-      manifest[STAGED_PATCHES] = { supported: true, minimum_protocol_version: WORKFLOW_TURNS_PROTOCOL_VERSION };
-      body['supported_patch_ids'] = [...(this.#supportedPatches as ReadonlySet<string>)];
-    }
     const avroJson = this.#workflows.size > 0 ? await this.#transport.avroJsonResponsesFlag() : null;
     if (avroJson !== null) {
       (body['capabilities'] as string[]).push(avroJson);
@@ -1547,7 +1484,6 @@ export class Worker {
       throw new TransportError('register worker', 'invalid_response', 'registration returned no registration_token');
     }
     const interval = answer['heartbeat_interval_seconds'];
-    this.#stagedPatches = offerPatches && answer['protocol_version'] === WORKFLOW_TURNS_PROTOCOL_VERSION;
     this.#registration = Object.freeze({
       workerId: this.workerId,
       registrationToken: token,
@@ -1583,22 +1519,6 @@ export class Worker {
   /** What workflow code can't use on this worker. */
   #missing(): readonly HostFeature[] {
     return this.#workerSessionsConfig === null ? ['worker_sessions'] : [];
-  }
-
-  /**
-   * The protocol version of a workflow-task poll, history page, scope-prefix
-   * checkpoint, completion or failure: 1.24 once staged patches are
-   * negotiated, whatever the request carries; otherwise `needed`, or the base
-   * version. Native refuses 1.24 on every other workflow-task route.
-   */
-  #workflowProtocol(needed?: string): { protocolVersion?: string } {
-    const version = this.#stagedPatches ? WORKFLOW_TURNS_PROTOCOL_VERSION : needed;
-    return version === undefined ? {} : { protocolVersion: version };
-  }
-
-  /** The engine options for this worker's staged patches. */
-  #patchOptions(): { stagedPatchIds?: readonly string[] } {
-    return this.#supportedPatches === null ? {} : { stagedPatchIds: [...this.#supportedPatches] };
   }
 
   #stickyEnabled(): boolean {
@@ -2323,7 +2243,6 @@ export class Worker {
       body,
       signal,
       timeoutMs: this.#pollTimeoutMs(),
-      ...this.#workflowProtocol(),
     });
     const receivedAt = performance.now();
     if (await this.#staleRegistration(answer, token)) {
@@ -2444,12 +2363,11 @@ export class Worker {
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
         startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
-        ...this.#patchOptions(),
       });
       const replaying = run;
       const workflow = { workflowType: task.workflow_type, ...replayIdentity(task) };
       const replayed = await this.#inRun(replaying, workflow, () =>
-        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }, undefined, this.#readOnlyTurns(task)),
+        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }),
       );
       if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
         const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
@@ -2472,10 +2390,6 @@ export class Worker {
       }
       await this.#reportQuery(task, 'complete', { result_envelope: envelope });
     } catch (error) {
-      if (error instanceof UnsupportedWorkflowPatchError) {
-        await this.#reportQuery(task, 'fail', { failure: { type: 'worker_incompatibility', ...unsupportedPatch(error) } });
-        return;
-      }
       await fail('query_rejected', error instanceof Error ? error.message : String(error));
     } finally {
       run?.dispose();
@@ -2520,21 +2434,16 @@ export class Worker {
         decodePayload: (payload) => fromEnvelope(payload, { longs }),
         ...replayIdentity(task),
         startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
-        ...this.#patchOptions(),
       });
       const replaying = run;
       const outcome = await this.#inRun(
         replaying,
         { workflowType: task.workflow_type, ...replayIdentity(task) },
-        () => validationOutcome(task, replaying, name, longs, this.#readOnlyTurns(task)),
+        () => validationOutcome(task, replaying, name, longs),
         true,
       );
       await this.#reportValidation(task, outcome);
     } catch (error) {
-      if (error instanceof UnsupportedWorkflowPatchError) {
-        await this.#reportValidation(task, unsupportedPatch(error));
-        return;
-      }
       await this.#reportValidation(task, validationWorkerFailure(error instanceof Error ? error.message : String(error)));
     } finally {
       run?.dispose();
@@ -2619,53 +2528,9 @@ export class Worker {
 
   // ----------------------------------------------------------- workflow tasks
 
-  /** The run's turns for a query or an update validation, when the Server sent them. */
-  #readOnlyTurns(task: QueryTask | UpdateValidationTask): WorkflowTurns | undefined {
-    const turns = task.workflow_task_turns;
-    return this.#stagedPatches && Array.isArray(turns) && turns.length > 0 ? { turns: turns as WorkflowTaskTurn[] } : undefined;
-  }
-
-  /**
-   * The run's logical turns for a claim, or undefined for a run Native does
-   * not track. The turns must end with the open turn the claim names, and the
-   * patch states must be frozen for it.
-   */
-  #claimTurns(task: WorkflowTask, turns: readonly WorkflowTaskTurn[]): WorkflowTurns | undefined {
-    const current = objectBlock(task.workflow_task_turn);
-    if (!this.#stagedPatches || current === null) {
-      return undefined;
-    }
-    const refuse = (problem: string): never => {
-      throw new TransportError('read workflow task history', 'invalid_response', problem);
-    };
-    const last = turns.at(-1);
-    if (last === undefined || last.turn_sequence !== current['turn_sequence'] || last.history_start_sequence !== current['history_start_sequence'] || last.history_end_sequence !== null) {
-      return refuse("the workflow history does not end with the claim's open turn");
-    }
-    const frozen = objectBlock(task.staged_workflow_patch_state);
-    const states = objectBlock(frozen?.['states']);
-    if (states === null || frozen?.['turn_sequence'] !== last.turn_sequence) {
-      return refuse("the claim's staged patch states do not name its turn");
-    }
-    for (const [changeId, state] of Object.entries(states)) {
-      if (state !== 'unready' && state !== 'inactive' && state !== 'active') {
-        return refuse(`the claim has an unknown state for staged patch ${changeId}`);
-      }
-      if (state !== 'unready' && this.#supportedPatches?.has(changeId) !== true) {
-        return refuse(`the claim reports staged patch ${changeId} as ready, which this worker does not declare`);
-      }
-    }
-    return { turns, patchStates: states as Record<string, StagedPatchState> };
-  }
-
-  /**
-   * Reads a claim's remaining history pages. `turns` collects the turn list
-   * each page carries beside its events; a page may hold only turns.
-   */
-  async #pageHistory(task: WorkflowTask, turns: WorkflowTaskTurn[], initial: HistoryEvent[], firstToken: string | null, fetchFirstPage = false): Promise<HistoryEvent[]> {
+  /** Reads a claim's remaining history pages. */
+  async #pageHistory(task: WorkflowTask, initial: HistoryEvent[], firstToken: string | null, fetchFirstPage = false): Promise<HistoryEvent[]> {
     const events = [...initial];
-    // A refetch starts the turn list over with the history.
-    turns.splice(0, turns.length, ...(fetchFirstPage || !Array.isArray(task.workflow_task_turns) ? [] : (task.workflow_task_turns as WorkflowTaskTurn[])));
     const seen = new Set<string>();
     let token = firstToken;
     for (let first = fetchFirstPage; first || (typeof token === 'string' && token !== ''); first = false) {
@@ -2687,7 +2552,6 @@ export class Worker {
           body,
           signal,
           timeoutMs: REQUEST_TIMEOUT_MS,
-          ...this.#workflowProtocol(),
         }),
       );
       const more = page['history_events'];
@@ -2695,9 +2559,6 @@ export class Worker {
         throw new TransportError('read workflow task history', 'invalid_response', 'a history page has no history_events');
       }
       events.push(...(more as HistoryEvent[]));
-      if (Array.isArray(page['workflow_task_turns'])) {
-        turns.push(...(page['workflow_task_turns'] as WorkflowTaskTurn[]));
-      }
       const next = page['next_history_page_token'];
       token = typeof next === 'string' && next !== '' ? next : null;
     }
@@ -2716,23 +2577,7 @@ export class Worker {
    * are compared under the OpenAPI 107 late `SignalReceived.workflow_sequence`
    * rule; any other difference drops the cached run and replays cold.
    */
-  async #loadTaskHistory(task: WorkflowTask): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined; turns: WorkflowTurns | undefined }> {
-    const turns: WorkflowTaskTurn[] = [];
-    const loaded = await this.#loadHistory(task, turns);
-    try {
-      if (this.#stagedPatches && this.#supportedPatches !== null) {
-        // Another worker can still run such a task, whatever its patch states say.
-        refuseUndeclaredPatches(loaded.events, this.#supportedPatches);
-      }
-      return { ...loaded, turns: this.#claimTurns(task, turns) };
-    } catch (error) {
-      loaded.warmRun?.dispose();
-      throw error;
-    }
-  }
-
-  /** {@link #loadTaskHistory} without the claim's turns, which `turns` collects as they are read. */
-  async #loadHistory(task: WorkflowTask, turns: WorkflowTaskTurn[]): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
+  async #loadTaskHistory(task: WorkflowTask): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
     const rawInitial = Array.isArray(task.history_events) ? task.history_events : [];
     const initialToken = typeof task.next_history_page_token === 'string' && task.next_history_page_token !== '' ? task.next_history_page_token : null;
     const after =
@@ -2748,13 +2593,13 @@ export class Worker {
     const forced = task.sticky_replay_mode === FORCED_COLD_REPLAY;
 
     if (!this.#stickyEnabled()) {
-      const events = after > 0 ? await this.#refetchFullHistory(task, turns, expectedLast) : reachingEnd(await this.#pageHistory(task, turns, rawInitial, initialToken), expectedLast);
+      const events = after > 0 ? await this.#refetchFullHistory(task, expectedLast) : reachingEnd(await this.#pageHistory(task, rawInitial, initialToken), expectedLast);
       return { events, warmRun: undefined };
     }
 
     const cachedRun = this.#cache.take(task.run_id);
     try {
-      return await this.#loadStickyHistory(task, turns, cachedRun, { initial: rawInitial, token: initialToken, after, expectedLast, forced });
+      return await this.#loadStickyHistory(task, cachedRun, { initial: rawInitial, token: initialToken, after, expectedLast, forced });
     } catch (error) {
       cachedRun?.dispose();
       throw error;
@@ -2764,7 +2609,6 @@ export class Worker {
   /** {@link #loadTaskHistory} for a worker with sticky execution; `cachedRun` is the warm run taken for the task. */
   async #loadStickyHistory(
     task: WorkflowTask,
-    turns: WorkflowTaskTurn[],
     cachedRun: WorkflowRun | undefined,
     claim: { initial: HistoryEvent[]; token: string | null; after: number; expectedLast: number | null; forced: boolean },
   ): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
@@ -2785,7 +2629,7 @@ export class Worker {
         record.events.length === after &&
         (expectedLast === null || after <= expectedLast);
       if (suffixValid) {
-        const suffix = await this.#pageHistory(task, turns, rawInitial, initialToken);
+        const suffix = await this.#pageHistory(task, rawInitial, initialToken);
         if (isContiguousSuffix(suffix, after) && (expectedLast === null || after + suffix.length === expectedLast)) {
           this.#sticky.recordHit();
           return { events: [...record.events, ...suffix], warmRun: cachedRun };
@@ -2793,7 +2637,7 @@ export class Worker {
         // Suffix was discontinuous: drop the cached run and refetch from sequence 1.
         cachedRun.dispose();
         this.#sticky.recordForcedColdReplay();
-        return { events: await this.#refetchFullHistory(task, turns, expectedLast), warmRun: undefined };
+        return { events: await this.#refetchFullHistory(task, expectedLast), warmRun: undefined };
       }
       cachedRun?.dispose();
       if (forced) {
@@ -2801,11 +2645,11 @@ export class Worker {
       } else {
         this.#sticky.recordMiss();
       }
-      return { events: await this.#refetchFullHistory(task, turns, expectedLast), warmRun: undefined };
+      return { events: await this.#refetchFullHistory(task, expectedLast), warmRun: undefined };
     }
 
     // Full history delivered (after === 0).
-    const fullEvents = reachingEnd(await this.#pageHistory(task, turns, rawInitial, initialToken), expectedLast);
+    const fullEvents = reachingEnd(await this.#pageHistory(task, rawInitial, initialToken), expectedLast);
     if (forced) {
       cachedRun?.dispose();
       this.#sticky.recordForcedColdReplay();
@@ -2828,8 +2672,8 @@ export class Worker {
   }
 
   /** Refetches a task's entire history from sequence 1 after a sticky suffix miss. */
-  async #refetchFullHistory(task: WorkflowTask, turns: WorkflowTaskTurn[], expectedLast: number | null): Promise<HistoryEvent[]> {
-    const events = reachingEnd(await this.#pageHistory(task, turns, [], null, true), expectedLast);
+  async #refetchFullHistory(task: WorkflowTask, expectedLast: number | null): Promise<HistoryEvent[]> {
+    const events = reachingEnd(await this.#pageHistory(task, [], null, true), expectedLast);
     if (!isContiguousHistory(events)) {
       throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
     }
@@ -2887,7 +2731,6 @@ export class Worker {
       startedAt: provedStart(task.replay_clock, task.run_id, history),
       logger: this.#logger,
       ...(this.#changedArguments === 'off' ? {} : { onChangedArguments: (change: ChangedArguments) => this.#argumentsChanged(task, change) }),
-      ...this.#patchOptions(),
     });
   }
 
@@ -2944,7 +2787,7 @@ export class Worker {
       warmRun = loaded.warmRun;
       const history = await this.#payloads.resolve(structuredClone(events));
       await this.#resolvePayloads(task, ['arguments']);
-      activated = await this.#activateRun(definition, task, events, history, loaded.turns, warmRun);
+      activated = await this.#activateRun(definition, task, events, history, warmRun);
       warmRun = undefined;
     } catch (error) {
       warmRun?.dispose();
@@ -3020,19 +2863,18 @@ export class Worker {
     task: WorkflowTask,
     rawHistory: HistoryEvent[],
     history: HistoryEvent[],
-    turns: WorkflowTurns | undefined,
     warmRun?: WorkflowRun,
   ): Promise<{ run: WorkflowRun; result: ActivationResult }> {
     const routes: WorkflowTaskRoutes = { ...this.#taskRoutes(task, rawHistory), recordedSince: (known) => this.#recordedSince(task, rawHistory, history, known) };
     let run: WorkflowRun | undefined = warmRun;
     const workflow = { workflowType: task.workflow_type, workflowId: task.workflow_id, runId: task.run_id };
-    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, { startedAt: task.started_at ?? null }, routes, turns));
+    const activate = (current: WorkflowRun): Promise<ActivationResult> => this.#inRun(current, workflow, () => current.activate(history, { startedAt: task.started_at ?? null }, routes));
     try {
       if (run !== undefined) {
         try {
           return { run, result: await activate(run) };
         } catch (error) {
-          if (claimLost(error) || error instanceof UnsupportedWorkflowPatchError || error instanceof UnhandledWorkflowRejection) {
+          if (claimLost(error) || error instanceof UnhandledWorkflowRejection) {
             throw error;
           }
           this.#logger.debug?.('warm run could not take the task; replaying cold', { runId: task.run_id, error: String(error) });
@@ -3065,7 +2907,7 @@ export class Worker {
    * those after the first `known`.
    */
   async #recordedSince(task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[], known: number): Promise<HistoryEvent[]> {
-    const events = await this.#pageHistory(task, [], [], HISTORY_START_TOKEN);
+    const events = await this.#pageHistory(task, [], null, true);
     if (!isContiguousHistory(events)) {
       throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
     }
@@ -3170,7 +3012,7 @@ export class Worker {
           signal,
           timeoutMs: REQUEST_TIMEOUT_MS,
           // Native reads a target build only at protocol 1.21 or later.
-          ...this.#workflowProtocol(targeted === undefined ? undefined : TARGET_BUILD_PROTOCOL_VERSION),
+          ...(targeted === undefined ? {} : { protocolVersion: TARGET_BUILD_PROTOCOL_VERSION }),
         }),
       );
     } catch (error) {
@@ -3194,11 +3036,6 @@ export class Worker {
         this.#logger.debug?.('the Server took the workflow task back and offers it again', { runId: task.run_id, reason: error.body['refused_reason'] ?? error.reason });
         return;
       }
-      const undeclared = this.#undeclaredPatch(error, commands);
-      if (undeclared !== undefined) {
-        await this.#failWorkflowTask(task, await this.#workflowTaskFault(undeclared, rawHistory));
-        return;
-      }
       if (error instanceof ServerError && !undelivered(error) && !taskSettled(error) && (await this.#reportRefusal(task, error))) {
         return;
       }
@@ -3213,23 +3050,6 @@ export class Worker {
     }
   }
 
-  /**
-   * The staged patch that the Server refused because this worker doesn't
-   * declare it. A worker without `supportedPatchIds` learns of it only here.
-   */
-  #undeclaredPatch(error: unknown, commands: ReadonlyArray<Record<string, unknown>>): WorkflowShapeError | undefined {
-    if (!(error instanceof ServerError) || error.reason !== PATCH_UNREADY) {
-      return undefined;
-    }
-    const markers = commands.filter((command) => command['type'] === 'record_version_marker' && this.#supportedPatches?.has(String(command['change_id'])) !== true);
-    return markers.length === 0
-      ? undefined
-      : undeclaredPatch(
-          markers.map((marker) => String(marker['change_id'])),
-          markers.every((marker) => marker['min_supported'] === -1 && marker['max_supported'] === 1),
-        );
-  }
-
   /** The synchronous routes the engine calls while it holds this task's claim. */
   #taskRoutes(task: WorkflowTask, history: readonly HistoryEvent[]): WorkflowTaskRoutes {
     const answered = new Set<unknown>();
@@ -3239,7 +3059,6 @@ export class Worker {
         timeoutMs,
         body: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt, registration_token: this.#token(), ...body },
         ...(signal === undefined ? {} : { signal }),
-        ...(path === 'cancellation-scopes/checkpoint' ? this.#workflowProtocol() : {}),
       });
     // Native records a repeat once. Without the repeat the task would start
     // again, and with it the local activities that it ran.
@@ -3268,9 +3087,7 @@ export class Worker {
         // knows with other commands, so each has its own. A repeat keeps it.
         const body: Record<string, unknown> = { checkpoint_id: `ts:${randomUUID()}`, start_sequence: request.start_sequence, commands };
         await this.#offloadCommands(body, commands);
-        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body).catch((error: unknown) => {
-          throw this.#undeclaredPatch(error, commands) ?? error;
-        });
+        const answer = await route('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
         for (const { update_id: id } of commands) {
           answered.add(id);
         }
@@ -3626,10 +3443,6 @@ export class Worker {
    * the message names the codec code and the event, never the payload.
    */
   async #workflowTaskFault(error: unknown, events: readonly HistoryEvent[]): Promise<WorkflowTaskFault> {
-    if (error instanceof UnsupportedWorkflowPatchError) {
-      // Native releases the task to a worker that declares the patch.
-      return { type: 'worker_incompatibility', message: UNSUPPORTED_PATCH_MESSAGE, reason: UNSUPPORTED_PATCH, patch: error };
-    }
     if (error instanceof WorkflowShapeError) {
       return refusalFault(error);
     }
@@ -3703,19 +3516,15 @@ export class Worker {
   }
 
   async #failWorkflowTask(task: WorkflowTask, failure: WorkflowTaskFault): Promise<void> {
-    const { patch, ...logged } = failure;
     // Routine: the run goes on when the event arrives.
     const level = failure.type === WAITING_FOR_HISTORY ? 'debug' : 'warn';
-    this.#logger[level]?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...logged });
+    this.#logger[level]?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...failure });
     const report: Record<string, unknown> = { type: failure.type, message: failure.message === '' ? failure.type : failure.message };
     if (failure.reason !== null) {
       report['reason'] = failure.reason;
     }
     if (failure.sequence !== undefined) {
       report['sequence'] = failure.sequence;
-    }
-    if (patch !== undefined) {
-      Object.assign(report, unsupportedPatch(patch));
     }
     const body = {
       lease_owner: task.lease_owner,
@@ -3727,7 +3536,7 @@ export class Worker {
       try {
         await this.#transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
           plane: 'worker',
-          ...this.#workflowProtocol(failure.protocolVersion),
+          ...(failure.protocolVersion === undefined ? {} : { protocolVersion: failure.protocolVersion }),
           body,
           signal,
           timeoutMs: REQUEST_TIMEOUT_MS,
