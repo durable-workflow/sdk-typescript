@@ -49,6 +49,8 @@
   them held up every other run of a worker with default settings.
 - **An update that a cancelled scope leaves without an answer waits as long as the task's lease lasts,**
   also if the worker's clock differs from the Server's.
+- **A stopping worker starts no local activity after `activityShutdownGraceMs`.** One could still start if
+  the time ended just before it, and its signal then never aborted.
 
 ## 0.10.0 - 2026-12-30
 

@@ -31,8 +31,8 @@ export interface WorkerContext {
   token(): string;
   /** The signal that stops the worker, while it runs. */
   stopping(): AbortSignal | undefined;
-  /** Whether the worker is stopping and its activities had their grace period. */
-  graceOver(): boolean;
+  /** Aborts when a stopping worker's activities have had their grace period, with what stops them as its reason. */
+  graceOver(): AbortSignal;
   /** Takes the rejections that workflow and activity code leaves behind, while the worker runs. */
   rejections(): RejectionScope | null;
 }

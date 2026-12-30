@@ -420,4 +420,27 @@ describe('local activities in workflow tasks', () => {
     assert.equal(server.calls('/complete').length, 0);
     assert.equal(server.calls('/fail').length, 0);
   });
+
+  test('no attempt starts once the grace period is over', async () => {
+    const server = new FakeServer();
+    let started = false;
+    const definition = defineWorkflow('test.local.late', async (ctx) => ctx.localActivity(charge, 'x'));
+    const implementation = implementActivity(charge, async () => {
+      started = true;
+      return 'x';
+    });
+    const controller = new AbortController();
+    const answerLate: typeof server.fetch = async (input, init) => {
+      const response = await server.fetch(input, init);
+      if (input.endsWith('/wt-r10-1/heartbeat')) {
+        controller.abort();
+        await new Promise((resolve) => setTimeout(resolve, 100)); // longer than the grace period
+      }
+      return response;
+    };
+    server.workflowTasks.push(startTask('r10', 'test.local.late'));
+    await worker(server, { workflows: [definition], activities: [implementation], activityShutdownGraceMs: 20, fetch: answerLate }).run({ signal: controller.signal });
+    assert.equal(started, false);
+    assert.equal(server.calls('/complete').length, 0);
+  });
 });
