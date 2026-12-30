@@ -63,8 +63,8 @@ function admin(): HttpTransport {
   return new HttpTransport({ endpoint: serverUrl as string, token: serverToken });
 }
 
-function namespaced(externalPayloads = true): Client {
-  return new Client({ endpoint: serverUrl as string, token: serverToken, namespace: NAMESPACE, ...(externalPayloads ? { externalPayloads: { offload: true } } : {}) });
+function namespaced(): Client {
+  return new Client({ endpoint: serverUrl as string, token: serverToken, namespace: NAMESPACE });
 }
 
 /** Waits until a worker polls `taskQueue` in the test namespace. */
@@ -118,7 +118,7 @@ describe('external payloads against a real Native Server', { skip }, () => {
     const input = big('input');
     const client = namespaced();
     const { handle, result } = await withWorker(
-      { taskQueue, namespace: NAMESPACE, workflows: [carry], activities, stickyCacheSize: 0, externalPayloads: { offload: true } },
+      { taskQueue, namespace: NAMESPACE, workflows: [carry], activities, stickyCacheSize: 0 },
       async () => {
         await pollers(taskQueue);
         const started = await client.start(carry, { workflowId, taskQueue, args: [input] });
@@ -149,9 +149,6 @@ describe('external payloads against a real Native Server', { skip }, () => {
       assert.ok(externalIn(event?.payload) >= 1, `${what} (${type}) are stored by reference`);
     }
 
-    // A client without offloading still reads every reference.
-    assert.deepEqual(await namespaced(false).handle(workflowId).result(), result);
-
     // Offline replay of the recorded history, once its references are inlined.
     const resolved = await client.resolveExternalPayloads(events);
     assert.equal(externalIn(resolved), 0);
@@ -164,12 +161,26 @@ describe('external payloads against a real Native Server', { skip }, () => {
     assert.deepEqual(replayed.steps, [], 'replaying the recorded history sends nothing new');
   });
 
-  test('a client without offloading sends a large input inline, and the Server refuses one over its request limit', async (t) => {
+  test('activity arguments and results over the request limit need no option', async (t) => {
     if (available !== false) {
       t.skip(available);
       return;
     }
-    const plain = namespaced(false);
+    const taskQueue = unique('ts-it-ext-large');
+    const large = defineWorkflow('it.ext.large', async (ctx, length: number) => (await ctx.activity(echo, 'x'.repeat(length))).length);
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [large], activities }, async () => {
+      await pollers(taskQueue);
+      const handle = await namespaced().start(large, { workflowId: unique('ext-large'), taskQueue, args: [3 * 1024 * 1024] });
+      assert.equal(await handle.result({ signal: AbortSignal.timeout(20_000) }), 6 * 1024 * 1024 + 1);
+    });
+  });
+
+  test('in a namespace without storage a large input goes inline, and the Server refuses one over its request limit', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const plain = new Client({ endpoint: serverUrl as string, token: serverToken }); // a namespace without storage
     const taskQueue = unique('ts-it-ext-inline');
     const handle = await plain.start('it.ext.unused', { workflowId: unique('ext-inline'), taskQueue, args: [big('inline')] });
     assert.ok(!isExternalEnvelope((await handle.describe()).raw['input_envelope']));

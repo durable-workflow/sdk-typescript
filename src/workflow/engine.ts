@@ -5344,7 +5344,7 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_capability',
-          `${op.label} runs in a worker session, which needs the option workerSessions on the workflow worker`,
+          `${op.label} runs in a worker session, which the test environment does not have`,
           'worker_sessions',
         ),
       );

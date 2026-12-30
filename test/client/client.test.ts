@@ -27,6 +27,9 @@ function server(routes: Record<string, Route | Route[]>) {
   const fetch = async (input: string, init: RequestInit): Promise<Response> => {
     const url = new URL(input);
     const path = url.pathname.replace(/^\/api/, '');
+    if (path === '/cluster/info') {
+      return new Response('{}'); // no external storage
+    }
     const body = typeof init.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
     calls.push({ method: String(init.method), path, body, url, headers: init.headers as Record<string, string> });
     const key = `${String(init.method)} ${path}`;

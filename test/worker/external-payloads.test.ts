@@ -74,7 +74,7 @@ async function running(subject: Worker, body: () => Promise<void>): Promise<void
 
 describe('Worker external payloads', () => {
   test('activity arguments stored by reference are fetched and verified, and a large result is stored by reference', async () => {
-    const { server, storage, worker } = setup({ externalPayloads: { offload: true } });
+    const { server, storage, worker } = setup();
     server.activityTasks.push(activityTask({ id: 'a1', type: 'test.echo', arguments: storage.store(encodeArguments([big]).blob) }));
     await running(worker, async () => {
       const [completion] = await server.until('/activity-tasks/at-a1/complete');
@@ -88,8 +88,9 @@ describe('Worker external payloads', () => {
     });
   });
 
-  test('without offloading the result stays inline', async () => {
+  test('in a namespace without storage a large result stays inline', async () => {
     const { server, storage, worker } = setup();
+    Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null });
     server.activityTasks.push(activityTask({ id: 'a2', type: 'test.echo', arguments: storage.store(encodeArguments([big]).blob) }));
     await running(worker, async () => {
       const [completion] = await server.until('/activity-tasks/at-a2/complete');
@@ -113,7 +114,7 @@ describe('Worker external payloads', () => {
 
   test('workflow arguments and history payloads stored by reference replay, cold and warm, and a large workflow result is stored', async () => {
     for (const stickyCacheSize of [0, 100]) {
-      const { server, storage, worker } = setup({ externalPayloads: { offload: true }, activities: [], stickyCacheSize });
+      const { server, storage, worker } = setup({ activities: [], stickyCacheSize });
       server.workflowTasks.push(
         workflowTask({
           run: `r-${stickyCacheSize}`,
@@ -170,7 +171,7 @@ describe('Worker external payloads', () => {
       const echoed = await ctx.activity(echo, text);
       return echoed;
     });
-    const { server, worker } = setup({ externalPayloads: { offload: true }, workflows: [passthrough], activities: [] });
+    const { server, worker } = setup({ workflows: [passthrough], activities: [] });
     server.workflowTasks.push(workflowTask({ run: 'p', type: 'test.passthrough', arguments: encodeArguments([big]), events: [['WorkflowStarted', {}]] }));
     server.workflowTasks.push(
       workflowTask({

@@ -9,9 +9,18 @@
   `ctx.patched()`, `ctx.deprecatePatch()` and `ctx.getVersion()` work as before, and a run that has
   recorded a staged patch keeps its branch. If you use `supportedPatchIds`, let the runs that took the
   old branch of a patch finish first: one that recorded no decision could take the new branch.
+- **Two options that only switched something on:** `workerSessions: true` and
+  `externalPayloads: { offload: true }`. Delete them from your code, because every worker and client now
+  works that way. `workerSessions` still takes `maxConcurrentSessions` (default 10) and `capabilities`,
+  and `externalPayloads` still takes `thresholdBytes` and `cacheBytes`.
 
 ### Fixed
 
+- **Activities in a worker session run on a worker with default settings.** Before, every task of the
+  workflow failed. If only the activity's worker lacked the option, the activity waited forever, and
+  the run showed no reason.
+- **A large payload no longer fails a workflow in a namespace with external storage.** Worker and
+  client now store it there by themselves.
 - **A signal or update that arrives behind `await ctx.startServiceOperation()` or
   `await ctx.signalExternalWorkflow()` keeps its place in a replay.** If the workflow had gone on without
   a new step, a replay gave it the later message first, and could then take another path.
