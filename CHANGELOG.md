@@ -21,6 +21,9 @@ workers, update the Server, then start the workers with this version.
 
 - **A cancellation arrives one workflow task sooner** if the workflow has just started other steps, for
   example a side effect. The task sends them and delivers the cancellation itself. Before, the next one did.
+- **A step that ends while the task runs no longer hides a cancellation.** If the workflow then waits
+  for that step, it gets the cancellation instead of the step's result. In a cancellation scope this
+  was already so.
 
 ### Fixed
 
