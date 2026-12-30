@@ -6627,6 +6627,8 @@ class RunCore {
       }
       this.#append(event);
     }
+    // The Server records nothing for a loser that ended before its cancellation arrived.
+    this.#outbox = this.#outbox.filter((entry) => entry.unrecorded?.() !== true);
     this.#observable = observableEvents(this.#history);
     if (delivered && !events.some((event) => DELIVERY_EVENTS.has(event.event_type))) {
       throw new Error('history does not record the cancellation that this task delivered');

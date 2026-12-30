@@ -38,6 +38,8 @@ workers, update the Server, then start the workers with this version.
 - **A local activity could run twice behind a condition that ended a race.** That happened if the
   same task cancelled a scope or the losers of a race, sent a signal to another workflow or called a
   service before the activity, and another member of the race ended while the activity ran.
+- **A race's loser that ends just before it is cancelled no longer fails the workflow task.** If the same
+  task then delivered a cancellation, it reported nondeterminism although nothing had changed.
 - **A cancellation scope can open behind every step.** Behind a signal to another workflow or a service
   call in the same task it was refused with `unsupported_operation`. So was the next step in a cancelled
   scope, if the workflow had just opened a second scope there and cancelled that one too.
