@@ -316,7 +316,7 @@ is gone stops it at once.
 - **Local activities** go on while the Server gives no answer to a lease
   renewal, until 1 second before the end of the lease that was confirmed last.
   One that blocks the event loop can outlast its lease. Its outcome stays in
-  memory (`#localOutcomes`) for the run's next task, for at most 100 runs.
+  memory (`LocalActivities`) for the run's next task, for at most 100 runs.
 - **A process that stood still.** The Server's answer can wait in the socket until
   its lease is over. If a renewal is that old when a local activity is to start,
   the worker asks again, and the Server decides. An activity whose lease is over
