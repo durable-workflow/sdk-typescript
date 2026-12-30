@@ -1,55 +1,34 @@
-// The worker: registration, long polls, heartbeats, workflow and activity
-// task execution, and graceful shutdown through an AbortSignal.
+// The worker: its options, its long polls, and its shutdown through an
+// AbortSignal. Its parts are in the modules next to this one.
 //
-// Payloads stored by reference are fetched and verified before a task runs,
-// and large results are stored by reference in a namespace with external
-// storage.
-//
-// It uses only global `fetch` and Web APIs (AbortController, setTimeout,
-// crypto.randomUUID). The codec runs at the wire boundary: workflow inputs,
-// activity arguments and results are decoded from and encoded to Avro
-// envelopes here, and the replay engine only sees values.
+// The worker uses only global `fetch` and Web APIs (AbortController,
+// setTimeout, crypto.randomUUID). The codec runs at the wire boundary: inputs,
+// arguments and results are decoded from and encoded to Avro envelopes here,
+// and the replay engine only sees values.
 
+import { CONSOLE_LOGGER, type Logger } from '../logger.ts';
 import { randomUUID } from '../random.ts';
-import { backoff, objectBlock, permanentPollRefusal, registrationLost, registrationRefused, retryable, transient, workerUnknown } from './answers.ts';
+import { type ExternalPayloadOptions, ExternalPayloads } from '../transport/external-payload.ts';
+import { HttpTransport, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
+import type { LongDecoding } from '../transport/payload.ts';
+import type { WorkflowDefinition } from '../workflow/references.ts';
 import { type ActivityDelivery, type ActivityTask, ActivityTasks } from './activity-tasks.ts';
-import { HEARTBEAT_TIMEOUT_MS, REQUEST_TIMEOUT_MS, type WorkerContext } from './context.ts';
-import { GOODBYE_AFTER_LOSS_MS, GOODBYE_TIMEOUT_MS, SessionLeases } from './session-leases.ts';
+import { type ActivityImplementation, ActivityOutcomesLostError, ActivityStopped, WorkerIdInUseError } from './activity.ts';
+import { backoff, permanentPollRefusal, retryable, transient, workerUnknown } from './answers.ts';
 import { Claims } from './claims.ts';
+import type { WorkerContext } from './context.ts';
+import { LocalActivities } from './local-activities.ts';
 import { positiveInteger } from './options.ts';
-import { QueryTasks, type QueryTask, type UpdateValidationTask } from './query-tasks.ts';
+import { type QueryTask, QueryTasks, type UpdateValidationTask } from './query-tasks.ts';
+import { Registrar, type Registration } from './registration.ts';
+import { openRejectionScope, type RejectionScope } from './rejections.ts';
+import { SessionLeases } from './session-leases.ts';
+import { normalizeWorkerSessionsOptions, WorkerSessionManager, type WorkerSessionsOptions } from './sessions.ts';
+import { sleep } from './sleep.ts';
+import { TokenRefusals } from './token-refusals.ts';
 import { WarmRuns } from './warm-runs.ts';
 import { WorkflowCode } from './workflow-code.ts';
-import { TARGET_BUILD_PROTOCOL_VERSION, type WorkflowTask, WorkflowTasks } from './workflow-tasks.ts';
-import { sha256Hex } from './digest.ts';
-import { LocalActivities } from './local-activities.ts';
-import { sleep } from './sleep.ts';
-import { openRejectionScope, type RejectionScope } from './rejections.ts';
-import { SDK_IDENTITY } from '../version.ts';
-import { type CauseLimits, causeLimits } from '../failure.ts';
-import { ExternalPayloads, type ExternalPayloadOptions } from '../transport/external-payload.ts';
-import { HttpTransport, segment, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
-import { checkServerVersion } from '../transport/version.ts';
-import { type LongDecoding } from '../transport/payload.ts';
-import {
-  STICKY_EXECUTION_PROTOCOL_VERSION,
-} from '../workflow/sticky.ts';
-import { definitionFingerprint, type WorkflowDefinition } from '../workflow/references.ts';
-import {
-  type ActivityImplementation,
-  ActivityOutcomesLostError,
-  ActivityStopped,
-  WorkerIdInUseError,
-} from './activity.ts';
-import {
-  type NormalizedWorkerSessionsConfig,
-  normalizeWorkerSessionsOptions,
-  WORKER_SESSIONS_PROTOCOL_VERSION,
-  WorkerSessionManager,
-  type WorkerSessionsOptions,
-} from './sessions.ts';
-import { CONSOLE_LOGGER, type Logger } from '../logger.ts';
-import { TokenRefusals, tokenRefused } from './token-refusals.ts';
+import { type WorkflowTask, WorkflowTasks } from './workflow-tasks.ts';
 
 /** The worker's logger. Every method is optional; `console` fits. */
 export type WorkerLogger = Logger;
@@ -172,40 +151,8 @@ export interface WorkerRunOptions {
   signal?: AbortSignal;
 }
 
-/** What registration returned. */
-export interface Registration {
-  /** The worker id that registered. */
-  readonly workerId: string;
-  /** The token every lease request carries. */
-  readonly registrationToken: string;
-  /** How often the worker sends its fleet heartbeat, in seconds (10 when the Server sent no usable value). */
-  readonly heartbeatIntervalSeconds: number;
-}
-
-/** TypeScript handlers take any arguments: one variadic, optional parameter. */
-const VARIADIC_PARAMETERS = [
-  { name: 'input', position: 0, required: false, variadic: true, default_available: false, default: null, type: '', allows_null: true },
-];
 /** Cap failed poll waits so workers return quickly once an outage ends. */
 const MAX_POLL_BACKOFF_MS = 5_000;
-const MIN_HEARTBEAT_SECONDS = 1;
-
-/**
- * This process, as every registration and worker heartbeat names it: the
- * same for the life of the process, and another after a restart, even where
- * every process has ID 1. Without it the Server compares a held poll with
- * the registration's heartbeat time, so the worker's own heartbeat ends the
- * poll as stale.
- */
-const PROCESS_METRICS = processMetrics(globalThis);
-
-function processMetrics(host: { process?: { pid?: unknown }; performance?: { timeOrigin?: number } }): Readonly<Record<string, unknown>> {
-  const pid = host.process?.pid;
-  return Object.freeze({
-    process_started_at: new Date(host.performance?.timeOrigin ?? Date.now()).toISOString(),
-    ...(Number.isSafeInteger(pid) ? { process_id: pid } : {}),
-  });
-}
 
 /**
  * How long a worker that leaves the wait to the Server expects it to hold a
@@ -214,16 +161,8 @@ function processMetrics(host: { process?: { pid?: unknown }; performance?: { tim
 const MAX_POLL_WAIT_SECONDS = 60;
 /** How much longer than the Server's wait a poll's answer may take. */
 const POLL_ANSWER_MARGIN_MS = 15_000;
-/** The registration capability of a worker that confirms an activity before it runs it. */
-const ACTIVITY_DELIVERY = 'activity_delivery_release_v1';
 /** How long running activities may finish at shutdown. Kubernetes gives a container 30 seconds, and the worker still has to report. */
 const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
-
-/** Whether the Server only reserves an activity for a worker that confirms it. */
-function reservesActivities(served: Record<string, unknown> | null): boolean {
-  const delivery = objectBlock(served?.[ACTIVITY_DELIVERY]);
-  return delivery?.['supported'] === true && delivery['version'] === 1;
-}
 
 /** One poll loop's request ID. The Server answers a repeated poll with the task it already leased to it. */
 interface PollIdentity {
@@ -236,35 +175,6 @@ async function waitForSlot(inflight: ReadonlySet<Promise<void>>, slots: number, 
   while (inflight.size >= slots && !stop.aborted) {
     await Promise.race([...inflight, new Promise<void>((resolve) => stop.addEventListener('abort', () => resolve(), { once: true }))]);
   }
-}
-
-/** The protocol version from which Native accepts `local_activities`. */
-const LOCAL_ACTIVITIES_PROTOCOL_VERSION = '1.18';
-
-/** Names a registration in logs without exposing its token, as the PHP SDK does. */
-async function registrationLabel(token: string): Promise<string | undefined> {
-  return (await sha256Hex(token))?.slice(0, 12);
-}
-
-/**
- * Stale answers in a row, each after a heartbeat the Server accepted, that
- * make the worker register again after all, so it cannot stay without work.
- */
-const MAX_CONFIRMED_STALE_POLLS = 10;
-
-const MAX_REREGISTRATION_DELAY_MS = 60_000;
-
-/**
- * The wait before the nth registration in a row that replaces a lost one:
- * none, then 1 second doubling to a minute, less up to 20% of jitter. The PHP
- * SDK has the same schedule.
- */
-function reregistrationDelay(recovery: number): number {
-  if (recovery === 1) {
-    return 0;
-  }
-  const jitter = 0.8 + 0.2 * Math.random(); // NOSONAR: retry jitter, not a security value
-  return Math.round(Math.min(MAX_REREGISTRATION_DELAY_MS, 1_000 * 2 ** Math.min(recovery - 2, 6)) * jitter);
 }
 
 /**
@@ -299,35 +209,14 @@ export class Worker {
   readonly #logger: WorkerLogger;
   readonly #claims: Claims;
   readonly #localActivities: LocalActivities;
-  readonly #workerSessionsConfig: NormalizedWorkerSessionsConfig;
   readonly #context: WorkerContext;
   readonly #sessionLeases: SessionLeases;
   readonly #activityTasks: ActivityTasks;
   readonly #warmRuns: WarmRuns;
   readonly #workflowTasks: WorkflowTasks;
   readonly #queryTasks: QueryTasks;
+  readonly #registrar: Registrar;
   readonly #payloads: ExternalPayloads;
-  #registration: Registration | null = null;
-  #registering: Promise<Registration> | null = null;
-  #reregistering: Promise<void> | null = null;
-  /** The token of a registration known to be lost; it stays the current one until the worker has registered again. */
-  #lostToken: string | null = null;
-  /** Lost registrations replaced in a row; a heartbeat accepted a full interval after the last one resets it. */
-  #recoveries = 0;
-  #recoveredAt = 0;
-  /** Whether the last poll was refused: accepted heartbeats alone don't show that the registration works. */
-  #pollRefused = false;
-  /** The Server's refusal of a new registration, which ends the worker as it does at its start. */
-  #registrationRefusal: unknown = null;
-  /** Set once another process has registered this worker's id, which ends the worker. */
-  #idInUse: WorkerIdInUseError | null = null;
-  /** The heartbeat that checks a registration a poll called stale. */
-  #confirming: Promise<void> | null = null;
-  /** Stale answers since a poll was last held or given a task. */
-  #confirmedStalePolls = 0;
-  /** The limits of the failure causes the Server takes, or null when it is set to take none. */
-  #causeLimits: CauseLimits | null = null;
-  #reservesActivities = false;
   /** When the shutdown grace period of a stopping worker is over. */
   #stopEnds = 0;
   #running = false;
@@ -381,7 +270,7 @@ export class Worker {
     }
     positiveInteger('maxConcurrentWorkflowTasks', options.maxConcurrentWorkflowTasks, 4);
     positiveInteger('maxConcurrentActivityTasks', options.maxConcurrentActivityTasks, 8);
-    this.#workerSessionsConfig = normalizeWorkerSessionsOptions(options.workerSessions);
+    const sessions = normalizeWorkerSessionsOptions(options.workerSessions);
     this.#payloads = new ExternalPayloads(this.#transport, options.externalPayloads ?? {});
     this.#claims = new Claims({
       logger: this.#logger,
@@ -398,31 +287,40 @@ export class Worker {
       claims: this.#claims,
       workflows: this.#workflows,
       activities: this.#activities,
-      token: () => this.#token(),
+      token: () => this.#registrar.token(),
       stopping: () => this.#stop?.signal,
       graceOver: () => this.#graceOver,
       rejections: () => this.#rejections,
     };
     this.#sessionLeases = new SessionLeases(
       this.#context,
-      new WorkerSessionManager(this.#workerSessionsConfig.maxConcurrentSessions),
-      () => this.#registration,
+      new WorkerSessionManager(sessions.maxConcurrentSessions),
+      () => this.#registrar.current,
       () => this.#activityTasks.lost.length > 0,
     );
     this.#activityTasks = new ActivityTasks(this.#context, this.#sessionLeases, {
-      causeLimits: () => this.#causeLimits,
-      registrationLost: () => this.#registration?.registrationToken === this.#lostToken,
+      causeLimits: () => this.#registrar.causeLimits,
+      registrationLost: () => this.#registrar.lost(),
     });
     this.#localActivities = new LocalActivities(this.#context);
     this.#warmRuns = new WarmRuns(this.#context, options);
     const code = new WorkflowCode(this.#context);
     this.#workflowTasks = new WorkflowTasks(this.#context, code, this.#warmRuns, this.#localActivities, changedArguments);
     this.#queryTasks = new QueryTasks(this.#context, code);
+    this.#registrar = new Registrar(this.#context, options, {
+      activityTasks: this.#activityTasks,
+      workflowTasks: this.#workflowTasks,
+      sessionLeases: this.#sessionLeases,
+      warmRuns: this.#warmRuns,
+      sessions,
+      refusals: () => this.#refusals,
+      stop: () => this.#stop?.abort(),
+    });
   }
 
   /** The current registration, once `run()` has registered. */
   get registration(): Registration | null {
-    return this.#registration;
+    return this.#registrar.current;
   }
 
   /** Stops the worker as if its run signal had aborted. */
@@ -444,7 +342,7 @@ export class Worker {
       throw new Error('this worker is already running');
     }
     this.#running = true;
-    this.#idInUse = null;
+    this.#registrar.start();
     const stop = new AbortController();
     this.#stop = stop;
     const polls = new AbortController();
@@ -467,7 +365,7 @@ export class Worker {
     this.#rejections = rejections;
     try {
       try {
-        await this.#register(stop.signal);
+        await this.#registrar.register(stop.signal);
       } catch (error) {
         if (stop.signal.aborted && (retryable(error) || (error instanceof TransportError && error.code === 'aborted'))) {
           // Stopped before it was registered: nothing is left to do.
@@ -491,7 +389,7 @@ export class Worker {
         this.#closeIdlePolls();
         void this.#drain(polls.signal);
       }, { once: true });
-      const loops: Promise<void>[] = [this.#heartbeatLoop(stop.signal)];
+      const loops: Promise<void>[] = [this.#registrar.heartbeatLoop(stop.signal)];
       if (this.#workflows.size > 0) {
         loops.push(
           this.#pollLoop(
@@ -514,7 +412,7 @@ export class Worker {
           ),
         );
       }
-      if (this.#validates()) {
+      if (this.#registrar.validates()) {
         loops.push(
           this.#pollLoop(
             'update validation',
@@ -553,7 +451,7 @@ export class Worker {
       );
       drained.abort();
       await renewals;
-      const ended = this.#endedByOther() ?? refused ?? failures[0];
+      const ended = this.#registrar.endedByOther() ?? refused ?? failures[0];
       if (ended !== undefined) {
         throw ended;
       }
@@ -564,410 +462,18 @@ export class Worker {
       this.#refusals = null;
       external?.removeEventListener('abort', onAbort);
       this.#warmRuns.clear();
-      if (this.#endedByOther() === null) {
+      if (this.#registrar.endedByOther() === null) {
         await this.#sessionLeases.closeAll();
-        await this.#deregister();
+        await this.#registrar.deregister();
       } else {
         // The registration belongs to the other process now.
         this.#sessionLeases.held.clear();
-        this.#registration = null;
+        this.#registrar.current = null;
       }
       rejections?.close();
       this.#rejections = null;
       this.#running = false;
       this.#stop = null;
-    }
-  }
-
-  // ------------------------------------------------------------ registration
-
-  async #register(signal: AbortSignal): Promise<Registration> {
-    if (this.#registering !== null) {
-      return this.#registering;
-    }
-    this.#registering = this.#registerWithRetry(signal);
-    try {
-      return await this.#registering;
-    } finally {
-      this.#registering = null;
-    }
-  }
-
-  /** Registers, retrying a retryable failure with backoff until `signal` aborts. */
-  async #registerWithRetry(signal: AbortSignal): Promise<Registration> {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await this.#registerOnce(signal);
-      } catch (error) {
-        // A worker that already ran waits for its token to work again.
-        if (signal.aborted || !(retryable(error) || (this.#refusals !== null && tokenRefused(error)))) {
-          throw error;
-        }
-        this.#logger.warn?.('worker registration failed; retrying', { error: String(error) });
-        await sleep(backoff(attempt), signal);
-        if (signal.aborted) {
-          throw error;
-        }
-      }
-    }
-  }
-
-  /** One registration request; throws what the request throws. */
-  async #registerOnce(signal: AbortSignal): Promise<Registration> {
-    if (this.#registration === null) {
-      await this.#checkServer(signal);
-    }
-    const body = this.#registrationBody();
-    const avroJson = this.#workflows.size > 0 ? await this.#transport.avroJsonResponsesFlag() : null;
-    if (avroJson !== null) {
-      (body['capabilities'] as string[]).push(avroJson);
-    }
-    const answer = await this.#transport.request<Record<string, unknown>>('register worker', '/worker/register', {
-      plane: 'worker',
-      body,
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      signal,
-    });
-    const token = answer['registration_token'];
-    if (typeof token !== 'string' || token === '') {
-      throw new TransportError('register worker', 'invalid_response', 'registration returned no registration_token');
-    }
-    const interval = answer['heartbeat_interval_seconds'];
-    this.#registration = Object.freeze({
-      workerId: this.workerId,
-      registrationToken: token,
-      heartbeatIntervalSeconds: typeof interval === 'number' && interval >= MIN_HEARTBEAT_SECONDS ? interval : 10,
-    });
-    const served = objectBlock(answer['server_capabilities']);
-    this.#causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
-    this.#reservesActivities = reservesActivities(served);
-    this.#logger.info?.('worker registered', { workerId: this.workerId, taskQueue: this.taskQueue });
-    return this.#registration;
-  }
-
-  /**
-   * Checks the version that `GET /api/cluster/info` names, once for the whole
-   * worker, before its first registration, and notes what the registration
-   * itself depends on.
-   */
-  async #checkServer(signal: AbortSignal): Promise<void> {
-    let info: Record<string, unknown> = {};
-    let refusal: unknown;
-    try {
-      info = await this.#transport.request<Record<string, unknown>>('read the Server version', '/cluster/info', { plane: 'control', signal, timeoutMs: REQUEST_TIMEOUT_MS });
-    } catch (error) {
-      if (signal.aborted || retryable(error) || tokenRefused(error)) {
-        throw error;
-      }
-      refusal = error;
-    }
-    checkServerVersion(info['version'], this.#transport.endpoint, refusal);
-    this.#reservesActivities = reservesActivities(objectBlock(objectBlock(info['worker_protocol'])?.['server_capabilities']));
-  }
-
-  #registrationBody(): Record<string, unknown> {
-    const stickyEnabled = this.#warmRuns.enabled();
-    const body: Record<string, unknown> = {
-      worker_id: this.workerId,
-      task_queue: this.taskQueue,
-      runtime: 'typescript',
-      sdk_version: SDK_IDENTITY,
-      process_metrics: PROCESS_METRICS,
-      supported_workflow_types: [...this.#workflows.keys()],
-      supported_activity_types: [...this.#activities.keys()],
-      capabilities: [
-        'lease_registration_token',
-        'parallel_group_policies',
-        'query_tasks',
-        'workflow_updates',
-        'cooperative_cancellation',
-        'activity_cancellation_acknowledgement',
-        'memo_upserts',
-        'typed_search_attributes',
-        'worker_sessions',
-        ...this.#workerSessionsConfig.capabilities,
-        ...(this.#activities.size > 0 && this.#reservesActivities ? [ACTIVITY_DELIVERY] : []),
-      ],
-      max_concurrent_worker_sessions: this.#workerSessionsConfig.maxConcurrentSessions,
-      workflow_command_contracts: this.#commandContracts(),
-      capability_manifest: {
-        // A worker that runs workflows can run their local activities.
-        local_activities: { supported: this.#workflows.size > 0, minimum_protocol_version: LOCAL_ACTIVITIES_PROTOCOL_VERSION },
-        worker_sessions: { supported: true, minimum_protocol_version: WORKER_SESSIONS_PROTOCOL_VERSION },
-        sticky_execution: stickyEnabled ? { supported: true, minimum_protocol_version: STICKY_EXECUTION_PROTOCOL_VERSION } : { supported: false },
-        parallel_group_policies: { supported: true, version: 1, policies: ['propagate', 'cancel_remaining', 'settle'] },
-      },
-    };
-    if (stickyEnabled) {
-      (body['capabilities'] as string[]).push('sticky_execution', 'sticky_history_suffix');
-    }
-    if (this.#activities.size > 0) {
-      // Retry attempts carry the last heartbeat details of earlier attempts
-      // only for a worker that declares this.
-      (body['capabilities'] as string[]).push('activity_heartbeat_resume');
-    }
-    if (this.#validates()) {
-      (body['capabilities'] as string[]).push('update_validation_tasks');
-    }
-    if (this.#workflows.size > 0) {
-      // Workflow code reads the causes of a failure as `ActivityFailure.causes`.
-      // A run's cancellation may arrive while the run waits for a service operation.
-      (body['capabilities'] as string[]).push('local_activities', 'activity_failure_cause_chain_reader', 'nexus_cooperative_cancellation');
-      // Timeout cleanup arrives as the run's cooperative cancellation, which
-      // this worker delivers, so it takes it, as the Go, PHP, Python and Rust
-      // SDKs do. Native admits a start that reserves cleanup time only when
-      // a live worker on its queue declares it.
-      (body['capabilities'] as string[]).push('timeout_cleanup');
-      // Message streams arrive as Native's reserved signal; this worker
-      // receives them and reports cursors and waits with each completion.
-      (body['capabilities'] as string[]).push('message_streams');
-      const manifest = body['capability_manifest'] as Record<string, unknown>;
-      manifest['timeout_cleanup'] = { supported: true, minimum_protocol_version: WORKER_PROTOCOL_VERSION, version: 1 };
-      // Native acknowledges this entry with protocol 1.21, which the worker
-      // sends only on the requests that carry a target build.
-      manifest['continue_as_new_target_build'] = { supported: true, minimum_protocol_version: TARGET_BUILD_PROTOCOL_VERSION };
-    }
-    const fingerprints = this.#definitionFingerprints();
-    if (Object.keys(fingerprints).length > 0) {
-      body['workflow_definition_fingerprints'] = fingerprints;
-      // A run Native pinned to another revision reaches this worker only when
-      // no worker with that revision is live. The worker refuses entry input
-      // it cannot decode by failing the workflow task, never the run, and
-      // replay refuses commands that differ from the history, so it declares
-      // what the Go, PHP, Python and Rust workers declare.
-      (body['capabilities'] as string[]).push('workflow_entry_arguments_validation');
-    }
-    if (this.#options.buildId !== undefined) {
-      body['build_id'] = this.#options.buildId;
-    }
-    return body;
-  }
-
-  /** The `revision:v1:` fingerprint of each workflow type defined with a revision. */
-  #definitionFingerprints(): Record<string, string> {
-    const fingerprints: Record<string, string> = {};
-    for (const [name, definition] of this.#workflows) {
-      const fingerprint = definitionFingerprint(definition);
-      if (fingerprint !== null) {
-        fingerprints[name] = fingerprint;
-      }
-    }
-    return fingerprints;
-  }
-
-  /** Whether any workflow type declares an update validator. */
-  #validates(): boolean {
-    return [...this.#workflows.values()].some((definition) => definition.updateValidators.length > 0);
-  }
-
-  /** The signals, queries and updates each workflow type declares. Native refuses undeclared ones. */
-  #commandContracts(): Record<string, unknown> {
-    const contracts: Record<string, unknown> = {};
-    for (const [name, definition] of this.#workflows) {
-      contracts[name] = {
-        signals: [...definition.signals],
-        queries: [...definition.queries],
-        query_contracts: definition.queries.map((query) => ({ name: query, parameters: VARIADIC_PARAMETERS })),
-        updates: [...definition.updates],
-        update_contracts: definition.updates.map((update) => ({ name: update, parameters: VARIADIC_PARAMETERS })),
-        update_validators: [...definition.updateValidators],
-      };
-    }
-    return contracts;
-  }
-
-  #token(): string {
-    if (this.#registration === null) {
-      throw new Error('the worker is not registered');
-    }
-    return this.#registration.registrationToken;
-  }
-
-  /**
-   * Whether a poll was answered `stale_worker_registration`, once that is
-   * dealt with. The Server also answers that when it only missed heartbeats,
-   * in an outage or while this process was blocked. Registering again would
-   * put the activities this worker is running back in the queue, so the
-   * worker sends a heartbeat first: the Server accepts it, and holds polls
-   * again, as long as the registration token is still the current one.
-   */
-  async #staleRegistration(answer: Record<string, unknown>, token: string): Promise<boolean> {
-    if (answer['poll_status'] !== 'stale_worker_registration') {
-      this.#confirmedStalePolls = 0;
-      this.#pollRefused = false;
-      return false;
-    }
-    if (this.#registration?.registrationToken === token) {
-      this.#confirming ??= this.#confirmRegistration((this.#stop as AbortController).signal, token).finally(() => {
-        this.#confirming = null;
-      });
-      await this.#confirming;
-    }
-    return true;
-  }
-
-  async #confirmRegistration(signal: AbortSignal, token: string): Promise<void> {
-    if (++this.#confirmedStalePolls <= MAX_CONFIRMED_STALE_POLLS) {
-      try {
-        await this.#sendHeartbeat(signal, token);
-        return;
-      } catch (error) {
-        if (signal.aborted || retryable(error) || tokenRefused(error)) {
-          throw error;
-        }
-      }
-    }
-    this.#confirmedStalePolls = 0;
-    await this.#reregister(signal, token);
-  }
-
-  /** The error that ends this worker because another process has its id, if one does. */
-  #endedByOther(): WorkerIdInUseError | null {
-    return this.#idInUse;
-  }
-
-  /**
-   * Stops the worker when the Server refuses the heartbeat of its current
-   * registration because another process has registered the same id. If both
-   * registered again, they would take the id and the workflow tasks from each
-   * other without end. The running activities get the usual grace period, and
-   * the Server still takes their outcomes. A random id is this worker's alone:
-   * only a registration of its own whose answer was lost can have replaced
-   * this one, so it registers again.
-   */
-  #checkIdInUse(error: unknown, token: string): void {
-    if (this.#options.workerId === undefined || this.#idInUse !== null || this.#registration?.registrationToken !== token) {
-      return;
-    }
-    if (token === this.#lostToken) {
-      // This worker is replacing that registration itself. The Server may already have the new one.
-      return;
-    }
-    if (!(error instanceof ServerError) || error.reason !== 'lease_credential_mismatch') {
-      return;
-    }
-    this.#idInUse = new WorkerIdInUseError(this.workerId, { cause: error });
-    this.#logger.error?.(this.#idInUse.message, { workerId: this.workerId, runningActivities: this.#activityTasks.active });
-    this.#stop?.abort();
-  }
-
-  /** Registers again in place of the registration `stale`, unless that already happened. */
-  async #reregister(signal: AbortSignal, stale: string): Promise<void> {
-    if (this.#registration?.registrationToken !== stale) {
-      return;
-    }
-    this.#reregistering ??= this.#recoverRegistration(signal, stale).finally(() => {
-      this.#reregistering = null;
-    });
-    await this.#reregistering;
-  }
-
-  /**
-   * Replaces a lost registration. Registering puts every activity leased to
-   * this worker back in the queue, so the running ones finish and report
-   * first, and the poll loops take no new work meanwhile. The Server still
-   * accepts those reports when it only superseded the registration, as it
-   * does after an outage in which another worker recovered a workflow task
-   * of this one. Recoveries in a row are spaced further apart each time. A
-   * shutdown ends the wait and always wins.
-   */
-  async #recoverRegistration(signal: AbortSignal, lost: string): Promise<void> {
-    this.#lostToken = lost;
-    const attempt = ++this.#recoveries;
-    const delayMs = reregistrationDelay(attempt);
-    this.#logger.warn?.(
-      attempt === 1
-        ? 'worker registration was lost; taking no new work until running activities have finished and the worker has registered again'
-        : 'worker registration was lost again; taking no new work until the worker has registered again',
-      { workerId: this.workerId, attempt, delayMs, runningActivities: this.#activityTasks.active },
-    );
-    await Promise.all([sleep(delayMs, signal), this.#activityTasks.stopUnknown(signal).then(() => this.#activityTasks.finished(signal))]);
-    if (signal.aborted) {
-      return;
-    }
-    this.#warmRuns.clear();
-    this.#sessionLeases.held.clear();
-    const { registrationToken } = await this.#register(signal).catch((error: unknown) => {
-      if (registrationRefused(error)) {
-        this.#registrationRefusal = error;
-      }
-      throw error;
-    });
-    this.#recoveredAt = performance.now();
-    this.#pollRefused = false;
-    this.#logger.warn?.('worker replaced its lost registration', {
-      workerId: this.workerId,
-      attempt,
-      previousRegistration: await registrationLabel(lost),
-      registration: await registrationLabel(registrationToken),
-    });
-  }
-
-  async #deregister(): Promise<void> {
-    const registration = this.#registration;
-    if (registration === null) {
-      return;
-    }
-    this.#registration = null;
-    const timeout = new AbortController();
-    const timer = setTimeout(() => {
-      timeout.abort();
-    }, this.#activityTasks.lost.length > 0 ? GOODBYE_AFTER_LOSS_MS : GOODBYE_TIMEOUT_MS);
-    try {
-      await this.#transport.request('deregister worker', `/worker/registrations/${segment(this.workerId)}/deregister`, {
-        plane: 'worker',
-        body: { registration_token: registration.registrationToken },
-        signal: timeout.signal,
-      });
-    } catch (error) {
-      this.#logger.warn?.('worker deregistration failed', { error: String(error) });
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  async #heartbeatLoop(signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
-      await sleep((this.#registration?.heartbeatIntervalSeconds ?? 10) * 1000, signal);
-      if (signal.aborted || this.#registration === null) {
-        return;
-      }
-      const token = this.#registration.registrationToken;
-      try {
-        await this.#sendHeartbeat(signal, token);
-      } catch (error) {
-        if (signal.aborted) {
-          return;
-        }
-        if (registrationLost(error)) {
-          await this.#reregister(signal, token).catch((cause: unknown) => {
-            this.#logger.error?.('worker registration failed', { error: String(cause) });
-          });
-        } else {
-          this.#logger.warn?.('worker heartbeat failed', { error: String(error) });
-        }
-      }
-    }
-  }
-
-  async #sendHeartbeat(signal: AbortSignal, token: string): Promise<void> {
-    const body: Record<string, unknown> = {
-      worker_id: this.workerId,
-      registration_token: token,
-      process_metrics: PROCESS_METRICS,
-      task_queues: [this.taskQueue],
-      active_slots: this.#workflowTasks.active + this.#activityTasks.active,
-    };
-    body['available_worker_session_slots'] = this.#sessionLeases.held.availableSlots();
-    try {
-      await this.#transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
-    } catch (error) {
-      this.#checkIdInUse(error, token);
-      throw error;
-    }
-    const registration = this.#registration;
-    if (!this.#pollRefused && registration?.registrationToken === token && performance.now() - this.#recoveredAt >= registration.heartbeatIntervalSeconds * 1000) {
-      this.#recoveries = 0;
     }
   }
 
@@ -988,7 +494,7 @@ export class Worker {
     while (!stop.aborted) {
       await waitForSlot(inflight, slots, stop);
       // A worker that lost its registration takes no new work until it has another.
-      await this.#reregistering?.catch(() => undefined);
+      await this.#registrar.reregistering?.catch(() => undefined);
       if (stop.aborted) {
         break;
       }
@@ -1007,9 +513,9 @@ export class Worker {
           break;
         }
         if (workerUnknown(error)) {
-          this.#pollRefused = true;
+          this.#registrar.pollRefused = true;
           try {
-            await this.#reregister(stop, identity.token);
+            await this.#registrar.reregister(stop, identity.token);
             continue;
           } catch (cause) {
             error = cause;
@@ -1026,7 +532,7 @@ export class Worker {
         // A refusal that will not change (the protocol, or a new registration)
         // stops the loop. The whole worker stops, and tasks it already took
         // still finish.
-        if (permanentPollRefusal(error) || (error !== null && error === this.#registrationRefusal)) {
+        if (permanentPollRefusal(error) || (error !== null && error === this.#registrar.refusal)) {
           refusal = { error };
           this.#stop?.abort();
           break;
@@ -1098,7 +604,7 @@ export class Worker {
   }
 
   async #pollWorkflowTask(signal: AbortSignal, poll: PollIdentity): Promise<WorkflowTask | null> {
-    const token = this.#token();
+    const token = this.#registrar.token();
     const body = this.#pollBody(poll, token);
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
@@ -1110,7 +616,7 @@ export class Worker {
       timeoutMs: this.#pollTimeoutMs(),
     });
     const receivedAt = performance.now();
-    if (await this.#staleRegistration(answer, token)) {
+    if (await this.#registrar.stale(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -1118,7 +624,7 @@ export class Worker {
   }
 
   async #pollActivityTask(signal: AbortSignal, poll: PollIdentity): Promise<ActivityDelivery | null> {
-    const token = this.#token();
+    const token = this.#registrar.token();
     const body = this.#pollBody(poll, token);
     if (this.#options.buildId !== undefined) {
       body['build_id'] = this.#options.buildId;
@@ -1130,7 +636,7 @@ export class Worker {
       timeoutMs: this.#pollTimeoutMs(),
     });
     const receivedAt = performance.now();
-    if (await this.#staleRegistration(answer, token)) {
+    if (await this.#registrar.stale(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -1138,7 +644,7 @@ export class Worker {
   }
 
   async #pollQueryTask(signal: AbortSignal, poll: PollIdentity): Promise<QueryTask | null> {
-    const token = this.#token();
+    const token = this.#registrar.token();
     const body = this.#pollBody(poll, token);
     const answer = await this.#transport.request<Record<string, unknown>>('poll query tasks', '/worker/query-tasks/poll', {
       plane: 'worker',
@@ -1146,7 +652,7 @@ export class Worker {
       signal,
       timeoutMs: this.#pollTimeoutMs(),
     });
-    if (await this.#staleRegistration(answer, token)) {
+    if (await this.#registrar.stale(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -1154,7 +660,7 @@ export class Worker {
   }
 
   async #pollValidationTask(signal: AbortSignal, poll: PollIdentity): Promise<UpdateValidationTask | null> {
-    const token = this.#token();
+    const token = this.#registrar.token();
     const body = this.#pollBody(poll, token);
     const answer = await this.#transport.request<Record<string, unknown>>('poll update validation tasks', '/worker/update-validation-tasks/poll', {
       plane: 'worker',
@@ -1162,7 +668,7 @@ export class Worker {
       signal,
       timeoutMs: this.#pollTimeoutMs(),
     });
-    if (await this.#staleRegistration(answer, token)) {
+    if (await this.#registrar.stale(answer, token)) {
       return null;
     }
     const task = answer['task'];
@@ -1192,4 +698,5 @@ export class Worker {
 
 }
 
+export type { Registration };
 export { WORKER_PROTOCOL_VERSION };

@@ -7,7 +7,7 @@ import type { WorkerContext } from './context.ts';
 import { type HeldWorkerSession, WORKER_SESSION_RENEWAL_CHECK_MS, type WorkerSessionManager } from './sessions.ts';
 import { sleep } from './sleep.ts';
 import { tokenRefused } from './token-refusals.ts';
-import type { Registration } from './worker.ts';
+import type { Registration } from './registration.ts';
 
 /** How long a stopping worker waits for the answer when it closes a session or deregisters. */
 export const GOODBYE_TIMEOUT_MS = 5_000;
