@@ -5800,7 +5800,9 @@ class RunCore {
     for (const entry of prefix) {
       entry.checkpointed = true;
     }
-    this.#outbox.push({
+    // A local activity that is about to run stands in the outbox already, behind what was sent.
+    const sent = Math.max(...prefix.map((entry) => this.#outbox.indexOf(entry))) + 1;
+    this.#outbox.splice(sent, 0, {
       step: {
         kind: 'route',
         route: 'cancellation-scopes/checkpoint',

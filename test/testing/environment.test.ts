@@ -168,6 +168,19 @@ describe('messages', () => {
     await assert.rejects(waits.signal('added' as never), /declares no signal "added"/);
   });
 
+  test('a signal ends a condition of a race, and a local activity runs behind it', async () => {
+    const env = new WorkflowTestEnvironment();
+    env.mockActivity(greet, (_, name) => `hello ${name}`);
+    const handle = await env.start(defineWorkflow('raced', async (ctx) => {
+      let sum = 0;
+      ctx.setSignalHandler(add, (by) => { sum += by; });
+      const { key } = await ctx.race({ added: ctx.condition('added', () => sum > 0), late: ctx.sleep(DAY) });
+      return [key, await ctx.localActivity(greet, 'ada'), await ctx.activity(greet, 'bob')];
+    }, { signals: [add] }));
+    await handle.signal(add, 1);
+    assert.deepEqual(await handle.result(), ['added', 'hello ada', 'hello bob']);
+  });
+
   test('a workflow signals another one', async () => {
     const env = new WorkflowTestEnvironment();
     const receiver = await env.start(counter, { workflowId: 'counter-1' });
