@@ -333,6 +333,26 @@ export const cases: Case[] = [
       return [inScope, await ctx.activity(greet, 'after')];
     }),
   },
+  ...(['returns', 'fails', 'returns behind a timer'] as const).map((how): Case => ({
+    name: `a scope with a child is cancelled, and the workflow ${how}`,
+    children: [waitingChild],
+    watch: 'child',
+    workflow: defineWorkflow(`env.scope-and-${how.replaceAll(' ', '-')}`, async (ctx) => {
+      const { scope } = await ctx.cancellationScope(async (scope) => {
+        scope.child(waitingChild).ignore();
+        return { scope };
+      });
+      await ctx.sleep(1);
+      scope.cancel('enough');
+      if (how === 'returns behind a timer') {
+        await ctx.sleep(1);
+      }
+      if (how === 'fails') {
+        throw new ApplicationFailure('no more', { type: 'Over' });
+      }
+      return how;
+    }),
+  })),
   {
     name: 'the run is cancelled while it waits in a scope',
     workflow: defineWorkflow('env.run-in-scope', async (ctx) => {
