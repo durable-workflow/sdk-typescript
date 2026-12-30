@@ -189,8 +189,8 @@ interface Goal {
  * ```
  *
  * Arguments and results go through the Avro encoding, as on the Server. It
- * does not run worker sessions, message streams, workflow streams or staged
- * patches, and doesn't apply heartbeat timeouts, the limits of a run, or the
+ * does not run worker sessions, message streams or workflow
+ * streams, and doesn't apply heartbeat timeouts, the limits of a run, or the
  * end of a cancellation's cleanup and of its wait for a step. Test those against a Server.
  */
 export class WorkflowTestEnvironment {

@@ -65,7 +65,6 @@ export {
   type RefusalKind,
   SagaCompensationFailed,
   ServiceOperationFailure,
-  UnsupportedWorkflowPatchError,
   WorkflowShapeError,
 } from './errors.ts';
 export { Saga } from './saga.ts';
@@ -120,6 +119,5 @@ export {
   type RequiredArgs,
 } from './references.ts';
 export { RunCache } from './cache.ts';
-export type { StagedPatchState, WorkflowTaskTurn, WorkflowTurns } from './turns.ts';
 export type { WorkflowStreamAppendOptions, WorkflowStreamCloseOptions, WorkflowStreamItemInput } from '../streams.ts';
 export { type ActivityFailureCause, ApplicationFailure, type ApplicationFailureOptions, FailureCause } from '../failure.ts';

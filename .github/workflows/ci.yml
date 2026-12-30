@@ -58,20 +58,9 @@ jobs:
         run: npm run typecheck
 
   integration:
-    name: Native Server integration${{ matrix.suffix }}
+    name: Native Server integration
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suffix: ""
-            enrollment: "false"
-            staged: "0"
-          # Every worker opts in to staged patches, so workflow tasks run at protocol 1.24.
-          - suffix: " (staged patches)"
-            enrollment: "true"
-            staged: "1"
     services:
       server:
         # Native Server 3.81.0 (SQLite), pinned by digest.
@@ -79,14 +68,11 @@ jobs:
         env:
           DW_AUTH_DRIVER: token
           DW_AUTH_TOKEN: ci-integration-token
-          DW_WORKFLOW_TURN_ENROLLMENT: ${{ matrix.enrollment }}
         ports:
           - 127.0.0.1:8080:8080
     env:
       DW_SERVER_URL: http://127.0.0.1:8080
       DW_SERVER_TOKEN: ci-integration-token
-      DW_STAGED_PATCHES: ${{ matrix.staged }}
-      DW_WORKFLOW_TURN_ENROLLMENT: ${{ matrix.enrollment }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

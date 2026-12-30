@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { ActivityFailure, ActivityStopped, defineActivity, defineWorkflow, implementActivity, Worker, WorkerIdInUseError, type WorkerOptions } from '../../src/index.ts';
-import { client, closed, registered, serverToken, serverUrl, skip, stagedPatches, start, unique, withWorker } from './support.ts';
+import { client, closed, registered, serverToken, serverUrl, skip, start, unique, withWorker } from './support.ts';
 
 const work = defineActivity<[number, number], number>('running.work');
 const sequence = defineWorkflow('running.sequence', async (ctx, count: number, seconds: number): Promise<number> => {
@@ -69,7 +69,7 @@ async function sharedWorkerId(): Promise<void> {
     return index;
   });
   const options = { taskQueue: queue, workerId: queue, workflows: [sequence], activities: [activity], pollTimeoutSeconds: 30, logger };
-  const older = new Worker({ endpoint: serverUrl as string, token: serverToken, ...(stagedPatches ? { supportedPatchIds: [] } : {}), ...options });
+  const older = new Worker({ endpoint: serverUrl as string, token: serverToken, ...options });
   const ended = older.run().then(
     () => null,
     (error: unknown) => error,
