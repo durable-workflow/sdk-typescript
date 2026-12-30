@@ -2,8 +2,7 @@
 // retries, timeouts and heartbeats, and keeps its lease meanwhile.
 
 import { CodecError } from '../codec/errors.ts';
-import type { Logger } from '../logger.ts';
-import { decodeArguments, encodeArguments, type LongDecoding } from '../transport/payload.ts';
+import { decodeArguments, encodeArguments } from '../transport/payload.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
 import { snapshot } from '../workflow/snapshot.ts';
 import {
@@ -22,10 +21,12 @@ import {
   localRetries,
   MAX_LOCAL_HEARTBEATS,
   recordLocalFailure,
+  runAttempt,
   settleActivity,
   settledLocalAttempt,
   terminalLocalReport,
 } from './attempts.ts';
+import type { WorkerContext } from './context.ts';
 import { sha256Hex } from './digest.ts';
 import { sleep } from './sleep.ts';
 
@@ -204,23 +205,9 @@ interface LocalTask {
   readonly workflow_type: string;
 }
 
-/** The worker that runs the local activities. */
-interface LocalActivityHost {
-  readonly implementations: ReadonlyMap<string, ActivityImplementation<readonly unknown[], unknown>>;
-  readonly namespace: string;
-  readonly taskQueue: string;
-  readonly longs: LongDecoding;
-  readonly logger: Logger;
-  /** Whether the worker is stopping and its activities had their grace period. */
-  readonly graceOver: () => boolean;
-  /** When the lease of the task ends, on the monotonic clock. */
-  readonly claimEnds: (task: LocalTask) => number;
-  readonly runAttempt: (implementation: ActivityImplementation<readonly unknown[], unknown>, context: ActivityContext, args: readonly unknown[], controller: AbortController) => Promise<unknown>;
-}
-
 /** Runs the local activities of a worker's workflow tasks. */
 export class LocalActivities {
-  readonly #host: LocalActivityHost;
+  readonly #worker: WorkerContext;
   /**
    * How local activities ended, by run ID and sequence, until the Server has
    * recorded it. Sometimes a task ends before that: its lease runs out, or the
@@ -231,8 +218,8 @@ export class LocalActivities {
   /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
   #controllers = new Set<AbortController>();
 
-  constructor(host: LocalActivityHost) {
-    this.#host = host;
+  constructor(worker: WorkerContext) {
+    this.#worker = worker;
   }
 
   /** The Server has recorded the outcomes of the run's local activities, or those before the step `next`. */
@@ -282,8 +269,8 @@ export class LocalActivities {
     if (oldest !== undefined) {
       this.#outcomes.delete(oldest);
     }
-    if (performance.now() >= this.#host.claimEnds(task)) {
-      this.#host.logger.warn?.(
+    if (performance.now() >= this.#worker.claims.ends(task)) {
+      this.#worker.logger.warn?.(
         "a local activity ended after its workflow task's lease; the worker keeps the outcome for the run's next task. The lease can't be renewed while an activity blocks the event loop",
         { workflowId: task.workflow_id, runId: task.run_id, workflowType: task.workflow_type, activityType: request.activity_type },
       );
@@ -297,7 +284,7 @@ export class LocalActivities {
    * Null when the run was cancelled before the activity had an outcome.
    */
   async #attempts(task: LocalTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
-    const implementation = this.#host.implementations.get(request.activity_type);
+    const implementation = this.#worker.activities.get(request.activity_type);
     if (implementation === undefined) {
       throw new Error(
         `local activity ${request.activity_type} is not registered on this worker; a local activity runs in the workflow worker, so register its implementation with implementActivity there`,
@@ -310,12 +297,12 @@ export class LocalActivities {
     const attempts: LocalActivityAttemptReport[] = [];
     let budget = MAX_LOCAL_HEARTBEATS;
     for (let number = 1; ; number++) {
-      if (this.#host.graceOver()) {
+      if (this.#worker.graceOver()) {
         throw new LocalClaimLost('the worker is shutting down');
       }
       const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
       await claim.renew();
-      if (performance.now() >= this.#host.claimEnds(task)) {
+      if (performance.now() >= this.#worker.claims.ends(task)) {
         // This process stood still, and another worker may have the task by now. The Server knows.
         await claim.renew();
       }
@@ -389,8 +376,8 @@ export class LocalActivities {
       workflowId: task.workflow_id,
       runId: task.run_id,
       workflowType: task.workflow_type,
-      namespace: this.#host.namespace,
-      taskQueue: this.#host.taskQueue,
+      namespace: this.#worker.transport.namespace,
+      taskQueue: this.#worker.taskQueue,
       idempotencyKey: null,
       local: true,
       workerSessionId: null,
@@ -416,7 +403,7 @@ export class LocalActivities {
     };
     let args: unknown[];
     try {
-      args = decodeArguments(encoded, { longs: this.#host.longs });
+      args = decodeArguments(encoded, { longs: this.#worker.longs });
     } catch (error) {
       if (error instanceof CodecError) {
         return { kind: 'failed', failure: { type: 'ActivityCodecError', message: error.message, non_retryable: true }, heartbeats: close() };
@@ -424,7 +411,7 @@ export class LocalActivities {
       close();
       throw error;
     }
-    const settled = settleActivity(() => this.#host.runAttempt(implementation, context, args, controller));
+    const settled = settleActivity(() => runAttempt(this.#worker, implementation, context, args, controller));
     const attemptDeadline = request.start_to_close_timeout === undefined ? null : started + request.start_to_close_timeout * 1000;
     try {
       for (;;) {
