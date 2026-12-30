@@ -5379,7 +5379,6 @@ class RunCore {
       }
     }
     combinator.before = this.#authored;
-    const next = this.#nextRecord();
     const base = this.#allocate();
     const size = sent.length;
     combinator.base = base;
@@ -5447,11 +5446,8 @@ class RunCore {
       });
     }
     combinator.span = ops.length;
-    // The run's cancellation took the place of the whole group, as one step. So
-    // the other members have no number in history, and mustn't take one there.
-    const replaced = next?.event_type === 'CooperativeCancellationDelivered' && next.payload['call_kind'] === 'parallel' && next.payload['sequence'] === base;
     ops.forEach((op, index) => {
-      this.#commitOp(op, index === 0 ? base : replaced ? -base - index : this.#allocate());
+      this.#commitOp(op, index === 0 ? base : this.#allocate());
     });
   }
 
