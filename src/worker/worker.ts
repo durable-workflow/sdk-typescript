@@ -675,10 +675,6 @@ export class Worker {
     return task !== null && typeof task === 'object' ? (task as UpdateValidationTask) : null;
   }
 
-  // ----------------------------------------------------------- workflow tasks
-
-  // ----------------------------------------------------------- activity tasks
-
   /** Gives a stopping worker's activities, local ones too, the grace period, and then stops them. `idle` aborts when nothing runs any more. */
   async #drain(idle: AbortSignal): Promise<void> {
     const grace = this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
@@ -695,7 +691,6 @@ export class Worker {
     this.#localActivities.stop(reason);
     this.#activityTasks.stop(reason);
   }
-
 }
 
 export type { Registration };
