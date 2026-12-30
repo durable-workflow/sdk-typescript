@@ -513,6 +513,12 @@ workflow is told next, in the first run as in a replay:
   only history says which came first. If the read fails, the task fails, and the
   next attempt replays from the recorded delivery; no command was sent before
   (https://github.com/durable-workflow/sdk-typescript/issues/120).
+- **A step and its record** have the same number (`#recordAt()`). A delivery that
+  this run hasn't made yet matches no step. When history reaches it, the pending
+  cancellation that it names arrives at the wait with that number, also if the
+  delivery took the place of a step that was never sent. If the workflow waits
+  somewhere else, it arrives at the step with that number, which history has
+  already. Anything else is nondeterminism (`#deliverRecorded()`).
 - **What a task ends itself,** a local activity or a condition that is true,
   comes once the workflow has all that its task had read (`#dueEnd()`). In the
   task itself that is the whole history. In a replay the `history_sequence` of
