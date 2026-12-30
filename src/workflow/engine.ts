@@ -59,6 +59,7 @@ import {
   type HistoryEvent,
   type HostFeature,
   INFORMATION_EVENTS,
+  CLOSE_EVENTS,
   isRecordEvent,
   type LocalActivityReport,
   NON_BLOCKING_COMMANDS,
@@ -1991,9 +1992,8 @@ class RunCore {
    * anything else that it ends: when it has read its history.
    */
   #commitHeld(op: OpState, sequence: number): void {
-    const recorded = this.#nextRecord() !== undefined;
     this.#commitOp(op, sequence);
-    if (!recorded && !this.#readOnly && !this.#deliveryHeld) {
+    if (this.#recordAt(sequence) === undefined && !this.#readOnly && !this.#deliveryHeld) {
       this.#nameCondition(op);
     }
   }
@@ -3728,33 +3728,16 @@ class RunCore {
     return true;
   }
 
-  /**
-   * The recorded event the next step will be matched against, or undefined
-   * at the frontier. Steps already committed and not yet matched come first.
-   */
+  /** What history records for the workflow's next step, or undefined at the frontier. */
   #nextRecord(): HistoryEvent | undefined {
-    let pending = 0;
-    for (const entry of this.#outbox) {
-      if (entry.auto !== true) {
-        pending++;
-      }
-    }
+    return this.#recordAt(this.#authored + 1);
+  }
+
+  /** What history still has for the step with the number `sequence`: the event that records it, or the one that ends the run. */
+  #recordAt(sequence: number): HistoryEvent | undefined {
     for (let index = this.#cursor; index < this.#history.length; index++) {
       const event = this.#history[index] as HistoryEvent;
-      if (this.#replacesStep(event)) {
-        // The next step is a later member of the group that was never sent.
-        return undefined;
-      }
-      if (this.#deliveredAhead(event) && !this.#namesNextStep(event)) {
-        // It stands for the step that it was delivered at, if that was never sent.
-        const { sequence, sequence_span: span } = event.payload;
-        const sent = this.#history.slice(this.#cursor, index).some((record) => this.#isRecord(record) && record.payload['sequence'] === sequence);
-        if (!sent && (span ?? 1) === 1 && this.#outbox.some((entry) => !isSent(entry) && entry.auto !== true && entry.sequence === sequence)) {
-          pending--;
-        }
-        continue;
-      }
-      if (this.#isRecord(event) && pending-- === 0) {
+      if (this.#isRecord(event) && (event.payload['sequence'] === sequence || CLOSE_EVENTS.has(event.event_type))) {
         return event;
       }
     }
@@ -3773,12 +3756,6 @@ class RunCore {
   /** Whether `event` records a scope delivery at a step of the outbox, which was then never sent. */
   #replacesStep(event: HistoryEvent): boolean {
     return event.event_type === 'CancellationScopeDeliveryPrepared' && this.#outbox.some((entry) => !isSent(entry) && entry.sequence === event.payload['sequence']);
-  }
-
-  /** Whether a recorded run delivery is at the workflow's next step, which was then never sent. */
-  #namesNextStep(event: HistoryEvent): boolean {
-    const { sequence, operation_sequence: operation } = event.payload;
-    return typeof sequence === 'number' && sequence > this.#authored && (operation === undefined || operation === null);
   }
 
   /**
@@ -4656,7 +4633,7 @@ class RunCore {
    * counts: a worker that replays the run can't tell which task made the rest.
    */
   #refuseMadeText(sent: unknown): boolean {
-    if (this.#madeText?.activation !== this.#activation || this.#nextRecord() !== undefined || !holdsText(sent, PROMISE_TEXT, new Set())) {
+    if (this.#madeText?.activation !== this.#activation || !holdsText(sent, PROMISE_TEXT, new Set())) {
       return false;
     }
     this.#refuse(new WorkflowShapeError('step_never_awaited', this.#madeText.say()));
@@ -5272,7 +5249,7 @@ class RunCore {
   }
 
   #commitOp(op: OpState, sequence: number): void {
-    if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#lacks('worker_sessions') && this.#nextRecord() === undefined) {
+    if (op.kind === 'activity' && op.fields['worker_session'] !== undefined && this.#lacks('worker_sessions') && this.#recordAt(sequence) === undefined) {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_capability',
@@ -5281,7 +5258,7 @@ class RunCore {
         ),
       );
     }
-    if (op.kind === 'signal' && this.#nextRecord() === undefined) {
+    if (op.kind === 'signal' && this.#recordAt(sequence) === undefined) {
       this.#checkSignalDeclared(String(op.fields['signal_name']));
     }
     op.seq = sequence;
@@ -5775,11 +5752,6 @@ class RunCore {
         return;
       }
     }
-  }
-
-  /** What history records for a step that isn't matched yet. */
-  #recordOf(entry: OutboxEntry): HistoryEvent | undefined {
-    return entry.sequence === null ? undefined : this.#history.slice(this.#cursor).find((event) => this.#isRecord(event) && event.payload['sequence'] === entry.sequence);
   }
 
   // ----------------------------------------------------- scope delivery
@@ -6800,7 +6772,7 @@ class RunCore {
    */
   #taskSteps(): Step[] {
     const entries = answersFirst(this.#outbox).filter(
-      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && this.#recordOf(entry) === undefined,
+      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && (entry.sequence === null || this.#recordAt(entry.sequence) === undefined),
     );
     if (
       this.#completion === null &&
