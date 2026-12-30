@@ -6096,7 +6096,20 @@ class RunCore {
     if (this.#completion !== null || this.#routes === undefined) {
       return 'none';
     }
+    if (this.#mayHaveEndedAtAdmission() && (await this.#readRecorded(false))) {
+      return 'recorded';
+    }
     return this.#afterDelivery(this.#unsentSteps().length > 0 || this.#lastEnd() >= 0 ? this.#deliverBeforeSteps() : this.#deliverPending());
+  }
+
+  /**
+   * Whether a cancellation waits while a checkpoint of this task has sent a
+   * service call. Such a call can end with its admission, and nothing can be
+   * delivered at it then. Only history has that.
+   */
+  #mayHaveEndedAtAdmission(): boolean {
+    const sent = this.#outbox.some(({ step, checkpointed }) => checkpointed === true && step.kind === 'command' && step.command.type === 'start_service_operation');
+    return sent && (this.#runCancellationWaits() || this.#scopes.some((scope) => this.#scopeCancellationWaits(scope)));
   }
 
   /** What `delivery` comes to, or else the delivery of a scope whose steps run on. The run's own goes first where the workflow waits for it. */
@@ -6722,12 +6735,12 @@ class RunCore {
   }
 
   /**
-   * Reads what the Server recorded while this task ran, once the task delivered
-   * a cancellation, and adds it to the run's history. The run goes on from
-   * there, the delivery included, so it takes the path that every later replay
-   * takes. False without a route for it, as in a test.
+   * Reads what the Server recorded while this task ran, and adds it to the
+   * run's history. The run goes on from there, so it takes the path that every
+   * later replay takes. If the task `delivered` a cancellation, that has to be
+   * there. False without a route for it, as in a test.
    */
-  async #readRecorded(): Promise<boolean> {
+  async #readRecorded(delivered = true): Promise<boolean> {
     const read = this.#routes?.recordedSince;
     if (read === undefined) {
       return false;
@@ -6740,7 +6753,7 @@ class RunCore {
       this.#append(event);
     }
     this.#observable = observableEvents(this.#history);
-    if (!events.some((event) => DELIVERY_EVENTS.has(event.event_type))) {
+    if (delivered && !events.some((event) => DELIVERY_EVENTS.has(event.event_type))) {
       throw new Error('history does not record the cancellation that this task delivered');
     }
     return true;
