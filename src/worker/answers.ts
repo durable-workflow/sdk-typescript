@@ -97,3 +97,8 @@ export function registrationLost(error: unknown): boolean {
 export function workerUnknown(error: unknown): boolean {
   return error instanceof ServerError && error.reason === 'worker_not_registered';
 }
+
+/** A capability block of the cluster info, or null when it is not an object. */
+export function objectBlock(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+}

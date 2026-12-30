@@ -69,6 +69,17 @@ export class Claims {
     }
   }
 
+  /**
+   * Notes when the lease of a task a poll was given ends. It counts from the
+   * answer: the poll can have waited for the task longer than the lease lasts.
+   * A repeat that is late by the time the answer travelled does no harm,
+   * because the Server refuses it.
+   */
+  leased<T extends { lease_expires_at?: string | null }>(task: T, receivedAt: number, answer: Record<string, unknown>): T {
+    this.hold(task, leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']));
+    return task;
+  }
+
   /** When the lease of `task` ends, or undefined if the Server named no time. */
   lease(task: object): number | undefined {
     return this.#leases.get(task);

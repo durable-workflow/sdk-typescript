@@ -5,6 +5,11 @@ import { CodecError } from '../codec/errors.ts';
 import { type FailureReport, failureReport, messageOf } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { toEnvelope } from '../transport/payload.ts';
+import type { ActivityContext, ActivityImplementation } from './activity.ts';
+import type { WorkerContext } from './context.ts';
+import { RejectionOwner } from './rejections.ts';
+import { macrotask } from './sleep.ts';
+import { reasonStack } from './thrown.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
 
 /** Native's limit on a local activity's encoded `failure_details`. */
@@ -107,4 +112,41 @@ export function terminalLocalReport(outcome: LocalActivityReport['outcome'], att
     terminal.failure_details = failed.failure.details;
   }
   return terminal;
+}
+
+/**
+ * Runs the function of an activity attempt. If it leaves a rejected promise
+ * behind while it runs, the attempt fails with that error and its signal
+ * aborts. Later rejections of the function are only logged until it settles.
+ */
+export async function runAttempt({ logger, rejections: scope }: Pick<WorkerContext, 'logger' | 'rejections'>, implementation: ActivityImplementation<readonly unknown[], unknown>, context: ActivityContext, args: readonly unknown[], controller: AbortController): Promise<unknown> {
+  const rejections = scope();
+  if (rejections === null) {
+    return await implementation.run(context, ...args);
+  }
+  return await new Promise((resolve, reject) => {
+    const { activityType, activityAttemptId, workflowId, runId } = context.info;
+    const owner = new RejectionOwner((reason) => {
+      logger.error?.('activity code left a promise that rejected and that nothing handles; the attempt fails', {
+        activityType,
+        activityAttemptId,
+        workflowId,
+        runId,
+        error: reasonStack(reason),
+      });
+      reject(reason);
+      // The failure is reported first: an aborted signal also means that a claim was lost.
+      void macrotask().then(() => controller.abort(reason));
+    });
+    // What the function left behind in its last turn still belongs to it.
+    const settle = async (report: () => void): Promise<void> => {
+      await macrotask();
+      owner.active = false;
+      report();
+    };
+    rejections.run(owner, async () => await implementation.run(context, ...args)).then(
+      (value) => settle(() => resolve(value)),
+      (error: unknown) => settle(() => reject(error)),
+    );
+  });
 }
