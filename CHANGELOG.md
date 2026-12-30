@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A local activity no longer runs again on every try of a task that fails after it.** That happened if
+  the workflow then waited for a signal it doesn't declare, ended without awaiting a step, passed an
+  argument that can't be sent, or left a rejected promise behind. The result is now recorded first.
+
 ## 0.10.0 - 2026-12-30
 
 This version needs Durable Workflow Server 3.82.0 or later. Let the open runs finish, stop the

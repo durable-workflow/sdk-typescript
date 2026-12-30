@@ -2869,6 +2869,7 @@ export class Worker {
         }
       }
     } catch (error) {
+      await run?.recordFinished();
       run?.dispose();
       throw error;
     }
@@ -2929,6 +2930,7 @@ export class Worker {
     try {
       commands = result.steps.filter((step): step is Extract<Step, { kind: 'command' }> => step.kind === 'command').map((step) => toWireCommand(step.command, streamIdentity(task)));
     } catch (error) {
+      await run.recordFinished();
       run.dispose();
       this.#sticky.delete(task.run_id);
       if (error instanceof CodecError) {
@@ -2966,6 +2968,7 @@ export class Worker {
     try {
       await this.#offloadCommands(completion, commands);
     } catch (error) {
+      await run.recordFinished();
       run.dispose();
       this.#sticky.delete(task.run_id);
       if (error instanceof ExternalPayloadError) {
