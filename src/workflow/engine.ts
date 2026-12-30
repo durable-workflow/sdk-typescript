@@ -272,8 +272,17 @@ interface DueLocal {
   readonly run: NonNullable<WorkflowTaskRoutes['runLocalActivity']>;
 }
 
-/** What a task ends by itself: a local activity that it runs, or a condition that is true. */
-type TaskEnd = { readonly local: DueLocal } | { readonly condition: OpState };
+/** The end of a step that a task ended by itself: a local activity that it ran, or a condition that was true. */
+interface OwnEnd {
+  /** The number of its step. */
+  readonly sequence: number;
+  /** Its record in history, or null in the task that ends it. */
+  readonly event: HistoryEvent | null;
+  /** How many events of history the workflow has seen before it. */
+  readonly seen: number;
+  /** Gives it to the workflow. False if the task ends there. */
+  readonly end: () => boolean | Promise<boolean>;
+}
 
 interface ConditionState {
   readonly key: string;
@@ -1399,20 +1408,19 @@ function localReportFields(report: LocalActivityReport): Record<string, unknown>
   return fields;
 }
 
-/**
- * The terminal event payload Native records for a failed or timed-out local
- * activity, so the failure workflow code sees live equals the one replay
- * builds from history.
- */
-function localFailurePayload(fields: Record<string, unknown>): Record<string, unknown> {
+/** The type and the payload of the event that Native records for the end of a local activity. */
+function localEnd(fields: Record<string, unknown>): [type: string, payload: Record<string, unknown>] {
+  if (fields['outcome'] === 'completed') {
+    return ['ActivityCompleted', { result: fields['result'] }];
+  }
   if (fields['outcome'] === 'timed_out') {
-    return { message: fields['message'], exception_class: fields['exception_type'] ?? null, timeout_kind: fields['timeout_kind'] };
+    return ['ActivityTimedOut', { message: fields['message'], exception_class: fields['exception_type'] ?? null, timeout_kind: fields['timeout_kind'] }];
   }
   const payload: Record<string, unknown> = { message: fields['message'], exception_type: fields['exception_type'] ?? null, non_retryable: fields['non_retryable'] === true };
   if (fields['failure_details'] !== undefined) {
     payload['exception'] = { details: fields['failure_details'], details_payload_codec: 'avro' };
   }
-  return payload;
+  return ['ActivityFailed', payload];
 }
 
 /** The state of one workflow run as a worker replays it. Not exported from the package. */
@@ -1503,16 +1511,12 @@ class RunCore {
   /** Applied updates whose handler the workflow has not set yet. */
   #unhandledUpdates: Array<{ event: HistoryEvent; answer: HistoryEvent | undefined }> = [];
   /**
-   * What this task ends by itself and the workflow hasn't gone on from, in the
-   * order in which the task sends it. That is the order of history, so a
-   * replay goes on in the same one. The workflow sees an end when it waits,
-   * because a replay settles side effects and versions first too.
+   * What the tasks ended by themselves and the workflow hasn't gone on from, in
+   * the order in which they sent it. That is the order of history, so a replay
+   * goes on in the same one. The workflow sees an end when it waits, because a
+   * replay settles side effects and versions first too.
    */
-  #taskEnds: TaskEnd[] = [];
-  /** The recorded ends of that kind, with the last event that their task had. */
-  readonly #recordedEnds: Array<{ readonly event: HistoryEvent; readonly seen: number }> = [];
-  /** The recorded ends of local activities since the last recorded end of a condition. */
-  #localEnds: HistoryEvent[] = [];
+  #ownEnds: OwnEnd[] = [];
   /** Waits that settled as they were created and sent nothing: a condition that already held, or a wait that took a signal applied earlier. */
   #heldWaits = new WeakMap<DurablePromise<unknown>, HeldWait>();
   /** Calls made in a scope that was already cancelled: rejected at once, never sent. */
@@ -1668,7 +1672,7 @@ class RunCore {
     this.#taskStart = instant(task?.startedAt) ?? recordedTime(this.#history.at(-1) as HistoryEvent);
     this.#readOnly = task?.readOnly === true;
     this.#fresh = false;
-    this.#taskEnds = [];
+    this.#ownEnds = this.#ownEnds.filter(({ event }) => event !== null);
     this.#deliveryHeld = false;
     this.#routes = routes ?? this.#options.routes;
     this.#halt = null;
@@ -1733,28 +1737,19 @@ class RunCore {
         await this.#settleTurn();
         continue;
       }
-      const end = this.#dueEnd();
+      let step: 'stop' | 'settle' | 'next' | 'again' | 'apply' = this.#acknowledgeStep();
+      const end = step === 'next' ? this.#dueEnd() : null;
       if (end !== null) {
-        if (!(await end())) {
+        if (!(await end.end())) {
           break;
         }
         await this.#settleTurn();
         continue;
       }
-      let step: 'stop' | 'settle' | 'next' | 'again' | 'apply' = this.#acknowledgeStep();
-      if (step === 'next' && this.#dueEnd() !== null) {
-        continue; // the steps acknowledged end with what its task had read
-      }
       const next = this.#history[this.#cursor];
-      if (step === 'next' && next === undefined && this.#taskEnds.length > 0) {
-        continue;
-      }
-      if (step === 'next' && this.#dropHeldScope()) {
-        await this.#settleTurn();
-        continue;
-      }
-      if (step === 'next' && this.#heldScope() !== null && (next === undefined || this.#isStepAhead(next))) {
-        if (!(await this.#openHeldScope(next))) {
+      const scope = step === 'next' ? this.#heldScope() : null;
+      if (scope !== null && (next === undefined || this.#delivered(scope) || this.#isStepAhead(next))) {
+        if (!(await this.#openHeldScope(scope, next))) {
           break;
         }
         await this.#settleTurn();
@@ -1984,7 +1979,7 @@ class RunCore {
       }
       this.#nameCondition(op);
     }
-    if (this.#taskEnds.length > 0) {
+    if (this.#ownEnds.some(({ event }) => event === null)) {
       this.#fresh = true;
       return true;
     }
@@ -1996,7 +1991,10 @@ class RunCore {
     const condition = op.condition as ConditionState;
     condition.done = true;
     this.#pushReply({ type: 'resolve_condition_wait', sequence: op.seq as number });
-    this.#taskEnds.push({ condition: op });
+    this.#endInTask(op.seq as number, () => {
+      this.#endCondition(op, true, this.#taskStart);
+      return true;
+    });
   }
 
   /**
@@ -2045,37 +2043,50 @@ class RunCore {
    * activity or a true condition. It comes once the workflow has all that its
    * task had read. In a replay history says how much that was, and what was
    * recorded while the task ran comes later. In the task itself it's the whole
-   * history. The function returned is false if the task ends there.
+   * history.
    */
-  #dueEnd(): (() => boolean | Promise<boolean>) | null {
+  #dueEnd(): OwnEnd | null {
     if (this.#poisoned()) {
       return null;
     }
-    while (this.#recordedEnds[0] !== undefined && (this.#recordedEnds[0].event.sequence <= this.#cursor || this.#appliedAhead.has(this.#recordedEnds[0].event.sequence))) {
-      this.#recordedEnds.shift();
+    const passed = ({ event }: OwnEnd): boolean => event !== null && (event.sequence <= this.#cursor || this.#appliedAhead.has(event.sequence));
+    while (this.#ownEnds[0] !== undefined && passed(this.#ownEnds[0])) {
+      this.#ownEnds.shift();
     }
-    const [recorded] = this.#recordedEnds;
-    const sequence = recorded?.event.payload['sequence'] as number;
-    if (recorded !== undefined && recorded.seen <= this.#cursor && (this.#locals.has(sequence) || this.#ops.get(sequence)?.condition != null)) {
-      return () => {
-        this.#appliedAhead.add(recorded.event.sequence);
-        this.#apply(recorded.event);
+    const [end] = this.#ownEnds;
+    const due = end !== undefined && Math.min(end.seen, this.#history.length) <= this.#cursor && (this.#locals.has(end.sequence) || this.#ops.get(end.sequence)?.condition != null);
+    return due ? end : null;
+  }
+
+  /** Lets the workflow go on from the end of a step of this task, once it has all of history. */
+  #endInTask(sequence: number, end: OwnEnd['end']): void {
+    this.#ownEnds.push({
+      sequence,
+      event: null,
+      seen: Infinity,
+      end: async () => {
+        const goesOn = await end();
+        this.#ownEnds.shift();
+        return goesOn;
+      },
+    });
+  }
+
+  /**
+   * The end of a condition that `event` records, and those of the local
+   * activities before it. The workflow had `seen` events when the task began.
+   */
+  #recordEnds(event: HistoryEvent, seen: number): void {
+    const from = Math.max(seen, this.#ownEnds.at(-1)?.event?.sequence ?? 0);
+    const ends = this.#history.slice(from).filter((each) => each === event || (LOCAL_ENDS.has(each.event_type) && isLocalRecord(each.payload)));
+    for (const each of ends) {
+      const end = (): boolean => {
+        this.#appliedAhead.add(each.sequence);
+        this.#apply(each);
         return true;
       };
+      this.#ownEnds.push({ sequence: each.payload['sequence'] as number, event: each, seen, end });
     }
-    const [own] = this.#taskEnds;
-    if (own === undefined || this.#cursor < this.#history.length) {
-      return null;
-    }
-    return async () => {
-      if ('condition' in own) {
-        this.#endCondition(own.condition, true, this.#taskStart);
-      } else if (!(await this.#runLocal(own.local))) {
-        return false;
-      }
-      this.#taskEnds.shift();
-      return true;
-    };
   }
 
   /** Ends a condition wait: true for its condition, false for its time limit. */
@@ -2205,9 +2216,7 @@ class RunCore {
     this.#messageWaits.clear();
     this.#answers.clear();
     this.#unhandledUpdates = [];
-    this.#taskEnds = [];
-    this.#recordedEnds.length = 0;
-    this.#localEnds = [];
+    this.#ownEnds = [];
     this.#versions.clear();
     this.#locals.clear();
     this.#externalSignals.clear();
@@ -2244,14 +2253,9 @@ class RunCore {
       if (!isArrival(event) && (writtenByTask(event) || this.#reusedResults.has(event.sequence))) {
         this.#horizon = index + 1;
       }
-      if (LOCAL_ENDS.has(event.event_type) && isLocalRecord(event.payload)) {
-        this.#localEnds.push(event);
-      }
       if (event.event_type === 'ConditionWaitSatisfied' && typeof event.payload['history_sequence'] === 'number') {
         // Its task may have delivered a cancellation before it looked at the conditions.
-        const seen = Math.max(event.payload['history_sequence'], this.#index.lastDelivery);
-        const ends = [...this.#localEnds.splice(0).filter(({ sequence }) => sequence > seen), event];
-        this.#recordedEnds.push(...ends.map((end) => ({ event: end, seen })));
+        this.#recordEnds(event, Math.max(event.payload['history_sequence'], this.#index.lastDelivery));
       }
       if (event.event_type === 'UpdateCompleted') {
         this.#answers.set(String(event.payload['update_id']), event);
@@ -4197,10 +4201,9 @@ class RunCore {
     const sequence = event.payload['sequence'];
     const local = type.startsWith('Activity') && typeof sequence === 'number' ? this.#locals.get(sequence) : undefined;
     if (local !== undefined) {
-      // A local activity the task ran settled when it ran; one replayed
-      // settles here, at its recorded outcome.
+      // One that this run ran itself has settled already.
       this.#locals.delete(sequence as number);
-      this.#settleReplayedLocal(event, local);
+      this.#settleLocal(local, type, event.payload, event);
       return;
     }
     const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
@@ -4212,10 +4215,8 @@ class RunCore {
     this.#settleRecordedOp(event, op);
   }
 
-  /** Settles a replayed local activity at its recorded outcome. */
-  #settleReplayedLocal(event: HistoryEvent, local: { promise: DurablePromise<unknown>; activityType: string; label: string }): void {
-    const type = event.event_type;
-    const payload = event.payload;
+  /** Settles a local activity with its end, which `event` records if it's a replay. */
+  #settleLocal(local: { promise: DurablePromise<unknown>; activityType: string; label: string }, type: string, payload: Record<string, unknown>, event?: HistoryEvent): void {
     if (type === 'ActivityCompleted') {
       settle(local.promise, true, this.#recordedValue(payload['result'] ?? null, event));
     } else if (type === 'ActivityFailed' || type === 'ActivityTimedOut') {
@@ -4387,19 +4388,6 @@ class RunCore {
     return false;
   }
 
-  /**
-   * Leaves out the scope that is held if its cancellation was delivered
-   * meanwhile. Native opens none in a scope whose cancellation was delivered.
-   */
-  #dropHeldScope(): boolean {
-    const scope = this.#heldScope();
-    if (scope === null || !this.#delivered(scope)) {
-      return false;
-    }
-    this.#slots.shift();
-    return true;
-  }
-
   /** The scope that the workflow opens next, once it has all that comes before. Every step behind it waits. */
   #heldScope(): ScopeState | null {
     const [slot] = this.#slots;
@@ -4413,12 +4401,16 @@ class RunCore {
 
   /**
    * Opens the scope that was held, where history has it or at the end of
-   * history. False if that is for the next task. If the cancellation of the
-   * scope around it was delivered meanwhile, it has `shieldParent` and opens in
+   * history. False if that is for the next task. If its cancellation was
+   * delivered meanwhile, it's left out: Native opens none then. With
+   * `shieldParent` it isn't cancelled with the scope around it, and opens in
    * the next one out.
    */
-  async #openHeldScope(recorded: HistoryEvent | undefined): Promise<boolean> {
-    const scope = this.#heldScope() as ScopeState;
+  async #openHeldScope(scope: ScopeState, recorded: HistoryEvent | undefined): Promise<boolean> {
+    if (this.#delivered(scope)) {
+      this.#slots.shift();
+      return true;
+    }
     while (this.#delivered(scope.parent as ScopeState)) {
       scope.parent?.children.delete(scope);
       scope.parent = (scope.parent as ScopeState).parent;
@@ -5041,7 +5033,7 @@ class RunCore {
     this.#push({ kind: 'command', sequence, command: base }, sequence, match(sequence), () => {
       local.acknowledged = true;
     });
-    this.#taskEnds.push({ local: { slot, sequence, command: base, run } });
+    this.#endInTask(sequence, () => this.#runLocal({ slot, sequence, command: base, run }));
     return true;
   }
 
@@ -5142,12 +5134,7 @@ class RunCore {
       this.#outbox = this.#outbox.filter((entry, index) => index <= last || isAnswer(entry));
       return false;
     }
-    if (fields['outcome'] === 'completed') {
-      settle(slot.promise, true, this.#recordedValue(fields['result']));
-    } else {
-      const eventType = fields['outcome'] === 'timed_out' ? 'ActivityTimedOut' : 'ActivityFailed';
-      settle(slot.promise, false, recordedActivityFailure(eventType, localFailurePayload(fields), slot.activityType, (value) => this.#recordedValue(value)));
-    }
+    this.#settleLocal(slot, ...localEnd(fields));
     return true;
   }
 
