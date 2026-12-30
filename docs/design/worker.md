@@ -521,10 +521,9 @@ claim (see [authoring-model.md](authoring-model.md#cancellation)):
   activity of the scope has not stopped
   (`cancellation_scope_activity_stop_not_acknowledged`) or a child has not
   closed (409 `cancellation_scope_child_completion_not_established`), the task
-  ends with no steps, and the Server gives the run its next one when they have.
-  The Server takes no task back that owes the answer to an update
-  (`update_not_answered`), so such a task repeats the request with backoff
-  until its lease ends;
+  ends without steps, and the Server gives the run its next one when they have.
+  It only answers updates, if their handlers do nothing else. The others stay
+  open for the next task (`#answerMeanwhile()` in the engine);
 - `deliver-cancellation` for the run's own cooperative cancellation. A
   `delivered: false` answer means Native released the claim, and nothing is
   reported.
