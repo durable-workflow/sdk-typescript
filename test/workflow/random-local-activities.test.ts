@@ -2,7 +2,8 @@
 // started steps, scopes and shields. Signals arrive, steps end and the run is
 // cancelled at random moments, also while a local activity runs and while a
 // cancellation is delivered. After every task, a replay of the history has to
-// do what the workflow did. DW_PROGRAMS and DW_PROGRAMS_FROM say which seeds run.
+// do what the workflow did. In a second set, steps wait behind a scope and then
+// join a race or a group. DW_PROGRAMS and DW_PROGRAMS_FROM say which seeds run.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -37,9 +38,10 @@ const note = defineSignal<[number]>('note');
 
 const PLAIN = ['local', 'local', 'start local', 'start local', 'await started', 'await started', 'start step', 'activity', 'timer', 'child', 'signal', 'race', 'true condition', 'true race', 'counted', 'side effect', 'patched', 'beside', 'beside'] as const;
 const KINDS = [...PLAIN, 'scope', 'scope', 'shield', 'shield'] as const;
+const JOINING = [...KINDS, ...Array.from({ length: 8 }, () => 'joined' as const)];
 
 interface Part {
-  readonly kind: (typeof KINDS)[number];
+  readonly kind: (typeof JOINING)[number];
   readonly id: number;
   /** What the part's choices are made of, from 0 to 1. */
   readonly choice: number;
@@ -47,13 +49,13 @@ interface Part {
   readonly inside: readonly [Part[], Part[]];
 }
 
-/** Writes a program: up to `most` parts, with scopes and shields up to `depth` deep. */
-function write(random: () => number, depth: number, most: number, next = { id: 0 }): Part[] {
+/** Writes a program: up to `most` parts of these `all` kinds, with scopes and shields up to `depth` deep. */
+function write(random: () => number, all: ReadonlyArray<Part['kind']>, depth: number, most: number, next = { id: 0 }): Part[] {
+  const kinds = depth === 0 ? all.filter((kind) => kind !== 'scope' && kind !== 'shield') : all;
   return Array.from({ length: 1 + Math.floor(random() * most) }, (): Part => {
-    const kinds = depth === 0 ? PLAIN : KINDS;
     const kind = kinds[Math.floor(random() * kinds.length)] as Part['kind'];
     const block = kind === 'scope' || kind === 'shield';
-    return { kind, id: ++next.id, choice: random(), inside: block ? [write(random, depth - 1, 3, next), write(random, depth - 1, 2, next)] : [[], []] };
+    return { kind, id: ++next.id, choice: random(), inside: block ? [write(random, all, depth - 1, 3, next), write(random, all, depth - 1, 2, next)] : [[], []] };
   });
 }
 
@@ -108,6 +110,31 @@ async function beside(root: WorkflowContext, at: WorkflowContext | ScopeContext,
   }
 }
 
+/**
+ * Steps that can end in the same task, a scope behind the first one, and a step
+ * behind the scope. That one joins a race or a group when the others have
+ * ended. The SDK refuses it if it was sent before, in an earlier task.
+ */
+async function joined(at: WorkflowContext | ScopeContext, { id, choice }: Part, { seen }: Trace): Promise<void> {
+  const bits = Math.floor(choice * 100_000);
+  const [first, ...others] = Array.from({ length: 2 + (bits % 2) }, (_, index) => (bits % (3 + index) === 0 ? at.activity(work, 'before') : at.sleep(1)));
+  others.forEach((step) => step.ignore());
+  await first;
+  const scope = at.cancellationScope(async (inner) => void inner.sleep(1).ignore());
+  scope.catch(() => undefined); // awaited below
+  const step: DurablePromise<unknown> = bits % 5 === 0 ? at.child(kid) : bits % 5 === 1 ? at.all([at.child(kid), at.child(kid)]) : at.activity(work, 'joins');
+  step.ignore();
+  for (const other of others) {
+    await other;
+  }
+  if (bits % 5 === 1 || bits % 3 === 0) {
+    seen.push([id, (await at.race({ step, limit: at.sleep(4) })).key]);
+  } else {
+    seen.push([id, await (bits % 3 === 1 ? at.all([step, at.activity(work, 'beside')]) : step)]);
+  }
+  await scope;
+}
+
 async function run(root: WorkflowContext, at: WorkflowContext | ScopeContext, parts: readonly Part[], trace: Trace): Promise<void> {
   const { seen, started } = trace;
   for (const part of parts) {
@@ -153,6 +180,9 @@ async function run(root: WorkflowContext, at: WorkflowContext | ScopeContext, pa
         break;
       case 'beside':
         await beside(root, at, part, trace);
+        break;
+      case 'joined':
+        await joined(at, part, trace);
         break;
       case 'shield':
         await root.cancellationShield(async () => {
@@ -314,13 +344,19 @@ class Outside {
 }
 
 /** Refused shapes that a program can have by chance. */
-const REFUSED = /request_scope_cancellation was called after scope\.cancel\(\)|a durable call was made after the workflow returned|is waiting on .* at once/;
+const REFUSED = /request_scope_cancellation was called after scope\.cancel\(\)|a durable call was made after the workflow returned|is waiting on .* at once|was already sent/;
+
+/** Whether the SDK refuses the program for such a shape. If history goes on behind it, that's the cause of a `nondeterminism`. */
+function isRefused(result: ActivationResult): boolean {
+  const refusal = result.outcome === 'refused' ? result.refusal : result.outcome === 'nondeterminism' ? result.nondeterminism.cause : undefined;
+  return REFUSED.test(refusal?.message ?? '');
+}
 
 /** Runs one program to its end. Returns how it ended. */
-async function check(seed: number): Promise<string> {
+async function check(seed: number, kinds: ReadonlyArray<Part['kind']>): Promise<string> {
   const random = prng(seed);
-  const program = write(random, 2, 6);
-  const cleanup = write(random, 1, 3);
+  const program = write(random, kinds, 2, 6);
+  const cleanup = write(random, kinds, 1, 3);
   let trace = new Trace();
   const definition = defineWorkflow(
     'random',
@@ -350,6 +386,8 @@ async function check(seed: number): Promise<string> {
     kept ??= new WorkflowRun(definition, options());
     return await kept.activate(history.events.slice(), start, routes);
   };
+  /** A replay knows what happened during the last task, and can refuse the program before the next task does. */
+  let refuses = false;
   const drop = (): void => {
     kept?.dispose();
     kept = null;
@@ -368,9 +406,10 @@ async function check(seed: number): Promise<string> {
         drop();
         result = await activate(start);
       }
-      if (result.outcome === 'refused' && REFUSED.test(result.refusal.message)) {
+      if (isRefused(result)) {
         return 'refused';
       }
+      assert.ok(!refuses, `a replay refused the program, and task ${task} goes on`);
       assert.ok(result.outcome === 'open' || result.outcome === 'completed' || result.outcome === 'failed', JSON.stringify(result));
       const mine = trace;
       const live = JSON.stringify(mine.seen).slice(0, -1);
@@ -385,7 +424,8 @@ async function check(seed: number): Promise<string> {
       const again = await replay(definition, history.events);
       const replayed = JSON.stringify(trace.seen).slice(0, -1);
       trace = mine;
-      assert.ok(['open', 'completed', 'failed'].includes(again.outcome), JSON.stringify(again));
+      refuses = isRefused(again);
+      assert.ok(refuses || ['open', 'completed', 'failed'].includes(again.outcome), JSON.stringify(again));
       // A replay without a worker's routes can stop a little earlier, where a scope opens.
       assert.ok(replayed.startsWith(live) || (result.outcome === 'open' && live.startsWith(replayed)), `task ${task} did ${live}\nand its replay ${replayed}`);
       if (result.outcome !== 'open' && !goesOn) {
@@ -409,15 +449,20 @@ async function check(seed: number): Promise<string> {
   return 'endless';
 }
 
-test(`${PROGRAMS} random programs with local activities do the same when they are replayed`, async (t) => {
-  const ends: Record<string, number> = {};
-  for (let seed = FROM; seed < FROM + PROGRAMS; seed++) {
-    const end = await check(seed).catch((error: unknown) => {
-      throw new Error(`the program of seed ${seed} (DW_PROGRAMS=1 DW_PROGRAMS_FROM=${seed}): ${(error as Error).message}`, { cause: error });
-    });
-    ends[end] = (ends[end] ?? 0) + 1;
-  }
-  t.diagnostic(JSON.stringify(ends));
-  assert.equal(ends['endless'], undefined);
-  assert.ok((ends['completed'] ?? 0) > PROGRAMS / 2 && (ends['failed'] ?? 0) > PROGRAMS / 20 && (ends['refused'] ?? 0) < PROGRAMS / 50, JSON.stringify(ends));
-});
+for (const [what, kinds, completed, refused] of [
+  ['with local activities', KINDS, 1 / 2, 1 / 50],
+  ['whose steps join a race or a group behind a scope', JOINING, 1 / 5, 1 / 2],
+] as const) {
+  test(`${PROGRAMS} random programs ${what} do the same when they are replayed`, async (t) => {
+    const ends: Record<string, number> = {};
+    for (let seed = FROM; seed < FROM + PROGRAMS; seed++) {
+      const end = await check(seed, kinds).catch((error: unknown) => {
+        throw new Error(`the program of seed ${seed} (DW_PROGRAMS=1 DW_PROGRAMS_FROM=${seed}): ${(error as Error).message}`, { cause: error });
+      });
+      ends[end] = (ends[end] ?? 0) + 1;
+    }
+    t.diagnostic(JSON.stringify(ends));
+    assert.equal(ends['endless'], undefined);
+    assert.ok((ends['completed'] ?? 0) > PROGRAMS * completed && (ends['failed'] ?? 0) > PROGRAMS / 20 && (ends['refused'] ?? 0) < PROGRAMS * refused, JSON.stringify(ends));
+  });
+}
