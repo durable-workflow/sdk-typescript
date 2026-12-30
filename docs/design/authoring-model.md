@@ -525,6 +525,13 @@ workflow is told next, in the first run as in a replay:
   the recorded condition says how much it was, and what was recorded while the
   task ran comes later.
 
+**When the workflow ends,** the Server stops its open activities and timers, but a
+child or a service call goes on. So if one still runs in a cancelled scope, the
+task first sends its steps, the request among them, and delivers. Then it ends the
+run (`#deliverBeforeEnd()`). Workflow code hears nothing of that delivery, because
+it could start another step. `WorkflowTestEnvironment` doesn't do this yet if the
+task that ends the workflow also makes the request.
+
 Only the first run decides when to ask for a delivery, because a replay can't: it
 finds the delivery in history. The request can't contradict the replay, as the
 run takes the order from history again right after it. `WorkflowTestEnvironment`
