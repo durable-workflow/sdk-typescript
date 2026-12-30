@@ -12,7 +12,7 @@ import { type ExternalPayloadOptions, ExternalPayloads } from '../transport/exte
 import { HttpTransport, ServerError, TransportError, type TransportOptions, WORKER_PROTOCOL_VERSION } from '../transport/http.ts';
 import type { LongDecoding } from '../transport/payload.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
-import { type ActivityDelivery, type ActivityTask, ActivityTasks } from './activity-tasks.ts';
+import { type ActivityDelivery, ActivityTasks } from './activity-tasks.ts';
 import { type ActivityImplementation, ActivityOutcomesLostError, ActivityStopped, WorkerIdInUseError } from './activity.ts';
 import { backoff, permanentPollRefusal, retryable, transient, workerUnknown } from './answers.ts';
 import { Claims } from './claims.ts';
@@ -163,6 +163,26 @@ const MAX_POLL_WAIT_SECONDS = 60;
 const POLL_ANSWER_MARGIN_MS = 15_000;
 /** How long running activities may finish at shutdown. Kubernetes gives a container 30 seconds, and the worker still has to report. */
 const DEFAULT_SHUTDOWN_GRACE_MS = 25_000;
+
+/** What a poll got: a task, as the registration `token` got it. */
+interface Polled {
+  readonly task: object;
+  readonly token: string;
+  /** From `performance.now()`. */
+  readonly receivedAt: number;
+  readonly answer: Record<string, unknown>;
+}
+
+/** One kind of task that the worker polls for. */
+interface Queue {
+  readonly kind: string;
+  readonly path: string;
+  /** How many of these tasks run at once. */
+  readonly slots: number;
+  /** Whether the poll names the worker's build ID. */
+  readonly ofBuild?: boolean;
+  readonly handle: (polled: Polled) => Promise<void>;
+}
 
 /** One poll loop's request ID. The Server answers a repeated poll with the task it already leased to it. */
 interface PollIdentity {
@@ -353,26 +373,20 @@ export class Worker {
       this.#stopEnds = performance.now() + (this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS);
     }, { once: true });
     const external = options.signal;
-    const onAbort = (): void => {
-      stop.abort();
-    };
+    const onAbort = (): void => stop.abort();
+    external?.addEventListener('abort', onAbort, { once: true });
     if (external?.aborted === true) {
       stop.abort();
-    } else {
-      external?.addEventListener('abort', onAbort, { once: true });
     }
     const rejections = this.#options.unhandledRejections === 'process' ? null : openRejectionScope();
     this.#rejections = rejections;
     try {
-      try {
-        await this.#registrar.register(stop.signal);
-      } catch (error) {
-        if (stop.signal.aborted && (retryable(error) || (error instanceof TransportError && error.code === 'aborted'))) {
-          // Stopped before it was registered: nothing is left to do.
-          return;
+      await this.#registrar.register(stop.signal).catch((error: unknown) => {
+        // Stopped before it was registered: nothing is left to do.
+        if (!stop.signal.aborted || !(retryable(error) || (error instanceof TransportError && error.code === 'aborted'))) {
+          throw error;
         }
-        throw error;
-      }
+      });
       if (stop.signal.aborted) {
         return;
       }
@@ -389,69 +403,8 @@ export class Worker {
         this.#closeIdlePolls();
         void this.#drain(polls.signal);
       }, { once: true });
-      const loops: Promise<void>[] = [this.#registrar.heartbeatLoop(stop.signal)];
-      if (this.#workflows.size > 0) {
-        loops.push(
-          this.#pollLoop(
-            'workflow',
-            positiveInteger('maxConcurrentWorkflowTasks', this.#options.maxConcurrentWorkflowTasks, 4),
-            stop.signal,
-            (signal, poll) => this.#pollWorkflowTask(signal, poll),
-            (task) => this.#workflowTasks.handle(task),
-          ),
-        );
-      }
-      if ([...this.#workflows.values()].some((definition) => definition.queries.length > 0)) {
-        loops.push(
-          this.#pollLoop(
-            'query',
-            2,
-            stop.signal,
-            (signal, poll) => this.#pollQueryTask(signal, poll),
-            (task) => this.#queryTasks.query(task),
-          ),
-        );
-      }
-      if (this.#registrar.validates()) {
-        loops.push(
-          this.#pollLoop(
-            'update validation',
-            2,
-            stop.signal,
-            (signal, poll) => this.#pollValidationTask(signal, poll),
-            (task) => this.#queryTasks.validate(task),
-          ),
-        );
-      }
-      if (this.#activities.size > 0) {
-        loops.push(
-          this.#pollLoop(
-            'activity',
-            positiveInteger('maxConcurrentActivityTasks', this.#options.maxConcurrentActivityTasks, 8),
-            stop.signal,
-            (signal, poll) => this.#pollActivityTask(signal, poll),
-            (delivery) => this.#activityTasks.handle(delivery),
-          ),
-        );
-      }
-      // Activities still run while the worker drains, so their sessions'
-      // leases are renewed until the last one has finished.
-      const drained = new AbortController();
-      const renewals = this.#sessionLeases.renewUntil(drained.signal);
-      const failures: unknown[] = [];
-      await Promise.all(
-        loops.map((loop) =>
-          loop.catch((error: unknown) => {
-            // One loop that cannot go on stops the worker: the others drain
-            // before it closes its sessions and deregisters.
-            failures.push(error);
-            stop.abort();
-          }),
-        ),
-      );
-      drained.abort();
-      await renewals;
-      const ended = this.#registrar.endedByOther() ?? refused ?? failures[0];
+      const failure = await this.#work(stop);
+      const ended = this.#registrar.endedByOther() ?? refused ?? failure;
       if (ended !== undefined) {
         throw ended;
       }
@@ -477,16 +430,64 @@ export class Worker {
     }
   }
 
-  // ------------------------------------------------------------------ polling
+  /**
+   * Polls and runs tasks until the worker stops and the last one has ended.
+   * Returns the first error of a loop that couldn't go on, which stops the
+   * worker too.
+   */
+  async #work(stop: AbortController): Promise<unknown> {
+    const failures: unknown[] = [];
+    const loops = [this.#registrar.heartbeatLoop(stop.signal), ...this.#queues().map((queue) => this.#pollLoop(queue, stop.signal))];
+    // Activities still run while the worker drains, so their sessions'
+    // leases are renewed until the last one has finished.
+    const drained = new AbortController();
+    const renewals = this.#sessionLeases.renewUntil(drained.signal);
+    await Promise.all(
+      loops.map((loop) =>
+        loop.catch((error: unknown) => {
+          failures.push(error);
+          stop.abort();
+        }),
+      ),
+    );
+    drained.abort();
+    await renewals;
+    return failures[0];
+  }
 
-  async #pollLoop<T>(
-    kind: string,
-    slots: number,
-    stop: AbortSignal,
-    poll: (signal: AbortSignal, identity: PollIdentity) => Promise<T | null>,
-    handle: (task: T) => Promise<void>,
-  ): Promise<void> {
-    const polls = (this.#polls as AbortController).signal;
+  /** What this worker polls for, given what it runs. */
+  #queues(): Queue[] {
+    const queues: Queue[] = [];
+    if (this.#workflows.size > 0) {
+      queues.push({
+        kind: 'workflow',
+        path: 'workflow-tasks',
+        slots: positiveInteger('maxConcurrentWorkflowTasks', this.#options.maxConcurrentWorkflowTasks, 4),
+        ofBuild: true,
+        handle: ({ task, receivedAt, answer }) => this.#workflowTasks.handle(this.#claims.leased(task as WorkflowTask, receivedAt, answer)),
+      });
+    }
+    if ([...this.#workflows.values()].some((definition) => definition.queries.length > 0)) {
+      queues.push({ kind: 'query', path: 'query-tasks', slots: 2, handle: ({ task }) => this.#queryTasks.query(task as QueryTask) });
+    }
+    if (this.#registrar.validates()) {
+      queues.push({ kind: 'update validation', path: 'update-validation-tasks', slots: 2, handle: ({ task }) => this.#queryTasks.validate(task as UpdateValidationTask) });
+    }
+    if (this.#activities.size > 0) {
+      queues.push({
+        kind: 'activity',
+        path: 'activity-tasks',
+        slots: positiveInteger('maxConcurrentActivityTasks', this.#options.maxConcurrentActivityTasks, 8),
+        ofBuild: true,
+        handle: (polled) => this.#activityTasks.handle(polled as ActivityDelivery),
+      });
+    }
+    return queues;
+  }
+
+  /** Polls one queue until `stop` aborts, and waits for the tasks that it got. */
+  async #pollLoop(queue: Queue, stop: AbortSignal): Promise<void> {
+    const { kind, slots } = queue;
     const inflight = new Set<Promise<void>>();
     let failures = 0;
     let refusal: { error: unknown } | null = null;
@@ -498,10 +499,10 @@ export class Worker {
       if (stop.aborted) {
         break;
       }
-      let task: T | null;
+      let polled: Polled | null;
       const started = performance.now();
       try {
-        task = await poll(polls, identity);
+        polled = await this.#poll(queue, identity);
         identity.id = null;
         failures = 0;
       } catch (refused) {
@@ -540,8 +541,8 @@ export class Worker {
         await sleep(backoff(failures, MAX_POLL_BACKOFF_MS), stop);
         continue;
       }
-      if (task !== null) {
-        this.#track(kind, inflight, handle(task));
+      if (polled !== null) {
+        this.#track(kind, inflight, queue.handle(polled));
       }
     }
     await Promise.allSettled([...inflight]);
@@ -567,8 +568,8 @@ export class Worker {
     const running = task
       .catch((error: unknown) => {
         if (error instanceof ServerError && error.status === 409) {
-          // The run was closed, or the Server gave the task to another attempt, which finishes it.
-          this.#logger.warn?.(`${kind} task is no longer this worker's; the Server refused its answer`, { error: String(error) });
+          // The run was closed, another attempt has the task, or the Server took it back because it couldn't record the answer.
+          this.#logger.warn?.(`${kind} task: the Server refused the answer, and the error says why. The Server has ended the task or hands it out again`, { error: String(error) });
           return;
         }
         this.#logger.error?.(`${kind} task failed`, { error: String(error) });
@@ -583,96 +584,41 @@ export class Worker {
   }
 
   /**
-   * A poll's request. Its ID stays the same while the poll is repeated after
-   * a failure, so an answer the network lost is not a task lost until its
-   * lease ends. Another registration starts over.
+   * One poll: a task, or null when there is none. The request's ID stays the
+   * same while the poll is repeated after a failure, so an answer the network
+   * lost is not a task lost until its lease ends. Another registration starts
+   * over.
    */
-  #pollBody(poll: PollIdentity, token: string): Record<string, unknown> {
-    if (poll.id === null || poll.token !== token) {
-      poll.id = `ts-poll-${randomUUID()}`;
-      poll.token = token;
+  async #poll({ kind, path, ofBuild }: Queue, identity: PollIdentity): Promise<Polled | null> {
+    const token = this.#registrar.token();
+    if (identity.id === null || identity.token !== token) {
+      identity.id = `ts-poll-${randomUUID()}`;
+      identity.token = token;
     }
-    const body: Record<string, unknown> = { worker_id: this.workerId, task_queue: this.taskQueue, poll_request_id: poll.id, registration_token: token };
-    if (this.#options.pollTimeoutSeconds !== undefined) {
-      body['timeout_seconds'] = this.#options.pollTimeoutSeconds;
+    const { buildId, pollTimeoutSeconds } = this.#options;
+    const answer = await this.#transport.request<Record<string, unknown>>(`poll ${kind} tasks`, `/worker/${path}/poll`, {
+      plane: 'worker',
+      body: {
+        worker_id: this.workerId,
+        task_queue: this.taskQueue,
+        poll_request_id: identity.id,
+        registration_token: token,
+        ...(pollTimeoutSeconds === undefined ? {} : { timeout_seconds: pollTimeoutSeconds }),
+        ...(ofBuild !== true || buildId === undefined ? {} : { build_id: buildId }),
+      },
+      signal: (this.#polls as AbortController).signal,
+      timeoutMs: this.#pollTimeoutMs(),
+    });
+    const receivedAt = performance.now();
+    if (await this.#registrar.stale(answer, token)) {
+      return null;
     }
-    return body;
+    const task = answer['task'];
+    return task !== null && typeof task === 'object' ? { task, token, receivedAt, answer } : null;
   }
 
   #pollTimeoutMs(): number {
     return (this.#options.pollTimeoutSeconds ?? MAX_POLL_WAIT_SECONDS) * 1_000 + POLL_ANSWER_MARGIN_MS;
-  }
-
-  async #pollWorkflowTask(signal: AbortSignal, poll: PollIdentity): Promise<WorkflowTask | null> {
-    const token = this.#registrar.token();
-    const body = this.#pollBody(poll, token);
-    if (this.#options.buildId !== undefined) {
-      body['build_id'] = this.#options.buildId;
-    }
-    const answer = await this.#transport.request<Record<string, unknown>>('poll workflow tasks', '/worker/workflow-tasks/poll', {
-      plane: 'worker',
-      body,
-      signal,
-      timeoutMs: this.#pollTimeoutMs(),
-    });
-    const receivedAt = performance.now();
-    if (await this.#registrar.stale(answer, token)) {
-      return null;
-    }
-    const task = answer['task'];
-    return task !== null && typeof task === 'object' ? this.#claims.leased(task as WorkflowTask, receivedAt, answer) : null;
-  }
-
-  async #pollActivityTask(signal: AbortSignal, poll: PollIdentity): Promise<ActivityDelivery | null> {
-    const token = this.#registrar.token();
-    const body = this.#pollBody(poll, token);
-    if (this.#options.buildId !== undefined) {
-      body['build_id'] = this.#options.buildId;
-    }
-    const answer = await this.#transport.request<Record<string, unknown>>('poll activity tasks', '/worker/activity-tasks/poll', {
-      plane: 'worker',
-      body,
-      signal,
-      timeoutMs: this.#pollTimeoutMs(),
-    });
-    const receivedAt = performance.now();
-    if (await this.#registrar.stale(answer, token)) {
-      return null;
-    }
-    const task = answer['task'];
-    return task !== null && typeof task === 'object' ? { task: task as ActivityTask, token, receivedAt, answer } : null;
-  }
-
-  async #pollQueryTask(signal: AbortSignal, poll: PollIdentity): Promise<QueryTask | null> {
-    const token = this.#registrar.token();
-    const body = this.#pollBody(poll, token);
-    const answer = await this.#transport.request<Record<string, unknown>>('poll query tasks', '/worker/query-tasks/poll', {
-      plane: 'worker',
-      body,
-      signal,
-      timeoutMs: this.#pollTimeoutMs(),
-    });
-    if (await this.#registrar.stale(answer, token)) {
-      return null;
-    }
-    const task = answer['task'];
-    return task !== null && typeof task === 'object' ? (task as QueryTask) : null;
-  }
-
-  async #pollValidationTask(signal: AbortSignal, poll: PollIdentity): Promise<UpdateValidationTask | null> {
-    const token = this.#registrar.token();
-    const body = this.#pollBody(poll, token);
-    const answer = await this.#transport.request<Record<string, unknown>>('poll update validation tasks', '/worker/update-validation-tasks/poll', {
-      plane: 'worker',
-      body,
-      signal,
-      timeoutMs: this.#pollTimeoutMs(),
-    });
-    if (await this.#registrar.stale(answer, token)) {
-      return null;
-    }
-    const task = answer['task'];
-    return task !== null && typeof task === 'object' ? (task as UpdateValidationTask) : null;
   }
 
   /** Gives a stopping worker's activities, local ones too, the grace period, and then stops them. `idle` aborts when nothing runs any more. */
