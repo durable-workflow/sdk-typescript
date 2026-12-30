@@ -36,7 +36,7 @@ const workflow = (wait: Wait, cleanup: (ctx: WorkflowContext) => PromiseLike<unk
 /** Every prefix of the history that ends a task replays. */
 async function replays(definition: ReturnType<typeof workflow>, events: HistoryEvent[], from: number): Promise<void> {
   for (let length = from; length <= events.length; length++) {
-    if (['CancellationScopeDelivered', 'ScopeCancellationRequested', 'CancellationScopeRequested'].includes(String(events[length]?.event_type))) {
+    if (['CancellationScopeDelivered', 'ScopeCancellationRequested', 'CancellationScopeRequested', 'ExternalSignalDelivered'].includes(String(events[length]?.event_type))) {
       continue; // recorded together with the event before it
     }
     const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
@@ -81,13 +81,14 @@ describe('The next wait in a cancelled scope after a shield', () => {
     await replays(definition, history.events, 1);
   });
 
-  test('a step before the wait that ends a task is sent with the wait, as before', async () => {
+  test('a signal to another workflow before the wait goes ahead of the delivery', async () => {
     const definition = workflow(async (scope, ctx) => {
       ctx.signalExternalWorkflow('other', go).ignore();
       await scope.sleep(3600);
     });
-    const { results } = await drive(definition, [(h) => h.complete(3, 'refunded')]);
-    assert.deepEqual(sent(results[1] as ActivationResult), ['signal_external_workflow 4', 'start_timer 5']);
+    const { results, history } = await drive(definition, [(h) => h.complete(3, 'refunded')]);
+    assert.deepEqual(sent(results[1] as ActivationResult), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver 5', 'complete_workflow']);
+    await replays(definition, history.events, 1);
   });
 
   // The step that the workflow waits for runs already. No other task comes for the delivery before it ends.
@@ -193,7 +194,6 @@ describe('The next wait in a cancelled scope after a shield', () => {
     });
   }
 
-  // `cancel()` can only be sent by the end of a task, so the steps before it can't go by themselves.
   for (const mode of ['warm', 'cold'] as const) {
     test(`a scope that is cancelled while its step runs: the step starts, and the cancellation arrives at it, ${mode}`, async () => {
       const definition = workflow((scope) =>
@@ -203,11 +203,8 @@ describe('The next wait in a cancelled scope after a shield', () => {
           return await step;
         }),
       );
-      const { results, history } = await drive(definition, [(h) => h.complete(3, 'refunded'), () => undefined], undefined, mode);
-      assert.deepEqual(results.slice(1).map(sent), [
-        ['cancellation-scopes/open 4', 'schedule_activity 5', 'request_scope_cancellation 6'],
-        ['cancellation-scopes/deliver 5', 'complete_workflow'],
-      ]);
+      const { results, history } = await drive(definition, [(h) => h.complete(3, 'refunded')], undefined, mode);
+      assert.deepEqual(results.slice(1).map(sent), [['cancellation-scopes/open 4', 'cancellation-scopes/checkpoint', 'cancellation-scopes/deliver 5', 'complete_workflow']]);
       await replays(definition, history.events, 1);
     });
   }

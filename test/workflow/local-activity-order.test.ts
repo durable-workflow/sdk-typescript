@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type LocalActivityReport, replay, type Step, type WorkflowContext, type WorkflowDefinition, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineServiceOperation, defineSignal, defineWorkflow, type LocalActivityReport, replay, type ScopeContext, type Step, type WorkflowContext, type WorkflowDefinition, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
@@ -17,6 +17,7 @@ const near = defineActivity<[], string>('test.near');
 const work = defineActivity<[string], string>('test.work');
 const note = defineSignal<[]>('test.note');
 const kid = defineWorkflow('test.kid', async () => null);
+const service = defineServiceOperation<[], string>('test', 'desk', 'open');
 
 /** What one task sends: a command as `sequence type`, a route by its name. */
 function sent(result: ActivationResult | undefined): string[] {
@@ -262,6 +263,55 @@ test('a worker that takes over a task sends nothing again when the run is cancel
   };
   const { results } = await drive(definition, [() => undefined], options({ routes }), 'cold', undefined, history);
   assert.deepEqual(results.map(sent), [['1 record_local_activity'], ['2 record_local_activity']]);
+});
+
+describe('a condition of a race ends, and a local activity runs behind it', () => {
+  // The Server can refuse the end of the condition, so it's recorded before the activity runs, with every step before it.
+  const steps: Array<[type: string, take: (ctx: WorkflowContext, before: { scope: ScopeContext; race: ReturnType<WorkflowContext['race']> }) => void]> = [
+    ['request_scope_cancellation', (_, { scope }) => scope.cancel('enough')],
+    ['cancel_selection_operation', (_, { race }) => race.cancelLosers().ignore()],
+    ['signal_external_workflow', (ctx) => ctx.signalExternalWorkflow('other', note).ignore()],
+    ['start_service_operation', (ctx) => ctx.startServiceOperation(service).ignore()],
+  ];
+  for (const [type, take] of steps) {
+    for (const mode of ['warm', 'cold'] as const) {
+      test(`${type} in the signal handler that makes it true, ${mode}`, async () => {
+        const definition = defineWorkflow(
+          'test.behind-step',
+          async (ctx) => {
+            let gone = false;
+            const scope = await ctx.cancellationScope(async (opened) => {
+              opened.sleep(600).ignore();
+              return opened;
+            });
+            const race = ctx.race({ quick: ctx.activity(work, 'quick'), limit: ctx.sleep(600) });
+            await race;
+            ctx.setSignalHandler(note, () => {
+              take(ctx, { scope, race });
+              gone = true;
+            });
+            const { key } = await ctx.race({ child: ctx.child(kid), gone: ctx.condition('gone', () => gone) });
+            return [key, await ctx.localActivity(near)];
+          },
+          { signals: [note] },
+        ) as Definition;
+        const order: string[] = [];
+        const routes: WorkflowTaskRoutes = {
+          ...stubRoutes(),
+          checkpoint: ({ commands }) => void order.push(...commands.map((command) => command.type)),
+          runLocalActivity: async () => {
+            order.push('runs');
+            return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
+          },
+        };
+        const { results, history } = await drive(definition, [(h) => h.complete(3, 'quick').resolve(3), (h) => h.signal('test.note')], options({ routes }), mode);
+        assert.deepEqual(order, [type, 'resolve_condition_wait', 'runs']);
+        const last = results.at(-1);
+        assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['gone', 'near']);
+        assert.equal((await replay(definition, history.events)).outcome, 'completed');
+      });
+    }
+  }
 });
 
 describe('what happens while a local activity runs', () => {

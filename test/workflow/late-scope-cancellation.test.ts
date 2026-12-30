@@ -129,8 +129,7 @@ describe('A refused task that has opened a scope', () => {
   const refused = defineWorkflow('test.refused', async (ctx) => {
     await ctx.cancellationScope(async (scope) => {
       await scope.sideEffect(() => 1);
-      void ctx.signalExternalWorkflow('other', stop);
-      await scope.cancellationScope(async (inner) => inner.activity(step));
+      await Promise.all([scope.activity(step), scope.activity(step)]);
     });
   });
 
@@ -147,7 +146,7 @@ describe('A refused task that has opened a scope', () => {
     };
     const history = new History();
     const first = await attempt(history.events);
-    assert.ok(first.outcome === 'refused' && /opened after signal_external_workflow/.test(first.refusal.message), JSON.stringify(first));
+    assert.ok(first.outcome === 'refused' && first.refusal.kind === 'ungrouped_concurrent_await', JSON.stringify(first));
     assert.deepEqual(opened, [1]);
 
     history.record([{ kind: 'route', route: 'cancellation-scopes/open', sequence: 1, scope_id: 'scope-1', parent_scope_id: 'root', shield_parent: false }]);

@@ -134,7 +134,7 @@ describe('the delivery where an error leaves the outermost scope', () => {
     }
   });
 
-  test('a step that only the end of a task can send goes first, and the next task delivers', async () => {
+  test('a signal to another workflow goes first, and the same task delivers', async () => {
     const definition = defineWorkflow('around.signal', async (ctx) => {
       await ctx.cancellationScope((scope) =>
         scope.sleep(600).catch((error: unknown) => {
@@ -145,8 +145,8 @@ describe('the delivery where an error leaves the outermost scope', () => {
       return await ctx.activity(step, 'cleanup');
     });
     for (const mode of ['warm', 'cold'] as const) {
-      const { results, history } = await drive(definition, [cancelRun, () => undefined, (h) => h.complete(5, 'cleaned')], options(), mode);
-      assert.deepEqual(results[1]?.steps.map((sent) => (sent.kind === 'route' ? sent.route : sent.command.type)), ['cancellation-scopes/deliver', 'signal_external_workflow']);
+      const { results, history } = await drive(definition, [cancelRun, (h) => h.complete(5, 'cleaned')], options(), mode);
+      assert.deepEqual(results[1]?.steps.map((sent) => (sent.kind === 'route' ? sent.route : sent.command.type)), ['cancellation-scopes/deliver', 'cancellation-scopes/checkpoint', 'deliver-cancellation', 'schedule_activity']);
       const last = results.at(-1);
       assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
       assert.equal((await replay(definition, history.events)).outcome, 'completed');
