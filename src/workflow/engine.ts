@@ -185,17 +185,6 @@ const CALL_KIND: Record<OpKind, string> = {
 /** The fences a run delivery records before `CooperativeCancellationDelivered`. */
 const RUN_DELIVERY_FENCES: ReadonlySet<string> = new Set(['ActivityCancelled', 'TimerCancelled', 'SignalWaitCancelled', 'ConditionWaitCancelled']);
 
-/** Commands a scope-prefix checkpoint cannot carry: they close the task or report an outcome. */
-const NOT_CHECKPOINTABLE: ReadonlySet<string> = new Set([
-  'complete_workflow',
-  'fail_workflow',
-  'continue_as_new',
-  'cancel_selection_operation',
-  'signal_external_workflow',
-  'start_service_operation',
-  'request_scope_cancellation',
-]);
-
 /** The `call_kind` of the run's delivery where a scope's error leaves the outermost scope. */
 const SCOPE_EXIT = 'cancellation_scope';
 
@@ -2242,9 +2231,6 @@ class RunCore {
       if (index > start && reusedFrom(event) !== null) {
         this.#checkReused(event, index, redrivenFrom, events);
       }
-      if (this.#settlesAtAdmission(event)) {
-        this.#reusedResults.add(event.sequence);
-      }
       this.#append(event);
       if (!isArrival(event) && (writtenByTask(event) || this.#reusedResults.has(event.sequence))) {
         this.#horizon = index + 1;
@@ -2268,6 +2254,9 @@ class RunCore {
 
   #append(event: HistoryEvent): void {
     this.#history.push(event);
+    if (this.#settlesAtAdmission(event)) {
+      this.#reusedResults.add(event.sequence);
+    }
     if (DELIVERY_EVENTS.has(event.event_type)) {
       this.#deliveries.push(event);
     }
@@ -4385,58 +4374,9 @@ class RunCore {
     }
   }
 
-  /**
-   * A scope opens after a checkpoint of the task's earlier commands, and a
-   * checkpoint cannot carry a command that closes the turn. Refuses, before
-   * anything is sent, a scope this task would open after one.
-   */
-  #checkScopeOpenings(): void {
-    let closer: string | null = null;
-    for (const entry of this.#outbox) {
-      const type = entry.activation === this.#activation && entry.checkpointed !== true && entry.step.kind === 'command' ? entry.step.command.type : null;
-      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type) && !this.#recordedAhead(entry)) {
-        closer = type;
-      }
-    }
-    // Scopes that history has were opened by an earlier task.
-    let recorded = this.#index.count('CancellationScopeOpened') - this.#scopes.filter((scope) => scope.seq !== null).length;
-    for (const slot of this.#slots) {
-      if (slot.type === 'scope') {
-        if (recorded-- <= 0) {
-          this.#checkScopeAfter(closer);
-        }
-        continue;
-      }
-      const type = this.#endsAtOnce(slot) ? null : slotCommandType(slot);
-      if (type !== null && type !== 'request_scope_cancellation' && NOT_CHECKPOINTABLE.has(type)) {
-        closer = type;
-      }
-    }
-  }
-
-  /** Whether `slot` is a condition, or a race with one, that is true at once: its end stands right behind its opening. */
-  #endsAtOnce(slot: Slot): boolean {
-    if (slot.type === 'op') {
-      return slot.op.condition?.held === true;
-    }
-    return slot.type === 'combinator' && (slot.combinator.type === 'selection' ? slot.combinator.members.some(({ op }) => op?.condition?.held === true) : false);
-  }
-
   /** Whether history has the receipt of a cancelled loser, which stands behind the loser's own outcome. */
   #recordedAhead(entry: OutboxEntry): boolean {
     return entry.step.kind === 'command' && entry.step.command.type === 'cancel_selection_operation' && this.#history.slice(this.#cursor).some((event) => entry.match(event) === null);
-  }
-
-  /** Refuses a scope opened after `closer`, a command a checkpoint cannot carry. */
-  #checkScopeAfter(closer: string | null): void {
-    if (closer !== null) {
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_operation',
-          `a cancellation scope was opened after ${closer} in the same workflow task; Native opens a scope only after a checkpoint of the task's earlier commands, which cannot carry ${closer}. Open the scope before it, or after waiting for an activity or a timer`,
-        ),
-      );
-    }
   }
 
   /**
@@ -4586,7 +4526,6 @@ class RunCore {
       }
     }
     this.#checkWaits();
-    this.#checkScopeOpenings();
     for (const slot of this.#slots) {
       if (slot.type === 'combinator') {
         this.#checkCombinatorReady(slot.combinator);
@@ -5187,13 +5126,12 @@ class RunCore {
   }
 
   /**
-   * Has the Server record `entries` now, if a checkpoint can carry them. It
-   * refuses that if the run was cancelled meanwhile. The task's completion then
-   * brings it what the task ran, and the rest is for the next task.
+   * Has the Server record `entries` now. It refuses that if the run was
+   * cancelled meanwhile. The task's completion then brings it what the task ran,
+   * and the rest is for the next task.
    */
   async #recordNow(entries: readonly OutboxEntry[]): Promise<void> {
-    const commands = this.#unrecordedCommands().flatMap((entry) => (entries.includes(entry) && entry.step.kind === 'command' ? [entry.step.command] : []));
-    if (this.#routes?.checkpoint === undefined || commands.some(({ type }) => NOT_CHECKPOINTABLE.has(type))) {
+    if (this.#routes?.checkpoint === undefined) {
       return;
     }
     const next = this.#outbox.find((entry) => !entries.includes(entry) && entry.sequence !== null)?.sequence ?? this.#authored + 1;
@@ -5628,9 +5566,9 @@ class RunCore {
   /**
    * Native opens a scope at the next sequence it has recorded, so the
    * commands this task authored before the scope are committed first. The
-   * completion then leaves them out. `next` is the sequence after them. An earlier attempt of the task may have
-   * committed some of them already: history records those, and the Server
-   * refuses them a second time.
+   * completion then leaves them out. `next` is the sequence after them. An
+   * earlier attempt of the task may have committed some of them already: history
+   * records those, and the Server refuses them a second time.
    */
   async #checkpoint(routes: WorkflowTaskRoutes, next: number, entries: readonly OutboxEntry[] = this.#outbox): Promise<void> {
     const prefix = this.#unrecordedCommands().filter((entry) => entries.includes(entry));
@@ -5674,11 +5612,7 @@ class RunCore {
     );
   }
 
-  /**
-   * Whether a scope has to wait for the next task: this one requests the
-   * cancellation of another scope, which a checkpoint cannot carry. The task
-   * ends with the request, and Native then creates the next one.
-   */
+  /** Whether a scope has to wait for the next task: this one requests the cancellation of another scope. */
   #opensInNextTask(): boolean {
     return this.#unrecordedCommands().some((entry) => entry.step.kind === 'command' && entry.step.command.type === 'request_scope_cancellation');
   }
@@ -5991,16 +5925,14 @@ class RunCore {
    * Whether the workflow went on in a cancelled scope, for example after a
    * shield, and waits there for a step that isn't sent yet. The Server offers
    * no other task for the delivery before that step has ended, so this one
-   * delivers, unless there are steps that can't be sent by themselves before.
+   * delivers.
    */
   #deliversInPlace(): boolean {
     for (const scope of this.#scopes) {
       const waiting = this.#scopeCancellationWaits(scope) ? this.#unsentBoundary(this.#boundary(scope, true)) : null;
       if (waiting !== null && waiting.at >= 0) {
-        const follow = this.#outbox.length - waiting.at > waiting.boundary.sequence_span;
-        const first = this.#outbox.slice(0, follow ? undefined : waiting.at);
-        scope.taskUsed ||= !first.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
-        return scope.taskUsed;
+        scope.taskUsed = true;
+        return true;
       }
     }
     return false;
@@ -6066,13 +5998,7 @@ class RunCore {
     if (left === null) {
       return 'none';
     }
-    const unsent = this.#outbox.filter((entry) => !isSent(entry));
-    if (unsent.length > 0) {
-      if (unsent.some((entry) => entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type))) {
-        return 'none';
-      }
-      await this.#checkpointBeforeDelivery(this.#authored + 1, this.#outbox.slice());
-    }
+    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, this.#authored + 1);
     return await this.#deliverElsewhere(left.scope, left.boundary, null);
   }
 
@@ -6196,9 +6122,8 @@ class RunCore {
         continue;
       }
       // Steps of the scope that follow the wait would have to go with it, so all are sent.
-      // If one of them can only be sent by the end of the task, the delivery comes after the wait.
       if (this.#outbox.length - waiting.at > waiting.boundary.sequence_span) {
-        return this.#outbox.some((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type)) ? 'none' : this.#deliverStarted(scope);
+        return this.#deliverStarted(scope);
       }
       if (waiting.before > 0 || ended >= 0) {
         return this.#deliverAfter(scope, waiting);
@@ -6237,30 +6162,15 @@ class RunCore {
     if (!scope.taskUsed || this.#runRequest !== null) {
       return 'none';
     }
-    await this.#checkpointBeforeDelivery(this.#authored + 1, this.#outbox.slice());
+    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, this.#authored + 1);
     const boundary = this.#boundary(scope, true);
     return boundary === null ? 'none' : await this.#deliverScope(scope, boundary, null);
   }
 
   /** Sends the steps before the wait by themselves and delivers in this task, because Native won't offer another one. */
   async #deliverAfterCheckpoint(scope: ScopeState, { boundary, at }: UnsentBoundary): Promise<Delivery> {
-    await this.#checkpointBeforeDelivery(boundary.sequence as number, this.#outbox.slice(0, at));
+    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, boundary.sequence as number, this.#outbox.slice(0, at));
     return await this.#deliverScope(scope, boundary, null, true);
-  }
-
-  /** Sends `before` by themselves. `next` is the sequence after them. */
-  async #checkpointBeforeDelivery(next: number, before: readonly OutboxEntry[]): Promise<void> {
-    const closer = before.find((entry) => !isSent(entry) && entry.step.kind === 'command' && NOT_CHECKPOINTABLE.has(entry.step.command.type));
-    if (closer !== undefined) {
-      const { type } = (closer.step as Extract<Step, { kind: 'command' }>).command;
-      throw this.#poison(
-        new WorkflowShapeError(
-          'unsupported_operation',
-          `${type} was called after scope.cancel() and before the next await in that scope, in the workflow task that also opened another scope. Call it before scope.cancel(), or after waiting for an activity or a timer`,
-        ),
-      );
-    }
-    await this.#checkpoint(this.#routes as WorkflowTaskRoutes, next, before);
   }
 
   /** Keeps the steps from `at` on for the next task, which delivers in their place. */
@@ -6567,11 +6477,6 @@ class RunCore {
       return this.#recordedAtExit(elsewhere);
     }
     if (routes?.deliverRunCancellation === undefined) {
-      return false;
-    }
-    if (this.#unrecordedCommands().some(({ step }) => step.kind === 'command' && NOT_CHECKPOINTABLE.has(step.command.type))) {
-      // Only the end of a task can send that. The next task delivers.
-      this.#deliveryHeld = true;
       return false;
     }
     const sequence = this.#peekSequence();
@@ -7180,29 +7085,6 @@ function emitStream(context: WorkflowContext, directive: Record<string, unknown>
 
 /** The most items one command appends. */
 const MAX_STREAM_ITEMS = 100;
-
-/** The command types a slot sends, other than for an op or a combinator. */
-const SLOT_COMMAND_TYPES: ReadonlyMap<string, string> = new Map([
-  ['cancel-selection', 'cancel_selection_operation'],
-  ['request-cancel', 'request_scope_cancellation'],
-  ['update', 'complete_update'],
-  ['local', 'record_local_activity'],
-  ['external-signal', 'signal_external_workflow'],
-]);
-
-/**
- * The command type a slot sends, `'a signal or condition wait'` for a
- * combinator with such a member, or null.
- */
-function slotCommandType(slot: Slot): string | null {
-  if (slot.type === 'op') {
-    return COMMAND_TYPE[slot.op.kind];
-  }
-  if (slot.type === 'combinator') {
-    return slot.combinator.members.some((member) => member.op?.kind === 'signal' || member.op?.kind === 'condition') ? 'a signal or condition wait' : null;
-  }
-  return SLOT_COMMAND_TYPES.get(slot.type) ?? null;
-}
 
 /** The kind of step a recorded outcome event settles. */
 function settledKind(type: string): OpKind {

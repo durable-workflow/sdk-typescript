@@ -418,11 +418,9 @@ contract, as the other SDKs do.
 scope, Native requires them committed first
 (`cancellation_scope_sequence_mismatch` otherwise), so the engine sends them
 through `cancellation-scopes/checkpoint` and leaves them out of the completion.
+A checkpoint takes every command that doesn't end the run.
 Each checkpoint has a random `checkpoint_id`: two of one task can start at the
-same sequence, because the answer to an update takes none. A
-scope that would open after a signal or condition wait or a
-terminal command in the same task cannot be checkpointed and is refused with
-`unsupported_operation`.
+same sequence, because the answer to an update takes none.
 
 **Members.** A scoped call carries `cancellation_scope_id`. Before sending,
 the engine checks the call's kind against `member_kinds`, an activity's or
@@ -609,9 +607,7 @@ step.
 - **Holding the error.** The engine settles the scope's promise only after the delivery, so
   workflow code can't make a step before it. For a step of a scope that has ended, it holds
   what the scope's delivery settles.
-- **Steps before the exit** that aren't sent yet go first, in a checkpoint. If only the end of
-  a task can send one, such as a signal to another workflow, the task ends there, and the
-  next one delivers.
+- **Steps before the exit** that aren't sent yet go first, in a checkpoint.
 - **Replay** expects the delivery at the exit. A step or another delivery in its place is
   nondeterministic. Without either, the task asks for it. An outcome that history lists before
   the delivery came while the task was running, so the workflow sees it afterwards.
@@ -687,8 +683,7 @@ in the Server). A task then runs in this order:
   Server then refuses `resolve_condition_wait` and the whole task. So the engine
   sends a condition of an earlier task through `cancellation-scopes/checkpoint`
   before the task runs a local activity or a side effect. Otherwise the next
-  task would run that code again. If a step before it can't go into a checkpoint,
-  such as the request to cancel a scope, all go into the completion.
+  task would run that code again.
 - `ConditionWaitSatisfied.history_sequence` is the last event that the task knew
   when it named the condition. An outcome recorded while the task ran stands
   between the two, and replay goes on from the condition first, as the task did.
@@ -986,9 +981,7 @@ too, also without a shield.
 delivery of a scope's cancellation. If the workflow waits in a shield then, that
 task delivers nothing. So the engine doesn't start the next step that the
 workflow waits for in the scope: the task that reaches it sends the steps before
-it in a checkpoint and delivers the cancellation in its place. If a checkpoint
-can't carry one of them, for example a signal to another workflow, all are sent,
-and the cancellation arrives when the wait ends.
+it in a checkpoint and delivers the cancellation in its place.
 
 The same goes for a wait for a step of the scope that already runs, for example a
 child that was started before the cancellation. If the workflow ran a local
@@ -1007,10 +1000,9 @@ is a single step whose group has already failed. A cancellation is delivered
 there if the workflow waits for it, or if nothing else of the cancelled scope is
 awaited. Without that, the step ran on beside the cleanup.
 
-**A scope that waits for the next task.** Native can't open a scope in the task
-that requests the cancellation of another one. The engine keeps that scope for
-the next task, and with it every step behind it, because a replay opens the scope
-first. Only the answers to updates go out.
+**A scope that waits for the next task.** The engine keeps a scope that opens
+behind `scope.cancel()` for the next task, and with it every step behind it,
+because a replay opens the scope first. Only the answers to updates go out.
 If the cancellation of the scope around it is delivered meanwhile, Native would
 refuse to open it. So it's left out, with the steps in it, which end with that
 cancellation. One with `shieldParent` opens in the nearest scope that isn't
@@ -1079,14 +1071,9 @@ attempts, fires timers and closes children.
 - **Member branches make exactly one durable call.** Multi-step branches are
   refused with `group_member_extra_call`; see
   [Why a member branch makes one durable call](#why-a-member-branch-makes-one-durable-call).
-- **Scopes in the same task as a wait.** The commands before a scope go to
-  Native in a checkpoint. A signal to another workflow and a service operation
-  can't be checkpointed, so a scope that opens after one of them in the same task
-  is refused with `unsupported_operation`.
 - **A scope opened after `scope.cancel()` in the same task** opens in the next
-  one. A checkpoint can't carry `request_scope_cancellation` either, but Native
-  creates another task after it. The task ends with the request, and the steps
-  from the new scope on are held.
+  one. The task ends with the request, and the steps from the new scope on are
+  held.
   - If that scope is inside the cancelled one, its first wait is where the
     cancellation arrives. Native offers only one task for this delivery, so the
     task that opens the scope also delivers: it sends the steps before the wait
