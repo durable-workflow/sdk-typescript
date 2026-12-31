@@ -63,6 +63,22 @@ describe('value limit', () => {
     assert.equal((decodeValue(over, { maxValues: DEFAULT_MAX_VALUES + 1 }) as unknown[]).length, DEFAULT_MAX_VALUES);
   });
 
+  test('the encoder counts like the decoder and refuses what it would refuse', () => {
+    const nulls = (count: number): null[] => new Array<null>(count).fill(null);
+    const map = (count: number): Map<string, number> => new Map(Array.from({ length: count }, (_, i) => [`k${i}`, i]));
+    const half = DEFAULT_MAX_VALUES / 2;
+    const cases: [string, unknown, unknown][] = [
+      ['array', nulls(DEFAULT_MAX_VALUES - 1), nulls(DEFAULT_MAX_VALUES)],
+      ['map', map(half - 1), map(half)],
+      // The outer array, two inner ones, and their items.
+      ['nested', [nulls(half), nulls(half - 3)], [nulls(half), nulls(half - 2)]],
+    ];
+    for (const [name, largest, over] of cases) {
+      assert.doesNotThrow(() => decodeValue(encodeValue(largest)), name);
+      throwsCode(() => encodeValue(over), 'avro_value_limit_exceeded', name);
+    }
+  });
+
   test('many honest blocks of one item add up past the limit', () => {
     const datum: number[] = [0x0c];
     for (let i = 0; i < 64; i++) {
