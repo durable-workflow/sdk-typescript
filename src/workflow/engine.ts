@@ -1840,9 +1840,9 @@ class RunCore {
     return WAKE_EVENTS.has(event.event_type) && !this.#recordedByTask(event) && !isLocalRecord(event.payload) && !CANCELLATION_EVENTS.has(event.event_type);
   }
 
-  /** Whether `event` is an outcome from outside a workflow task, or a signal that a wait takes. */
+  /** Whether `event` is an outcome from outside a workflow task, or a signal that a wait takes. The record of a step that ended at once is neither. */
   #endsWait(event: HistoryEvent): boolean {
-    return isOutsideOutcome(event) || (isArrival(event) && this.#takenByWait(event));
+    return (isOutsideOutcome(event) && !this.#reusedResults.has(event.sequence)) || (isArrival(event) && this.#takenByWait(event));
   }
 
   /** Whether `event` is a signal that a wait of the workflow takes. */
