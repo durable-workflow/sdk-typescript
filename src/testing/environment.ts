@@ -3,8 +3,8 @@
 
 import { type CleanupFailure, closedMessage, WorkflowClosedError, WorkflowFailedError, WorkflowQueryFailedError, WorkflowUpdateFailedError } from '../client/client.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
-import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, NoWorkerSessionError } from '../worker/activity.ts';
-import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
+import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, type HeartbeatOptions, NoWorkerSessionError } from '../worker/activity.ts';
+import { heartbeatReport, type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
 import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
 import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
@@ -1182,8 +1182,9 @@ export class WorkflowTestEnvironment {
       }),
       signal,
       heartbeat: async (progress = {}) => {
-        if (execution !== null && progress.details !== undefined && !signal.aborted) {
-          execution.heartbeat = { details: progress.details, at: new Date(this.#now).toISOString() };
+        const { details } = signal.aborted ? {} : (heartbeatReport(progress) as HeartbeatOptions);
+        if (execution !== null && details !== undefined) {
+          execution.heartbeat = { details, at: new Date(this.#now).toISOString() };
         }
         await Promise.resolve();
       },

@@ -4,7 +4,6 @@
 import { CodecError } from '../codec/errors.ts';
 import { decodeArguments, encodeArguments } from '../transport/payload.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
-import { snapshot } from '../workflow/snapshot.ts';
 import {
   type ActivityContext,
   ActivityHeartbeatResumeUnavailable,
@@ -15,10 +14,12 @@ import {
   NoWorkerSessionError,
 } from './activity.ts';
 import {
+  heartbeatReport,
   type LocalAttempt,
   localBackoff,
   localFailure,
   localRetries,
+  logLeftOutDetails,
   MAX_LOCAL_HEARTBEATS,
   recordLocalFailure,
   runAttempt,
@@ -135,14 +136,9 @@ function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: nu
     beats.overflow = true;
     throw new Error(`local_activity_heartbeat_limit_exceeded: a local activity records at most ${MAX_LOCAL_HEARTBEATS} heartbeats`);
   }
+  const details = heartbeatReport(progress);
   const now = Date.now();
   beats.elapsed = Math.max(beats.elapsed, now - started);
-  const details: Record<string, unknown> = {};
-  for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
-    if (progress[key] !== undefined) {
-      details[key] = snapshot(progress[key]);
-    }
-  }
   beats.reports.push(Object.keys(details).length === 0 ? { elapsed_ms: beats.elapsed } : { elapsed_ms: beats.elapsed, details });
   beats.last = now;
 }
@@ -421,7 +417,7 @@ export class LocalActivities {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
-          return settledLocalAttempt(outcome.value, beats.overflow, close());
+          return settledLocalAttempt(outcome.value, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
         if (shutdown.signal.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');

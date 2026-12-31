@@ -1,11 +1,12 @@
 // How an activity attempt ends and whether it is retried: shared by the
 // worker's local activities and the test environment.
 
+import { encodeValue } from '../codec/encode.ts';
 import { CodecError } from '../codec/errors.ts';
-import { type FailureReport, failureReport, messageOf } from '../failure.ts';
+import { ApplicationFailure, type FailureReport, failureReport, messageOf } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { toEnvelope } from '../transport/payload.ts';
-import type { ActivityContext, ActivityImplementation } from './activity.ts';
+import type { ActivityContext, ActivityImplementation, HeartbeatOptions } from './activity.ts';
 import type { WorkerContext } from './context.ts';
 import { RejectionOwner } from './rejections.ts';
 import { macrotask } from './sleep.ts';
@@ -47,13 +48,73 @@ export function settleActivity(run: () => unknown): Promise<Settled> {
   });
 }
 
+/**
+ * How deeply a heartbeat's details nest: the details are one level, and so is
+ * each array or object in them. It is the same in every SDK. The Server takes
+ * JSON of 24 levels, and a local activity's details have 8 around them: body,
+ * commands, command, attempts, attempt, heartbeats, heartbeat and its report.
+ * So another level around them, such as a `continuation`, has to lower this.
+ */
+const MAX_DETAILS_LEVELS = 16;
+
+function levels(value: unknown): number {
+  return typeof value === 'object' && value !== null ? 1 + Object.values(value).reduce<number>((most, item) => Math.max(most, levels(item)), 0) : 0;
+}
+
+/** Whether JSON hands an encodable value back as something else. */
+function changesInJson(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return typeof value === 'bigint';
+  }
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype !== Object.prototype && prototype !== null;
+}
+
+/**
+ * A copy of what a heartbeat reports. It goes to the Server as plain JSON, as
+ * from the other SDKs, and the next attempt has to get back what was given
+ * here. The activity fails for good otherwise: each attempt would report the
+ * same.
+ */
+export function heartbeatReport(progress: HeartbeatOptions): Record<string, unknown> {
+  const report: Record<string, unknown> = {};
+  for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
+    if (progress[key] !== undefined) {
+      report[key] = progress[key];
+    }
+  }
+  try {
+    encodeValue(report);
+    if (levels(report['details']) > MAX_DETAILS_LEVELS) {
+      throw new CodecError('unsupported_value_type', `nesting exceeds ${MAX_DETAILS_LEVELS} levels`, '.details');
+    }
+    return JSON.parse(
+      // Its second argument could be what a `toJSON` made of the value.
+      JSON.stringify(report, function (this: Record<string, unknown>, key) {
+        const value = this[key];
+        if (changesInJson(value)) {
+          throw new CodecError('unsupported_value_type', `the value at ${JSON.stringify(key)} is a ${typeof value === 'object' ? (value as object).constructor.name : typeof value}, which JSON would change`);
+        }
+        return value;
+      }),
+    ) as Record<string, unknown>;
+  } catch (error) {
+    throw error instanceof CodecError ? ApplicationFailure.nonRetryable(`a heartbeat can't report this value: ${error.message}`, 'ActivityCodecError') : error;
+  }
+}
+
+/** Logs that an activity's failure is reported without its details. */
+export function logLeftOutDetails({ logger }: Pick<WorkerContext, 'logger'>, activityType: string): (reason: CodecError) => void {
+  return (reason) => logger.warn?.("the details of an activity's failure can't be sent; it is reported without them", { activityType, error: reason.message });
+}
+
 /** The attempt a settled local activity ends as: its encoded result, or a failure. */
-export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[]): LocalAttempt {
+export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: CodecError) => void): LocalAttempt {
   if (overflow) {
     return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
   }
   if (!settled.ok) {
-    return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure'), heartbeats };
+    return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure', leftOut), heartbeats };
   }
   try {
     return { kind: 'completed', result: toEnvelope(settled.value === undefined ? null : settled.value), heartbeats };
