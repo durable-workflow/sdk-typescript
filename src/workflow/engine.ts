@@ -6101,16 +6101,16 @@ class RunCore {
    * no further step, it would never learn of the cancellation.
    */
   #deliverOvertaken(event: HistoryEvent | undefined): Promise<Delivery> | null {
-    if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#unsentSteps().length > 0 || !this.#endsWait(event)) {
+    if (event === undefined || this.#routes === undefined || this.#completion !== null || !this.#endsWait(event)) {
       return null;
     }
-    for (const scope of [...this.#scopes, this.rootScope]) {
+    // A handler's step can be recorded behind the outcome before the workflow takes it. Any other step came after.
+    const early = this.#unsentSteps();
+    const wentOn = this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later) && !early.some(({ match }) => match(later) === null));
+    for (const scope of wentOn ? [] : [...this.#scopes, this.rootScope]) {
       const boundary = this.#interrupted(scope);
       if (boundary !== null && this.#ends(boundary, event)) {
-        const later = this.#history.slice(this.#cursor + 1);
-        // While the Server holds the run's delivery, other steps can be recorded.
-        const seen = scope.root && this.#heldRunBoundary() !== null ? later.some(({ event_type: type }) => type === 'CooperativeCancellationDelivered') : later.some((next) => this.#isRecord(next)) || (scope.root && this.#cleansUp(boundary));
-        return seen ? null : this.#deliver(scope, boundary);
+        return scope.root && this.#cleansUp(boundary) ? null : this.#sendBefore(this.#authored + 1).then((read) => (read ? 'recorded' : this.#deliver(scope, boundary)));
       }
     }
     return null;
@@ -6215,7 +6215,7 @@ class RunCore {
       if (held) {
         return this.#cursor + 1 < this.#history.length && this.#lastEnd() >= 0 ? 'none' : this.#deliver(scope, boundary, at >= 0);
       }
-      this.#cancel(scope, boundary, at >= 0);
+      this.#cancel(scope, boundary, event, at >= 0);
       return 'delivered';
     }
     const { sequence, call_kind: kind, scope_id: id } = event.payload;
@@ -6223,7 +6223,7 @@ class RunCore {
     if (scope !== null && !scope.root && recorded) {
       const boundary = recordedBoundary(event.payload);
       scope.owed = held ? boundary : null; // a later task delivers again, until the Server records that all have stopped
-      this.#cancel(scope, boundary);
+      this.#cancel(scope, boundary, event);
       return 'delivered';
     }
     this.#nondeterministic(
@@ -6275,7 +6275,7 @@ class RunCore {
         );
         return 'none';
       }
-      this.#cancel(this.rootScope, AT_EXIT);
+      this.#cancel(this.rootScope, AT_EXIT, recorded);
     }
     this.#exits.shift()?.();
     return 'delivered';
@@ -6323,8 +6323,8 @@ class RunCore {
     return await deliverScope.call(this.#routes, { scope_id: scope.id as string, request_id: scope.requestId as string, ...at });
   }
 
-  /** Lets the workflow see the cancellation of `scope`, or of the run for the root scope, delivered at `boundary`. */
-  #cancel(scope: ScopeState, boundary: Boundary, unsent = false): void {
+  /** Lets the workflow see the cancellation of `scope`, or of the run for the root scope, that `delivery` records at `boundary`. */
+  #cancel(scope: ScopeState, boundary: Boundary, delivery: HistoryEvent, unsent = false): void {
     const { root } = scope;
     const id = scope.id as string;
     const awaited = !root && this.#boundary(scope, true) !== null;
@@ -6333,8 +6333,9 @@ class RunCore {
       // Native counts every member of a group that a scope's delivery replaces, and the run's delivery as one step.
       this.#withdraw(boundary, root ? sequence : sequence + boundary.sequence_span - 1);
     }
-    // The delivery is what history has next. At the exit of a scope, it comes behind every step so far.
-    const following = boundary === AT_EXIT ? [] : this.#outbox.splice(0);
+    // History can have steps before the delivery, such as a handler's.
+    const before = this.#history.slice(this.#cursor, delivery.sequence - 1);
+    const following = this.#outbox.splice(this.#outbox.findLastIndex(({ match }) => before.some((event) => match(event) === null)) + 1);
     const fields = this.#boundaryFields(boundary, sequence);
     this.#push(
       root ? { kind: 'route', route: 'deliver-cancellation', ...fields } : { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: id, ...fields },

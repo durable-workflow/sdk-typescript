@@ -8,6 +8,13 @@
   give an answer. The replay engine shows the workflow a cancellation only once it has read it from
   history. This matters only for code that drives the engine itself.
 
+### Fixed
+
+- **A signal handler that starts a step no longer hides a cancellation.** If a run was cancelled while it
+  waited for a step, and that step ended before a worker delivered the cancellation, the workflow went on
+  as if nothing had happened, or was cancelled only at its next step. That happened if a signal's handler
+  started a step in the same task. Now the workflow gets the cancellation at the wait where it was.
+
 ## 0.11.0 - 2026-12-31
 
 This version needs Durable Workflow Server 3.83.0 or later. Update the Server first, then the workers.
