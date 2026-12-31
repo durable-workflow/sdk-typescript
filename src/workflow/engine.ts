@@ -74,6 +74,7 @@ import {
   timeoutCleanupOutcome,
   WAIT_TIMER_KINDS,
   WAKE_EVENTS,
+  withoutWithdrawn,
   type WorkflowTaskRoutes,
 } from './protocol.ts';
 import {
@@ -1654,7 +1655,7 @@ class RunCore {
   // ---------------------------------------------------------------- activation
 
   async activate(
-    events: readonly HistoryEvent[],
+    recorded: readonly HistoryEvent[],
     task?: TaskStart,
     routes?: WorkflowTaskRoutes,
   ): Promise<ActivationResult> {
@@ -1670,6 +1671,7 @@ class RunCore {
     if (this.#poisoned()) {
       return this.#result();
     }
+    const events = Array.isArray(recorded) ? withoutWithdrawn(recorded) : recorded;
     this.#checkArrivals(events);
     this.#ingest(events);
     this.#activation++;

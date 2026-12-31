@@ -310,7 +310,7 @@ function checkFrameHeader(data: Uint8Array): void {
   }
   if (!sameBytes(data, 2, FRAME_HEADER, 2, 8)) {
     if (sameBytes(data, 2, PROTECTED_FINGERPRINT, 0, 8)) {
-      throw new CodecError('payload_envelope_unsupported', 'protected Value frames are not supported by this codec');
+      throw new CodecError('payload_envelope_unsupported', "the value is encrypted, and the TypeScript SDK doesn't support encrypted payloads");
     }
     throw new CodecError('unsupported_payload_schema', `unknown CRC-64-AVRO fingerprint ${hex(data.subarray(2, FRAME_HEADER_LENGTH))}`);
   }
