@@ -1175,7 +1175,7 @@ describe('Capabilities digest', () => {
 describe('Server version', () => {
   const refused = (found: string) => new Error(`This SDK needs Durable Workflow Server ${MINIMUM_SERVER_VERSION} or later. The Server at http://server ${found}.`);
 
-  for (const version of [MINIMUM_SERVER_VERSION, '3.83.1', '3.84.0-rc.1', '4.0.0', '0.0.0', '0.0.0-dev']) {
+  for (const version of [MINIMUM_SERVER_VERSION, '3.84.1', '3.85.0-rc.1', '4.0.0', '0.0.0', '0.0.0-dev']) {
     test(`a worker starts with a Server that is ${version}`, async () => {
       const server = new FakeServer();
       server.version = version;
@@ -1187,8 +1187,8 @@ describe('Server version', () => {
 
   for (const [version, found] of [
     ['3.76.9', 'is 3.76.9'],
-    ['3.82.0', 'is 3.82.0'],
-    ['3.83.0-rc.1', 'is 3.83.0-rc.1'],
+    ['3.83.0', 'is 3.83.0'],
+    ['3.84.0-rc.1', 'is 3.84.0-rc.1'],
     ['2.99.0', 'is 2.99.0'],
     ['latest', 'is latest'],
     ['', "didn't say which version it is"],
