@@ -19,6 +19,9 @@
   The worker sent it, for example as the result of an activity, and then couldn't read it back from
   history. Now the encoder refuses it with `avro_value_limit_exceeded`, so the activity or the workflow
   task fails instead.
+- **A stream item that no payload can hold, such as a function, fails only the workflow task.** Before,
+  `ctx.appendWorkflowStream()` threw the error into the workflow, so the run failed, or went on without
+  the item if the workflow caught it. Now the run goes on with corrected code, as after every other step.
 
 ## 0.10.0 - 2026-12-30
 

@@ -16,6 +16,16 @@ const cases: Record<string, { reason: string; run: (ctx: WorkflowContext) => unk
   'a wait for a signal that the workflow does not declare': { reason: 'undeclared_signal', run: (ctx) => ctx.waitForSignal(undeclared) },
   'a step that nothing awaits': { reason: 'step_never_awaited', run: (ctx) => void ctx.sleep(600) },
   'an argument that no payload can hold': { reason: 'unsupported_value_type', run: (ctx) => ctx.activity(send, () => 1) },
+  'a stream item that no payload can hold, whose error the workflow catches': {
+    reason: 'unsupported_value_type',
+    run: (ctx) => {
+      try {
+        ctx.appendWorkflowStream('output', [{ payload: () => 1 }]);
+      } catch {
+        // The step must not get lost.
+      }
+    },
+  },
   'a rejected promise left behind': {
     reason: 'unhandled_rejection',
     run: (ctx) => {

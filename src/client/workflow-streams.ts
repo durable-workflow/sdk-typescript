@@ -1,7 +1,7 @@
 // The client side of workflow streams: read a run's output while it is
 // written, and append to a stream from outside the workflow.
 
-import { streamAppendFields, streamCloseFields, streamItems, streamName, type WorkflowStreamAppendOptions, type WorkflowStreamCloseOptions, type WorkflowStreamItemInput } from '../streams.ts';
+import { encodeStreamItem, streamAppendFields, streamCloseFields, streamItems, streamName, type WorkflowStreamAppendOptions, type WorkflowStreamCloseOptions, type WorkflowStreamItemInput } from '../streams.ts';
 import { segment, ServerError, TransportError } from '../transport/http.ts';
 import { Patience, wait } from './away.ts';
 import type { Client, WorkflowHandle } from './client.ts';
@@ -340,7 +340,7 @@ export class WorkflowStreamHandle {
    * `stream_errored`, and one over `maxPendingItems` 429 `stream_full`.
    */
   async append(items: readonly WorkflowStreamAppendItem[], options: WorkflowStreamAppendOptions & { signal?: AbortSignal } = {}): Promise<WorkflowStreamAppendResult> {
-    const wire = streamItems(items);
+    const wire = streamItems(items).map(encodeStreamItem);
     if (wire.length === 0 || wire.length > MAX_APPEND_ITEMS) {
       throw new TypeError(`an append from a client takes 1 to ${MAX_APPEND_ITEMS} items`);
     }

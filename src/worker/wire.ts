@@ -1,5 +1,6 @@
 // Workflow task commands as they go to the Server.
 
+import { encodeStreamItem } from '../streams.ts';
 import { encodeArguments, toEnvelope } from '../transport/payload.ts';
 import type { Command } from '../workflow/protocol.ts';
 
@@ -58,6 +59,6 @@ function streamDirective(directive: Record<string, unknown>, identity: string): 
   return {
     ...directive,
     command_identity: identity,
-    ...(items === undefined ? {} : { items: items.map((item, index) => ({ ...item, idempotency_key: `${keys}:${index}` })) }),
+    ...(items === undefined ? {} : { items: items.map((item, index) => ({ ...encodeStreamItem(item), idempotency_key: `${keys}:${index}` })) }),
   };
 }

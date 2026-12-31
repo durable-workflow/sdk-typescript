@@ -34,7 +34,7 @@ describe('workflow streams in workflow code', () => {
       assert.deepEqual([append?.type, append?.['result']], ['record_side_effect', null]);
       const { items, ...rest } = directive(append);
       assert.deepEqual(rest, { operation: 'append', stream_name: 'progress', max_pending_items: 50, command_ordinal: 0 });
-      assert.deepEqual(items?.map((item) => [fromEnvelope(item['payload']), item['payload_codec'], item['item_type']]), [[{ done: 1 }, 'avro', 'step'], ['two', 'avro', undefined]]);
+      assert.deepEqual(items, [{ payload: { done: 1 }, item_type: 'step' }, { payload: 'two' }]);
       assert.deepEqual(commands(results[1]).map(directive).slice(0, 2), [
         { operation: 'close', stream_name: 'progress', retention_seconds: 60, command_ordinal: 1 },
         { operation: 'error', stream_name: 'log', error_reason: 'disk full', command_ordinal: 2 },
@@ -53,7 +53,7 @@ describe('workflow streams in workflow code', () => {
     const { results, history } = await drive(flow, []);
     const appended = commands(results[0]).map(directive).filter((each) => each !== undefined);
     assert.deepEqual(appended.map((each) => [each.command_ordinal, each.items?.length]), [[0, 100], [1, 100], [2, 50]]);
-    assert.equal(fromEnvelope(appended[2]?.items?.[49]?.['payload']), 249);
+    assert.equal(appended[2]?.items?.[49]?.['payload'], 249);
     assert.equal((await replay(flow, history.events)).outcome, 'completed');
   });
 
@@ -68,12 +68,15 @@ describe('workflow streams in workflow code', () => {
     assert.deepEqual(commands(results[1]).map((command) => directive(command)?.operation), ['append']);
   });
 
-  test('get keys from the task, so that a repeated completion has the same ones', async () => {
+  test('are encoded for the Server, with keys from the task, so that a repeated completion has the same ones', async () => {
     const { results } = await drive(reporting, []);
     const wire = toWireCommand(commands(results[0])[0] as never, 'task-7');
     const sent = wire['workflow_stream'] as Directive & { command_identity: string };
     assert.equal(sent.command_identity, 'task-7');
-    assert.deepEqual(sent.items?.map((item) => item['idempotency_key']), ['dw-stream:task-7:0:0', 'dw-stream:task-7:0:1']);
+    assert.deepEqual(sent.items?.map((item) => [fromEnvelope(item['payload']), item['payload_codec'], item['idempotency_key']]), [
+      [{ done: 1 }, 'avro', 'dw-stream:task-7:0:0'],
+      ['two', 'avro', 'dw-stream:task-7:0:1'],
+    ]);
   });
 
   test('code that drops an append on replay is nondeterministic', async () => {
