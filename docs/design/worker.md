@@ -392,7 +392,9 @@ durable-workflow/.github). Arguments that can't be read are not compared.
    run matches `run_id`, `build_id`, and `history_after_sequence` and the
    claim is not `forced_cold_replay`; otherwise it discards the suffix and
    refetches the full history from sequence 1 before activating. A history
-   that has a gap, or ends before the claim's last event, fails the task.
+   that has a gap, or ends before the claim's last event, fails the task. If
+   the task reads history again, after a checkpoint or a delivery, the first
+   page says where it ends.
 2. Take the warm run for `run_id` from the `RunCache`, or create one from the
    task's decoded `arguments`. For full-history deliveries, cached prefix
    events are compared with incoming events under the late
