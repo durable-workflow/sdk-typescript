@@ -170,7 +170,7 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
     });
   }
 
-  test('steps before a wait that was never sent are sent first, and the next task delivers', async () => {
+  test('steps before a wait that was never sent are sent first, and the same task delivers', async () => {
     const seen: string[] = [];
     let values = 0;
     const definition = workflow((scope) => scope.waitForSignal(go), seen, { before: (ctx) => void ctx.sideEffect(() => ++values) });
@@ -188,10 +188,9 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
     const first = await attempt();
     assert.deepEqual(
       first.steps.map((sentStep) => (sentStep.kind === 'route' ? sentStep.route : sentStep.command.type)),
-      ['record_side_effect'],
+      ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver', 'deliver-cancellation', 'schedule_activity'],
     );
     history.record(first.steps);
-    history.record((await attempt()).steps);
     assert.deepEqual(deliveries(history), [
       ['scope', 'signal', 3, 1],
       ['root', 'cancellation_scope', 4, 1],

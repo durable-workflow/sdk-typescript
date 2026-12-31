@@ -46,7 +46,12 @@ export interface HeartbeatOptions {
   total?: number;
   /** The unit `current` and `total` count, for example `rows`. */
   unit?: string;
-  /** JSON object or array of progress details. */
+  /**
+   * An object or array of progress details: texts, finite numbers, booleans,
+   * nulls, arrays and plain objects. They nest at most 16 levels, and the
+   * details themselves are the first. The next attempt gets them back as they
+   * are, in {@link ActivityContext.lastHeartbeatCheckpoint}.
+   */
   details?: Record<string, unknown> | unknown[];
 }
 
@@ -101,12 +106,8 @@ export class ActivityHeartbeatCheckpoint {
   }
 
   /**
-   * The heartbeat's `details`, as the Server recorded them: a fresh copy on
-   * every call. The Server records a flat object of string, number,
-   * boolean and null values, with keys of 1 to 64 characters from
-   * `A-Z a-z 0-9 _ . : -` that are not integers, and strings cut to 191
-   * characters; it drops other entries, so the checkpoint holds only what
-   * fits that shape.
+   * The heartbeat's `details`, as the attempt reported them: a fresh copy on
+   * every call.
    */
   details(): Record<string, unknown> | unknown[] {
     return JSON.parse(this.#details) as Record<string, unknown> | unknown[];
@@ -213,6 +214,12 @@ export interface ActivityContext {
    * local activity's heartbeat is kept with its attempt and
    * recorded with its outcome; it resolves at once, and rejects once the
    * activity has recorded 1,000 heartbeats.
+   *
+   * A value that can't be reported as it is, for example a `Date`, a `Map` or
+   * `NaN`, rejects before anything is sent. So does one that is larger than the
+   * Server's request limit, 2 MB by default. The error is a non-retryable
+   * {@link ApplicationFailure} of type `ActivityCodecError`. An activity that
+   * catches it goes on, and its last recorded heartbeat stays the checkpoint.
    */
   heartbeat(progress?: HeartbeatOptions): Promise<void>;
   /**

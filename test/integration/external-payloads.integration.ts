@@ -16,6 +16,7 @@ import {
   defineSignal,
   defineUpdate,
   defineWorkflow,
+  ExternalPayloadError,
   fromEnvelope,
   type HistoryEvent,
   HttpTransport,
@@ -23,9 +24,10 @@ import {
   isExternalEnvelope,
   replay,
   ServerError,
+  type WorkerOptions,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { eventually, serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
+import { eventually, failedTasks, serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
 
 const NAMESPACE = 'ts-it-external-payloads';
 const big = (label: string, size = 4096): string => `${label}:${'x'.repeat(size)}`;
@@ -63,8 +65,8 @@ function admin(): HttpTransport {
   return new HttpTransport({ endpoint: serverUrl as string, token: serverToken });
 }
 
-function namespaced(externalPayloads = true): Client {
-  return new Client({ endpoint: serverUrl as string, token: serverToken, namespace: NAMESPACE, ...(externalPayloads ? { externalPayloads: { offload: true } } : {}) });
+function namespaced(): Client {
+  return new Client({ endpoint: serverUrl as string, token: serverToken, namespace: NAMESPACE });
 }
 
 /** Waits until a worker polls `taskQueue` in the test namespace. */
@@ -118,7 +120,7 @@ describe('external payloads against a real Native Server', { skip }, () => {
     const input = big('input');
     const client = namespaced();
     const { handle, result } = await withWorker(
-      { taskQueue, namespace: NAMESPACE, workflows: [carry], activities, stickyCacheSize: 0, externalPayloads: { offload: true } },
+      { taskQueue, namespace: NAMESPACE, workflows: [carry], activities, stickyCacheSize: 0 },
       async () => {
         await pollers(taskQueue);
         const started = await client.start(carry, { workflowId, taskQueue, args: [input] });
@@ -149,9 +151,6 @@ describe('external payloads against a real Native Server', { skip }, () => {
       assert.ok(externalIn(event?.payload) >= 1, `${what} (${type}) are stored by reference`);
     }
 
-    // A client without offloading still reads every reference.
-    assert.deepEqual(await namespaced(false).handle(workflowId).result(), result);
-
     // Offline replay of the recorded history, once its references are inlined.
     const resolved = await client.resolveExternalPayloads(events);
     assert.equal(externalIn(resolved), 0);
@@ -164,17 +163,135 @@ describe('external payloads against a real Native Server', { skip }, () => {
     assert.deepEqual(replayed.steps, [], 'replaying the recorded history sends nothing new');
   });
 
-  test('a client without offloading sends a large input inline, and the Server refuses one over its request limit', async (t) => {
+  test('a local activity with arguments and a result over the request limit runs once', async (t) => {
     if (available !== false) {
       t.skip(available);
       return;
     }
-    const plain = namespaced(false);
+    const taskQueue = unique('ts-it-ext-local');
+    let ran = 0;
+    const twice = implementActivity(echo, async (_ctx, text) => {
+      ran++;
+      return `${text}${text}`;
+    });
+    const local = defineWorkflow('it.ext.local', async (ctx, length: number) => {
+      const echoed = await ctx.localActivity(echo, 'x'.repeat(length));
+      await ctx.sleep(1);
+      return echoed.length;
+    });
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [local], activities: [twice], stickyCacheSize: 0 }, async () => {
+      const handle = await namespaced().start(local, { workflowId: unique('ext-local'), taskQueue, args: [3 * 1024 * 1024] });
+      assert.equal(await handle.result({ signal: AbortSignal.timeout(20_000) }), 6 * 1024 * 1024);
+      const events = (await handle.history()) as unknown as HistoryEvent[];
+      for (const type of ['ActivityScheduled', 'ActivityCompleted']) {
+        assert.ok(externalIn(events.find((event) => event.event_type === type)?.payload) >= 1, type);
+      }
+    });
+    assert.equal(ran, 1);
+  });
+
+  test("a local activity's result goes by reference before a cancellation scope, and out of one", async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-scope');
+    let ran = 0;
+    const make = implementActivity(echo, async (_ctx, text) => {
+      ran++;
+      return big(text, 3 * 1024 * 1024);
+    });
+    const scoped = defineWorkflow('it.ext.scoped', async (ctx) => {
+      const before = await ctx.localActivity(echo, 'before');
+      const inside = await ctx.cancellationScope(async (scope) => {
+        await scope.sleep(1);
+        return await ctx.localActivity(echo, 'inside');
+      });
+      await ctx.sleep(1);
+      return [before.length, inside.length];
+    });
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [scoped], activities: [make], stickyCacheSize: 0 }, async () => {
+      const handle = await namespaced().start(scoped, { workflowId: unique('ext-scope'), taskQueue });
+      assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [3145735, 3145735]);
+    });
+    assert.equal(ran, 2);
+  });
+
+  test('the arguments of a child and of the next run stay inline, because the Server takes no reference there', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-inline');
+    const child = defineWorkflow('it.ext.child', async (_ctx, text: string) => text.length);
+    const parent = defineWorkflow('it.ext.parent', async (ctx, text: string | null) =>
+      text === null ? ctx.continueAsNew([big('next')]) : [text.length, await ctx.child(child, { args: [text] })],
+    );
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [parent, child], stickyCacheSize: 0 }, async () => {
+      const handle = await namespaced().start(parent, { workflowId: unique('ext-inline'), taskQueue, args: [null] });
+      assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [4101, 4101]);
+    });
+  });
+
+  test('while the storage is away, values over its threshold go inline, and a local activity runs once', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-away');
+    let [ran, tried] = [0, 0];
+    const make = implementActivity(echo, async (_ctx, text) => {
+      ran++;
+      return big(text);
+    });
+    const away = defineWorkflow('it.ext.away', async (ctx) => {
+      const before = await ctx.sideEffect(() => big('before'));
+      const local = await ctx.localActivity(echo, before);
+      return [local, await ctx.activity(echo, local)].map((text) => text.length);
+    });
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      if (init?.method === 'POST' && String(url).includes('/external-payloads/')) {
+        tried++;
+        throw new TypeError('the storage is away');
+      }
+      return globalThis.fetch(url, init);
+    };
+    const { failed, logger } = failedTasks();
+    const handle = await namespaced().start(away, { workflowId: unique('ext-away'), taskQueue });
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [away], activities: [make], stickyCacheSize: 0, fetch: fetch as NonNullable<WorkerOptions['fetch']>, logger }, async () => {
+      assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [8200, 12297]);
+    });
+    assert.deepEqual(failed, []);
+    assert.equal(ran, 2); // the local activity and the ordinary one
+    assert.ok(tried > 0);
+    assert.equal(externalIn((await handle.history()) as unknown), 0);
+  });
+
+  test('activity arguments and results over the request limit need no option', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-large');
+    const large = defineWorkflow('it.ext.large', async (ctx, length: number) => (await ctx.activity(echo, 'x'.repeat(length))).length);
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [large], activities }, async () => {
+      await pollers(taskQueue);
+      const handle = await namespaced().start(large, { workflowId: unique('ext-large'), taskQueue, args: [3 * 1024 * 1024] });
+      assert.equal(await handle.result({ signal: AbortSignal.timeout(20_000) }), 6 * 1024 * 1024 + 1);
+    });
+  });
+
+  test("in a namespace without storage a large input goes inline, and one over the Server's request limit is refused", async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const plain = new Client({ endpoint: serverUrl as string, token: serverToken }); // a namespace without storage
     const taskQueue = unique('ts-it-ext-inline');
     const handle = await plain.start('it.ext.unused', { workflowId: unique('ext-inline'), taskQueue, args: [big('inline')] });
     assert.ok(!isExternalEnvelope((await handle.describe()).raw['input_envelope']));
     await handle.terminate('done');
-    await assert.rejects(plain.start('it.ext.unused', { workflowId: unique('ext-huge'), taskQueue, args: [big('huge', 3 * 1024 * 1024)] }), ServerError);
+    await assert.rejects(plain.start('it.ext.unused', { workflowId: unique('ext-huge'), taskQueue, args: [big('huge', 3 * 1024 * 1024)] }), (error) => error instanceof ExternalPayloadError && error.code === 'payload_too_large');
     const offloaded = await namespaced().start('it.ext.unused', { workflowId: unique('ext-huge'), taskQueue, args: [big('huge', 3 * 1024 * 1024)] });
     assert.ok(isExternalEnvelope((await offloaded.describe()).raw['input_envelope']));
     await offloaded.terminate('done');

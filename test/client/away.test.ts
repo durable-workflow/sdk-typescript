@@ -32,6 +32,9 @@ function client(t: TestContext, steps: (() => Response)[], options: Partial<Clie
     if (input.includes('/task-queues/')) {
       return answer(404)();
     }
+    if (input.endsWith('/cluster/info')) {
+      return new Response('{}');
+    }
     return (steps[Math.min(reads++, steps.length - 1)] as () => Response)();
   };
   const log = (message: string): void => void lines.push(message);

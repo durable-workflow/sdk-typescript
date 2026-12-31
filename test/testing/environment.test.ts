@@ -168,6 +168,19 @@ describe('messages', () => {
     await assert.rejects(waits.signal('added' as never), /declares no signal "added"/);
   });
 
+  test('a signal ends a condition of a race, and a local activity runs behind it', async () => {
+    const env = new WorkflowTestEnvironment();
+    env.mockActivity(greet, (_, name) => `hello ${name}`);
+    const handle = await env.start(defineWorkflow('raced', async (ctx) => {
+      let sum = 0;
+      ctx.setSignalHandler(add, (by) => { sum += by; });
+      const { key } = await ctx.race({ added: ctx.condition('added', () => sum > 0), late: ctx.sleep(DAY) });
+      return [key, await ctx.localActivity(greet, 'ada'), await ctx.activity(greet, 'bob')];
+    }, { signals: [add] }));
+    await handle.signal(add, 1);
+    assert.deepEqual(await handle.result(), ['added', 'hello ada', 'hello bob']);
+  });
+
   test('a workflow signals another one', async () => {
     const env = new WorkflowTestEnvironment();
     const receiver = await env.start(counter, { workflowId: 'counter-1' });
@@ -270,6 +283,20 @@ describe('mocks', () => {
     const load = defineActivity<[], null>('import', { retryPolicy: { maxAttempts: 3 } });
     await (await env.start(defineWorkflow('imports', async (ctx) => ctx.activity(load)))).result();
     assert.deepEqual(seen, [null, { row: 100 }, { row: 200 }]);
+  });
+
+  test('a heartbeat with a value that a Server would not get fails the activity for good', async () => {
+    for (const local of [false, true]) {
+      let ran = 0;
+      const env = new WorkflowTestEnvironment().mockActivity('import', async (ctx) => {
+        ran += 1;
+        await ctx.heartbeat({ details: { at: new Date(0) } });
+      });
+      const load = defineActivity<[], void>('import');
+      const flow = defineWorkflow('imports', (ctx) => (local ? ctx.localActivity(load) : ctx.activity(load)).catch((error: unknown) => (error as { failureType?: string }).failureType));
+      assert.equal(await (await env.start(flow)).result(), 'ActivityCodecError');
+      assert.equal(ran, 1);
+    }
   });
 });
 

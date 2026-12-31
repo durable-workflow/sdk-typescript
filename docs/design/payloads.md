@@ -102,13 +102,16 @@ A failed read fails the work, not the run:
 
 ### Writing
 
-Writing is off by default: every payload stays inline, as in Go. The
-`externalPayloads` option of `Client` and `Worker` turns it on:
+`Client` and `Worker` store large payloads by reference in every namespace that
+has external storage, as in PHP, Python and Rust. In a namespace without storage
+every payload stays inline, and one that is larger than the Server takes is
+refused with `payload_too_large` before it is sent. Both read
+the namespace's policy from `GET /api/cluster/info`, at most once a minute and
+only before a request that carries a payload. If that read fails, a payload of up
+to 2 MiB still goes inline. A threshold of its own takes the
+place of the namespace's `threshold_bytes`:
 
 ```ts
-const client = new Client({ endpoint, token, externalPayloads: { offload: true } });
-const worker = new Worker({ endpoint, token, taskQueue, workflows, activities, externalPayloads: { offload: true } });
-// Or with a threshold of its own, in place of the namespace's threshold_bytes:
 new Client({ endpoint, token, externalPayloads: { thresholdBytes: 64 * 1024 } });
 ```
 
@@ -128,10 +131,32 @@ them, following the Go, PHP and Rust SDKs:
    requests and activity results, and
    `limits.max_workflow_task_completion_bytes` for a workflow-task
    completion or scope checkpoint.
-4. When the namespace has no configured storage and everything fits,
-   nothing changes. A payload that must be stored without available storage
-   is refused with `external_payload_unavailable`. Nothing falls back to
-   inline, and on any refusal every payload keeps its inline envelope.
+4. If the policy says that the storage isn't available, or an upload fails,
+   every payload keeps its inline envelope. The request goes out if they and
+   its body are within the limits, also over the threshold. Otherwise it fails,
+   for example with `external_payload_unavailable`. All uploads of a request
+   that fits inline have 5 seconds together, so that a storage that hangs
+   doesn't use up the lease of a workflow task.
+
+What follows a payload that is too large, with or without storage, is the same
+in every SDK:
+
+- an activity's result fails the activity as the non-retryable
+  `ActivityResultTooLarge`;
+- the answer to an update fails the update, as `UpdateResultTooLarge`, because
+  the task would otherwise fail each time and the caller would wait. The Server
+  takes 262,144 encoded bytes there, also by reference, and doesn't tell this
+  limit;
+- the arguments of a local activity fail the task before the activity runs;
+- any other value of workflow code fails the task, which goes on with corrected
+  code. A local activity after such a step doesn't run, because the worker
+  checks the steps before it first.
+
+An unavailable storage is an outage, and the worker repeats the upload of what
+doesn't fit inline. So is a
+policy that can't be read. Before the worker refuses a local result, it makes
+sure that its policy is at most a minute old, because someone may have set up
+storage after an earlier failure. It keeps the result meanwhile.
 
 The body is measured with each stored payload replaced by a reference of its
 final size, so nothing is uploaded until the plan fits. Identical blobs in
@@ -142,7 +167,7 @@ per namespace.
 | --- | --- |
 | Client | the `input` of `start`, signals, queries and updates; `input` and `signal_input` of `signalWithStart` |
 | Worker, activity tasks | the activity `result` |
-| Worker, workflow tasks | `complete_workflow.result`, `complete_update.result`, `record_side_effect.result` and the `arguments` of `schedule_activity`, `start_child_workflow` and `continue_as_new` |
+| Worker, workflow tasks | `complete_workflow.result`, `complete_update.result`, `record_side_effect.result`, the `arguments` of `schedule_activity`, and both of `record_local_activity` |
 
 Commands sent through a cancellation-scope
 checkpoint follow the same rules as a completion.
@@ -205,14 +230,12 @@ by status. The SDK adds `external_payload_completion_unsupported`,
   refused like any other unknown envelope when it is decoded.
 - Query results stay inline: Native resolves a query result reference only
   for a protected frame, and this SDK sends no protected frames.
-- Failure `details`, heartbeat `details`, schedule inputs and
-  `signal_external_workflow` arguments stay inline, as in Go: Native's
-  reference resolution covers only the payloads listed under Writing.
-- A local activity's `record_local_activity` `arguments`, `result` and
-  `failure_details` stay inline. Native accepts references for the
-  arguments and result, and this SDK does not store them. A recorded
-  reference in a local activity's history events is resolved like any
-  other before replay.
+- Failure `details`, heartbeat `details`, schedule inputs and the arguments of
+  `signal_external_workflow`, `start_child_workflow` and `continue_as_new` stay
+  inline: Native's reference resolution covers only the payloads listed under
+  Writing.
+- A local activity's `failure_details` stay inline: Native takes no reference
+  there.
 
 ## Avro JSON payloads
 

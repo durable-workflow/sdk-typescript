@@ -132,7 +132,7 @@ imported module namespaces and:
 | | `vite` | Node.js 24, Vite 8 | An SSR build with the SDK inlined (`ssr.noExternal`) and minified, run on Node.js through the smoke test with no open handles; and a minified browser build of the client and workflow entries that fails on any Node.js built-in Vite would have to stub, and must load and work afterwards. |
 | `Consumer Vitest and Jest` | `vitest` | Node.js 24, Vitest 5 | A TypeScript test, with the SDK inlined through Vite's transform, ending with no open handles. |
 | | `jest` | Node.js 24, Jest 30 | An ES module test and a CommonJS test that `require()`s the package, both under `--detectOpenHandles --runInBand`. A handle left open keeps Jest running, which the runner turns into a failure. |
-| `Consumer Cloudflare Workers` | `workerd` | workerd through `wrangler dev` (wrangler 4.170.0), Node.js 24, Native Server 3.81.0 | A Worker whose `fetch` handler imports `/client` and `/workflow` (resolved through the `workerd` condition by wrangler's bundler) starts a workflow on a real Native Server, queries it, signals it, reads its result and queries it again. A Node.js worker from the same tarball serves the workflow. `wrangler.jsonc` sets no `compatibility_flags`, and its compatibility date (2026-06-01) is before workerd started defining Node.js globals by default, so the Worker checks that `process` and `Buffer` are undefined and that `navigator.userAgent` is `Cloudflare-Workers`. A second pass repeats the run at a current compatibility date. |
+| `Consumer Cloudflare Workers` | `workerd` | workerd through `wrangler dev` (wrangler 4.170.0), Node.js 24, Native Server 3.82.0 | A Worker whose `fetch` handler imports `/client` and `/workflow` (resolved through the `workerd` condition by wrangler's bundler) starts a workflow on a real Native Server, queries it, signals it, reads its result and queries it again. A Node.js worker from the same tarball serves the workflow. `wrangler.jsonc` sets no `compatibility_flags`, and its compatibility date (2026-06-01) is before workerd started defining Node.js globals by default, so the Worker checks that `process` and `Buffer` are undefined and that `navigator.userAgent` is `Cloudflare-Workers`. A second pass repeats the run at a current compatibility date. |
 | `Consumer Bun` | `bun` | `oven/bun:1.5.0` | `bun install` of the tarball, ESM, `require()`, and a TypeScript `bun test`, each exiting on its own. |
 | `Consumer Deno` | `deno` | `denoland/deno:2.9.9` | The package from `node_modules`, run from TypeScript with network access limited to `127.0.0.1`, and `deno check` against the shipped declarations. |
 
@@ -293,16 +293,17 @@ downloaded tarball without them. It lists every problem and exits 1 unless:
   it again (`the candidate run's artifact is missing or expired`).
 
 After the release is published, record its set from the npm tarball with
-`run.sh OUTPUT <version> <predecessor>`, retain it in `.github`, add its
-receipts under `conformance/receipts/<version>/release-replay/` and move
-`corpus_revision` to the commit that retained it, as the
+`run.sh OUTPUT <version> <predecessor>` and retain it in `.github`. Then move
+`corpus_revision` to the commit that retained it, and the predecessor's Server to
+the one it was recorded on, as the
 [release comparison](../../scripts/conformance/release_replay/README.md)
-describes. The receipts of the decode-recovery and worker-lifecycle checks of
-the npm tarball go next to them, and the previous release's receipts are
-removed. `scripts/receipts.ts` says which cases each receipt must have. The
-unit tests fail while the last release's receipts are incomplete or an older
-release still has some, so the next release can't be prepared before the last
-one has its receipts.
+describes. The next candidate is compared with this set, and its run fails while
+the set isn't there.
+
+Nothing else is recorded after publishing. The candidate run has already made the
+comparison and the decode-recovery check with the same bytes, and the worker
+lifecycle check runs on every pull request that changes `src/`. Only `release.yml`
+reads the candidate receipt, so the pull request for the next version removes it.
 
 On every change, the CI `Publish dry run` job packs the package with an
 unpublishable prerelease version (npm refuses a dry run over the published

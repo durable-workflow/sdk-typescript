@@ -4,6 +4,24 @@ The worker connects the replay engine (see [authoring-model.md](authoring-model.
 to a Native Server over worker protocol 1.20. It follows the same protocol
 choices as the Go and Rust SDKs.
 
+## Modules
+
+`Worker` in `src/worker/worker.ts` has the options, the polls and the
+shutdown. Its parts share a `WorkerContext` (`context.ts`):
+
+| Module | What it does |
+| --- | --- |
+| `registration.ts` | Registers the worker, sends its heartbeats and replaces a lost registration |
+| `workflow-tasks.ts` | Runs workflow tasks and sends their steps |
+| `warm-runs.ts` | Loads a task's history and keeps runs in memory between their tasks |
+| `workflow-code.ts` | Runs workflow code, and fails its run if it leaves a rejected promise behind |
+| `query-tasks.ts` | Answers queries and checks updates before the Server accepts them |
+| `local-activities.ts` | Runs local activities inside a workflow task |
+| `activity-tasks.ts` | Confirms and runs activities, renews their leases and reports their outcomes |
+| `session-leases.ts` | Renews and closes worker sessions |
+| `claims.ts` | Knows when a task's lease ends, and repeats a request about it until then |
+| `answers.ts` | Says what a failed request means: send it again, give up or register again |
+
 ## Portability
 
 `src/transport`, `src/worker` and `src/client` use only global `fetch`,
@@ -71,9 +89,8 @@ their size and SHA-256. Any other shape is refused with `CodecError`
 `payload_envelope_unsupported`. `longs: 'bigint'` on the worker decodes every
 `LongValue` as a `bigint`.
 
-With `externalPayloads: { offload: true }` (or a `thresholdBytes`), large
-activity results and workflow command payloads follow the namespace storage
-policy and are uploaded and sent as references. An activity result whose
+In a namespace with external storage, large activity results and workflow
+command payloads are uploaded and sent as references. An activity result whose
 upload meets a draining refusal is retried once under the advertised
 completion context of its live claim. [Payloads](payloads.md) has the
 rules, the payloads each side stores, and what stays inline.
@@ -118,7 +135,11 @@ Encoding failures:
 - a value the codec refuses in a workflow command fails the task
   (`PayloadEncodeFailure`);
 - an unencodable activity result is a non-retryable `ActivityCodecError` with
-  `kind: malformed_output`.
+  `kind: malformed_output`;
+- the details of a failure are left out with a warning if they can't be encoded
+  or make the report larger than the Server takes, and the failure is reported.
+
+What happens to values that are too large is in [payloads.md](payloads.md).
 
 ## Registration and liveness
 
@@ -141,8 +162,7 @@ an operator can switch off: failure causes, external payloads and Avro JSON.
   workflow type (and unsupported otherwise), `sticky_execution` supported with
   `minimum_protocol_version: 1.18` when the worker runs any workflow type and
   `stickyCacheSize > 0` (and unsupported otherwise), `worker_sessions` supported
-  with `minimum_protocol_version: 1.18` when `workerSessions` is enabled (and
-  unsupported otherwise),
+  with `minimum_protocol_version: 1.18`,
   `parallel_group_policies` version 1 with `propagate`, `cancel_remaining`
   and `settle` (Native refuses a policy-carrying group from a worker that
   does not declare it), and, when the worker runs any workflow type,
@@ -161,8 +181,8 @@ an operator can switch off: failure causes, external payloads and Avro JSON.
   its queue declares it), `sticky_execution` when the worker runs a workflow
   type with `stickyCacheSize > 0`, and `sticky_history_suffix` with it,
   `worker_sessions` plus any configured
-  session capability labels (and `max_concurrent_worker_sessions`, default 10)
-  when `workerSessions` is enabled, and `activity_heartbeat_resume` when the
+  session capability labels (and `max_concurrent_worker_sessions`, default 10),
+  and `activity_heartbeat_resume` when the
   worker runs activities (see [Heartbeat resume](#heartbeat-resume));
 - `workflow_definition_fingerprints`: `revision:v1:<revision>` for each
   workflow type defined with a `revision`, the fingerprint a Go worker
@@ -318,7 +338,7 @@ is gone stops it at once.
 - **Local activities** go on while the Server gives no answer to a lease
   renewal, until 1 second before the end of the lease that was confirmed last.
   One that blocks the event loop can outlast its lease. Its outcome stays in
-  memory (`#localOutcomes`) for the run's next task, for at most 100 runs.
+  memory (`LocalActivities`) for the run's next task, for at most 100 runs.
 - **A process that stood still.** The Server's answer can wait in the socket until
   its lease is over. If a renewal is that old when a local activity is to start,
   the worker asks again, and the Server decides. An activity whose lease is over
@@ -454,67 +474,6 @@ ends before the claim does or repeats a page cursor fails the task before any
 workflow code runs. When `stickyCacheSize` is `0` or the worker runs only activities, it declares
 `sticky_execution` unsupported and replays cold.
 
-### Staged patches
-
-With `supportedPatchIds` set, a worker that runs workflows offers the
-manifest entries `workflow_task_turns` and `staged_workflow_patches`
-(`minimum_protocol_version: 1.24`) and the top-level `supported_patch_ids`.
-Native confirms with `protocol_version: 1.24`. From then on workflow-task
-polls, history pages, scope-prefix checkpoints, completions and failures are
-sent at 1.24, also when a completion carries a target build. Native accepts
-1.24 on no other workflow-task route, so heartbeats, cancellation deliveries
-and the other scope routes stay at 1.20.
-
-A claim of a run Native tracks carries:
-
-- `workflow_task_turn`, the open turn, and `workflow_task_turns`, every turn,
-  paged beside the history. A turn covers the history between its start and
-  end sequences, and a retried attempt keeps its turn;
-- `staged_workflow_patch_state`, the state of each staged id on the queue,
-  frozen when the turn opened: `unready`, `inactive` or `active`.
-
-The list must run from turn 1 to the claim's open turn without a gap, and the
-states must name that turn; anything else fails the task before workflow code
-runs. `src/workflow/turns.ts` checks the list and follows which turn runs the
-workflow's code: after an event a task wrote, the turn that wrote it; after
-an outcome, the first turn that opened once it was recorded.
-
-`ctx.patched(id)` and `ctx.deprecatePatch(id)` with a declared id then decide:
-
-| Where the call runs | Decision |
-| --- | --- |
-| its marker is the next record, within the turn | the recorded version |
-| the open turn, `active` | records version 1 |
-| the open turn, `inactive` | records version -1 |
-| the open turn, `unready` or not staged | the old branch, nothing recorded |
-| a committed turn without the marker, or before a later record | the old branch, nothing recorded |
-| a query, an update validation, or a run without turns | the old branch, nothing recorded |
-
-A marker has `min_supported` -1 and `max_supported` 1, and its task sends it
-even when it is the only command, because the decision belongs to that turn.
-`ctx.getVersion` with a declared id is refused
-(`staged_patch_version_conflict`).
-
-Workflow code that reaches a staged id the worker does not declare is refused
-with `staged_patch_undeclared`: the task fails, and the message names the id
-and `supportedPatchIds`. The run waits, and goes on when a worker that
-declares the id gets the task. A worker with `supportedPatchIds` finds the id
-in the claim's `staged_workflow_patch_state`. A worker without the option gets
-no states: the Server refuses its marker with `staged_workflow_patch_unready`,
-and the worker then fails the task with the same message. The registration
-answer does not list the staged ids, so the worker cannot tell at the start.
-
-A history whose marker has `staged_workflow_patch: true` and an id the worker
-does not declare is not replayed. The worker releases the task with failure
-type `worker_incompatibility`, reason `unsupported_workflow_patch`,
-`change_id` and `recorded_version`, and Native offers it to another worker.
-Queries and update validations are released the same way.
-
-One case is not reproduced exactly: a lease expires, the retry of the same
-turn handles an outcome recorded after the first attempt began, that outcome
-leads to an `unready` patch, and the turn records nothing after it. The next
-turn asks for that decision again.
-
 ## Query tasks
 
 A query task carries the run's history and the workflow's arguments. The
@@ -558,13 +517,14 @@ While the engine holds a workflow task it calls these routes on the task's
 claim (see [authoring-model.md](authoring-model.md#cancellation)):
 
 - `cancellation-scopes/checkpoint`, then `cancellation-scopes/open`;
-- `cancellation-scopes/prepare`, then `cancellation-scopes/deliver`. A
-  `cancellation_scope_activity_stop_not_acknowledged` answer is retried with
-  backoff until five seconds before the claim's `lease_expires_at` (25 s when
-  the task names none); a held delivery, or a 409
-  `cancellation_scope_child_completion_not_established`, ends the task with
-  no steps. The Server takes no task back that owes the answer to an update
-  (`update_not_answered`), so such a task repeats the request until then too;
+- `cancellation-scopes/prepare`, then `cancellation-scopes/deliver`. While an
+  activity of the scope has not stopped
+  (`cancellation_scope_activity_stop_not_acknowledged`) or a child has not
+  closed (409 `cancellation_scope_child_completion_not_established`), the task
+  ends with no steps, and the Server gives the run its next one when they have.
+  The Server takes no task back that owes the answer to an update
+  (`update_not_answered`), so such a task repeats the request with backoff
+  until its lease ends;
 - `deliver-cancellation` for the run's own cooperative cancellation. A
   `delivered: false` answer means Native released the claim, and nothing is
   reported.
@@ -603,7 +563,8 @@ worker:
    that passes before an attempt starts is reported as a timed-out attempt
    without calling the function.
 4. Classifies the outcome as an activity task does: a returned value is
-   encoded (a codec refusal is the non-retryable `ActivityCodecError`), and a
+   encoded (a codec refusal is the non-retryable `ActivityCodecError`, and more
+   than the Server's limit for one payload `ActivityResultTooLarge`), and a
    throw reports its type, message, `non_retryable` and encoded details. A
    type in the policy's `non_retryable_error_types` is non-retryable.
 5. Retries while attempts remain, the failure is retryable and it was not a
@@ -749,12 +710,16 @@ or `null`. It throws `ActivityHeartbeatResumeUnavailable` when the claim
 carries neither field, as for a local activity, which has no claim (as in Go
 and Rust).
 
-The details are plain JSON, never a payload envelope, so no codec or `longs`
-mode applies. Native 3.71.0 records a heartbeat's details as a flat object:
-keys of 1 to 64 characters from `A-Z a-z 0-9 _ . : -` that are not
-integers, with string (cut to 191 characters), number, boolean or null
-values. It drops other entries, and an array, so a checkpoint holds only
-what fits that shape.
+The details are plain JSON, as from the Go, PHP and Python SDKs, never a
+payload envelope, so no codec or `longs` mode applies. Native records them as
+they are. `heartbeatReport` refuses what the next attempt wouldn't get back
+as it was: a value that the codec refuses, and a map, bytes, a `bigint` or an
+`avroDouble`, which JSON would change. It also refuses details that nest
+more than 16 levels, the limit in every SDK, and more bytes than the Server
+takes in one request. `ctx.heartbeat()` then rejects before anything is sent,
+with a non-retryable `ActivityCodecError`. That also goes for a local activity
+and the test environment. The heartbeats of all attempts of a local activity go
+to the Server in one completion, so together they may have half of its limit.
 
 A claim whose fields do not hold together is refused before the activity
 runs, as in the other SDKs: only one of the two fields, a checkpoint on a
@@ -770,13 +735,12 @@ An activity reference configured with `workerSession` (`defineActivity` or
 (1 to 86,400, default 120), `ttl_seconds` (1 to 2,592,000, default 1,800),
 `max_concurrent_activities` (1 to 1,000, default 1), `create_if_missing`
 (`!mustExist`), and `allow_reacquire_after_failure` (`!noReacquire`). Local
-activities refuse `workerSession`. Scheduling a new session activity requires
-`workerSessions` on the workflow worker; replaying a recorded session activity works on any worker.
+activities refuse `workerSession`.
 
-A worker configured with `workerSessions` (`true` or
-`{ capabilities, maxConcurrentSessions }`) registers `worker_sessions` (manifest
-floor 1.18), its session capability labels, and `max_concurrent_worker_sessions`
-(default 10). When an activity claim carries an active `worker_session` owned
+Every worker registers `worker_sessions` (manifest floor 1.18) and
+`max_concurrent_worker_sessions`. The option
+`workerSessions: { capabilities, maxConcurrentSessions }` adds the labels of what
+its machine offers and changes the number (default 10). When an activity claim carries an active `worker_session` owned
 by this worker, the worker tracks it, renews its lease once half of `lease_seconds`,
 less the second Native's whole-second expiry may cut off, has passed
 via `POST /api/worker/sessions/{id}/heartbeat` with `registration_token`,
@@ -849,11 +813,6 @@ their work here:
   workflow was busy, repeated ids and positions, a continued run's cursor
   checkpoint, the cursors and waits a completion reports, and the names and
   batch sizes refused.
-- `test/workflow/staged-patches.test.ts` and
-  `test/worker/staged-patches.test.ts`: every staged decision, turn order,
-  400 seeded rollouts whose warm runs, cold replays and reads must agree,
-  the registration offer, the protocol version of each request, malformed
-  claims and releases.
 - `test/workflow/validators.test.ts`: update validators declared on the
   definition, approving and rejecting against replayed state, and the
   faults (an async validator, a durable call).
@@ -922,8 +881,5 @@ their work here:
   run, failed for a child, and the refused start), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
-  3.81.0 (SQLite, pinned by digest) as a service container on every pull
-  request and push to `main`. A second leg, `(staged patches)`,
-  runs the suite with `DW_STAGED_PATCHES=1` against a Server with
-  `DW_WORKFLOW_TURN_ENROLLMENT=true`: every worker opts in, so workflow
-  tasks run at protocol 1.24, and the staged rollout tests run too.
+  3.82.0 (SQLite, pinned by digest) as a service container on every pull
+  request and push to `main`.

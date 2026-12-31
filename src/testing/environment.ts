@@ -3,8 +3,9 @@
 
 import { type CleanupFailure, closedMessage, WorkflowClosedError, WorkflowFailedError, WorkflowQueryFailedError, WorkflowUpdateFailedError } from '../client/client.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
-import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, NoWorkerSessionError } from '../worker/activity.ts';
-import { type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
+import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, type HeartbeatOptions, NoWorkerSessionError } from '../worker/activity.ts';
+import { DEFAULT_LIMITS, payloadRefusal } from '../transport/external-payload.ts';
+import { heartbeatReport, type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, resultTooLarge, type Settled, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
 import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
 import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
@@ -63,6 +64,9 @@ const HOPELESS_ATTEMPTS = 100;
 /** The commands that end a run without a failure. */
 const ENDS: ReadonlySet<string> = new Set(['complete_workflow', 'continue_as_new']);
 
+/** The commands that take no sequence. */
+const UNNUMBERED: ReadonlySet<string> = new Set(['complete_update', 'fail_update', 'resolve_condition_wait', 'cancel_selection_operation']);
+
 /** The longest delay `setTimeout` takes, in ms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -115,8 +119,6 @@ type Outcome =
 /** One run of a workflow and what is open in it. */
 class TestRun {
   readonly history: ServerHistory;
-  /** The delivery that waits for a child or an activity to stop. */
-  held: { readonly scopeId: string | null; readonly boundary: DeliveryBoundary } | null = null;
   readonly commands = new Map<number, Command>();
   readonly activities = new Map<number, Execution>();
   readonly children = new Map<number, ChildCall>();
@@ -189,8 +191,8 @@ interface Goal {
  * ```
  *
  * Arguments and results go through the Avro encoding, as on the Server. It
- * does not run worker sessions, message streams, workflow streams or staged
- * patches, and doesn't apply heartbeat timeouts, the limits of a run, or the
+ * does not run worker sessions, message streams or workflow
+ * streams, and doesn't apply heartbeat timeouts, the limits of a run, or the
  * end of a cancellation's cleanup and of its wait for a step. Test those against a Server.
  */
 export class WorkflowTestEnvironment {
@@ -673,16 +675,11 @@ export class WorkflowTestEnvironment {
     }
     accept(result);
     this.#at(run);
-    if (result.outcome === 'released') {
-      this.#prepareHeld(run);
-      this.#react(run);
-      return;
-    }
     history.nextRunId = `run-${this.#ids + 1}`;
     // A signal that arrived meanwhile gets a task before the workflow ends.
     const goesOn = history.signalWaits;
-    history.record(result.steps.filter((step) => !(goesOn && step.kind === 'command' && ENDS.has(step.command.type))).map((step) => this.#wire(run, step)));
-    this.#prepareHeld(run);
+    // What the task sent through its routes is recorded already.
+    history.record(result.steps.filter((step) => step.kind === 'command' && !(goesOn && ENDS.has(step.command.type))).map((step) => this.#wire(run, step)));
     this.#react(run);
   }
 
@@ -708,21 +705,34 @@ export class WorkflowTestEnvironment {
   }
 
   #routes(run: TestRun): WorkflowTaskRoutes {
-    const opened = run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length;
-    let scopes = opened;
+    const record = (step: Step): void => {
+      this.#at(run).record([this.#wire(run, step)]);
+    };
     return {
-      openScope: () => ({ scope_id: `scope-${++scopes}` }),
-      checkpoint: () => undefined,
+      openScope: (request) => {
+        const scope_id = `scope-${1 + run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length}`;
+        record({ kind: 'route', route: 'cancellation-scopes/open', scope_id, ...request });
+        return { scope_id };
+      },
+      checkpoint: ({ start_sequence, commands }) => {
+        let next = start_sequence;
+        record({ kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence, commands: commands.map((command) => ({ sequence: UNNUMBERED.has(command.type) ? null : next++, command })) });
+      },
       deliverScope: (request) => this.#deliverCancellation(run, request.scope_id, request),
       deliverRunCancellation: (request) => this.#deliverCancellation(run, null, request),
-      runLocalActivity: (request) => this.#localActivity(run, request),
+      recordedSince: (known) => run.history.events.slice(known),
+      runLocalActivity: (request, unrecorded) => {
+        // As in a worker: a step that can't be sent fails the task before the activity runs.
+        unrecorded.forEach((command) => toWireCommand(command));
+        return this.#localActivity(run, request);
+      },
     };
   }
 
   /**
    * Answers whether a cancellation can be delivered now. A child or an
    * activity whose policy says so is asked to stop, and the delivery waits
-   * until it has. What history gets for it is recorded after the task's steps.
+   * until it has.
    */
   #deliverCancellation(run: TestRun, scopeId: string | null, boundary: DeliveryBoundary): DeliveryAnswer {
     const waits = (command: Command): boolean => command['cancellation_policy'] === 'wait_cancellation_completed';
@@ -730,23 +740,14 @@ export class WorkflowTestEnvironment {
       const child = run.children.get(sequence);
       const activity = run.activities.get(sequence);
       if ((child !== undefined && !child.closed && child.run !== null && waits(child.command)) || (activity !== undefined && !activity.closed && activity.running && waits(activity.command))) {
-        run.held = { scopeId, boundary };
+        this.#at(run).prepareDelivery(scopeId, boundary);
         return { delivered: false };
       }
     }
-    if (scopeId !== null && this.#at(run).deliverPrepared(scopeId)) {
-      this.#react(run);
+    if (scopeId === null || !this.#at(run).deliverPrepared(scopeId)) {
+      this.#at(run).record([scopeId === null ? { kind: 'route', route: 'deliver-cancellation', ...boundary } : { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: scopeId, ...boundary }] as Step[]);
     }
     return { delivered: true };
-  }
-
-  /** Records what the delivery that this task had to leave did so far. */
-  #prepareHeld(run: TestRun): void {
-    if (run.held !== null) {
-      const { scopeId, boundary } = run.held;
-      run.held = null;
-      this.#at(run).prepareDelivery(scopeId, boundary);
-    }
   }
 
   /** What a delivery does to one step in its boundary. True if nothing is left to record for it. */
@@ -1044,7 +1045,7 @@ export class WorkflowTestEnvironment {
       }
       const report = (): void => {
         if (current()) {
-          const attempt = settledLocalAttempt(settled, false, []);
+          const attempt = endedAttempt(settled);
           const causes = !settled.ok && attempt.kind === 'failed' ? failureCauses(settled.error, CAUSE_LIMITS) : [];
           this.#attemptEnded(run, sequence, execution, causes.length === 0 || attempt.kind !== 'failed' ? attempt : { ...attempt, failure: { ...attempt.failure, causes } }, null);
         }
@@ -1182,8 +1183,9 @@ export class WorkflowTestEnvironment {
       }),
       signal,
       heartbeat: async (progress = {}) => {
-        if (execution !== null && progress.details !== undefined && !signal.aborted) {
-          execution.heartbeat = { details: progress.details, at: new Date(this.#now).toISOString() };
+        const { details } = signal.aborted ? {} : (heartbeatReport(progress, DEFAULT_LIMITS.requestBytes) as HeartbeatOptions);
+        if (execution !== null && details !== undefined) {
+          execution.heartbeat = { details, at: new Date(this.#now).toISOString() };
         }
         await Promise.resolve();
       },
@@ -1217,7 +1219,7 @@ export class WorkflowTestEnvironment {
       } else {
         const settled = await settleActivity(() => activity.run(context, ...decodeArguments(encoded)));
         this.#now += activity.takes * 1000;
-        attempt = settledLocalAttempt(settled, false, []);
+        attempt = endedAttempt(settled);
       }
       const report: LocalActivityAttemptReport = { attempt_number: number, outcome: 'completed', heartbeats: attempt.heartbeats };
       attempts.push(report);
@@ -1548,6 +1550,13 @@ function declared(run: TestRun, kind: string, names: readonly string[], name: st
 /** `seconds` after `from` in ms, or undefined without a limit. */
 function later(from: number, seconds: unknown): number | undefined {
   return typeof seconds === 'number' ? from + seconds * 1000 : undefined;
+}
+
+/** How an attempt ended, on a Server without external payload storage. */
+function endedAttempt(settled: Settled): LocalAttempt {
+  const attempt = settledLocalAttempt(settled, false, []);
+  const refusal = attempt.kind === 'completed' ? payloadRefusal(attempt.result, DEFAULT_LIMITS) : null;
+  return refusal === null ? attempt : { kind: 'failed', failure: resultTooLarge(refusal), heartbeats: [] };
 }
 
 /** What a mocked child workflow or service operation comes to. */

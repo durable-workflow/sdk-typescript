@@ -36,7 +36,7 @@ function finishOpen(history: History): void {
 
 async function replays(definition: ReturnType<typeof define>, history: History): Promise<void> {
   for (let length = 1; length <= history.events.length; length++) {
-    if (['ScopeCancellationRequested', 'ConditionWaitSatisfied'].includes(String(history.events[length]?.event_type))) {
+    if (['ScopeCancellationRequested', 'ConditionWaitSatisfied', 'ExternalSignalDelivered'].includes(String(history.events[length]?.event_type))) {
       continue; // recorded together with the event before it
     }
     const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
@@ -146,13 +146,6 @@ describe('A scope opened right after scope.cancel()', () => {
     run.dispose();
   });
 
-  const refusal = async (definition: ReturnType<typeof define>, script: Array<(history: History) => unknown>): Promise<string> => {
-    const { results } = await drive(definition, script, options());
-    const last = results.at(-1);
-    assert.equal(last?.outcome, 'refused', JSON.stringify(last));
-    return last?.outcome === 'refused' ? last.refusal.message : '';
-  };
-
   test('opens at once if that cancellation was requested before, because the workflow has nothing to request', async () => {
     const definition = define((ctx) =>
       ctx.cancellationScope(async (outer) => {
@@ -172,7 +165,7 @@ describe('A scope opened right after scope.cancel()', () => {
     await replays(definition, history);
   });
 
-  test('is refused if a step that has to end a task comes before the next wait of the cancelled scope', async () => {
+  test('takes a signal to another workflow before the next wait of the cancelled scope', async () => {
     const definition = define(async (ctx) => {
       await ctx.cancellationScope(async (outer) => {
         outer.cancel('stop');
@@ -182,7 +175,12 @@ describe('A scope opened right after scope.cancel()', () => {
         });
       });
     });
-    assert.match(await refusal(definition, [() => undefined]), /signal_external_workflow was called after scope\.cancel\(\)/);
+    const { results, history } = await drive(definition, [() => undefined]);
+    assert.deepEqual(results.map(sent), [
+      ['cancellation-scopes/open', 'request_scope_cancellation'],
+      ['cancellation-scopes/open', 'cancellation-scopes/checkpoint', 'cancellation-scopes/deliver', 'fail_workflow'],
+    ]);
+    await replays(definition, history);
   });
 });
 

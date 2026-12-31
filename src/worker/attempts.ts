@@ -1,10 +1,16 @@
 // How an activity attempt ends and whether it is retried: shared by the
 // worker's local activities and the test environment.
 
+import { encodeValue } from '../codec/encode.ts';
 import { CodecError } from '../codec/errors.ts';
-import { type FailureReport, failureReport, messageOf } from '../failure.ts';
+import { ApplicationFailure, type FailureReport, failureReport, messageOf, utf8Length } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { toEnvelope } from '../transport/payload.ts';
+import type { ActivityContext, ActivityImplementation, HeartbeatOptions } from './activity.ts';
+import type { WorkerContext } from './context.ts';
+import { RejectionOwner } from './rejections.ts';
+import { macrotask } from './sleep.ts';
+import { reasonStack } from './thrown.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
 
 /** Native's limit on a local activity's encoded `failure_details`. */
@@ -42,13 +48,86 @@ export function settleActivity(run: () => unknown): Promise<Settled> {
   });
 }
 
+/**
+ * How deeply a heartbeat's details nest: the details are one level, and so is
+ * each array or object in them. It is the same in every SDK. The Server takes
+ * JSON of 24 levels, and a local activity's details have 8 around them: body,
+ * commands, command, attempts, attempt, heartbeats, heartbeat and its report.
+ * So another level around them, such as a `continuation`, has to lower this.
+ */
+const MAX_DETAILS_LEVELS = 16;
+
+function levels(value: unknown): number {
+  return typeof value === 'object' && value !== null ? 1 + Object.values(value).reduce<number>((most, item) => Math.max(most, levels(item)), 0) : 0;
+}
+
+/** Whether JSON hands an encodable value back as something else. */
+function changesInJson(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return typeof value === 'bigint';
+  }
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype !== Object.prototype && prototype !== null;
+}
+
+/**
+ * A copy of what a heartbeat reports. It goes to the Server as plain JSON, as
+ * from the other SDKs, and the next attempt has to get back what was given
+ * here. The activity fails for good otherwise, or if it is larger than `limit`
+ * bytes: each attempt would report the same.
+ */
+export function heartbeatReport(progress: HeartbeatOptions, limit: number): Record<string, unknown> {
+  const report: Record<string, unknown> = {};
+  for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
+    if (progress[key] !== undefined) {
+      report[key] = progress[key];
+    }
+  }
+  try {
+    encodeValue(report);
+    if (levels(report['details']) > MAX_DETAILS_LEVELS) {
+      throw new CodecError('unsupported_value_type', `nesting exceeds ${MAX_DETAILS_LEVELS} levels`, '.details');
+    }
+    // Its second argument could be what a `toJSON` made of the value.
+    const json = JSON.stringify(report, function (this: Record<string, unknown>, key) {
+      const value = this[key];
+      if (changesInJson(value)) {
+        throw new CodecError('unsupported_value_type', `the value at ${JSON.stringify(key)} is a ${typeof value === 'object' ? (value as object).constructor.name : typeof value}, which JSON would change`);
+      }
+      return value;
+    });
+    const bytes = utf8Length(json);
+    if (bytes > limit) {
+      throw heartbeatTooLarge(bytes, limit);
+    }
+    return JSON.parse(json) as Record<string, unknown>;
+  } catch (error) {
+    throw error instanceof CodecError ? ApplicationFailure.nonRetryable(`a heartbeat can't report this value: ${error.message}`, 'ActivityCodecError') : error;
+  }
+}
+
+/** What `heartbeat()` throws for a report that the Server wouldn't take. */
+export function heartbeatTooLarge(bytes: number, limit: number, what = 'a heartbeat'): ApplicationFailure {
+  return ApplicationFailure.nonRetryable(`${what} of ${bytes} bytes is larger than the limit of ${limit}`, 'ActivityCodecError');
+}
+
+/** The failure of an activity whose result the Server wouldn't take. Another attempt would return the same. */
+export function resultTooLarge(message: string): FailureReport {
+  return { type: 'ActivityResultTooLarge', message, non_retryable: true };
+}
+
+/** Logs that an activity's failure is reported without its details. */
+export function logLeftOutDetails({ logger }: Pick<WorkerContext, 'logger'>, activityType: string): (reason: Error) => void {
+  return (reason) => logger.warn?.("the details of an activity's failure can't be sent; it is reported without them", { activityType, error: reason.message });
+}
+
 /** The attempt a settled local activity ends as: its encoded result, or a failure. */
-export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[]): LocalAttempt {
+export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: Error) => void): LocalAttempt {
   if (overflow) {
     return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
   }
   if (!settled.ok) {
-    return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure'), heartbeats };
+    return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure', leftOut), heartbeats };
   }
   try {
     return { kind: 'completed', result: toEnvelope(settled.value === undefined ? null : settled.value), heartbeats };
@@ -99,12 +178,54 @@ export function localRetries(number: number, maxAttempts: number, failed: LocalF
 }
 
 /** The report of a local activity whose last attempt failed or timed out. */
-export function terminalLocalReport(outcome: LocalActivityReport['outcome'], attempts: LocalActivityAttemptReport[], failed: LocalFailure): LocalActivityReport {
+export function terminalLocalReport(outcome: LocalActivityReport['outcome'], attempts: LocalActivityAttemptReport[], failed: LocalFailure, leftOut?: (reason: Error) => void): LocalActivityReport {
   const terminal: LocalActivityReport = { outcome, attempts, message: failed.message, exception_type: failed.type, non_retryable: failed.nonRetryable };
   if (failed.timeoutKind !== null) {
     terminal.timeout_kind = failed.timeoutKind;
-  } else if (failed.failure.details !== undefined && JSON.stringify(failed.failure.details).length <= MAX_LOCAL_FAILURE_DETAILS_BYTES) {
-    terminal.failure_details = failed.failure.details;
+  } else if (failed.failure.details !== undefined) {
+    const bytes = JSON.stringify(failed.failure.details).length;
+    if (bytes <= MAX_LOCAL_FAILURE_DETAILS_BYTES) {
+      terminal.failure_details = failed.failure.details;
+    } else {
+      leftOut?.(new Error(`${bytes} bytes are more than the ${MAX_LOCAL_FAILURE_DETAILS_BYTES} that a local activity's may have`));
+    }
   }
   return terminal;
+}
+
+/**
+ * Runs the function of an activity attempt. If it leaves a rejected promise
+ * behind while it runs, the attempt fails with that error and its signal
+ * aborts. Later rejections of the function are only logged until it settles.
+ */
+export async function runAttempt({ logger, rejections: scope }: Pick<WorkerContext, 'logger' | 'rejections'>, implementation: ActivityImplementation<readonly unknown[], unknown>, context: ActivityContext, args: readonly unknown[], controller: AbortController): Promise<unknown> {
+  const rejections = scope();
+  if (rejections === null) {
+    return await implementation.run(context, ...args);
+  }
+  return await new Promise((resolve, reject) => {
+    const { activityType, activityAttemptId, workflowId, runId } = context.info;
+    const owner = new RejectionOwner((reason) => {
+      logger.error?.('activity code left a promise that rejected and that nothing handles; the attempt fails', {
+        activityType,
+        activityAttemptId,
+        workflowId,
+        runId,
+        error: reasonStack(reason),
+      });
+      reject(reason);
+      // The failure is reported first: an aborted signal also means that a claim was lost.
+      void macrotask().then(() => controller.abort(reason));
+    });
+    // What the function left behind in its last turn still belongs to it.
+    const settle = async (report: () => void): Promise<void> => {
+      await macrotask();
+      owner.active = false;
+      report();
+    };
+    rejections.run(owner, async () => await implementation.run(context, ...args)).then(
+      (value) => settle(() => resolve(value)),
+      (error: unknown) => settle(() => reject(error)),
+    );
+  });
 }

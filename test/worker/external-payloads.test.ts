@@ -74,7 +74,7 @@ async function running(subject: Worker, body: () => Promise<void>): Promise<void
 
 describe('Worker external payloads', () => {
   test('activity arguments stored by reference are fetched and verified, and a large result is stored by reference', async () => {
-    const { server, storage, worker } = setup({ externalPayloads: { offload: true } });
+    const { server, storage, worker } = setup();
     server.activityTasks.push(activityTask({ id: 'a1', type: 'test.echo', arguments: storage.store(encodeArguments([big]).blob) }));
     await running(worker, async () => {
       const [completion] = await server.until('/activity-tasks/at-a1/complete');
@@ -88,13 +88,64 @@ describe('Worker external payloads', () => {
     });
   });
 
-  test('without offloading the result stays inline', async () => {
+  test('in a namespace without storage a large result stays inline', async () => {
     const { server, storage, worker } = setup();
+    Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null });
     server.activityTasks.push(activityTask({ id: 'a2', type: 'test.echo', arguments: storage.store(encodeArguments([big]).blob) }));
     await running(worker, async () => {
       const [completion] = await server.until('/activity-tasks/at-a2/complete');
       assert.equal(fromEnvelope(completion?.body['result']), `${big}${big}`);
       assert.equal(storage.uploads.length, 0);
+    });
+  });
+
+  test('a result that the Server takes neither inline nor by reference fails the activity for good', async () => {
+    for (const configured of [true, false]) {
+      const { server, storage, worker } = setup();
+      Object.assign(storage, configured ? { storageMaxBytes: 9000 } : { configured, status: 'unconfigured', threshold: null, maxPayloadBytes: 9000 });
+      server.activityTasks.push(activityTask({ id: 'a4', type: 'test.echo', arguments: encodeArguments([big]) }));
+      await running(worker, async () => {
+        const [failure] = await server.until('/activity-tasks/at-a4/fail');
+        const report = failure?.body['failure'] as Record<string, unknown>;
+        assert.deepEqual([report['type'], report['non_retryable']], ['ActivityResultTooLarge', true]);
+        assert.match(String(report['message']), /an encoded payload of 13\d{3} bytes is larger than the Server's limit of 9000/);
+      });
+    }
+  });
+
+  test("a local activity's large result is kept while the policy cannot be read, and stored once storage is set up", async (t) => {
+    let ran = 0;
+    let unreadable = false;
+    let later = 0;
+    const now = Date.now;
+    t.mock.method(Date, 'now', () => now() + later);
+    const local = defineWorkflow('test.local', async (ctx) => (await ctx.localActivity(echo, big)).length);
+    const activity = implementActivity(echo, async (_ctx, text) => {
+      ran++;
+      later = 60_000; // The policy that the worker read when it started is outdated by now.
+      unreadable = true;
+      setTimeout(() => {
+        Object.assign(storage, { configured: true, status: 'available' });
+        unreadable = false;
+      }, 300);
+      return `${text}${text}`;
+    });
+    const { server, storage, worker } = setup({ workflows: [local], activities: [activity] });
+    Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null, maxPayloadBytes: 9000 });
+    const info = storage.info.bind(storage);
+    storage.info = () => {
+      if (unreadable) {
+        throw new TypeError('not reachable');
+      }
+      return info();
+    };
+    server.workflowTasks.push(workflowTask({ run: 'k', type: 'test.local', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
+    await running(worker, async () => {
+      const [completion] = await server.until('/complete', 1, 70_000);
+      const [record] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      assert.equal(record?.['outcome'], 'completed');
+      assert.ok(isExternalEnvelope(record?.['result']));
+      assert.equal(ran, 1);
     });
   });
 
@@ -113,7 +164,7 @@ describe('Worker external payloads', () => {
 
   test('workflow arguments and history payloads stored by reference replay, cold and warm, and a large workflow result is stored', async () => {
     for (const stickyCacheSize of [0, 100]) {
-      const { server, storage, worker } = setup({ externalPayloads: { offload: true }, activities: [], stickyCacheSize });
+      const { server, storage, worker } = setup({ activities: [], stickyCacheSize });
       server.workflowTasks.push(
         workflowTask({
           run: `r-${stickyCacheSize}`,
@@ -165,12 +216,33 @@ describe('Worker external payloads', () => {
     });
   });
 
+  test('the arguments of a child and of the next run stay inline, and too large ones fail the task', async () => {
+    const inner = defineWorkflow('test.inner', async (_ctx, text: string) => text.length);
+    const outer = defineWorkflow('test.outer', async (ctx, next: boolean, text: string) => (next ? ctx.continueAsNew([next, text]) : ctx.child(inner, { args: [text] })));
+    for (const next of [false, true]) {
+      const { server, storage, worker } = setup({ workflows: [outer, inner], activities: [] });
+      storage.maxPayloadBytes = 9000;
+      for (const [run, text] of [['fits', big], ['large', big.repeat(2)]] as const) {
+        server.workflowTasks.push(workflowTask({ run, type: 'test.outer', arguments: encodeArguments([next, text]), events: [['WorkflowStarted', {}]] }));
+      }
+      await running(worker, async () => {
+        const [completion] = await server.until('/complete');
+        const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
+        assert.equal(command?.['type'], next ? 'continue_as_new' : 'start_child_workflow');
+        assert.ok(!isExternalEnvelope(command?.['arguments']));
+        const [failure] = await server.until('/fail');
+        assert.match(JSON.stringify(failure?.body['failure']), /larger than the Server's limit of 9000, and external storage doesn't help here/);
+        assert.equal(storage.uploads.length, 0);
+      });
+    }
+  });
+
   test('large command arguments and workflow results are stored by reference', async () => {
     const passthrough = defineWorkflow('test.passthrough', async (ctx, text: string) => {
       const echoed = await ctx.activity(echo, text);
       return echoed;
     });
-    const { server, worker } = setup({ externalPayloads: { offload: true }, workflows: [passthrough], activities: [] });
+    const { server, worker } = setup({ workflows: [passthrough], activities: [] });
     server.workflowTasks.push(workflowTask({ run: 'p', type: 'test.passthrough', arguments: encodeArguments([big]), events: [['WorkflowStarted', {}]] }));
     server.workflowTasks.push(
       workflowTask({

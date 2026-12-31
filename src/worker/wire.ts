@@ -1,7 +1,12 @@
 // Workflow task commands as they go to the Server.
 
-import { encodeArguments, toEnvelope } from '../transport/payload.ts';
+import { CodecError } from '../codec/errors.ts';
+import type { PayloadSlot } from '../transport/external-payload.ts';
+import { encodeStreamItem } from '../streams.ts';
+import { encodeArguments, type PayloadEnvelope, toEnvelope } from '../transport/payload.ts';
 import type { Command } from '../workflow/protocol.ts';
+import { PAYLOAD_RETRY_MS, type WorkerContext } from './context.ts';
+import type { WorkflowTask } from './workflow-tasks.ts';
 
 /** Translates one engine step into a workflow-task command, encoding payloads at the wire boundary. */
 export function toWireCommand(command: Command, taskIdentity?: string): Record<string, unknown> {
@@ -58,6 +63,90 @@ function streamDirective(directive: Record<string, unknown>, identity: string): 
   return {
     ...directive,
     command_identity: identity,
-    ...(items === undefined ? {} : { items: items.map((item, index) => ({ ...item, idempotency_key: `${keys}:${index}` })) }),
+    ...(items === undefined ? {} : { items: items.map((item, index) => ({ ...encodeStreamItem(item), idempotency_key: `${keys}:${index}` })) }),
   };
+}
+
+/** The Server's limit for the encoded answer to an update, inline or by reference. It doesn't tell it. */
+const MAX_UPDATE_RESULT_BYTES = 262_144;
+
+/** Fails an update instead of completing it if its answer is larger than the Server takes. */
+function refuseLargeAnswer(command: Record<string, unknown>): void {
+  const bytes = (command['result'] as PayloadEnvelope).blob.length;
+  if (bytes > MAX_UPDATE_RESULT_BYTES) {
+    delete command['result'];
+    Object.assign(command, {
+      type: 'fail_update',
+      message: `the update's encoded answer of ${bytes} bytes is larger than the Server's limit of ${MAX_UPDATE_RESULT_BYTES}`,
+      exception_type: 'UpdateResultTooLarge',
+      non_retryable: true,
+    });
+  }
+}
+
+/** A step of a workflow has a value that no payload can hold. */
+export class UnsendableStep extends Error {
+  readonly refusal: CodecError;
+
+  constructor(refusal: CodecError) {
+    super(refusal.message);
+    this.refusal = refusal;
+  }
+}
+
+/** Translates the steps of a workflow task. */
+export function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
+  try {
+    return commands.map((command) => toWireCommand(command, task.workflow_command_id ?? task.task_id));
+  } catch (error) {
+    throw error instanceof CodecError ? new UnsendableStep(error) : error;
+  }
+}
+
+/**
+ * The payloads of steps: the results of workflows, updates and side effects,
+ * the arguments of what they start, and both of a local activity. It fails an
+ * update whose answer the Server wouldn't take: the task would fail with it
+ * each time, and the caller would wait.
+ */
+function payloadSlots(commands: readonly Record<string, unknown>[]): PayloadSlot[] {
+  const slots: PayloadSlot[] = [];
+  for (const command of commands) {
+    switch (command['type']) {
+      case 'complete_update':
+        refuseLargeAnswer(command);
+        slots.push({ holder: command, key: 'result' });
+        break;
+      case 'complete_workflow':
+      case 'record_side_effect':
+        slots.push({ holder: command, key: 'result' });
+        break;
+      case 'schedule_activity':
+        slots.push({ holder: command, key: 'arguments' });
+        break;
+      case 'start_child_workflow':
+      case 'continue_as_new':
+      case 'signal_external_workflow':
+        slots.push({ holder: command, key: 'arguments', inline: true });
+        break;
+      case 'record_local_activity':
+        slots.push({ holder: command, key: 'arguments' }, { holder: command, key: 'result' });
+        break;
+      default:
+        break;
+    }
+  }
+  return slots;
+}
+
+/** Stores the payloads of steps that the policy keeps by reference. */
+export async function offloadSteps(worker: WorkerContext, body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
+  const slots = payloadSlots(commands);
+  await worker.claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
+}
+
+/** Throws if a step has a value that is too large for the Server. */
+export async function checkSteps(worker: WorkerContext, commands: readonly Record<string, unknown>[]): Promise<void> {
+  const slots = payloadSlots(commands);
+  await worker.claims.deliver('read the payload limits', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.check(slots));
 }

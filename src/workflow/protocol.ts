@@ -127,8 +127,8 @@ export interface DeliverRunCancellationStep {
 export type Step = CommandStep | OpenScopeStep | DeliverScopeStep | CheckpointStep | DeliverRunCancellationStep;
 
 /**
- * Something that not every host of a run has: `worker_sessions` needs the
- * worker option `workerSessions`, and the test environment has none of them.
+ * Something that not every host of a run has: a worker has all of them, and
+ * the test environment none.
  */
 export type HostFeature = 'worker_sessions' | 'timeout_cleanup' | 'workflow_streams' | 'target_build';
 
@@ -283,8 +283,11 @@ export interface WorkflowTaskRoutes {
    * validation, offline replay) a local activity at the frontier stays
    * pending and nothing runs. Null means that the run was cancelled before
    * the activity had an outcome: the task then ends with the steps before it.
+   * `unrecorded` are the steps of the task that the Server doesn't have yet.
+   * If one of them can't be sent, the activity must not run: its outcome
+   * couldn't be recorded either.
    */
-  runLocalActivity?(request: LocalActivityRequest): Promise<LocalActivityReport | null>;
+  runLocalActivity?(request: LocalActivityRequest, unrecorded: readonly Command[]): Promise<LocalActivityReport | null>;
   /**
    * The history budget figures of the task being processed, which
    * `ctx.historyBudget()` records. Without them (offline replay, a Server

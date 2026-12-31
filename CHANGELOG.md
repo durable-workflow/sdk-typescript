@@ -1,5 +1,108 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A local activity no longer runs again on every try of a task that fails after it.** That happened if
+  the workflow then waited for a signal it doesn't declare, ended without awaiting a step, passed an
+  argument that can't be sent, or left a rejected promise behind. The result is now recorded first.
+- **A step that waits behind a scope and then joins a race or a group is sent once.** That can happen if
+  the workflow starts a scope and then a step, and in the same task goes on with something else that has
+  ended. The step was sent twice, and the run then stood still.
+- **A child in a cancelled scope is always cancelled, also if the workflow then ends.** The child ran on
+  if the workflow had left the scope and then ended right after `scope.cancel()`, or as soon as its last
+  step had ended. A return, an error and continue-as-new all did this.
+- **`WorkflowTestEnvironment` shows that cancellation too,** because it now records a scope, a checkpoint
+  and a delivery while the task runs, as a Server does.
+- **A run no longer stands still for good after a value with more than 1,048,576 values and map keys.**
+  The worker sent it, for example as the result of an activity, and then couldn't read it back from
+  history. Now the encoder refuses it with `avro_value_limit_exceeded`, so the activity or the workflow
+  task fails instead.
+- **A stream item that no payload can hold, such as a function, fails only the workflow task.** Before,
+  `ctx.appendWorkflowStream()` threw the error into the workflow, so the run failed, or went on without
+  the item if the workflow caught it. Now the run goes on with corrected code, as after every other step.
+- **A heartbeat with a value that can't be sent fails the activity once.** With a `bigint` or an object
+  that contains itself, an activity ran again and again, and with a local activity the run stood still.
+  `NaN`, functions, dates, maps and bytes reached the next attempt as something else. Now
+  `ctx.heartbeat()` refuses them all, and details that nest more than 16 levels, with a non-retryable
+  `ActivityCodecError`. An activity that catches it goes on, and its last recorded heartbeat stays the
+  checkpoint.
+- **A value over the Server's size limit no longer stops a run.** The limit is 2 MB, encoded, if the
+  namespace has no external payload storage:
+  - The result of an activity fails it once, with `ActivityResultTooLarge`. The worker could not report
+    it, so the run stood still, and the activity ran again when its lease had ended. The same limit now
+    goes for the result of a local activity.
+  - With storage, a large argument or result of a local activity is now stored there too. The arguments of
+    a child and of continue-as-new stay inline, because the Server takes no reference there and the run
+    stood still.
+  - The arguments of a local activity fail the workflow task before the activity runs. So does a step
+    before it that is too large. Before, a restarted worker ran the activity again.
+  - A heartbeat rejects with `ActivityCodecError`, and the activity fails once. Before, it was retried
+    without end. The heartbeats of one local activity may have 16 MB together.
+  - The details of a failure are left out with a warning, and the failure is reported.
+  - The answer to an update fails the update, with `UpdateResultTooLarge`. Before, the caller got no answer.
+    Its limit is 256 KB, with or without storage.
+  - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
+    `ServerError`.
+- **A run no longer waits for external storage that can't be reached if its values fit inline.** The worker
+  and the client try to store a value over the namespace's threshold once, and then send it inline. Only
+  values over the Server's limit wait for the storage.
+- **An activity that takes long to stop no longer keeps a workflow task slot busy.** When a cancelled
+  scope waited for such an activity, its workflow task held the slot for almost the whole lease. Four of
+  them held up every other run of a worker with default settings.
+- **An update that a cancelled scope leaves without an answer waits as long as the task's lease lasts,**
+  also if the worker's clock differs from the Server's.
+- **A stopping worker starts no local activity after `activityShutdownGraceMs`.** One could still start if
+  the time ended just before it, and its signal then never aborted.
+
+## 0.10.0 - 2026-12-30
+
+This version needs Durable Workflow Server 3.82.0 or later. Let the open runs finish, stop the
+workers, update the Server, then start the workers with this version.
+
+### Removed
+
+- **Staged patches:** `supportedPatchIds` of the worker, `stagedPatchIds` and `turns` of a replay, the
+  types `StagedPatchState`, `WorkflowTaskTurn` and `WorkflowTurns`, and `UnsupportedWorkflowPatchError`.
+  `ctx.patched()`, `ctx.deprecatePatch()` and `ctx.getVersion()` work as before, and a run that has
+  recorded a staged patch keeps its branch. If you use `supportedPatchIds`, let the runs that took the
+  old branch of a patch finish first: one that recorded no decision could take the new branch.
+- **Two options that only switched something on:** `workerSessions: true` and
+  `externalPayloads: { offload: true }`. Delete them from your code, because every worker and client now
+  works that way. `workerSessions` still takes `maxConcurrentSessions` (default 10) and `capabilities`,
+  and `externalPayloads` still takes `thresholdBytes` and `cacheBytes`.
+
+### Changed
+
+- **A cancellation arrives one workflow task sooner** if the workflow has just started other steps, for
+  example a side effect. The task sends them and delivers the cancellation itself. Before, the next one did.
+- **A step that ends while the task runs no longer hides a cancellation.** If the workflow then waits
+  for that step, it gets the cancellation instead of the step's result. In a cancellation scope this
+  was already so.
+
+### Fixed
+
+- **Activities in a worker session run on a worker with default settings.** Before, every task of the
+  workflow failed. If only the activity's worker lacked the option, the activity waited forever, and
+  the run showed no reason.
+- **A large payload no longer fails a workflow in a namespace with external storage.** Worker and
+  client now store it there by themselves.
+- **A signal or update that arrives behind `await ctx.startServiceOperation()` or
+  `await ctx.signalExternalWorkflow()` keeps its place in a replay.** If the workflow had gone on without
+  a new step, a replay gave it the later message first, and could then take another path.
+- **A local activity could run twice behind a condition that ended a race.** That happened if the
+  same task cancelled a scope or the losers of a race, sent a signal to another workflow or called a
+  service before the activity, and another member of the race ended while the activity ran.
+- **A race's loser that ends just before it is cancelled no longer fails the workflow task.** If the same
+  task then delivered a cancellation, it reported nondeterminism although nothing had changed.
+- **A cancellation scope can open behind every step.** Behind a signal to another workflow or a service
+  call in the same task it was refused with `unsupported_operation`. So was the next step in a cancelled
+  scope, if the workflow had just opened a second scope there and cancelled that one too.
+- **In the test environment, a local activity behind a condition that ends a race no longer fails
+  the workflow with `NondeterminismError`.** The environment recorded the condition's end behind the
+  activity, although the task had sent it before. Runs on a Server weren't affected.
+
 ## 0.9.0 - 2026-12-30
 
 This version needs Durable Workflow Server 3.81.0 or later. Let the open runs finish, stop the

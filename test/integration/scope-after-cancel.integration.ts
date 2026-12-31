@@ -5,11 +5,12 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineSignal, defineWorkflow, implementActivity, type ScopeContext } from '../../src/index.ts';
-import { client, eventually, history, skip, unique, withWorker } from './support.ts';
+import { CancelledError, defineActivity, defineServiceOperation, defineSignal, defineWorkflow, implementActivity, type ScopeContext, type WorkflowContext } from '../../src/index.ts';
+import { client, eventually, failedTasks, history, skip, unique, withWorker } from './support.ts';
 
 const step = defineActivity<[string], string>('it.reopen.step');
 const go = defineSignal<[]>('it.reopen.go');
+const missing = defineServiceOperation<[], never>('it-reopen', 'nothing', 'missing');
 const child = defineWorkflow('it.reopen.child', async (ctx) => {
   await ctx.sleep(1);
   return 'child';
@@ -88,6 +89,47 @@ describe('a scope opened right after scope.cancel()', { skip }, () => {
           const recorded = await events();
           const at = (type: string, nth: number) => recorded.map(({ event_type }, index) => (event_type === type ? index : -1)).filter((index) => index >= 0)[nth] ?? -1;
           assert.ok(at('CancellationScopeRequested', 0) >= 0 && at('CancellationScopeRequested', 0) < at('CancellationScopeOpened', 1));
+        });
+      });
+    }
+  }
+});
+
+// The task that opens the second scope has to deliver the first one's
+// cancellation too, because the Server offers no other task for that. Before
+// Server 3.82.0 it couldn't send what stands in between.
+const between: Record<string, (ctx: WorkflowContext, inner: ScopeContext, race: { cancelLosers(): { ignore(): void } }) => void> = {
+  'scope.cancel()': (_, inner) => inner.cancel('this one too'),
+  'cancelLosers()': (_, __, race) => race.cancelLosers().ignore(),
+  'signalExternalWorkflow()': (ctx) => ctx.signalExternalWorkflow(`${ctx.workflowId}-nobody`, go).ignore(),
+  'startServiceOperation()': (ctx) => ctx.startServiceOperation(missing).ignore(),
+};
+const twice = defineWorkflow('it.reopen.twice', async (ctx, what: string) => {
+  const race = ctx.race({ work: ctx.activity(step, 'work'), late: ctx.sleep(600) });
+  await race;
+  const outcome = await ctx
+    .cancellationScope(async (outer) => {
+      outer.cancel('enough');
+      await ctx.cancellationScope(async (inner) => between[what]?.(ctx, inner, race));
+      return await outer.activity(step, 'next');
+    })
+    .catch((error: unknown) => (error instanceof CancelledError ? 'cancelled' : String(error)));
+  return `${outcome}, ${await ctx.activity(step, 'cleanup')}`;
+});
+
+describe('a second scope in a cancelled one, and a step in it before the first one waits again', { skip }, () => {
+  for (const what of Object.keys(between)) {
+    for (const stickyCacheSize of [100, 0]) {
+      test(`${what}, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
+        const taskQueue = unique('twice');
+        const ran: string[] = [];
+        const { failed, logger } = failedTasks();
+        const activities = [implementActivity(step, async (_, label) => (ran.push(label), label))];
+        await withWorker({ taskQueue, workflows: [twice], activities, stickyCacheSize, logger }, async () => {
+          const handle = await client().start(twice, { workflowId: taskQueue, taskQueue, args: [what] });
+          assert.equal(await handle.result({ timeoutMs: 40_000 }), 'cancelled, cleanup');
+          assert.deepEqual(ran, ['work', 'cleanup']);
+          assert.deepEqual(failed, []);
         });
       });
     }

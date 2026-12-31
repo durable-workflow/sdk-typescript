@@ -14,9 +14,10 @@ import {
   HttpTransport,
   implementActivity,
   ServiceOperationFailure,
+  replay,
   type ServiceCall,
 } from '../../src/index.ts';
-import { client, eventTypes, history, serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
+import { client, eventTypes, eventually, failedTasks, history, serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
 
 const NAMESPACE = `ts-services-${process.pid}`;
 const QUEUE = unique('billing');
@@ -32,6 +33,7 @@ const poke = defineServiceOperation<[string], null>('billing', 'invoices', 'poke
 const poked = defineSignal<[string]>('billing.poked');
 const sum = defineActivity<[number, number], number>('billing.sum');
 const released: string[] = [];
+const saw = new Map<string, string>();
 const targets = [
   defineWorkflow('billing.create', async (ctx, invoice: { amount: number }) => {
     await ctx.sleep(1);
@@ -86,7 +88,25 @@ const waiter = defineWorkflow('it.services.waiter', async (ctx) => {
   }
 });
 
-const callers = [caller, starter, waiter];
+// The run's cancellation waits behind the shield. The scope that opens then sends the call ahead in a checkpoint, and the call may end there.
+const shielded = defineWorkflow('it.services.shielded', async (ctx, which: 'accepted' | 'refused' | 'open') => {
+  await ctx.cancellationShield(() => ctx.waitForSignal(poked));
+  const at = { namespace: NAMESPACE };
+  const call = which === 'open' ? ctx.serviceOperation(hold, at) : which === 'accepted' ? ctx.startServiceOperation(create, { ...at, args: [{ amount: 12 }] }) : ctx.startServiceOperation(missing, at);
+  call.ignore();
+  const ended = await ctx.cancellationScope(async () => {
+    try {
+      await call;
+      return 'accepted';
+    } catch (error) {
+      return error instanceof ServiceOperationFailure ? 'refused' : 'cancelled';
+    }
+  });
+  saw.set(ctx.workflowId, ended);
+  await ctx.sleep(1);
+}, { signals: [poked] });
+
+const callers = [caller, starter, waiter, shielded];
 
 describe('service operations', { skip }, () => {
   before(async () => {
@@ -161,5 +181,27 @@ describe('service operations', { skip }, () => {
         });
       });
     });
+
+    for (const [which, ended] of [['accepted', 'accepted'], ['refused', 'refused'], ['open', 'cancelled']] as const) {
+      test(`a call that a scope sends ahead, ${which}, and the run's cancellation, with a cache of ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
+        const taskQueue = unique('services');
+        const { failed, logger } = failedTasks();
+        await withWorker({ namespace: NAMESPACE, taskQueue: QUEUE, workflows: targets }, async () => {
+          await withWorker({ taskQueue, workflows: callers, stickyCacheSize, logger }, async () => {
+            const handle = await client().start(shielded, { workflowId: taskQueue, taskQueue, args: [which] });
+            const recorded = async () => await history(handle.workflowId, handle.runId as string);
+            await eventually(async () => (eventTypes(await recorded()).includes('SignalWaitOpened') ? true : undefined));
+            await handle.cancel('enough');
+            await handle.signal(poked, 'go on');
+            await handle.result({ timeoutMs: 20_000 }).catch(() => undefined);
+            const events = await recorded();
+            const live = saw.get(taskQueue);
+            assert.deepEqual([(await handle.describe()).status, live, failed], ['cancelled', ended, []], eventTypes(events).join(' '));
+            const replayed = await replay(shielded, events);
+            assert.deepEqual([replayed.outcome !== 'nondeterminism', saw.get(taskQueue)], [true, live], JSON.stringify(replayed));
+          });
+        });
+      });
+    }
   }
 });

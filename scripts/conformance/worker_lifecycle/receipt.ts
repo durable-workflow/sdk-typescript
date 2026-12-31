@@ -11,11 +11,11 @@ export const CORPUS_COMMIT = 'f0f484a603187f6898be946b3694e9ff6a342815';
 export const LIFECYCLE_FIXTURE_SHA256 = '22ccc7cb685e8a329e386f491cb2502c4a99806dedb7b64409a83d3c60b85897';
 export const FAILURE_FIXTURE_SHA256 = '20d4d01945448d890cac9a6761251fd304ef3fc2e095200396300bf83cb3780b';
 
-/** Native Server 3.81.0, the image index CI runs. */
+/** Native Server 3.82.0, the image index CI runs. */
 export const RUNTIME = Object.freeze({
   name: 'durable-workflow/server',
-  version: '3.81.0',
-  sha256: '8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19',
+  version: '3.82.0',
+  sha256: '702fee9ca408b63f3946654f71b8239bb55de9af6f39e6bb9a1e5db2914d9d2e',
 });
 
 export const RECEIPT_SCHEMA = 'durable-workflow.worker-lifecycle-receipts/v1';
@@ -413,19 +413,12 @@ export interface SdkIdentity {
   source_revision: string;
   tarball_sha256: string;
   installed_sha256: string;
-  /** `npm` when install.sh fetched the published registry tarball. */
-  registry?: 'npm';
-  /** The registry tarball's SHA-512 integrity, for a registry install. */
-  integrity?: string;
 }
 
 /** Assembles the shared receipt from the install identity and the cells, refusing a mismatched matrix. */
 export function assembleReceipt(identity: SdkIdentity, cases: Record<string, unknown>, matrix: readonly string[]): Record<string, unknown> {
   if (!/^[0-9a-f]{40}$/.test(identity.source_revision) || !/^[0-9a-f]{64}$/.test(identity.tarball_sha256) || !/^[0-9a-f]{64}$/.test(identity.installed_sha256)) {
     throw new Error('the SDK identity needs a 40-character commit and SHA-256 digests');
-  }
-  if (identity.registry !== undefined && (identity.registry !== 'npm' || !/^\d+\.\d+\.\d+$/.test(identity.version) || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(identity.integrity ?? ''))) {
-    throw new Error('a registry install needs an npm release version and its SHA-512 integrity');
   }
   const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : Number(a > b));
   const names = Object.keys(cases).sort(byCodeUnit);
@@ -438,11 +431,10 @@ export function assembleReceipt(identity: SdkIdentity, cases: Record<string, unk
   }
   return {
     schema: RECEIPT_SCHEMA,
-    // A published release is named by its npm version; a packed checkout by
-    // the commit it was built from.
+    // Named by the commit it was built from.
     sdk: {
       name: '@durable-workflow/sdk',
-      version: identity.registry === 'npm' ? identity.version : `source-${identity.source_revision}`,
+      version: `source-${identity.source_revision}`,
       sha256: identity.tarball_sha256,
     },
     sdk_build: identity,

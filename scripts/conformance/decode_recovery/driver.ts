@@ -493,7 +493,7 @@ async function runCase(spec: CaseSpec): Promise<CaseReport> {
       });
     }
     const activityWorker = () =>
-      start(new Worker({ ...workerOptions(`${queue}-activities`, 'activities', 'bigint'), activities: [produced], ...(external ? { externalPayloads: { offload: true } } : {}) }));
+      start(new Worker({ ...workerOptions(`${queue}-activities`, 'activities', 'bigint'), activities: [produced] }));
     if (spec.kind === 'activity') {
       auxiliary.push(activityWorker());
     }

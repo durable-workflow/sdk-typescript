@@ -131,14 +131,14 @@ describe('A scope that opens while a wait is open', () => {
     }
   });
 
-  test('a step that ends the task is still refused, without a version', async () => {
+  test('a signal to another workflow goes into the checkpoint', async () => {
     const definition = defineWorkflow('test.behind-continue', async (ctx) => {
       const waiting = ctx.waitForSignal(approve);
       ctx.signalExternalWorkflow('other', approve).ignore();
       await ctx.cancellationScope((scope) => scope.activity(prepare));
       await waiting;
-    });
+    }, { signals: [approve] });
     const [first] = (await drive(definition, [], options({ routes: stubRoutes() }))).results;
-    assert.ok(first?.outcome === 'refused' && /after signal_external_workflow .*cannot carry signal_external_workflow\. Open/.test(first.refusal.message), JSON.stringify(first));
+    assert.deepEqual(names(first?.steps ?? []), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
   });
 });

@@ -314,7 +314,7 @@ describe('local activities in workflow tasks', () => {
         }
       });
       const commands = server.calls('/complete').flatMap((call) => call.body['commands'] as Record<string, unknown>[]);
-      return { started, commands: commands.map((command) => [command['type'], command['outcome']].filter((part) => part !== undefined).join(' ')), failed: server.calls('/fail').length };
+      return { started, commands: commands.map((command) => [command['type'], command['outcome']].filter((part) => part !== undefined).join(' ')), failed: server.calls('/fail').length, renewals: server.calls(`/worker/workflow-tasks/wt-${name}-1/heartbeat`).length };
     };
     const stopped = (signal: AbortSignal, error: () => unknown): Promise<string> =>
       new Promise((_resolve, reject) => {
@@ -330,7 +330,7 @@ describe('local activities in workflow tasks', () => {
         await ctx.localActivity(charge, 'a');
         await ctx.sleep(60);
       };
-      const sent = await cancelledAfter('ends', 1, body, async (signal, value) => {
+      const { renewals: _, ...sent } = await cancelledAfter('ends', 1, body, async (signal, value) => {
         await new Promise((resolve) => signal.addEventListener('abort', resolve));
         assert.ok(signal.reason instanceof ActivityStopped && signal.reason.reason === 'cancelled');
         return value;
@@ -339,7 +339,7 @@ describe('local activities in workflow tasks', () => {
     });
 
     test('an activity that fails for another reason keeps its failure', async () => {
-      const sent = await cancelledAfter('fails', 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => new Error('card declined')));
+      const { renewals: _, ...sent } = await cancelledAfter('fails', 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => new Error('card declined')));
       assert.deepEqual(sent, { started: 1, commands: ['record_local_activity failed'], failed: 0 });
     });
 
@@ -350,18 +350,18 @@ describe('local activities in workflow tasks', () => {
     };
     for (const [index, [name, reason]] of Object.entries(reasons).entries()) {
       test(`an activity that stops with ${name} has no outcome, and the task is given back`, async () => {
-        const sent = await cancelledAfter(`stops-${index}`, 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => reason(signal)));
+        const { renewals: _, ...sent } = await cancelledAfter(`stops-${index}`, 1, (ctx) => ctx.localActivity(charge, 'a'), (signal) => stopped(signal, () => reason(signal)));
         assert.deepEqual(sent, { started: 1, commands: [], failed: 1 });
       });
     }
 
     test('the next activity does not start, and the task sends the outcomes it has', async () => {
-      const sent = await cancelledAfter('next', 1, twice, async (_signal, value) => value);
+      const { renewals: _, ...sent } = await cancelledAfter('next', 1, twice, async (_signal, value) => value);
       assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
     });
 
     test('an activity that stops leaves the outcomes before it', async () => {
-      const sent = await cancelledAfter('second', 2, twice, (signal, value) => (value === 'a' ? Promise.resolve(value) : stopped(signal, () => signal.reason)));
+      const { renewals: _, ...sent } = await cancelledAfter('second', 2, twice, (signal, value) => (value === 'a' ? Promise.resolve(value) : stopped(signal, () => signal.reason)));
       assert.deepEqual(sent, { started: 2, commands: ['record_local_activity completed'], failed: 0 });
     });
 
@@ -370,13 +370,24 @@ describe('local activities in workflow tasks', () => {
         await ctx.sideEffect(() => 1);
         return ctx.localActivity(charge, 'a');
       };
-      const sent = await cancelledAfter('side-effect', 0, body, async (_signal, value) => value);
+      const { renewals: _, ...sent } = await cancelledAfter('side-effect', 0, body, async (_signal, value) => value);
       assert.deepEqual(sent, { started: 0, commands: ['record_side_effect'], failed: 0 });
+    });
+
+    test('an activity in a shield goes on, and so do the renewals of its lease', async () => {
+      const { renewals, ...sent } = await cancelledAfter('shielded', 1, (ctx) => ctx.cancellationShield(() => ctx.localActivity(charge, 'a')), async (signal, value) => {
+        await new Promise((resolve) => setTimeout(resolve, 3_500));
+        assert.equal(signal.aborted, false);
+        return value;
+      });
+      assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
+      // One before the start, one each second, and one before the report.
+      assert.ok(renewals >= 5, `${renewals} renewals`);
     });
 
     test('there is no further attempt', async () => {
       const body = (ctx: WorkflowContext) => ctx.localActivity(withActivityOptions(charge, { retryPolicy: { maxAttempts: 5, backoffSeconds: [60] } }), 'a');
-      const sent = await cancelledAfter('retry', 1, body, () => Promise.reject(new Error('busy')));
+      const { renewals: _, ...sent } = await cancelledAfter('retry', 1, body, () => Promise.reject(new Error('busy')));
       assert.deepEqual(sent, { started: 1, commands: [], failed: 1 });
     });
   });
@@ -408,5 +419,28 @@ describe('local activities in workflow tasks', () => {
     assert.ok(reason instanceof ActivityStopped && reason.reason === 'worker_shutdown');
     assert.equal(server.calls('/complete').length, 0);
     assert.equal(server.calls('/fail').length, 0);
+  });
+
+  test('no attempt starts once the grace period is over', async () => {
+    const server = new FakeServer();
+    let started = false;
+    const definition = defineWorkflow('test.local.late', async (ctx) => ctx.localActivity(charge, 'x'));
+    const implementation = implementActivity(charge, async () => {
+      started = true;
+      return 'x';
+    });
+    const controller = new AbortController();
+    const answerLate: typeof server.fetch = async (input, init) => {
+      const response = await server.fetch(input, init);
+      if (input.endsWith('/wt-r10-1/heartbeat')) {
+        controller.abort();
+        await new Promise((resolve) => setTimeout(resolve, 100)); // longer than the grace period
+      }
+      return response;
+    };
+    server.workflowTasks.push(startTask('r10', 'test.local.late'));
+    await worker(server, { workflows: [definition], activities: [implementation], activityShutdownGraceMs: 20, fetch: answerLate }).run({ signal: controller.signal });
+    assert.equal(started, false);
+    assert.equal(server.calls('/complete').length, 0);
   });
 });

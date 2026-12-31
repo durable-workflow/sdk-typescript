@@ -50,7 +50,7 @@ export function streamName(name: unknown): string {
   return name;
 }
 
-/** The wire form of the items of one append. */
+/** The items of one append, checked, with their values as they were given. */
 export function streamItems(items: unknown): Record<string, unknown>[] {
   if (!Array.isArray(items)) {
     throw new TypeError('an append to a workflow stream takes a list of items');
@@ -59,15 +59,20 @@ export function streamItems(items: unknown): Record<string, unknown>[] {
     if (item === null || typeof item !== 'object' || !('payload' in item)) {
       throw new TypeError(`workflow stream item ${index} is an object with a payload`);
     }
-    const wire: Record<string, unknown> = { payload: toEnvelope(item.payload ?? null), payload_codec: 'avro' };
+    const checked: Record<string, unknown> = { payload: item.payload ?? null };
     if (item.itemType !== undefined) {
-      wire['item_type'] = limited('itemType', item.itemType, MAX_ITEM_TYPE_BYTES);
+      checked['item_type'] = limited('itemType', item.itemType, MAX_ITEM_TYPE_BYTES);
     }
     if (item.contentType !== undefined) {
-      wire['content_type'] = limited('contentType', item.contentType, MAX_TEXT_BYTES);
+      checked['content_type'] = limited('contentType', item.contentType, MAX_TEXT_BYTES);
     }
-    return wire;
+    return checked;
   });
+}
+
+/** The wire form of an item from {@link streamItems}. */
+export function encodeStreamItem(item: Record<string, unknown>): Record<string, unknown> {
+  return { ...item, payload: toEnvelope(item['payload']), payload_codec: 'avro' };
 }
 
 /** The wire fields of an append's options. */

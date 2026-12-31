@@ -68,8 +68,8 @@ from durable-workflow/.github at `corpus_revision`, the commit pinned in
 `run.sh`. `corpus_set.py fetch` refuses the set unless its manifest names
 the tarball SHA-256 the registry serves and the `vVERSION` tag commit, and
 every export and the control match the manifest's digests. The set can come
-from an older Native image. Move `corpus_revision` to the commit that retained the predecessor's
-set before each release.
+from an older Native image. After each release, move
+`corpus_revision` to the commit that retained its set.
 
 `run.sh` also names the Server that the predecessor was published with,
 `predecessor_image_index`. After a release, set it to the current one. Then:
@@ -88,13 +88,6 @@ set before each release.
   predecessor replays the release's exports and control offline, and completes
   runs that the release wrote. A newer Server gives no tasks to a worker of
   the older SDK, so otherwise there is no way back.
-
-- **staged patch**: the predecessor starts one run on the old branch of a staged
-  patch and one on the new branch, on a Server with
-  `DW_WORKFLOW_TURN_ENROLLMENT=true`. The release completes both on their
-  branches and replays them offline. If both releases need the same Server, the
-  other direction runs too. The shared set has no such case, so the driver
-  checks it and `report.json` doesn't list it; a failure ends the comparison.
 
 `corpus_set.py compare` requires the commands of each resumed run from the
 checkpoint on, and its terminal result, to equal the producer's: the
@@ -127,12 +120,3 @@ The `Release candidate` workflow (`.github/workflows/release-candidate.yml`)
 runs this on `main` and turns a passing run into the candidate receipt that
 `release.yml` requires before it publishes; the steps are under
 [Releasing](../../../docs/design/packaging.md#releasing).
-
-## Receipts
-
-`conformance/receipts/<version>/release-replay` holds the newest release's
-install identity, its predecessor's identity, the set manifest, both reorder
-reports and `comparison.json`, the release comparison report. Its `candidate/`
-directory holds the receipt that the release candidate run produced before the
-tag. The receipts of a new release take the place of its predecessor's, which
-stay in the history of this repository.

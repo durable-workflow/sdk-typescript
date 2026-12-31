@@ -32,14 +32,14 @@ set -euo pipefail
 umask 077
 
 # The Server that the release needs, and the one that the predecessor was published with.
-native_version=3.81.0
-image_index=sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19
-predecessor_native_version=3.79.0
-predecessor_image_index=sha256:42393ce6e002282a0b77a548f76b19d808958965d630a72533511bfd454f419f
+native_version=3.82.0
+image_index=sha256:702fee9ca408b63f3946654f71b8239bb55de9af6f39e6bb9a1e5db2914d9d2e
+predecessor_native_version=3.81.0
+predecessor_image_index=sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19
 image=ghcr.io/durable-workflow/server@$image_index
 predecessor_image=ghcr.io/durable-workflow/server@$predecessor_image_index
 # The durable-workflow/.github commit that holds the predecessor's retained set.
-corpus_revision=63cb22734c1188233913f41d4a7a6b0b700f155e
+corpus_revision=841738759ce1a4312a9fde51ff913ca83617f39b
 corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revision/conformance/cross-release-replay"
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results
@@ -112,12 +112,11 @@ if [[ -n "$predecessor" ]]; then
     python3 -I "$here/corpus_set.py" fetch "$corpus" "$out/.corpus" "$out/predecessor-identity.json"
 fi
 
-# start_native DATABASE IMAGE [ENROLLMENT]: ENROLLMENT is true for staged patches.
+# start_native DATABASE IMAGE
 start_native() {
     docker run -d --rm --init --name "$container" --user "$(id -u):$(id -g)" \
         --memory 2g --cpus 2 -p 127.0.0.1::8080 -v "$data:/data" \
-        -e DB_CONNECTION=sqlite -e "DB_DATABASE=/data/$1" -e DW_AUTH_TOKEN \
-        -e "DW_WORKFLOW_TURN_ENROLLMENT=${3:-false}" "$2" >/dev/null
+        -e DB_CONNECTION=sqlite -e "DB_DATABASE=/data/$1" -e DW_AUTH_TOKEN "$2" >/dev/null
     # Plain HTTP stays on the loopback interface: the port is published on
     # 127.0.0.1 only.
     DW_ENDPOINT="http://$(docker port "$container" 8080/tcp | head -n 1)" # NOSONAR: loopback endpoint (127.0.0.1)
@@ -195,19 +194,6 @@ run_cases() {
     python3 -I "$here/corpus_set.py" confirm "$cases"
 }
 
-# run_staged WRITER READER DIR DATABASE BEFORE AFTER: WRITER starts a run on
-# each branch of a staged patch on the Server BEFORE, and READER completes
-# them on AFTER. The shared set has no such case, so the driver checks it.
-run_staged() {
-    mkdir -p "$3"
-    start_native "$4.sqlite" "$5" true
-    driver "$1" staged-write "$3"
-    stop_native
-    start_native "$4.sqlite" "$6" true
-    driver "$2" staged-resume "$3"
-    stop_native
-}
-
 run_cases "$version" "$version" "$out/cases" server
 
 if [[ -n "$predecessor" ]]; then
@@ -223,7 +209,6 @@ if [[ -n "$predecessor" ]]; then
     # an older Native, which records other events.
     run_cases "$predecessor" "$predecessor" "$out/compare/predecessor" predecessor "$predecessor_image" "$predecessor_image"
     run_cases "$predecessor" "$version" "$out/compare/upgrade" upgrade "$predecessor_image" "$image"
-    run_staged "$predecessor" "$version" "$out/compare/staged-upgrade" staged-upgrade "$predecessor_image" "$image"
     # The way back exists only if both releases need the same Server: a newer
     # one gives no tasks to a worker of the older SDK.
     if [[ "$image" == "$predecessor_image" ]]; then
@@ -232,7 +217,6 @@ if [[ -n "$predecessor" ]]; then
         done
         driver "$predecessor" mismatch-offline "$out/cases/$reorder/reordered.json" > "$out/compare/candidate-control-report.json"
         run_cases "$version" "$predecessor" "$out/compare/rollback" rollback
-        run_staged "$version" "$predecessor" "$out/compare/staged-rollback" staged-rollback "$image" "$image"
     fi
     python3 -I "$here/corpus_set.py" compare "$out" "$native_version" "$image_index" "$predecessor_native_version" "$predecessor_image_index"
     if [[ -n "$candidate" ]]; then

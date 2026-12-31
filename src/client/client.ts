@@ -5,7 +5,7 @@
 // can be bundled for edge runtimes. Arguments are encoded and results decoded
 // with the Avro codec; callers only see values. Results stored by reference
 // are fetched and verified before they are decoded, and large inputs are
-// stored by reference when `externalPayloads` turns offloading on.
+// stored by reference in a namespace with external storage.
 
 import { CONSOLE_LOGGER, type Logger } from '../logger.ts';
 import { randomUUID } from '../random.ts';
@@ -61,11 +61,10 @@ export interface ClientOptions extends TransportOptions {
   longs?: LongDecoding;
   /**
    * External payload storage. Results, query answers and update answers
-   * stored by reference are always fetched and verified. With `offload` or
-   * `thresholdBytes`, the inputs of `start`, `signalWithStart`, signals,
-   * queries and updates follow the namespace storage policy and large ones
-   * are stored by reference. Keep the setting the same across retries of one
-   * keyed command.
+   * stored by reference are always fetched and verified. Large inputs of
+   * `start`, `signalWithStart`, signals, queries and updates are stored by
+   * reference if the namespace has external storage. Keep the threshold the
+   * same across retries of one keyed command.
    */
   externalPayloads?: ExternalPayloadOptions;
   /**
