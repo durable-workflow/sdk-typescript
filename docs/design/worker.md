@@ -119,6 +119,13 @@ Decoding failures:
   update history records as failed, fails as `update_argument_decode_failed`
   before its handler runs; replaying an update history records as applied
   fails the task at its `UpdateAccepted` instead;
+- a signal is the exception: if its arguments can't be read when it is applied,
+  the task reports `invalid_signal_arguments` with the `sequence` of its
+  `SignalReceived`. The Server rejects the signal, and the run goes on without
+  it. Replay leaves out what `withdrawn_history_sequences` lists
+  (`withoutWithdrawn`). Once a step is recorded behind the signal, or if the
+  value is only a too large integer (`unsafe_integer`), it is
+  `payload_type_mismatch` as above;
 - in an activity, they fail the attempt as non-retryable `ActivityCodecError`
   with `kind: decode_failure`, as Go does;
 - an external payload that cannot be fetched or verified fails a workflow

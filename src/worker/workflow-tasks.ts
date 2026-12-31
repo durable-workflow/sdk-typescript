@@ -9,7 +9,7 @@ import { type ChangedArguments, changedPaths, changedStep } from '../workflow/ar
 import { provedStart } from '../workflow/clock.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
 import { HistoryPayloadError, type RefusalKind, WorkflowShapeError } from '../workflow/errors.ts';
-import type { HistoryEvent } from '../workflow/protocol.ts';
+import { type HistoryEvent, isRecordEvent } from '../workflow/protocol.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import { TERMINAL_RUN_STATUSES } from '../workflow/sticky.ts';
 import { registrationLost, undelivered } from './answers.ts';
@@ -81,6 +81,28 @@ function claimLost(error: unknown): boolean {
 /** Whether a refused completion means that the task isn't this worker's to report: another claim holds it, or it's already settled. */
 function taskSettled(error: ServerError): boolean {
   return claimLost(error) || registrationLost(error) || error.reason === 'task_not_leased' || error.reason === 'conflicting_completion';
+}
+
+/**
+ * What a task reports for a signal that it can't read. The Server then takes
+ * the signal back, and the run goes on without it. Null if `error` is about
+ * something else, or the workflow has recorded a step since it took the signal.
+ * A signal with a large integer stays, too: a worker with `longs: 'bigint'` reads it.
+ */
+function unreadableSignal(error: HistoryPayloadError, events: readonly HistoryEvent[]): WorkflowTaskFault | null {
+  const { signal_id: id, signal_name: name } = events.find(({ sequence }) => sequence === error.sequence)?.payload ?? {};
+  const applied = events.findIndex(({ event_type: type, payload }) => type === 'SignalApplied' && payload['signal_id'] === id);
+  if (error.eventType !== 'SignalReceived' || error.code === 'unsafe_integer' || applied < 0 || events.slice(applied).some(isRecordEvent)) {
+    return null;
+  }
+  // Only this code's message never has a part of the value in it.
+  const why = error.code === 'payload_envelope_unsupported' && error.cause instanceof Error ? error.cause.message : error.code;
+  return {
+    type: 'InvalidSignalArguments',
+    message: `the arguments of the signal ${JSON.stringify(name)} (ID ${id}) can't be read: ${why}. The Server rejects the signal, and the run goes on without it`,
+    reason: 'invalid_signal_arguments',
+    sequence: error.sequence,
+  };
 }
 
 /** The failure of a task whose workflow code the SDK refuses. No kind is a reason for which the Server takes the run for one that cannot be replayed. */
@@ -400,7 +422,7 @@ export class WorkflowTasks {
       return { type: 'PayloadEncodeFailure', message: error.message, reason: 'payload_encode_failed' };
     }
     if (error instanceof HistoryPayloadError) {
-      return {
+      return unreadableSignal(error, events) ?? {
         type: 'PayloadDecodeFailure',
         message: `workflow history payload could not be decoded: ${error.code} in ${error.eventType} at history sequence ${error.sequence}`,
         reason: 'payload_type_mismatch',

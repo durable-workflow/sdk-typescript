@@ -463,6 +463,16 @@ export const WAKE_EVENTS: ReadonlySet<string> = new Set([
   'ServiceCallCancelled',
 ]);
 
+/**
+ * The history without the events that no longer count. If a workflow couldn't
+ * read a signal, the Server rejects it and lists what went with it. Such an
+ * event keeps its place as a rejection, which replay passes over.
+ */
+export function withoutWithdrawn(events: HistoryEvent[]): HistoryEvent[] {
+  const gone = new Set(events.flatMap((event) => (event?.event_type === 'SignalRejected' ? ((event.payload['withdrawn_history_sequences'] as number[] | undefined) ?? []) : [])));
+  return gone.size === 0 ? events : events.map((event) => (gone.has(event.sequence) ? { ...event, event_type: 'SignalRejected', payload: {} } : event));
+}
+
 /** Events that carry no decision for the workflow. */
 export const INFORMATION_EVENTS: ReadonlySet<string> = new Set([
   // A scope delivery records its fences and receipts; the workflow observes

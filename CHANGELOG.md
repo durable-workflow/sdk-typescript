@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 - 2026-12-31
+
+This version needs Durable Workflow Server 3.83.0 or later. Update the Server first, then the workers.
 
 ### Fixed
 
@@ -69,6 +71,10 @@
   scope is still answered after the delivery, but the worker no longer keeps the task for it.
 - **A stopping worker starts no local activity after `activityShutdownGraceMs`.** One could still start if
   the time ended just before it, and its signal then never aborted.
+- **A signal with arguments that can't be read no longer stops the run.** The worker reports it, the
+  Server rejects the signal, and the run goes on as if it hadn't come. The worker logs a warning with
+  the signal's name and ID. This includes every encrypted signal, because this SDK doesn't
+  support encrypted payloads.
 
 ## 0.10.0 - 2026-12-30
 
