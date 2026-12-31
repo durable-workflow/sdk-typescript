@@ -107,7 +107,7 @@ async function validationOutcome(
 }
 
 /** The rejection a validator's verdict asks for, or null to approve the update. */
-function verdictFailure(verdict: ReturnType<WorkflowRun['validateUpdate']>, name: string): Record<string, unknown> | null {
+export function verdictFailure(verdict: ReturnType<WorkflowRun['validateUpdate']>, name: string): Record<string, unknown> | null {
   if (!verdict.found) {
     return validationWorkerFailure(`the workflow set no validator for update ${name}`);
   }

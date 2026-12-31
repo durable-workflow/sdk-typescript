@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- **`WorkflowUpdateFailedError` has `failureType`:** the type that the update's handler or validator failed
+  with. For a handler, it needs a Server after 3.83.0; until then it's `null`. `WorkflowTestEnvironment`
+  sets it for both.
+
 ### Changed
 
 - **Queries and update validators read a run's history by pages, as workflow tasks do.** If the worker

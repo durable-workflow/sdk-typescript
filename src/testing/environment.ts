@@ -6,6 +6,7 @@ import { decodeArguments, encodeArguments, fromEnvelope, toEnvelope } from '../t
 import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, type HeartbeatOptions, NoWorkerSessionError } from '../worker/activity.ts';
 import { DEFAULT_LIMITS, payloadRefusal } from '../transport/external-payload.ts';
 import { heartbeatReport, type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, resultTooLarge, type Settled, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
+import { verdictFailure } from '../worker/query-tasks.ts';
 import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
 import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
@@ -425,10 +426,10 @@ export class WorkflowTestEnvironment {
     const values = decodeArguments(encodeArguments(args));
     if (open.definition.updateValidators.includes(name)) {
       const verdict = await this.#replayed(open, (replayed) => replayed.validateUpdate(name, values));
-      const refusal = !verdict.found ? `the workflow set no validator for update ${name}` : (verdict.fault ?? (verdict.rejection === undefined ? null : failureReport(verdict.rejection).message));
+      const refusal = verdictFailure(verdict, name);
       if (refusal !== null) {
         this.#at(open).add('UpdateRejected', { update_name: name });
-        throw new WorkflowUpdateFailedError(open.workflowId, null, refusal, 'update_validator_rejected');
+        throw new WorkflowUpdateFailedError(open.workflowId, null, String(refusal['message']), 'update_validator_rejected', { failureType: (refusal['type'] as string | undefined) ?? null });
       }
     }
     const updateId = this.#at(open).update(name, values);
@@ -447,7 +448,7 @@ export class WorkflowTestEnvironment {
     await this.#settle();
     const payload = (completed() as HistoryEvent).payload;
     if (payload['failure_id'] !== undefined) {
-      throw new WorkflowUpdateFailedError(open.workflowId, updateId, String(payload['message']), null);
+      throw new WorkflowUpdateFailedError(open.workflowId, updateId, String(payload['message']), null, { failureType: String(payload['exception_type']) });
     }
     return fromEnvelope(payload['result'] ?? null);
   }

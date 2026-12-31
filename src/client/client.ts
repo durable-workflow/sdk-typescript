@@ -353,15 +353,24 @@ export class WorkflowUpdateFailedError extends Error {
   readonly updateId: string | null;
   /** The Server's rejection reason (for example `invalid_update_arguments`), when it sent one. */
   readonly reason: string | null;
+  /** The type that the handler or the validator failed with (an `ApplicationFailure` type or error name), or `null` when the Server names none. */
+  readonly failureType: string | null;
 
   /** `cause` is the Server's answer, a {@link ServerError}, when it refused the request itself. */
-  constructor(workflowId: string, updateId: string | null, message: string, reason: string | null, options: { runId?: string | null; cause?: unknown } = {}) {
+  constructor(
+    workflowId: string,
+    updateId: string | null,
+    message: string,
+    reason: string | null,
+    options: { runId?: string | null; failureType?: string | null; cause?: unknown } = {},
+  ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'WorkflowUpdateFailedError';
     this.workflowId = workflowId;
     this.runId = options.runId ?? null;
     this.updateId = updateId;
     this.reason = reason;
+    this.failureType = options.failureType ?? null;
   }
 }
 
@@ -1358,7 +1367,7 @@ export class WorkflowHandle<Result = unknown> {
   #updateFailure(answer: Record<string, unknown>, cause?: ServerError): WorkflowUpdateFailedError {
     const reason = text(answer['rejection_reason']) ?? text(answer['reason']);
     const message = text(answer['failure_message']) ?? text(answer['message']) ?? reason ?? 'the update failed';
-    return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason, { runId: text(answer['run_id']) ?? this.runId, cause });
+    return new WorkflowUpdateFailedError(this.workflowId, text(answer['update_id']), message, reason, { runId: text(answer['run_id']) ?? this.runId, failureType: text(answer['failure_type']), cause });
   }
 
   /**
