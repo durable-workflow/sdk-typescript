@@ -74,8 +74,7 @@ function workflowPages(task: WorkflowTask): HistoryPages {
 }
 
 /**
- * The history through the end of the claim. Refuses one that ends earlier or
- * has a gap: replaying it would run workflow code against a past the Server
+ * Refuses a history that ends before the claim does or has a gap: replaying it would run workflow code against a past the Server
  * never recorded.
  */
 function wholeHistory(events: HistoryEvent[], expectedLast: number | null): HistoryEvent[] {
@@ -85,7 +84,7 @@ function wholeHistory(events: HistoryEvent[], expectedLast: number | null): Hist
   if (!isContiguousHistory(events)) {
     throw new TransportError(READ_HISTORY, 'invalid_response', 'the workflow history has a gap');
   }
-  return expectedLast !== null && events.length > expectedLast ? events.slice(0, expectedLast) : events;
+  return events;
 }
 
 const READ_HISTORY = 'read workflow history';
@@ -131,12 +130,23 @@ export class WarmRuns {
     return this.#options.buildId ?? SDK_IDENTITY;
   }
 
-  /** Reads a claim's remaining history pages. */
-  async #page(task: HistoryTask, { path, claim }: HistoryPages, initial: HistoryEvent[], firstToken: string | null, fetchFirstPage = false): Promise<HistoryEvent[]> {
+  /**
+   * Reads a claim's remaining history pages, up to the claim's last event. A
+   * run can go on meanwhile, and the pages of a workflow task then do too.
+   */
+  async #page(
+    task: HistoryTask,
+    { path, claim }: HistoryPages,
+    initial: HistoryEvent[],
+    firstToken: string | null,
+    expectedLast: number | null,
+    fetchFirstPage = false,
+  ): Promise<HistoryEvent[]> {
+    const end = expectedLast ?? Number.POSITIVE_INFINITY;
     const events = [...initial];
     const seen = new Set<string>();
     let token = firstToken;
-    for (let first = fetchFirstPage; first || token !== null; first = false) {
+    for (let first = fetchFirstPage; first || (token !== null && (events.at(-1)?.sequence ?? 0) < end); first = false) {
       const body: Record<string, unknown> = { ...claim, registration_token: this.#worker.token() };
       if (token !== null) {
         if (seen.has(token)) {
@@ -160,7 +170,7 @@ export class WarmRuns {
       events.push(...(more as HistoryEvent[]));
       token = pageToken(page['next_history_page_token']);
     }
-    return events;
+    return events.filter((event) => event.sequence <= end);
   }
 
   /**
@@ -259,13 +269,13 @@ export class WarmRuns {
 
   /** The events after the ones that the worker keeps, or null if they don't fit. */
   async #suffix(task: HistoryTask, pages: HistoryPages, { initial, token, after, expectedLast }: HistoryClaim): Promise<HistoryEvent[] | null> {
-    const suffix = await this.#page(task, pages, initial, token);
+    const suffix = await this.#page(task, pages, initial, token, expectedLast);
     return isContiguousSuffix(suffix, after) && (expectedLast === null || after + suffix.length === expectedLast) ? suffix : null;
   }
 
   /** The task's whole history, without what the worker keeps. */
   async #whole(task: HistoryTask, pages: HistoryPages, { initial, token, after, expectedLast }: HistoryClaim): Promise<HistoryEvent[]> {
-    return after > 0 ? this.#refetch(task, pages, expectedLast) : wholeHistory(await this.#page(task, pages, initial, token), expectedLast);
+    return after > 0 ? this.#refetch(task, pages, expectedLast) : wholeHistory(await this.#page(task, pages, initial, token, expectedLast), expectedLast);
   }
 
   /**
@@ -288,7 +298,7 @@ export class WarmRuns {
 
   /** Refetches a task's entire history from sequence 1 after a sticky suffix miss. */
   async #refetch(task: HistoryTask, pages: HistoryPages, expectedLast: number | null): Promise<HistoryEvent[]> {
-    return wholeHistory(await this.#page(task, pages, [], null, true), expectedLast);
+    return wholeHistory(await this.#page(task, pages, [], null, expectedLast, true), expectedLast);
   }
 
   remember(task: WorkflowTask, run: WorkflowRun, rawHistory: readonly HistoryEvent[]): void {
