@@ -529,13 +529,12 @@ workflow is told next, in the first run as in a replay:
 child or a service call goes on. So if one still runs in a cancelled scope, the
 task first sends its steps, the request among them, and delivers. Then it ends the
 run (`#leftRunning()`). Workflow code hears nothing of that delivery, because
-it could start another step. `WorkflowTestEnvironment` doesn't do this yet if the
-task that ends the workflow also makes the request.
+it could start another step.
 
 Only the first run decides when to ask for a delivery, because a replay can't: it
 finds the delivery in history. The request can't contradict the replay, as the
 run takes the order from history again right after it. `WorkflowTestEnvironment`
-has no `recordedSince()`, because nothing happens beside a task there.
+records a task's routes when the task calls them, as a Server does.
 
 **An outcome recorded before the delivery.** Native refuses a delivery only at a
 wait that closed before the request. An activity, a timer or a child can

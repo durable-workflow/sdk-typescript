@@ -63,6 +63,9 @@ const HOPELESS_ATTEMPTS = 100;
 /** The commands that end a run without a failure. */
 const ENDS: ReadonlySet<string> = new Set(['complete_workflow', 'continue_as_new']);
 
+/** The commands that take no sequence. */
+const UNNUMBERED: ReadonlySet<string> = new Set(['complete_update', 'fail_update', 'resolve_condition_wait', 'cancel_selection_operation']);
+
 /** The longest delay `setTimeout` takes, in ms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -115,8 +118,6 @@ type Outcome =
 /** One run of a workflow and what is open in it. */
 class TestRun {
   readonly history: ServerHistory;
-  /** The delivery that waits for a child or an activity to stop. */
-  held: { readonly scopeId: string | null; readonly boundary: DeliveryBoundary } | null = null;
   readonly commands = new Map<number, Command>();
   readonly activities = new Map<number, Execution>();
   readonly children = new Map<number, ChildCall>();
@@ -673,16 +674,11 @@ export class WorkflowTestEnvironment {
     }
     accept(result);
     this.#at(run);
-    if (result.outcome === 'released') {
-      this.#prepareHeld(run);
-      this.#react(run);
-      return;
-    }
     history.nextRunId = `run-${this.#ids + 1}`;
     // A signal that arrived meanwhile gets a task before the workflow ends.
     const goesOn = history.signalWaits;
-    history.record(result.steps.filter((step) => !(goesOn && step.kind === 'command' && ENDS.has(step.command.type))).map((step) => this.#wire(run, step)));
-    this.#prepareHeld(run);
+    // What the task sent through its routes is recorded already.
+    history.record(result.steps.filter((step) => step.kind === 'command' && !(goesOn && ENDS.has(step.command.type))).map((step) => this.#wire(run, step)));
     this.#react(run);
   }
 
@@ -708,13 +704,22 @@ export class WorkflowTestEnvironment {
   }
 
   #routes(run: TestRun): WorkflowTaskRoutes {
-    const opened = run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length;
-    let scopes = opened;
+    const record = (step: Step): void => {
+      this.#at(run).record([this.#wire(run, step)]);
+    };
     return {
-      openScope: () => ({ scope_id: `scope-${++scopes}` }),
-      checkpoint: () => undefined,
+      openScope: (request) => {
+        const scope_id = `scope-${1 + run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length}`;
+        record({ kind: 'route', route: 'cancellation-scopes/open', scope_id, ...request });
+        return { scope_id };
+      },
+      checkpoint: ({ start_sequence, commands }) => {
+        let next = start_sequence;
+        record({ kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence, commands: commands.map((command) => ({ sequence: UNNUMBERED.has(command.type) ? null : next++, command })) });
+      },
       deliverScope: (request) => this.#deliverCancellation(run, request.scope_id, request),
       deliverRunCancellation: (request) => this.#deliverCancellation(run, null, request),
+      recordedSince: (known) => run.history.events.slice(known),
       runLocalActivity: (request, unrecorded) => {
         // As in a worker: a step that can't be sent fails the task before the activity runs.
         unrecorded.forEach((command) => toWireCommand(command));
@@ -726,7 +731,7 @@ export class WorkflowTestEnvironment {
   /**
    * Answers whether a cancellation can be delivered now. A child or an
    * activity whose policy says so is asked to stop, and the delivery waits
-   * until it has. What history gets for it is recorded after the task's steps.
+   * until it has.
    */
   #deliverCancellation(run: TestRun, scopeId: string | null, boundary: DeliveryBoundary): DeliveryAnswer {
     const waits = (command: Command): boolean => command['cancellation_policy'] === 'wait_cancellation_completed';
@@ -734,23 +739,14 @@ export class WorkflowTestEnvironment {
       const child = run.children.get(sequence);
       const activity = run.activities.get(sequence);
       if ((child !== undefined && !child.closed && child.run !== null && waits(child.command)) || (activity !== undefined && !activity.closed && activity.running && waits(activity.command))) {
-        run.held = { scopeId, boundary };
+        this.#at(run).prepareDelivery(scopeId, boundary);
         return { delivered: false };
       }
     }
-    if (scopeId !== null && this.#at(run).deliverPrepared(scopeId)) {
-      this.#react(run);
+    if (scopeId === null || !this.#at(run).deliverPrepared(scopeId)) {
+      this.#at(run).record([scopeId === null ? { kind: 'route', route: 'deliver-cancellation', ...boundary } : { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: scopeId, ...boundary }] as Step[]);
     }
     return { delivered: true };
-  }
-
-  /** Records what the delivery that this task had to leave did so far. */
-  #prepareHeld(run: TestRun): void {
-    if (run.held !== null) {
-      const { scopeId, boundary } = run.held;
-      run.held = null;
-      this.#at(run).prepareDelivery(scopeId, boundary);
-    }
   }
 
   /** What a delivery does to one step in its boundary. True if nothing is left to record for it. */

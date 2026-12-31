@@ -590,6 +590,124 @@
    "WorkflowCompleted"
   ]
  },
+ "a scope with a child is cancelled, and the workflow returns": {
+  "end": {
+   "result": "returns"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "TimerFired",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "CancellationScopeDeliveryPrepared",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "WorkflowCompleted"
+  ],
+  "child": {
+   "end": {
+    "error": {
+     "name": "WorkflowClosedError",
+     "message": "workflow ID closed as cancelled (cancelled)",
+     "status": "cancelled",
+     "closedReason": "cancelled"
+    }
+   },
+   "events": [
+    "WorkflowStarted",
+    "SignalWaitOpened",
+    "CooperativeCancellationRequested",
+    "CooperativeCancellationDelivered",
+    "WorkflowCancelled"
+   ]
+  }
+ },
+ "a scope with a child is cancelled, and the workflow fails": {
+  "end": {
+   "error": {
+    "name": "WorkflowFailedError",
+    "message": "no more",
+    "failureType": "Over"
+   }
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "TimerFired",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "CancellationScopeDeliveryPrepared",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "WorkflowFailed"
+  ],
+  "child": {
+   "end": {
+    "error": {
+     "name": "WorkflowClosedError",
+     "message": "workflow ID closed as cancelled (cancelled)",
+     "status": "cancelled",
+     "closedReason": "cancelled"
+    }
+   },
+   "events": [
+    "WorkflowStarted",
+    "SignalWaitOpened",
+    "CooperativeCancellationRequested",
+    "CooperativeCancellationDelivered",
+    "WorkflowCancelled"
+   ]
+  }
+ },
+ "a scope with a child is cancelled, and the workflow returns behind a timer": {
+  "end": {
+   "result": "returns behind a timer"
+  },
+  "seen": null,
+  "events": [
+   "WorkflowStarted",
+   "CancellationScopeOpened",
+   "ChildWorkflowScheduled",
+   "ChildRunStarted",
+   "TimerScheduled",
+   "TimerFired",
+   "CancellationScopeRequested",
+   "ScopeCancellationRequested",
+   "TimerScheduled",
+   "CancellationScopeDeliveryPrepared",
+   "ChildCancellationRequested",
+   "CancellationScopeDelivered",
+   "ChildRunCancelled",
+   "TimerFired",
+   "WorkflowCompleted"
+  ],
+  "child": {
+   "end": {
+    "error": {
+     "name": "WorkflowClosedError",
+     "message": "workflow ID closed as cancelled (cancelled)",
+     "status": "cancelled",
+     "closedReason": "cancelled"
+    }
+   },
+   "events": [
+    "WorkflowStarted",
+    "SignalWaitOpened",
+    "CooperativeCancellationRequested",
+    "CooperativeCancellationDelivered",
+    "WorkflowCancelled"
+   ]
+  }
+ },
  "the run is cancelled while it waits in a scope": {
   "end": {
    "error": {

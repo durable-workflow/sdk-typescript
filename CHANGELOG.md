@@ -13,6 +13,8 @@
 - **A child in a cancelled scope is always cancelled, also if the workflow then ends.** The child ran on
   if the workflow had left the scope and then ended right after `scope.cancel()`, or as soon as its last
   step had ended. A return, an error and continue-as-new all did this.
+- **`WorkflowTestEnvironment` shows that cancellation too,** because it now records a scope, a checkpoint
+  and a delivery while the task runs, as a Server does.
 
 ## 0.10.0 - 2026-12-30
 
