@@ -54,7 +54,8 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   /**
    * When the lease was last renewed before or after a local activity. The
    * renewals while one runs don't count. So after a long one the worker always
-   * asks, and starts no other on a lost claim or in a cancelled run.
+   * asks, and starts no other on a lost claim or in a cancelled run. It also
+   * asks after a checkpoint, whose answer doesn't tell of a cancellation.
    */
   #renewedBetween = Number.NEGATIVE_INFINITY;
   /** The Server's refusal of a checkpoint. It then records the local activities in it and takes the task back. */
@@ -98,6 +99,7 @@ export class TaskRoutes implements WorkflowTaskRoutes {
       throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
     }
     this.#localActivities.recorded(this.#task.run_id, Number(answer['next_sequence']));
+    this.#renewedBetween = Number.NEGATIVE_INFINITY;
   }
 
   async deliverScope(request: Request<'deliverScope'>): Promise<DeliveryAnswer> {

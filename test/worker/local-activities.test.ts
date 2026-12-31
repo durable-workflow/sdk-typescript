@@ -473,6 +473,40 @@ describe('local activities in workflow tasks', () => {
       assert.equal(renewals, 1);
     });
 
+    test('the next activity does not start after a checkpoint, however short the time since the last renewal', async () => {
+      const server = new FakeServer();
+      const ran: string[] = [];
+      let cancelled = false;
+      server.handlers.set('/heartbeat', (_body, path) =>
+        path.startsWith('/worker/workflow-tasks/')
+          ? {
+              status: 200,
+              body: { renewed: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString(), ...(cancelled ? { cancellation_request: { request_id: 'cancel-1' } } : {}) },
+            }
+          : undefined,
+      );
+      server.handlers.set('/cancellation-scopes/checkpoint', (body) => {
+        cancelled = true;
+        return { status: 200, body: { checkpointed: true, next_sequence: Number(body['start_sequence']) + commandsOf(body).length } };
+      });
+      const definition = defineWorkflow('test.local.checkpoint', async (ctx) => {
+        for (const name of ['a', 'b', 'c']) {
+          await ctx.localActivity(charge, name);
+        }
+      });
+      const implementation = implementActivity(charge, async (_ctx, name) => {
+        ran.push(name);
+        return name.repeat(1_500_000);
+      });
+      server.workflowTasks.push(startTask('r7c', 'test.local.checkpoint'));
+      await running(worker(server, { workflows: [definition], activities: [implementation] }), async () => {
+        await server.until('/fail'); // nothing is left to record, so the worker gives the task back
+      });
+      assert.equal(server.calls('/cancellation-scopes/checkpoint').length, 1);
+      assert.deepEqual(ran, ['a', 'b']);
+      assert.equal(server.calls('/complete').length, 0);
+    });
+
     test('an activity that stops leaves the outcomes before it', async () => {
       const { renewals: _, ...sent } = await cancelledAfter('second', 2, twice, (signal, value) => (value === 'a' ? Promise.resolve(value) : stopped(signal, () => signal.reason)));
       assert.deepEqual(sent, { started: 2, commands: ['record_local_activity completed'], failed: 0 });
