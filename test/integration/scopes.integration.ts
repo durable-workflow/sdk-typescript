@@ -253,6 +253,44 @@ describe('cancellation scopes against a real Native Server', { skip }, () => {
     assert.equal(await replayRecorded(atWaitedActivity as never, events), 'completed');
   });
 
+  test('runs that wait for an activity to stop leave the worker its workflow task slots', { timeout: 120_000 }, async () => {
+    // One more than a worker with default settings has.
+    const held = 5;
+    const taskQueue = unique('ts-it-scopes');
+    let release = false;
+    const stubborn = implementActivity(slow, async (context, label) => {
+      while (!release) {
+        await context.heartbeat();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (context.signal.aborted) {
+        throw context.signal.reason;
+      }
+      return `${label}:finished`;
+    });
+    const other = defineWorkflow('it.scopes.other', async (ctx) => ctx.activity(quick, 'other'));
+    await withWorker({ taskQueue, workflows: [atWaitedActivity, other], activities: [activities[0] as (typeof activities)[number], stubborn] }, async () => {
+      await registered(taskQueue);
+      const ids = Array.from({ length: held }, () => unique('held'));
+      const runs = await Promise.all(ids.map((workflowId) => client().start(atWaitedActivity, { workflowId, taskQueue })));
+      const having = async (type: string): Promise<number> => (await Promise.all(ids.map(eventTypes))).filter((types) => types.includes(type)).length;
+      await eventually(async () => ((await having('ActivityStarted')) === held ? true : undefined));
+      await Promise.all(runs.map((run) => run.signal(stop)));
+      await eventually(async () => ((await having('CancellationScopeDeliveryPrepared')) >= held - 1 ? true : undefined));
+      const free = await client().start(other, { workflowId: unique('other'), taskQueue });
+      // The Server waits 30 seconds for the activities.
+      try {
+        assert.equal(await free.result({ signal: AbortSignal.timeout(10_000) }), 'other:done');
+        assert.equal(await having('CancellationScopeDelivered'), 0);
+      } finally {
+        release = true;
+      }
+      for (const run of runs) {
+        assert.deepEqual(await run.result({ signal: AbortSignal.timeout(60_000) }), { inScope: 'cancelled:stop signal', cleanup: 'cleanup:done' });
+      }
+    });
+  });
+
   test('a scoped try_cancel child receives a cooperative cancellation', async () => {
     const { result, events } = await runScoped(atChild as never, 'ChildRunStarted', [childWorkflow as never]);
     assert.deepEqual(result, { inScope: 'cancelled:stop signal', cleanup: 'cleanup:done' });

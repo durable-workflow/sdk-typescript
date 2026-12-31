@@ -44,6 +44,11 @@
     Its limit is 256 KB, with or without storage.
   - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
     `ServerError`.
+- **An activity that takes long to stop no longer keeps a workflow task slot busy.** When a cancelled
+  scope waited for such an activity, its workflow task held the slot for almost the whole lease. Four of
+  them held up every other run of a worker with default settings.
+- **An update that a cancelled scope leaves without an answer waits as long as the task's lease lasts,**
+  also if the worker's clock differs from the Server's.
 
 ## 0.10.0 - 2026-12-30
 

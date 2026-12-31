@@ -517,13 +517,14 @@ While the engine holds a workflow task it calls these routes on the task's
 claim (see [authoring-model.md](authoring-model.md#cancellation)):
 
 - `cancellation-scopes/checkpoint`, then `cancellation-scopes/open`;
-- `cancellation-scopes/prepare`, then `cancellation-scopes/deliver`. A
-  `cancellation_scope_activity_stop_not_acknowledged` answer is retried with
-  backoff until five seconds before the claim's `lease_expires_at` (25 s when
-  the task names none); a held delivery, or a 409
-  `cancellation_scope_child_completion_not_established`, ends the task with
-  no steps. The Server takes no task back that owes the answer to an update
-  (`update_not_answered`), so such a task repeats the request until then too;
+- `cancellation-scopes/prepare`, then `cancellation-scopes/deliver`. While an
+  activity of the scope has not stopped
+  (`cancellation_scope_activity_stop_not_acknowledged`) or a child has not
+  closed (409 `cancellation_scope_child_completion_not_established`), the task
+  ends with no steps, and the Server gives the run its next one when they have.
+  The Server takes no task back that owes the answer to an update
+  (`update_not_answered`), so such a task repeats the request with backoff
+  until its lease ends;
 - `deliver-cancellation` for the run's own cooperative cancellation. A
   `delivered: false` answer means Native released the claim, and nothing is
   reported.
