@@ -7394,9 +7394,10 @@ export class WorkflowContext {
    * A worker lost before the task completes runs the activity again, so it
    * must be idempotent, and it should be short: the workflow task holds its
    * lease until the activity finishes. The worker renews that lease, but not
-   * while the activity blocks the event loop, so move long computations to a
-   * worker thread. Use {@link WorkflowContext.activity} for long work. A
-   * failure or timeout rejects with an {@link ActivityFailure}.
+   * while the activity blocks the event loop. If it does so for longer than
+   * the lease, 60 seconds by default, it can run again on another worker. Use
+   * {@link WorkflowContext.activity} for such computations and for other long
+   * work. A failure or timeout rejects with an {@link ActivityFailure}.
    *
    * The options may not set a task queue, a schedule-to-start timeout or
    * cancellation policy `abandon`. With no timeout set, each attempt gets a
