@@ -7857,9 +7857,9 @@ export class WorkflowContext {
    */
   appendWorkflowStream(name: string, items: readonly WorkflowStreamItemInput[], options: WorkflowStreamAppendOptions = {}): void {
     const [stream_name, fields] = [streamName(name), streamAppendFields(options)];
-    const wire = streamItems(items);
-    for (let first = 0; first < wire.length; first += MAX_STREAM_ITEMS) {
-      emitStream(this, { operation: 'append', stream_name, items: wire.slice(first, first + MAX_STREAM_ITEMS), ...fields }, 'an append');
+    const checked = snapshot(streamItems(items));
+    for (let first = 0; first < checked.length; first += MAX_STREAM_ITEMS) {
+      emitStream(this, { operation: 'append', stream_name, items: checked.slice(first, first + MAX_STREAM_ITEMS), ...fields }, 'an append');
     }
   }
 
