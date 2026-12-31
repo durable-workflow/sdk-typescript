@@ -5,15 +5,12 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineWorkflow, type WorkflowContext, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineWorkflow, type WorkflowContext } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const step = defineActivity<[string], string>('test.step', { retryPolicy: { maxAttempts: 1 } });
 const child = defineWorkflow('test.child', async () => 'child');
-
-type Asked = Parameters<NonNullable<WorkflowTaskRoutes['deliverRunCancellation']>>[0];
 
 const waits: Record<string, { wait: (ctx: WorkflowContext) => PromiseLike<unknown>; whole: [string, number] }> = {
   allSettled: { wait: (ctx) => ctx.allSettled([ctx.activity(step, 'fails'), ctx.activity(step, 'a'), ctx.sleep(600)]), whole: ['parallel', 1] },
@@ -29,14 +26,6 @@ describe('a run cancelled after a member has failed', () => {
           const definition = defineWorkflow('test.after-failure', async (ctx) => {
             await wait(ctx);
           });
-          const asked: Asked[] = [];
-          const routes: WorkflowTaskRoutes = {
-            ...stubRoutes(),
-            deliverRunCancellation: (request) => {
-              asked.push(request);
-              return { delivered: true };
-            },
-          };
           const fails = (h: History): void => {
             if (name === 'any with a group') {
               h.add('ChildRunFailed', { sequence: 2, message: 'no' });
@@ -44,13 +33,13 @@ describe('a run cancelled after a member has failed', () => {
               h.fail(1, 'no');
             }
           };
-          const { results, history } = await drive(definition, failure === 'before' ? [fails, (h) => h.requestRunCancellation('stop')] : [(h) => h.requestRunCancellation('stop')], options({ routes }), mode);
+          const { results, history } = await drive(definition, failure === 'before' ? [fails, (h) => h.requestRunCancellation('stop')] : [(h) => h.requestRunCancellation('stop')], options(), mode);
           assert.equal(results.at(-1)?.outcome, 'failed', JSON.stringify(results));
-          assert.deepEqual(asked.map(({ call_kind, sequence }) => [call_kind, sequence]), [whole]);
+          assert.deepEqual(results.flatMap(({ steps }) => steps).flatMap((sent) => (sent.kind === 'route' && sent.route === 'deliver-cancellation' ? [[sent.call_kind, sent.sequence]] : [])), [whole]);
           assert.equal((await replay(definition, history.events)).outcome, 'failed');
           if (failure === 'after') {
             // The member fails while the task delivers, which can't know of it: history has the failure first.
-            const failed = await drive(definition, [fails], options({ routes }));
+            const failed = await drive(definition, [fails], options());
             const type = name === 'any with a group' ? 'ChildRunFailed' : 'ActivityFailed';
             const event = failed.history.events.find(({ event_type: other }) => other === type) as (typeof history.events)[number];
             const at = history.events.findIndex(({ event_type: other }) => other === 'CooperativeCancellationRequested') + 1;

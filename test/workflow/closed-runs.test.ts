@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineQuery, defineWorkflow, fromEnvelope, type HistoryEvent, type WorkflowDefinition, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { options } from './support.ts';
 
 const state = defineQuery<[], string>('state');
@@ -57,7 +56,7 @@ const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', '
 
 async function asked(workflowType: string, history: HistoryEvent[]): Promise<unknown> {
   const definition = definitions.get(workflowType) as WorkflowDefinition<readonly unknown[], unknown>;
-  const run = new WorkflowRun(definition, { ...options({ routes: stubRoutes() }), decodePayload: (payload) => fromEnvelope(payload) });
+  const run = new WorkflowRun(definition, { ...options(), decodePayload: (payload) => fromEnvelope(payload) });
   try {
     const result = await run.activate(history);
     assert.equal(result.outcome, 'open', JSON.stringify(result));

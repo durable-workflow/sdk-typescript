@@ -7,9 +7,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { type DurablePromise, defineActivity, defineWorkflow, fromEnvelope, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { options } from './support.ts';
+import { type DurablePromise, defineActivity, defineWorkflow, fromEnvelope, type HistoryEvent } from '../../src/index.ts';
+import { task } from './support.ts';
 
 const slow = defineActivity('g.slow', { startToCloseTimeout: 60, heartbeatTimeout: 20 });
 const clean = defineActivity('g.clean');
@@ -45,13 +44,8 @@ describe(`A run cancelled at a group with a child, recorded with SDK ${recording
       const definition = flow(members);
       const started = history.findIndex((event) => event.event_type === 'WorkflowStarted') + 1;
       for (let length = started; length <= history.length; length++) {
-        const run = new WorkflowRun(definition, { ...options({ routes: stubRoutes() }), decodePayload: (payload) => fromEnvelope(payload) });
-        try {
-          const result = await run.activate(structuredClone(history.slice(0, length)));
-          assert.ok(['open', 'failed', 'cancelled'].includes(result.outcome), `after ${String(length)} events: ${JSON.stringify(result)}`);
-        } finally {
-          run.dispose();
-        }
+        const result = await task(definition, history.slice(0, length), { decodePayload: (payload) => fromEnvelope(payload) });
+        assert.ok(['open', 'failed', 'cancelled'].includes(result.outcome), `after ${String(length)} events: ${JSON.stringify(result)}`);
       }
     });
   }

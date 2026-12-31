@@ -10,7 +10,9 @@ import { client, eventTypes, eventually, history, skip, unique, withWorker } fro
 
 const clean = defineActivity<[at: string], string>('it.overtaken.clean');
 const work = (taskQueue: string) => withActivityOptions(defineActivity<[], string>('it.overtaken.work'), { taskQueue });
+const log = defineActivity('it.overtaken.log');
 const arrive = defineSignal<[]>('arrive');
+const note = defineSignal('note');
 const child = defineWorkflow('it.overtaken.child', async (ctx) => {
   await ctx.sleep(3);
   return 'child';
@@ -20,6 +22,10 @@ interface Wait {
   run: (ctx: WorkflowContext, elsewhere: string) => PromiseLike<unknown>;
   /** The event that ends the wait. */
   ends: string;
+  /** A signal follows, and its handler starts a step. */
+  signal?: true;
+  /** The workflow has another step after the wait. */
+  goesOn?: true;
 }
 const waits: Record<string, Wait> = {
   'an activity': { run: (ctx, elsewhere) => ctx.activity(work(elsewhere)), ends: 'ActivityCompleted' },
@@ -29,16 +35,23 @@ const waits: Record<string, Wait> = {
   'all: activity and timer': { run: (ctx, elsewhere) => ctx.all([ctx.activity(work(elsewhere)), ctx.sleep(4)]), ends: 'TimerFired' },
   'race: activity and timer': { run: (ctx, elsewhere) => ctx.race({ work: ctx.activity(work(elsewhere)), timeout: ctx.sleep(600) }), ends: 'SelectionResolved' },
   'race: child and timer': { run: (ctx, taskQueue) => ctx.race({ work: ctx.child(child, { taskQueue }), timeout: ctx.sleep(600) }), ends: 'SelectionResolved' },
+  'a timer, then a signal': { run: (ctx) => ctx.sleep(4), ends: 'TimerFired', signal: true },
+  'a signal, then another': { run: (ctx) => ctx.waitForSignal(arrive), ends: 'SignalReceived', signal: true },
+  'a timer, then a signal, with a further step': { run: (ctx) => ctx.sleep(4), ends: 'TimerFired', signal: true, goesOn: true },
 };
 
 const flow = defineWorkflow(
   'it.overtaken.flow',
   async (ctx, kind: string, elsewhere: string) => {
     const wait = waits[kind] as Wait;
+    ctx.setSignalHandler(note, () => ctx.activity(log).ignore());
     let at = 'the wait';
     try {
       await wait.run(ctx, elsewhere);
       at = 'the next step';
+      if (wait.goesOn) {
+        await ctx.activity(log);
+      }
       return 'finished';
     } catch (error) {
       if (error instanceof CancelledError && error.scopeId === 'root') {
@@ -47,7 +60,7 @@ const flow = defineWorkflow(
       throw error;
     }
   },
-  { signals: [arrive] },
+  { signals: [arrive, note] },
 );
 
 describe('work that ends after the run was cancelled and before the cancellation is delivered', { skip }, () => {
@@ -65,6 +78,7 @@ describe('work that ends after the run was cancelled and before the cancellation
           cleanups.push(at);
           return 'clean';
         }),
+        implementActivity(log, () => undefined),
       ];
       const elsewhereActivities = [
         implementActivity(work(elsewhere), async () => {
@@ -82,10 +96,13 @@ describe('work that ends after the run was cancelled and before the cancellation
         });
         await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
         release();
-        if (kind === 'a signal') {
+        if (wait.ends === 'SignalReceived') {
           await handle.signal(arrive);
         }
         await eventually(async () => ((await types()).includes(wait.ends) ? true : undefined), 20_000);
+        if (wait.signal) {
+          await handle.signal(note);
+        }
         await withWorker({ taskQueue, workflows: [flow], activities, stickyCacheSize: 0 }, async () => {
           await assert.rejects(handle.result({ signal: AbortSignal.timeout(30_000) }));
           const all = await types();

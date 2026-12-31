@@ -7,10 +7,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineWorkflow, fromEnvelope, type HistoryEvent, replay, type Step, type WorkflowDefinition, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineWorkflow, fromEnvelope, type HistoryEvent, replay, type Step, type WorkflowDefinition, WorkflowRun } from '../../src/index.ts';
 import { overtaken } from './fixtures/overtaken/workflows.ts';
-import { drive, type History, options } from './support.ts';
+import { drive, History, task } from './support.ts';
 
 interface Recorded {
   workflow_type: string;
@@ -23,12 +22,7 @@ const recorded = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', '
 
 async function activate(run: Recorded, history = run.history): Promise<ActivationResult> {
   const definition = overtaken.get(run.workflow_type) as WorkflowDefinition<readonly unknown[], unknown>;
-  const activation = new WorkflowRun(definition, { ...options({ routes: stubRoutes(), input: run.args }), decodePayload: (payload) => fromEnvelope(payload) });
-  try {
-    return await activation.activate(history);
-  } finally {
-    activation.dispose();
-  }
+  return await task(definition, history, { input: run.args, decodePayload: (payload) => fromEnvelope(payload) });
 }
 
 /** The history as Server nodes with other clocks would record it: every time in an event moves by up to an hour. */
@@ -56,14 +50,15 @@ describe('A group member that finishes while the cancellation of its group is de
     test(`is seen by the task that delivers, ${name}`, async () => {
       const definition = overtaken.get(run.workflow_type) as WorkflowDefinition<readonly unknown[], unknown>;
       const known: number[] = [];
-      const routes = {
-        ...stubRoutes(),
+      const routes = new History().routes({
+        deliverScope: () => ({ delivered: true }),
+        deliverRunCancellation: () => ({ delivered: true }),
         recordedSince: (count: number) => {
           known.push(count);
           return run.history.slice(count, delivered);
         },
-      };
-      const activation = new WorkflowRun(definition, { ...options({ routes, input: run.args }), decodePayload: (payload) => fromEnvelope(payload) });
+      });
+      const activation = new WorkflowRun(definition, { routes, input: run.args, decodePayload: (payload) => fromEnvelope(payload) });
       try {
         const result = await activation.activate(run.history.slice(0, finished));
         assert.equal(result.outcome, 'open', JSON.stringify(result));
@@ -106,22 +101,12 @@ for (const mode of ['warm', 'cold'] as const) {
       const outcome = await (started as PromiseLike<string>).then(null, (error: unknown) => (error instanceof CancelledError ? 'cancelled too' : 'failed'));
       return [ended, outcome];
     }) as WorkflowDefinition<readonly unknown[], unknown>;
-    let history: History | undefined;
-    const events = (): HistoryEvent[] => (history as History).events;
-    const routes: WorkflowTaskRoutes = {
-      ...stubRoutes(),
-      deliverScope: (request) => {
-        (history as History).complete(2, 'done').record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...request } as Step]);
-        return { delivered: true };
-      },
-      recordedSince: (known: number) => events().slice(known),
-    };
+    const history = new History();
+    history.onDelivery = () => history.complete(2, 'done');
     const scopeId = (h: History): string => String(h.events.find(({ event_type }) => event_type === 'CancellationScopeOpened')?.payload['scope_id']);
-    const { results } = await drive(definition, [(h) => h.propagateScopeRequest(scopeId(h), 'root').fire(3)], options({ routes }), mode, (created) => {
-      history = created;
-    });
-    const again = await replay(definition, events());
-for (const result of [results.at(-1), again]) {
+    const { results } = await drive(definition, [(h) => h.propagateScopeRequest(scopeId(h), 'root').fire(3)], undefined, mode, undefined, history);
+    const again = await replay(definition, history.events);
+    for (const result of [results.at(-1), again]) {
       assert.deepEqual(result?.outcome === 'completed' ? result.result : result, ['cancelled', 'done']);
     }
   });

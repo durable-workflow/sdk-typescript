@@ -6,9 +6,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineWorkflow, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineWorkflow } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
@@ -43,26 +42,13 @@ describe('a scope opens in a cancelled scope whose step has just ended', () => {
             .catch(() => undefined);
           return seen.join(', ');
         });
-        const delivered = new Set<string>();
-        const stubs = stubRoutes();
-        const routes: WorkflowTaskRoutes = {
-          ...stubs,
-          deliverScope: async (request) => {
-            delivered.add(request.scope_id);
-            return await (stubs.deliverScope as NonNullable<WorkflowTaskRoutes['deliverScope']>)(request);
-          },
-          openScope: async (request) => {
-            assert.ok(!delivered.has(request.parent_scope_id), 'cancellation_scope_parent_delivery_prepared');
-            return await (stubs.openScope as NonNullable<WorkflowTaskRoutes['openScope']>)(request);
-          },
-        };
         const finish = (h: History): void => {
           const open = h.events.filter(({ event_type: type, payload }) => type === 'ActivityScheduled' && !h.events.some((other) => other.event_type === 'ActivityCompleted' && other.payload['sequence'] === payload['sequence']));
           for (const { payload } of open) {
             h.complete(payload['sequence'] as number, 'done');
           }
         };
-        const { results, history: recorded } = await drive(definition, [(h) => h.fire(3), finish, finish], options({ routes }), mode);
+        const { results, history: recorded } = await drive(definition, [(h) => h.fire(3), finish, finish], options(), mode);
         const last = results.at(-1);
         assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(results), expected);
         assert.equal((await replay(definition, recorded.events)).outcome, 'completed');

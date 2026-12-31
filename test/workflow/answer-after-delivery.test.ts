@@ -6,9 +6,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineSignal, defineUpdate, defineWorkflow, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, options } from './support.ts';
+import { CancelledError, defineActivity, defineSignal, defineUpdate, defineWorkflow, type WorkflowContext } from '../../src/index.ts';
+import { drive, task } from './support.ts';
 
 const add = defineUpdate<[number], number>('add');
 const never = defineSignal('never');
@@ -48,9 +47,7 @@ describe('a task that is offered again after it delivered a cancellation', () =>
         history.update('add', [5]);
         const start = history.handOut();
         const scopeId = history.events.find((event) => event.event_type === 'CancellationScopeOpened')?.payload['scope_id'] as string;
-        const run = new WorkflowRun(definition as never, options());
-        const first = await run.activate(structuredClone(history.events), start, stubRoutes());
-        run.dispose();
+        const first = await task(definition as never, history.events, {}, start);
         const recorded = first.steps.flatMap((step) => (step.kind === 'route' ? [step] : []));
         assert.deepEqual(
           recorded.map((step) => [step.route, step.route === 'cancellation-scopes/checkpoint' ? step.commands.map(({ command }) => [command.type, command['result']]) : null]),
@@ -62,9 +59,7 @@ describe('a task that is offered again after it delivered a cancellation', () =>
           history.requestRunCancellation('stop');
         }
         assert.ok(history.events.some((event) => event.event_type === 'CancellationScopeDelivered' && event.payload['scope_id'] === scopeId), history.events.map((event) => event.event_type).join(' '));
-        const again = new WorkflowRun(definition as never, options());
-        const second = await again.activate(structuredClone(history.events), undefined, stubRoutes());
-        again.dispose();
+        const second = await task(definition as never, history.events);
         assert.deepEqual(
           second.steps.map((step) => (step.kind === 'command' ? step.command['type'] : step.route)),
           ['schedule_activity'],

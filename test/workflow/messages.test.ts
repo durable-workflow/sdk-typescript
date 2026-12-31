@@ -21,7 +21,7 @@ import {
   type WorkflowDefinition,
   WorkflowRun,
 } from '../../src/index.ts';
-import { drive, History, options } from './support.ts';
+import { drive, History, options, task } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -447,12 +447,7 @@ describe('queries', () => {
 
 describe('refusals', () => {
   async function first(run: (ctx: Parameters<Definition['run']>[0]) => Promise<unknown>): Promise<ActivationResult> {
-    const workflow = new WorkflowRun(defineWorkflow('test.refusal', run) as Definition, options());
-    try {
-      return await workflow.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
-    } finally {
-      workflow.dispose();
-    }
+    return await task(defineWorkflow('test.refusal', run) as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
   }
 
   test('a side effect that returns a promise is refused', async () => {
@@ -519,7 +514,7 @@ describe('an outcome recorded while the task of a signal or an update runs', () 
   async function leased(kind: 'signal' | 'update'): Promise<{ run: WorkflowRun; history: History; claimed: ActivationResult }> {
     const history = new History();
     const run = new WorkflowRun(flagged as Definition, options());
-    history.record((await run.activate(history.events)).steps);
+    history.finish(await run.activate(history.events));
     if (kind === 'signal') {
       history.signal('approve', ['7']);
     } else {
@@ -533,9 +528,7 @@ describe('an outcome recorded while the task of a signal or an update runs', () 
 describe('undeclared signals', () => {
   async function assertRefusedUndeclared(definition: Definition, signal: RegExp): Promise<void> {
     const history = new History();
-    const run = new WorkflowRun(definition, options());
-    const result = await run.activate(history.events);
-    run.dispose();
+    const result = await task(definition, history.events);
     assert.equal(refusalKind(result), 'undeclared_signal');
     assert.deepEqual(result.steps, []);
     const message = result.outcome === 'refused' ? result.refusal.message : '';

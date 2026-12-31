@@ -5,10 +5,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { type ActivationResult, defineActivity, defineSignal, defineWorkflow, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { History, options } from './support.ts';
+import { drive, History } from './support.ts';
 
 const work = defineActivity<[], string>('test.work');
 const go = defineSignal<[]>('test.go');
@@ -30,44 +29,9 @@ for (const mode of ['warm', 'cold'] as const) {
     );
     const history = new History({ whole: true });
     const delivered: number[] = [];
-    let scopes = 0;
-    const routes: WorkflowTaskRoutes = {
-      ...stubRoutes(),
-      openScope: (request) => {
-        const scope_id = `scope-${++scopes}`;
-        history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id, ...request }]);
-        return { scope_id };
-      },
-      checkpoint: ({ start_sequence, commands }) => {
-        history.record([{ kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence, commands: commands.map((command, index) => ({ sequence: start_sequence + index, command })) }]);
-      },
-      deliverScope: ({ sequence, scope_id, call_kind }) => {
-        delivered.push(sequence);
-        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', scope_id, sequence, call_kind }]);
-      },
-      recordedSince: (known) => history.events.slice(known),
-    };
-    const results: ActivationResult[] = [];
-    let run = new WorkflowRun(definition, options());
-    try {
-      for (const signal of [null, go, go, on, null, 'done'] as const) {
-        if (signal === 'done') {
-          history.complete(history.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number, 'kept');
-        } else if (signal !== null) {
-          history.signal(signal.name);
-        }
-        if (mode === 'cold') {
-          run.dispose();
-          run = new WorkflowRun(definition, options());
-        }
-        const task = history.handOut();
-        const result = await run.activate(history.events.slice(), task, routes);
-        results.push(result);
-        history.record(result.steps.filter(({ kind }) => kind !== 'route'));
-      }
-    } finally {
-      run.dispose();
-    }
+    history.onDelivery = (_, sequence) => delivered.push(sequence);
+    const finish = (h: History): unknown => h.complete(h.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number, 'kept');
+    const { results } = await drive(definition, [(h) => h.signal(go.name), (h) => h.signal(go.name), (h) => h.signal(on.name), () => undefined, finish], undefined, mode, undefined, history);
     const last = results.at(-1);
     assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(results), 'kept, CancelledError');
     const ended = history.events.filter(({ event_type: type }) => type === 'SignalApplied').map(({ payload }) => payload['sequence']);

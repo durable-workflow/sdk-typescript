@@ -6,7 +6,6 @@ import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineUpdate, defineWorkflow, type ScopeContext, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 const child = defineWorkflow('test.child', async () => 'child');
@@ -68,29 +67,12 @@ describe('updates while a scope waits for its child to stop', () => {
     ] as Array<[string, string[], string[], number]>) {
       test(`${name}, ${mode}`, async () => {
         const history = new History({ whole: true });
-        let waits = true;
-        let asked: Parameters<NonNullable<WorkflowTaskRoutes['deliverScope']>>[0] | null = null;
-        const prepared = (h: History): void => {
-          if (asked !== null) {
-            h.prepareDelivery(asked.scope_id, asked);
-          }
-          asked = null;
-        };
+        history.holds = true;
         const ran: string[] = [];
-        let delivered = false;
-        const routes: WorkflowTaskRoutes = {
-          ...stubRoutes(),
+        const routes: Partial<WorkflowTaskRoutes> = {
           runLocalActivity: async () => {
-            ran.push(delivered ? 'after the delivery' : 'before it');
+            ran.push(history.holds ? 'before the delivery' : 'after it');
             return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
-          },
-          deliverScope: (request) => {
-            asked = waits ? request : null;
-            if (!waits) {
-              history.meanwhile = (h) => h.deliverPrepared(request.scope_id);
-            }
-            delivered = !waits;
-            return { delivered };
           },
         };
         const names = new Map<string, string>();
@@ -102,7 +84,6 @@ describe('updates while a scope waits for its child to stop', () => {
             (h) => h.fire(4),
             () => undefined, // this task asks for the delivery
             (h) => {
-              prepared(h);
               for (const each of arrive) {
                 if (each === 'bump') {
                   h.signal('bump');
@@ -113,8 +94,7 @@ describe('updates while a scope waits for its child to stop', () => {
             },
             (h) => {
               early = completed();
-              prepared(h);
-              waits = false;
+              h.holds = false;
               h.add('ChildRunCancelled', { sequence: 3 });
             },
             ...(arrive.includes('cancel') ? [] : [(h: History): void => void names.set(h.update('cancel'), 'cancel')]),
@@ -126,7 +106,7 @@ describe('updates while a scope waits for its child to stop', () => {
           history,
         );
         assert.deepEqual(early, answered);
-        assert.deepEqual(ran, arrive.includes('near') ? ['after the delivery'] : []);
+        assert.deepEqual(ran, arrive.includes('near') ? ['after it'] : []);
         const last = results.at(-1);
         assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(results), arrive.includes('cancel') ? calls : calls + 1);
         assert.equal(completed().length, names.size);

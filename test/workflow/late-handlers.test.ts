@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { History, options } from './support.ts';
+import { type ActivationResult, defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext } from '../../src/index.ts';
+import { History, task } from './support.ts';
 
 const work = defineActivity<[string], string>('work');
 const stop = defineSignal('stop');
@@ -47,12 +47,7 @@ describe('a handler that runs after the workflow has returned', () => {
       const history = new History({ whole: true });
       const activate = async (): Promise<ActivationResult> => {
         const start = history.handOut();
-        const run = new WorkflowRun(definition, options());
-        try {
-          return await run.activate(structuredClone(history.events), start);
-        } finally {
-          run.dispose();
-        }
+        return await task(definition, history.events, {}, start);
       };
       try {
         history.record((await activate()).steps);

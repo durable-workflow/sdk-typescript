@@ -7,10 +7,9 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, defineActivity, defineWorkflow, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineWorkflow } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { History, options } from './support.ts';
+import { drive, History } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
 
@@ -43,52 +42,15 @@ describe('a step starts in a scope whose cancellation was delivered just before'
           return seen.join(', ');
         });
         const history = new History({ whole: true });
-        let ended = false;
-        let scopes = 0;
-        const routes: WorkflowTaskRoutes = {
-          ...stubRoutes(),
-          openScope: (request) => {
-            const scope_id = `scope-${++scopes}`;
-            history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id, ...request }]);
-            return { scope_id };
-          },
-          checkpoint: ({ start_sequence, commands }) => {
-            history.record([{ kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence, commands: commands.map((command, index) => ({ sequence: start_sequence + index, command })) }]);
-          },
-          deliverScope: ({ sequence, scope_id, call_kind }) => {
-            const kept = history.events.findLast(({ event_type: type }) => type === 'ActivityScheduled');
-            assert.notEqual(kept?.payload['sequence'], sequence);
-            history.complete(kept?.payload['sequence'] as number, 'done');
-            ended = true;
-            history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', scope_id, sequence, call_kind }]);
-          },
-          recordedSince: (known) => history.events.slice(known),
+        history.onDelivery = (_, sequence) => {
+          const kept = history.events.findLast(({ event_type: type }) => type === 'ActivityScheduled');
+          assert.notEqual(kept?.payload['sequence'], sequence);
+          history.complete(kept?.payload['sequence'] as number, 'done');
         };
-        const results: ActivationResult[] = [];
-        let run = new WorkflowRun(definition, options());
-        try {
-          for (const ends of [null, 3, null, null, 'after', null] as const) {
-            if (ends === 3) {
-              history.fire(3);
-            } else if (ends === 'after') {
-              history.complete(history.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number, 'done');
-            }
-            if (mode === 'cold') {
-              run.dispose();
-              run = new WorkflowRun(definition, options());
-            }
-            const result = await run.activate(history.events.slice(), history.handOut(), routes);
-            results.push(result);
-            history.record(result.steps.filter(({ kind }) => kind !== 'route'));
-            if (run.closed) {
-              break;
-            }
-          }
-        } finally {
-          run.dispose();
-        }
+        const finish = (h: History): unknown => h.complete(h.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number, 'done');
+        const { results } = await drive(definition, [(h) => h.fire(3), () => undefined, finish], undefined, mode, undefined, history);
         const last = results.at(-1);
-        assert.ok(ended);
+        assert.ok(history.events.some(({ event_type: type }) => type === 'CancellationScopeDelivered'));
         assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(results), 'kept done, behind CancelledError, after done');
         const sent = history.events.filter(({ event_type: type }) => type === 'ActivityScheduled').length;
         assert.equal(sent, 3, 'left, kept and after');

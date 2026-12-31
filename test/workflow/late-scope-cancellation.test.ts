@@ -5,9 +5,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, History, options } from './support.ts';
+import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { drive, History, options, task } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
 const after = defineActivity<[], string>('test.after');
@@ -77,13 +76,8 @@ describe('A step that finishes between the request and the delivery of its scope
         assert.equal(delivery.operation_sequence ?? delivery.sequence, 2);
         assert.ok(!scheduled(history).includes('test.after'));
 
-        const replayed = new WorkflowRun(definition, options());
-        try {
-          const again = await replayed.activate(history.events);
-          assert.deepEqual([again.outcome, again.steps], ['completed', []], JSON.stringify(again));
-        } finally {
-          replayed.dispose();
-        }
+        const again = await task(definition, history.events);
+        assert.deepEqual([again.outcome, again.steps], ['completed', []], JSON.stringify(again));
       });
 
       test(`${name}, ${mode}: a run that already went on is cancelled at its next step`, async () => {
@@ -135,15 +129,8 @@ describe('A refused task that has opened a scope', () => {
 
   test('is refused again on its next attempt, not nondeterministic', async () => {
     const opened: unknown[] = [];
-    const attempt = async (history: History['events']) => {
-      const routes = stubRoutes();
-      const run = new WorkflowRun(refused, options({ routes: { ...routes, openScope: (request) => (opened.push(request.sequence), routes.openScope(request)) } }));
-      try {
-        return await run.activate(history);
-      } finally {
-        run.dispose();
-      }
-    };
+    const openScope: WorkflowTaskRoutes['openScope'] = (request) => (opened.push(request.sequence), { scope_id: 'scope-1' });
+    const attempt = async (history: History['events']) => await task(refused, history, options({ routes: { openScope } }));
     const history = new History();
     const first = await attempt(history.events);
     assert.ok(first.outcome === 'refused' && first.refusal.kind === 'ungrouped_concurrent_await', JSON.stringify(first));

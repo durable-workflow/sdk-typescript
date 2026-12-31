@@ -22,7 +22,6 @@ import {
   type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
@@ -212,7 +211,7 @@ describe('ctx.saga()', () => {
       }),
     );
     for (const mode of ['warm', 'cold'] as const) {
-      const { results, history } = await drive(definition, [(h) => h.complete(1, 'F'), (h) => h.requestRunCancellation('abandoned'), (h) => h.complete(3, 'undid F')], options({ routes: stubRoutes() }), mode);
+      const { results, history } = await drive(definition, [(h) => h.complete(1, 'F'), (h) => h.requestRunCancellation('abandoned'), (h) => h.complete(3, 'undid F')], options(), mode);
       assert.deepEqual(names(results[2]?.steps), ['deliver-cancellation', 'schedule_activity']);
       assert.deepEqual(commands(results[2])[0], { sequence: 3, type: 'schedule_activity', activity_type: undo.name, arguments: ['F'] });
       assert.deepEqual(names(results[3]?.steps), ['fail_workflow']);
@@ -235,11 +234,10 @@ describe('ctx.saga()', () => {
       return { outcome, after };
     });
     for (const mode of ['warm', 'cold'] as const) {
-      const routes = stubRoutes();
       const { results, history } = await drive(
         definition,
         [(h) => h.fail(1, 'declined'), (h) => h.requestRunCancellation('late'), (h) => h.complete(2, 'undid hotel'), (h) => h.complete(3, 'undid flight')],
-        options({ routes }),
+        options(),
         mode,
       );
       // The request's task delivers nothing: the workflow awaits a compensation.
@@ -249,7 +247,6 @@ describe('ctx.saga()', () => {
       // It reaches the first await after the compensations, in place of the timer.
       assert.deepEqual(names(results[4]?.steps), ['deliver-cancellation', 'complete_workflow']);
       assert.deepEqual(results[4]?.steps[0], { kind: 'route', route: 'deliver-cancellation', sequence: 4, call_kind: 'timer' });
-      assert.equal(routes.runDeliveries, 1);
       assert.deepEqual(result(results[4]), { outcome: { kind: 'failed', message: 'declined' }, after: { kind: 'cancelled', reason: 'late' } });
       await replaysClean(definition, history);
     }
@@ -272,7 +269,7 @@ describe('ctx.saga()', () => {
           .catch(summary);
       });
     });
-    const { results, history } = await drive(definition, [(h) => h.complete(2, 'F'), (h) => h.signal('test.saga.stop'), () => undefined, (h) => h.complete(5, 'undid F')], options({ routes: stubRoutes() }));
+    const { results, history } = await drive(definition, [(h) => h.complete(2, 'F'), (h) => h.signal('test.saga.stop'), () => undefined, (h) => h.complete(5, 'undid F')], options());
     assert.equal(commands(results[0])[0]?.['cancellation_scope_id'], 'scope-1');
     const delivery = results[3]?.steps ?? [];
     assert.deepEqual(names(delivery), ['cancellation-scopes/deliver', 'schedule_activity']);

@@ -4,14 +4,13 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History, options } from './support.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext } from '../../src/index.ts';
+import { drive, type History, options, task } from './support.ts';
 
 const work = defineActivity<[string], string>('work');
 const go = defineSignal('go');
 const kid = defineWorkflow('kid', async () => 'kid');
-const routes = () => options({ routes: stubRoutes() });
+const routes = () => options();
 
 type Wait = { start: (scope: ScopeContext) => PromiseLike<unknown>; end: (history: History) => unknown };
 const waits: Record<string, Wait> = {
@@ -71,9 +70,7 @@ describe('A shield in a scope that is cancelled', () => {
           }
           assert.ok(delivered > 0, 'the cancellation was delivered');
           assert.equal(events.filter(({ event_type, payload }) => event_type === 'ActivityScheduled' && JSON.stringify(payload).includes('next')).length, 0);
-          const run = new WorkflowRun(definition, routes());
-          const replayed = await run.activate(events);
-          run.dispose();
+          const replayed = await task(definition, events);
           assert.equal(replayed.outcome, last?.outcome, JSON.stringify(replayed));
           assert.deepEqual(own ? resultOf(replayed) : null, own ? resultOf(last) : null);
         });

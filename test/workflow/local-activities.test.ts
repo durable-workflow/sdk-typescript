@@ -26,8 +26,7 @@ import {
   withActivityOptions,
   toEnvelope,
 } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History } from './support.ts';
+import { drive, type History, options, task } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -36,14 +35,13 @@ const ship = defineActivity<[number], string>('test.ship');
 const note = defineSignal<[string]>('note');
 const flaky = defineActivity<[], string>('test.flaky', { retryPolicy: { maxAttempts: 3, backoffSeconds: [1, 2] }, startToCloseTimeout: 10 });
 
-interface LocalRoutes extends WorkflowTaskRoutes {
+interface LocalRoutes extends Pick<WorkflowTaskRoutes, 'runLocalActivity'> {
   requests: LocalActivityRequest[];
 }
 
 /** Routes whose local activity route answers with `answer`, after a macrotask, as a real worker would. */
 function localRoutes(answer: (request: LocalActivityRequest) => LocalActivityReport | null): LocalRoutes {
   const routes: LocalRoutes = {
-    ...stubRoutes(),
     requests: [],
     async runLocalActivity(request) {
       routes.requests.push(request);
@@ -54,8 +52,8 @@ function localRoutes(answer: (request: LocalActivityRequest) => LocalActivityRep
   return routes;
 }
 
-function runOptions(routes: WorkflowTaskRoutes, extra: WorkflowRunOptions = {}): WorkflowRunOptions {
-  return { routes, ...extra };
+function runOptions(routes: Partial<WorkflowTaskRoutes>, extra: WorkflowRunOptions = {}): WorkflowRunOptions {
+  return options({ routes, ...extra });
 }
 
 function completed(result: unknown, attempts = 1): LocalActivityReport {
@@ -88,13 +86,8 @@ function refusal(result: ActivationResult | undefined): { kind: string; message:
   return result?.outcome === 'refused' ? result.refusal : undefined;
 }
 
-async function firstTask(definition: Definition, routes: WorkflowTaskRoutes, extra: WorkflowRunOptions = {}): Promise<ActivationResult> {
-  const run = new WorkflowRun(definition, runOptions(routes, extra));
-  try {
-    return await run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]);
-  } finally {
-    run.dispose();
-  }
+async function firstTask(definition: Definition, routes: Partial<WorkflowTaskRoutes>, extra: WorkflowRunOptions = {}): Promise<ActivationResult> {
+  return await task(definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], runOptions(routes, extra));
 }
 
 for (const mode of ['warm', 'cold'] as const) {
@@ -285,14 +278,9 @@ for (const mode of ['warm', 'cold'] as const) {
         return order;
       }, { signals: [note] });
       const routes = localRoutes((request) => completed(request.arguments[0]));
-      const sent: unknown[] = [];
-      const { checkpoint } = routes;
-      routes.checkpoint = async (request) => {
-        sent.push(...request.commands.map((command) => [command.type, command['outcome']]));
-        return checkpoint?.(request) as never;
-      };
       const { results, history } = await drive(definition as Definition, [(h) => h.complete(1, 'one').signal('note', ['noted'])], runOptions(routes), mode);
-      assert.deepEqual(sent, [['record_local_activity', 'completed']]);
+      const sent = results.flatMap(({ steps }) => steps).flatMap((step) => (step.kind === 'route' && step.route === 'cancellation-scopes/checkpoint' ? step.commands : []));
+      assert.deepEqual(sent.map(({ command }) => [command.type, command['outcome']]), [['record_local_activity', 'completed']]);
       const live = results.at(-1)?.outcome === 'completed' ? (results.at(-1) as { result: string[] }).result : results.at(-1);
       assert.deepEqual(live, ['noted', 'scope', 'charged 1']);
       const replay = await replayed(definition as Definition, history);
@@ -440,7 +428,7 @@ describe('local activity replay', () => {
       { sequence: 3, event_type: 'ActivityStarted', payload: { sequence: 1, activity_type: 'test.charge', execution_mode: 'local', local_activity: true } },
     ];
     const routes = localRoutes(() => completed(2));
-    const result = await new WorkflowRun(definition as Definition, runOptions(routes)).activate(events);
+    const result = await task(definition as Definition, events, runOptions(routes));
     assert.equal(refusal(result)?.kind, 'unsupported_history_event');
     assert.equal(routes.requests.length, 0, 'the started attempt is not run again here');
   });
@@ -485,9 +473,7 @@ for (const cancelled of ['run', 'scope'] as const) {
     assert.notEqual(history.events.length, 0);
     history.signal('note', ['now']);
     history.handOut();
-    const run = new WorkflowRun(definition, runOptions(localRoutes(() => completed(2))));
-    const result = await run.activate(history.events);
-    run.dispose();
+    const result = await task(definition, history.events, runOptions(localRoutes(() => completed(2))));
     assert.deepEqual(result.outcome === 'completed' ? result.result : result, [2, ['now']]);
     assert.deepEqual(commands(result).map(({ type }) => type), ['record_local_activity', 'complete_workflow']);
   });
@@ -602,7 +588,7 @@ describe('refused local activity shapes', () => {
   });
 
   test('a malformed route report fails the task instead of being sent', async () => {
-    const routes: LocalRoutes = { ...stubRoutes(), requests: [], runLocalActivity: async () => ({ outcome: 'completed', attempts: [] }) };
+    const routes: Partial<WorkflowTaskRoutes> = { runLocalActivity: async () => ({ outcome: 'completed', attempts: [] }) };
     const run = new WorkflowRun(defineWorkflow('test.local.malformed', async (ctx) => ctx.localActivity(charge, 1)) as Definition, runOptions(routes));
     await assert.rejects(run.activate([{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }]), /without an outcome and its attempts/);
     assert.equal(run.disposed, true);

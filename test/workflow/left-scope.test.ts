@@ -5,8 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineWorkflow, replay, type Step, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineWorkflow, replay, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
 import { History, options } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
@@ -74,46 +73,29 @@ async function play(body: (ctx: WorkflowContext) => Promise<unknown>, { runCance
   const definition = defineWorkflow('test.left', body);
   const history = new History({ whole: true });
   const asked: string[] = [];
-  let opened = 0;
+  const server = history.routes();
   let prepared = false;
-  const record = (step: object): void => {
-    history.record([{ kind: 'route', ...step } as Step]);
-  };
   const routes: WorkflowTaskRoutes = {
-    ...stubRoutes(),
+    ...server,
     openScope: (request) => {
-      const scope_id = `scope-${++opened}`;
       asked.push('open');
-      record({ route: 'cancellation-scopes/open', scope_id, ...request });
-      return { scope_id };
-    },
-    checkpoint: (request) => {
-      const commands = request.commands.map((command, index) => ({ sequence: request.start_sequence + index, command }));
-      record({ route: 'cancellation-scopes/checkpoint', ...request, commands });
+      return server.openScope(request);
     },
     deliverScope: (request) => {
       asked.push('scope');
-      if (lost && !prepared) {
-        prepared = true;
+      prepared = lost && !prepared;
+      if (prepared) {
         history.prepareDelivery(request.scope_id, request);
         throw new Error('the worker is lost');
       }
-      if (prepared) {
-        prepared = false;
-        history.deliverPrepared(request.scope_id);
-      } else {
-        record({ route: 'cancellation-scopes/deliver', ...request });
-      }
-      return { delivered: true };
+      return server.deliverScope(request);
     },
     deliverRunCancellation: (request) => {
       asked.push('run');
       // As the Server refuses the exit of a scope whose delivery it only prepared.
       assert.ok(request.call_kind !== 'cancellation_scope' || history.events.some(({ event_type: type }) => type === 'CancellationScopeDelivered'), 'cancellation_delivery_not_eligible');
-      record({ route: 'deliver-cancellation', ...request });
-      return { delivered: true };
+      return server.deliverRunCancellation(request);
     },
-    recordedSince: (known) => history.events.slice(known),
   };
   let run: WorkflowRun | null = null;
   try {
