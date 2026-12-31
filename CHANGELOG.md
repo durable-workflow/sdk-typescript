@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Queries and update validators read a run's history by pages, as workflow tasks do.** If the worker
+  still has the run in memory, it reads only what is new.
+- **A history with a gap fails the task.** The worker checked that before only when it read the history
+  again from the start.
+
 ## 0.11.0 - 2026-12-31
 
 This version needs Durable Workflow Server 3.83.0 or later. Update the Server first, then the workers.
