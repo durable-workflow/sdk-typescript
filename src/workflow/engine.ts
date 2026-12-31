@@ -5017,7 +5017,7 @@ class RunCore {
       });
       return true;
     }
-    const run = this.#routes?.runLocalActivity;
+    const run = this.#routes?.runLocalActivity?.bind(this.#routes);
     if (this.#cancelledBefore(slot.promise)) {
       this.#commitReplaced(slot, base, match);
       return true;
