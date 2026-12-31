@@ -7,7 +7,6 @@ import { unanswered } from './answers.ts';
 import { leaseEnd } from './claims.ts';
 import type { WorkerContext } from './context.ts';
 import { LOCAL_LEASE_MARGIN_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
-import { sleep } from './sleep.ts';
 import type { WarmRuns } from './warm-runs.ts';
 import { checkSteps, offloadSteps, toWireCommands } from './wire.ts';
 import type { WorkflowTask } from './workflow-tasks.ts';
@@ -31,8 +30,6 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   readonly #rawHistory: HistoryEvent[];
   /** The same with every payload in place. */
   readonly #history: HistoryEvent[];
-  /** The updates that a checkpoint of this task answered. */
-  readonly #answered = new Set<unknown>();
 
   constructor(worker: WorkerContext, warmRuns: WarmRuns, localActivities: LocalActivities, task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[]) {
     this.#worker = worker;
@@ -60,9 +57,6 @@ export class TaskRoutes implements WorkflowTaskRoutes {
     const body: Record<string, unknown> = { checkpoint_id: `ts:${randomUUID()}`, start_sequence: request.start_sequence, commands };
     await offloadSteps(this.#worker, body, commands);
     const answer = await this.#deliver('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
-    for (const { update_id: id } of commands) {
-      this.#answered.add(id);
-    }
     if (answer['checkpointed'] !== true) {
       throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
     }
@@ -72,34 +66,23 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   async deliverScope(request: Request<'deliverScope'>): Promise<DeliveryAnswer> {
     // The Server then also records when the cleanup time really ends. The deadline in history can be a year away.
     const body = { ...request, accepts_cleanup_ends_at: true };
-    const ends = this.#worker.claims.ends(this.#task);
-    let prepared = false;
-    for (let attempt = 0; ; attempt++) {
-      let reason: unknown;
-      try {
-        if (!prepared) {
-          await this.#deliver('prepare scope delivery', 'cancellation-scopes/prepare', body);
-          prepared = true;
-        }
-        const answer = await this.#deliver('deliver scope cancellation', 'cancellation-scopes/deliver', body);
-        if (answer['delivered'] === true) {
-          return { delivered: true };
-        }
-        reason = answer['reason'];
-      } catch (error) {
-        if (!(error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established')) {
-          throw error;
-        }
-        reason = error.reason;
+    let reason: unknown;
+    try {
+      await this.#deliver('prepare scope delivery', 'cancellation-scopes/prepare', body);
+      const answer = await this.#deliver('deliver scope cancellation', 'cancellation-scopes/deliver', body);
+      if (answer['delivered'] === true) {
+        return { delivered: true };
       }
-      // The Server gives the run its next task once the scope's steps have stopped.
-      // It takes no task back that owes the answer to an update, so that one goes on asking.
-      if (!this.#owesAnswer() || performance.now() >= ends) {
-        this.#worker.logger.debug?.('scope delivery is waiting', { runId: this.#task.run_id, scopeId: request.scope_id, reason });
-        return { delivered: false };
+      reason = answer['reason'];
+    } catch (error) {
+      if (!(error instanceof ServerError && error.status === 409 && error.reason === 'cancellation_scope_child_completion_not_established')) {
+        throw error;
       }
-      await sleep(Math.min(100 * 2 ** attempt, 1_000));
+      reason = error.reason;
     }
+    // The Server gives the run its next task once the scope's steps have stopped.
+    this.#worker.logger.debug?.('scope delivery is waiting', { runId: this.#task.run_id, scopeId: request.scope_id, reason });
+    return { delivered: false };
   }
 
   async deliverRunCancellation(request: Request<'deliverRunCancellation'>): Promise<DeliveryAnswer> {
@@ -137,13 +120,6 @@ export class TaskRoutes implements WorkflowTaskRoutes {
 
   recordedSince(known: number): Promise<HistoryEvent[]> {
     return this.#warmRuns.recordedSince(this.#task, this.#rawHistory, this.#history, known);
-  }
-
-  /** Whether the task has applied an update that has no answer yet. */
-  #owesAnswer(): boolean {
-    const ids = (type: string): unknown[] => this.#rawHistory.filter((event) => event.event_type === type).map(({ payload }) => payload['update_id']);
-    const closed = new Set([...this.#answered, ...ids('UpdateCompleted')]);
-    return ids('UpdateApplied').some((id) => !closed.has(id));
   }
 
   /**

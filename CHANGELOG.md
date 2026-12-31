@@ -51,8 +51,9 @@
 - **An activity that takes long to stop no longer keeps a workflow task slot busy.** When a cancelled
   scope waited for such an activity, its workflow task held the slot for almost the whole lease. Four of
   them held up every other run of a worker with default settings.
-- **An update that a cancelled scope leaves without an answer waits as long as the task's lease lasts,**
-  also if the worker's clock differs from the Server's.
+- **An update is answered while a cancelled scope waits for a child or an activity to stop.** The answer
+  had to wait for the delivery, and the worker kept the task until then. An update that cancels another
+  scope is still answered after the delivery, but the worker no longer keeps the task for it.
 - **A stopping worker starts no local activity after `activityShutdownGraceMs`.** One could still start if
   the time ended just before it, and its signal then never aborted.
 

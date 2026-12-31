@@ -1789,6 +1789,37 @@ class RunCore {
     if (this.#routes !== undefined && this.#halt === null && !this.#poisoned() && !this.#disposed) {
       await this.#deliverOwed();
     }
+    if (this.#routes !== undefined && this.#halt === 'waiting') {
+      await this.#answerMeanwhile();
+    }
+  }
+
+  /**
+   * Answers updates while a scope's delivery waits for a step to stop. The
+   * Server takes nothing but answers then. So an update whose handler does more,
+   * such as cancelling another scope, stays open for the task that delivers. The
+   * handlers ran ahead of the delivery, so that task replays the run from its
+   * history.
+   */
+  async #answerMeanwhile(): Promise<void> {
+    const open = (event: HistoryEvent): boolean => event.event_type === 'UpdateApplied' && !this.#answers.has(String(event.payload['update_id']));
+    const arrivals = this.#history.slice(this.#cursor).filter((event) => isArrival(event) && !this.#appliedAhead.has(event.sequence));
+    for (const event of arrivals.slice(0, arrivals.findLastIndex(open) + 1)) {
+      if (this.#takenByWait(event) || (open(event) && !this.#updateHandlers.has(String(event.payload['update_name'])))) {
+        return;
+      }
+      const sent = this.#outbox.length;
+      this.#closed = true;
+      this.#apply(event);
+      await this.#settleTurn();
+      if (this.#outbox.slice(sent).some((entry) => !isAnswer(entry))) {
+        this.#outbox.length = sent;
+        if (this.#completion !== null) {
+          this.#completion = null;
+          return;
+        }
+      }
+    }
   }
 
   // ----------------------------------------------- signals and updates of a task
@@ -1935,7 +1966,8 @@ class RunCore {
 
   /** Answers the updates that the workflow has no handler for at the end of the task that applied them. */
   #refuseUnhandledUpdates(): void {
-    if (!this.#readOnly && !this.halted && this.#cursor === this.#history.length) {
+    // While a delivery waits, the workflow can still set the handler behind it.
+    if (!this.#readOnly && !this.halted && this.#halt === null && this.#cursor === this.#history.length) {
       this.#refuseUpdates();
     }
   }
