@@ -43,10 +43,21 @@
   - The details of a failure are left out with a warning, and the failure is reported.
   - The answer to an update fails the update, with `UpdateResultTooLarge`. Before, the caller got no answer.
     Its limit is 256 KB, with or without storage.
+  - An item of a workflow stream fails the workflow task, too. Before, the Server took it.
+  - The answer to a query has the same limit. The error now names the size and the limit.
   - Several results of local activities, or their heartbeats, no longer stop the run if only together they
     are too large for one completion (32 MB). The worker has them recorded in between.
+  - A local activity doesn't start while a value over the limit in a step before it, or in its own
+    arguments, waits for storage that can't be reached. Before, a restarted worker ran it again.
+  - A workflow task that fails because of a value that is too large, or that no payload can hold, has the
+    reason `payload_encode_failed`, as in the other SDKs. The message still names the cause.
   - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
     `ServerError`.
+- **A run no longer stands still after about 1,700 local activities in one task.** Together they wrote more
+  than the 5,000 events that the Server records at once. The worker now has them recorded in parts. A local
+  activity behind more than 5,000 other steps no longer runs before the task fails.
+- **A local activity no longer fails after 1,000 heartbeats.** The Server takes no more, so each further one
+  replaces the last. Before, `ctx.heartbeat()` threw, and the activity failed for good.
 - **A run no longer waits for external storage that can't be reached if its values fit inline.** The worker
   and the client try to store a value over the namespace's threshold once, and then send it inline. Only
   values over the Server's limit wait for the storage.

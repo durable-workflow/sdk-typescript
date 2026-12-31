@@ -180,8 +180,8 @@ size and digest sent (`invalid_external_payload_receipt` or
 `external_payload_integrity_mismatch` otherwise).
 
 A failed upload fails the work it belongs to: a client call throws
-`ExternalPayloadError`; a workflow task fails with `ExternalPayloadFailure`
-and is retried; an activity attempt fails with `ExternalPayloadFailure`,
+`ExternalPayloadError`; a workflow task fails with `ExternalPayloadFailure`,
+or with `PayloadEncodeFailure` if the value is too large, and is retried; an activity attempt fails with `ExternalPayloadFailure`,
 retryable when the Server's outcome is.
 
 ### Uploads while storage drains
@@ -229,7 +229,9 @@ by status. The SDK adds `external_payload_completion_unsupported`,
   direct adapters disabled by default. An `external_storage` envelope is
   refused like any other unknown envelope when it is decoded.
 - Query results stay inline: Native resolves a query result reference only
-  for a protected frame, and this SDK sends no protected frames.
+  for a protected frame, and this SDK sends no protected frames. Like the answer
+  to an update, a result may have 262,144 bytes, encoded. The worker fails a
+  larger one with its size and the limit.
 - Failure `details`, heartbeat `details`, schedule inputs and the arguments of
   `signal_external_workflow`, `start_child_workflow` and `continue_as_new` stay
   inline: Native's reference resolution covers only the payloads listed under

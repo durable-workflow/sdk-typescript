@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { ActivityFailure, ApplicationFailure, defineActivity, defineSignal, defineUpdate, defineWorkflow, implementActivity, toEnvelope, type WorkflowContext } from '../../src/index.ts';
+import { ActivityFailure, ApplicationFailure, defineActivity, defineQuery, defineSignal, defineUpdate, defineWorkflow, implementActivity, toEnvelope, type WorkflowContext } from '../../src/index.ts';
 import { client, eventTypes, eventually, history, skip, unique, withWorker } from './support.ts';
 
 /** Its payload has 4 MB, twice the limit. */
@@ -22,9 +22,18 @@ const weigh = defineActivity<[string], number>('it.large.weigh');
 const beat = defineActivity<[times: number, size: number], string>('it.large.beat');
 const fail = defineActivity<[], string>('it.large.fail');
 const ask = defineUpdate<[], string>('it.large.ask');
+const show = defineQuery<[], string>('it.large.show');
 const go = defineSignal<[]>('it.large.go');
 const tell = defineSignal<[string]>('it.large.tell');
 const child = defineWorkflow('it.large.child', async (_ctx, value: string) => value.length);
+
+const piling = defineWorkflow('it.large.piling', async (ctx) => {
+  let sum = 0;
+  for (let index = 0; index < 20; index++) {
+    sum += (await ctx.activity(make)).length;
+  }
+  return sum;
+});
 
 const activities = [
   implementActivity(make, async () => {
@@ -70,6 +79,7 @@ const steps: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown> | nul
   'the arguments of a child': (ctx) => ctx.child(child, { args: [text(size)] }),
   'a signal to another run': (ctx) => ctx.signalExternalWorkflow(`${ctx.workflowId}-listener`, tell, text(size)),
   'a side effect': (ctx) => ctx.sideEffect(() => text(size)),
+  'an item of a stream': async (ctx) => ctx.appendWorkflowStream('large', [{ payload: text(size) }]),
   "the workflow's result": () => null,
 };
 
@@ -130,7 +140,10 @@ const answering = defineWorkflow('it.large.answering', async (ctx) => {
   await ctx.waitForSignal(go);
   return asked;
 }, { signals: [go], updates: [ask] });
-const workflows = [many, failing, correctable, ahead, listener, answering, child];
+const showing = defineWorkflow('it.large.showing', async (ctx) => {
+  ctx.setQueryHandler(show, () => text(size));
+}, { queries: [show] });
+const workflows = [showing, many, failing, correctable, ahead, listener, answering, piling, child];
 
 describe('a value that is too large for the Server', { skip }, () => {
   for (const [name, [type]] of Object.entries(failures)) {
@@ -180,7 +193,7 @@ describe('a value that is too large for the Server', { skip }, () => {
     });
   }
 
-  for (const name of ['a side effect', 'the arguments of an activity', 'the arguments of a child']) {
+  for (const name of ['a side effect', 'an item of a stream', 'the arguments of an activity', 'the arguments of a child']) {
     test(`${name} fails the task before a local activity after it runs`, { timeout: 60_000 }, async () => {
       const taskQueue = unique('large');
       [ran, size] = [0, LARGE];
@@ -225,4 +238,29 @@ describe('a value that is too large for the Server', { skip }, () => {
       assert.equal(ran, 1);
     });
   });
+
+  test('an answer to a query of more than 262,144 encoded bytes fails the query', { timeout: 60_000 }, async () => {
+    const taskQueue = unique('large');
+    const handle = await client().start(showing, { workflowId: taskQueue, taskQueue });
+    await withWorker({ taskQueue, workflows, activities }, async () => {
+      await handle.result({ timeoutMs: 30_000 });
+      size = 196_594;
+      assert.equal(await handle.query(show), text(size));
+      size++;
+      await assert.rejects(handle.query(show), /the query's encoded answer of 262148 bytes is larger than the Server's limit of 262144/);
+    });
+  });
+
+  for (const stickyCacheSize of [0, 100]) {
+    test(`a run goes on when its history has more than 32 MB, ${stickyCacheSize === 0 ? 'without' : 'with'} the cache`, { timeout: 90_000 }, async () => {
+      const taskQueue = unique('large');
+      size = 1_400_000;
+      ran = 0;
+      const handle = await client().start(piling, { workflowId: taskQueue, taskQueue });
+      await withWorker({ taskQueue, workflows, activities, stickyCacheSize }, async () => {
+        assert.equal(await handle.result({ timeoutMs: 80_000 }), 20 * size);
+        assert.equal(ran, 20);
+      });
+    });
+  }
 });

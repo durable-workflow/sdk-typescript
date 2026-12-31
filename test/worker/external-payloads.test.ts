@@ -13,6 +13,7 @@ import {
   toEnvelope,
   Worker,
   type WorkerOptions,
+  type WorkflowDefinition,
 } from '../../src/index.ts';
 import { ExternalStorage } from '../transport/external-storage.ts';
 import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
@@ -139,20 +140,80 @@ describe('Worker external payloads', () => {
       }
       return info();
     };
-    server.handlers.set('/cancellation-scopes/checkpoint', (body) => ({
-      status: 200,
-      body: { checkpointed: true, next_sequence: Number(body['start_sequence']) + (body['commands'] as unknown[]).length },
-    }));
     server.workflowTasks.push(workflowTask({ run: 'k', type: 'test.local', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
     await running(worker, async () => {
-      // The result alone is larger than the limit, so it is recorded before the task ends.
-      const [checkpoint] = await server.until('/cancellation-scopes/checkpoint', 1, 70_000);
-      const [record] = checkpoint?.body['commands'] as Array<Record<string, unknown>>;
+      const [completion] = await server.until('/complete', 1, 70_000);
+      const [record] = completion?.body['commands'] as Array<Record<string, unknown>>;
       assert.equal(record?.['outcome'], 'completed');
       assert.ok(isExternalEnvelope(record?.['result']));
-      const [completion] = await server.until('/complete', 1, 70_000);
-      assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['complete_workflow']);
       assert.equal(ran, 1);
+    });
+  });
+
+  describe('a local activity waits until a value before it is stored', () => {
+    const work = defineActivity<[string], string>('test.work');
+    const refusal = { status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } };
+    const large = big.repeat(2);
+    const start = (flow: WorkflowDefinition, refused: number): { ran: string[]; server: FakeServer; storage: ExternalStorage; worker: Worker } => {
+      const ran: string[] = [];
+      const activity = implementActivity(work, async (_ctx, text) => {
+        ran.push(text.slice(0, 6));
+        return 'done';
+      });
+      const { server, storage, worker } = setup({ workflows: [flow], activities: [activity] });
+      storage.maxPayloadBytes = 9000;
+      storage.uploadRefusals = Array.from({ length: refused }, () => refusal);
+      server.handlers.set('/cancellation-scopes/checkpoint', (body) => ({
+        status: 200,
+        body: { checkpointed: true, next_sequence: Number(body['start_sequence']) + (body['commands'] as unknown[]).length },
+      }));
+      server.workflowTasks.push(workflowTask({ run: 's', type: flow.name, arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
+      return { ran, server, storage, worker };
+    };
+    const commands = (call: { body: Record<string, unknown> } | undefined): Array<Record<string, unknown>> => call?.body['commands'] as Array<Record<string, unknown>>;
+    const between = defineWorkflow('test.between', async (ctx) => {
+      await ctx.localActivity(work, 'first');
+      await ctx.sideEffect(() => large);
+      await ctx.localActivity(work, 'second');
+    });
+    const own = defineWorkflow('test.own', async (ctx) => {
+      await ctx.localActivity(work, large);
+    });
+
+    test('in a step before it: both are recorded first', async () => {
+      const { ran, server, worker } = start(between, 0);
+      await running(worker, async () => {
+        const [completion] = await server.until('/complete');
+        const [checkpoint] = server.calls('/cancellation-scopes/checkpoint');
+        assert.deepEqual(commands(checkpoint).map(({ type }) => type), ['record_local_activity', 'record_side_effect']);
+        assert.ok(isExternalEnvelope(commands(checkpoint)[1]?.['result']));
+        assert.deepEqual(commands(completion).map(({ type }) => type), ['record_local_activity', 'complete_workflow']);
+        assert.deepEqual(ran, ['first', 'second']);
+      });
+    });
+
+    test('in a step before it, while the storage is away: only what comes before the value is recorded', async () => {
+      const { ran, server, worker } = start(between, 10);
+      await running(worker, async () => {
+        await server.until('/fail');
+        assert.deepEqual(server.calls('/cancellation-scopes/checkpoint').map((call) => commands(call).map(({ type }) => type)), [['record_local_activity']]);
+        assert.deepEqual(ran, ['first']);
+      });
+    });
+
+    test('in its own arguments', async () => {
+      const { ran, server, storage, worker } = start(own, 0);
+      await running(worker, async () => {
+        const [completion] = await server.until('/complete');
+        assert.ok(isExternalEnvelope(commands(completion)[0]?.['arguments']));
+        assert.equal(storage.uploads.length, 1);
+        assert.equal(ran.length, 1);
+      });
+      const away = start(own, 10);
+      await running(away.worker, async () => {
+        await away.server.until('/fail');
+        assert.deepEqual(away.ran, []);
+      });
     });
   });
 
@@ -244,6 +305,26 @@ describe('Worker external payloads', () => {
     }
   });
 
+  test('an item of a stream stays inline, and a too large one fails the task', async () => {
+    const writer = defineWorkflow('test.writer', async (ctx, text: string) => {
+      ctx.appendWorkflowStream('output', [{ payload: 'small' }, { payload: text }]);
+    });
+    const { server, storage, worker } = setup({ workflows: [writer], activities: [] });
+    storage.maxPayloadBytes = 9000;
+    const large = big.repeat(2);
+    for (const [run, text] of [['fits', big], ['large', large]] as const) {
+      server.workflowTasks.push(workflowTask({ run, type: 'test.writer', arguments: storage.store(encodeArguments([text]).blob), events: [['WorkflowStarted', {}]] }));
+    }
+    await running(worker, async () => {
+      const [completion] = await server.until('/complete');
+      assert.match(JSON.stringify(completion?.body['commands']), new RegExp(toEnvelope(big).blob.replaceAll('+', '\\+')));
+      const [failure] = await server.until('/fail');
+      assert.match(JSON.stringify(failure?.body['failure']), /payload_encode_failed/);
+      assert.match(JSON.stringify(failure?.body['failure']), /larger than the Server's limit of 9000, and external storage doesn't help here/);
+      assert.equal(storage.uploads.length, 0);
+    });
+  });
+
   test('large command arguments and workflow results are stored by reference', async () => {
     const passthrough = defineWorkflow('test.passthrough', async (ctx, text: string) => {
       const echoed = await ctx.activity(echo, text);
@@ -291,6 +372,27 @@ describe('Worker external payloads', () => {
     await running(worker, async () => {
       const [completion] = await server.until('/query-tasks/qt-1/complete');
       assert.equal(fromEnvelope(completion?.body['result_envelope']), 'echoed 5001');
+    });
+  });
+
+  test('a query whose answer is too large fails with the size and the limit', async () => {
+    const wordy = defineWorkflow('test.wordy', async (ctx) => {
+      ctx.setQueryHandler(status, () => 'y'.repeat(196_595));
+      await ctx.sleep(600);
+    }, { queries: [status] });
+    const { server, worker, queryTasks } = setup({ workflows: [wordy], activities: [] });
+    queryTasks.push({
+      query_task_id: 'qt-1',
+      query_task_attempt: 1,
+      workflow_type: 'test.wordy',
+      query_name: 'status',
+      query_arguments: encodeArguments([]),
+      workflow_arguments: encodeArguments([]),
+      history_events: [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }],
+    });
+    await running(worker, async () => {
+      const [failure] = await server.until('/query-tasks/qt-1/fail');
+      assert.match(JSON.stringify(failure?.body['failure']), /encoded answer of 262148 bytes is larger than the Server's limit of 262144/);
     });
   });
 });

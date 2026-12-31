@@ -15,9 +15,10 @@ const undeclared = defineSignal<[]>('test.undeclared');
 const cases: Record<string, { reason: string; run: (ctx: WorkflowContext) => unknown }> = {
   'a wait for a signal that the workflow does not declare': { reason: 'undeclared_signal', run: (ctx) => ctx.waitForSignal(undeclared) },
   'a step that nothing awaits': { reason: 'step_never_awaited', run: (ctx) => void ctx.sleep(600) },
-  'an argument that no payload can hold': { reason: 'unsupported_value_type', run: (ctx) => ctx.activity(send, () => 1) },
+  'an argument that no payload can hold': { reason: 'payload_encode_failed', run: (ctx) => ctx.activity(send, () => 1) },
+  'an argument that is too large for the Server': { reason: 'payload_encode_failed', run: (ctx) => ctx.activity(send, 'x'.repeat(2_000_000)) },
   'a stream item that no payload can hold, whose error the workflow catches': {
-    reason: 'unsupported_value_type',
+    reason: 'payload_encode_failed',
     run: (ctx) => {
       try {
         ctx.appendWorkflowStream('output', [{ payload: () => 1 }]);
@@ -130,7 +131,7 @@ test('A local activity does not run if a step before it can not be sent', async 
   };
   const failed = async (server: FakeServer): Promise<void> => {
     const [failure] = await server.until('/fail', 3, 6_000);
-    assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'unsupported_value_type');
+    assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'payload_encode_failed');
   };
   assert.equal(await charges(run, { runs: ['r1', 'r1', 'r1'], until: failed }), 0);
 });
@@ -138,14 +139,15 @@ test('A local activity does not run if a step before it can not be sent', async 
 test('A local activity runs once if the external storage refuses the value of a step before it for a while', async () => {
   const storage = new ExternalStorage();
   storage.maxPayloadBytes = 5000;
-  storage.uploadRefusals = Array.from({ length: 4 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
+  storage.uploadRefusals = Array.from({ length: 2 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
   const run = async (ctx: WorkflowContext): Promise<string> => {
     await ctx.sideEffect(() => 'y'.repeat(5000));
     return ctx.localActivity(charge);
   };
   const completed = async (server: FakeServer): Promise<void> => {
     const [completion] = await server.until('/complete', 1, 6_000);
-    assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_side_effect', 'record_local_activity', 'complete_workflow']);
+    assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_local_activity', 'complete_workflow']);
+    assert.deepEqual((server.calls('/cancellation-scopes/checkpoint')[0]?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_side_effect']);
   };
   assert.equal(await charges(run, { runs: ['r1', 'r1', 'r1'], until: completed, storage }), 1);
 });
@@ -196,12 +198,9 @@ describe('The worker keeps the outcome of a local activity', () => {
     const storage = new ExternalStorage();
     storage.maxPayloadBytes = 5000;
     storage.uploadRefusals = Array.from({ length: 1_000 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
-    const run = async (ctx: WorkflowContext): Promise<void> => {
-      await ctx.sideEffect(() => 'y'.repeat(5000));
-      await ctx.localActivity(charge);
-    };
+    const run = (ctx: WorkflowContext): Promise<string> => ctx.localActivity(charge);
     const others = Array.from({ length: 99 }, (_, index) => `other-${index}`);
-    const count = (runs: readonly string[]): Promise<number> => charges(run, { runs, until: (server) => server.until('/fail', runs.length, 6_000), storage });
+    const count = (runs: readonly string[]): Promise<number> => charges(run, { runs, until: (server) => server.until('/fail', runs.length, 6_000), storage, result: 'y'.repeat(5000) });
     assert.equal(await count(['r1', ...others, 'r1']), 100);
     assert.equal(await count(['r1', ...others, 'one more', 'r1']), 102);
   });

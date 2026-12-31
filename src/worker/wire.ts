@@ -1,7 +1,7 @@
 // Workflow task commands as they go to the Server.
 
 import { CodecError } from '../codec/errors.ts';
-import type { PayloadSlot } from '../transport/external-payload.ts';
+import { ExternalPayloadError, type PayloadSlot } from '../transport/external-payload.ts';
 import { encodeStreamItem } from '../streams.ts';
 import { encodeArguments, type PayloadEnvelope, toEnvelope } from '../transport/payload.ts';
 import type { Command } from '../workflow/protocol.ts';
@@ -15,11 +15,15 @@ export function toWireCommand(command: Command, taskIdentity?: string): Record<s
     case 'schedule_activity':
     case 'start_child_workflow':
     case 'continue_as_new':
-    case 'record_local_activity':
     case 'signal_external_workflow':
-      // A local activity's `result` and `failure_details` are already the
-      // envelopes the worker encoded when it ran the activity.
       wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
+      break;
+    case 'record_local_activity':
+      // Its `result` and `failure_details` are already the envelopes the
+      // worker encoded when it ran the activity, and so are large arguments.
+      if (Array.isArray(command['arguments'])) {
+        wire['arguments'] = encodeArguments(command['arguments']);
+      }
       break;
     case 'start_service_operation':
       wire['request_payload'] = encodeArguments((command['request_payload'] as unknown[] | undefined) ?? []);
@@ -67,45 +71,45 @@ function streamDirective(directive: Record<string, unknown>, identity: string): 
   };
 }
 
-/** The Server's limit for the encoded answer to an update, inline or by reference. It doesn't tell it. */
-const MAX_UPDATE_RESULT_BYTES = 262_144;
+/** The Server's limit for the encoded answer to an update or a query, inline or by reference. It doesn't tell it. */
+const MAX_ANSWER_BYTES = 262_144;
+
+/** Why the Server doesn't take `answer`, or null. */
+export function largeAnswer(kind: 'update' | 'query', answer: PayloadEnvelope): string | null {
+  const bytes = answer.blob.length;
+  return bytes > MAX_ANSWER_BYTES ? `the ${kind}'s encoded answer of ${bytes} bytes is larger than the Server's limit of ${MAX_ANSWER_BYTES}` : null;
+}
 
 /** Fails an update instead of completing it if its answer is larger than the Server takes. */
 function refuseLargeAnswer(command: Record<string, unknown>): void {
-  const bytes = (command['result'] as PayloadEnvelope).blob.length;
-  if (bytes > MAX_UPDATE_RESULT_BYTES) {
+  const message = largeAnswer('update', command['result'] as PayloadEnvelope);
+  if (message !== null) {
     delete command['result'];
     Object.assign(command, {
       type: 'fail_update',
-      message: `the update's encoded answer of ${bytes} bytes is larger than the Server's limit of ${MAX_UPDATE_RESULT_BYTES}`,
+      message,
       exception_type: 'UpdateResultTooLarge',
       non_retryable: true,
     });
   }
 }
 
-/** A step of a workflow has a value that no payload can hold. */
-export class UnsendableStep extends Error {
-  readonly refusal: CodecError;
-
-  constructor(refusal: CodecError) {
-    super(refusal.message);
-    this.refusal = refusal;
-  }
-}
+/** A step of a workflow has a value that no payload can hold, or that is too large for the Server. */
+export class UnsendableStep extends Error {}
 
 /** Translates the steps of a workflow task. */
 export function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
   try {
     return commands.map((command) => toWireCommand(command, task.workflow_command_id ?? task.task_id));
   } catch (error) {
-    throw error instanceof CodecError ? new UnsendableStep(error) : error;
+    throw error instanceof CodecError ? new UnsendableStep(error.message) : error;
   }
 }
 
 /**
  * The payloads of steps: the results of workflows, updates and side effects,
- * the arguments of what they start, and both of a local activity. It fails an
+ * the items of streams, the arguments of what they start, and both of a local
+ * activity. It fails an
  * update whose answer the Server wouldn't take: the task would fail with it
  * each time, and the caller would wait.
  */
@@ -135,18 +139,30 @@ function payloadSlots(commands: readonly Record<string, unknown>[]): PayloadSlot
       default:
         break;
     }
+    const stream = command['workflow_stream'] as { items?: Record<string, unknown>[] } | undefined;
+    slots.push(...(stream?.items ?? []).map((item) => ({ holder: item, key: 'payload', inline: true })));
   }
   return slots;
+}
+
+/** Runs what checks or stores the payloads of steps. */
+async function sending(worker: WorkerContext, operation: string, run: () => Promise<void>): Promise<void> {
+  try {
+    await worker.claims.deliver(operation, performance.now() + PAYLOAD_RETRY_MS, {}, run);
+  } catch (error) {
+    const tooLarge = error instanceof ExternalPayloadError && (error.code === 'payload_too_large' || error.code === 'external_payload_oversized');
+    throw tooLarge ? new UnsendableStep(error.message) : error;
+  }
 }
 
 /** Stores the payloads of steps that the policy keeps by reference. */
 export async function offloadSteps(worker: WorkerContext, body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
   const slots = payloadSlots(commands);
-  await worker.claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
+  await sending(worker, 'store an external payload', () => worker.payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
 }
 
 /** Throws if a step has a value that is too large for the Server. */
 export async function checkSteps(worker: WorkerContext, commands: readonly Record<string, unknown>[]): Promise<void> {
   const slots = payloadSlots(commands);
-  await worker.claims.deliver('read the payload limits', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.check(slots));
+  await sending(worker, 'read the payload limits', () => worker.payloads.check(slots));
 }

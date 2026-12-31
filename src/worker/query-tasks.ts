@@ -3,13 +3,14 @@
 
 import { classifyFailure } from '../failure.ts';
 import { segment, ServerError } from '../transport/http.ts';
-import { decodeArguments, fromEnvelope, type LongDecoding, toEnvelope } from '../transport/payload.ts';
+import { decodeArguments, fromEnvelope, type LongDecoding, type PayloadEnvelope, toEnvelope } from '../transport/payload.ts';
 import { provedStart } from '../workflow/clock.ts';
 import { WorkflowRun } from '../workflow/engine.ts';
 import type { HistoryEvent } from '../workflow/protocol.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import { undelivered } from './answers.ts';
 import { resolvePayloads, type WorkerContext } from './context.ts';
+import { largeAnswer } from './wire.ts';
 import type { WorkflowCode } from './workflow-code.ts';
 
 export interface QueryTask {
@@ -171,11 +172,16 @@ export class QueryTasks {
         await fail('rejected_unknown_query', `the workflow set no handler for query ${task.query_name}`);
         return;
       }
-      let envelope: unknown;
+      let envelope: PayloadEnvelope;
       try {
         envelope = toEnvelope(answer.value);
       } catch (error) {
         await fail('query_rejected', `the query result could not be encoded: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      const refusal = largeAnswer('query', envelope);
+      if (refusal !== null) {
+        await fail('query_rejected', refusal);
         return;
       }
       await this.#reportQuery(task, 'complete', { result_envelope: envelope });

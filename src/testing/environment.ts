@@ -708,6 +708,7 @@ export class WorkflowTestEnvironment {
     const record = (step: Step): void => {
       this.#at(run).record([this.#wire(run, step)]);
     };
+    const checked = new WeakSet<Command>();
     return {
       openScope: (request) => {
         const scope_id = `scope-${1 + run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length}`;
@@ -723,7 +724,10 @@ export class WorkflowTestEnvironment {
       recordedSince: (known) => run.history.events.slice(known),
       runLocalActivity: (request, unrecorded) => {
         // As in a worker: a step that can't be sent fails the task before the activity runs.
-        unrecorded.forEach((command) => toWireCommand(command));
+        for (const command of unrecorded.filter((command) => !checked.has(command))) {
+          toWireCommand(command);
+          checked.add(command);
+        }
         return this.#localActivity(run, request);
       },
     };
@@ -1554,14 +1558,14 @@ function later(from: number, seconds: unknown): number | undefined {
 
 /** How an attempt ended, on a Server without external payload storage. */
 function endedAttempt(settled: Settled): LocalAttempt {
-  const attempt = settledLocalAttempt(settled, false, []);
+  const attempt = settledLocalAttempt(settled, []);
   const refusal = attempt.kind === 'completed' ? payloadRefusal(attempt.result, DEFAULT_LIMITS) : null;
   return refusal === null ? attempt : { kind: 'failed', failure: resultTooLarge(refusal), heartbeats: [] };
 }
 
 /** What a mocked child workflow or service operation comes to. */
 function mockOutcome(settled: Awaited<ReturnType<typeof settleActivity>>): Outcome {
-  const attempt = settledLocalAttempt(settled, false, []);
+  const attempt = settledLocalAttempt(settled, []);
   if (attempt.kind === 'completed') {
     return { status: 'completed', result: attempt.result };
   }

@@ -132,8 +132,9 @@ Decoding failures:
 
 Encoding failures:
 
-- a value the codec refuses in a workflow command fails the task
-  (`PayloadEncodeFailure`);
+- a value in a workflow command that the codec refuses, or that is too large for
+  the Server, fails the task (`PayloadEncodeFailure`, reason
+  `payload_encode_failed`, as in every SDK). The message has the cause;
 - an unencodable activity result is a non-retryable `ActivityCodecError` with
   `kind: malformed_output`;
 - the details of a failure are left out with a warning if they can't be encoded
@@ -550,9 +551,9 @@ worker:
    the command's sequence and the attempt number (as Go and Rust derive it),
    `activityExecutionId` is `local:<run id>:<sequence>` and `idempotencyKey`
    is `null`. `heartbeat(progress)` keeps `{ elapsed_ms, details }` with the
-   attempt and resolves at once; past 1,000 heartbeats in one command it
-   rejects, and the attempt fails as the non-retryable
-   `LocalActivityHeartbeatLimit`.
+   attempt and resolves at once. The Server takes 1,000 heartbeats for all
+   attempts of a call together. After that, each new one replaces the attempt's
+   last, or is left out if the attempt has none.
 3. While the attempt runs, renews the lease every second, as Go and Rust do,
    and enforces the timeouts. At a deadline the attempt's signal aborts with
    `ActivityStopped` reason `timed_out`, and the attempt is reported
@@ -575,13 +576,17 @@ worker:
    result, or the terminal message, type, `non_retryable`, `timeout_kind`
    and, for a failure, `failure_details` of at most 64 KiB.
 
-**Many or large reports.** All of a task's local activities go to the Server in
-one completion, of at most 32 MiB. When the finished ones that the Server
-hasn't recorded add up to more than its limit for one request (2 MiB), the
-report says `record_now`, and the engine has them recorded through
-`cancellation-scopes/checkpoint` before workflow code goes on. That always
-fits: at most 2 MiB wait, and one activity adds at most 2 MiB of arguments,
-2 MiB of result and 16 MiB of heartbeats.
+**Many or large steps.** All steps of a task go to the Server in one
+completion, of at most 32 MiB. When those that the Server hasn't recorded add up
+to more than its limit for one request (2 MiB), or to more than 1,000 events of
+history, the worker has them recorded through `cancellation-scopes/checkpoint`
+before the next local activity starts. One completion may write 5,000 events.
+That always fits: at most 2 MiB wait, and one activity adds at most 2 MiB of
+arguments, 2 MiB of result and 16 MiB of heartbeats. If a value among them needs
+external storage and the storage is away, the task fails, only the local
+activities before that value are recorded, and the next one doesn't start.
+Arguments of its own that are too large to go inline are stored before its code
+runs, and the record names them by reference.
 
 **A lost claim.** A renewal that fails, is refused or does not answer
 `renewed: true` ends the claim. The attempt's signal aborts with `lease_lost`

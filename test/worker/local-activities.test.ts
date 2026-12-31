@@ -97,6 +97,30 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
+  test('keeps 1,000 heartbeats of all attempts, the last of them up to date', async () => {
+    const server = new FakeServer();
+    const retried = withActivityOptions(charge, { retryPolicy: { maxAttempts: 2, backoffSeconds: [0] } });
+    const definition = defineWorkflow('test.local.progress', async (ctx) => ctx.localActivity(retried, 'x'));
+    const implementation = implementActivity(charge, async (ctx, _name) => {
+      for (let current = 1; current <= 1_200; current++) {
+        await ctx.heartbeat({ current });
+      }
+      if (ctx.info.attemptNumber === 1) {
+        throw new Error('once more');
+      }
+      return 'done';
+    });
+    server.workflowTasks.push(startTask('r1', 'test.local.progress'));
+    await running(worker(server, { workflows: [definition], activities: [implementation] }), async () => {
+      const [completion] = await server.until('/complete');
+      const [record] = commandsOf(completion?.body);
+      assert.equal(record?.['outcome'], 'completed');
+      const [first, second] = (record?.['attempts'] as Array<{ heartbeats: Array<{ details: { current: number } }> }>).map(({ heartbeats }) => heartbeats.map(({ details }) => details.current));
+      assert.deepEqual(first, [...Array.from({ length: 999 }, (_, index) => index + 1), 1_200]);
+      assert.deepEqual(second, []);
+    });
+  });
+
   test('runs the attempt in the task, renews the lease and sends record_local_activity with the result', async () => {
     const server = new FakeServer();
     let seen: ActivityInfo | undefined;

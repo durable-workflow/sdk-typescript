@@ -16,7 +16,7 @@ import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalAct
 /** Native's limit on a local activity's encoded `failure_details`. */
 const MAX_LOCAL_FAILURE_DETAILS_BYTES = 65_536;
 
-/** Native's limit on the heartbeat reports of one `record_local_activity`. */
+/** Native's limit on the heartbeats of one `record_local_activity`, those of all its attempts together. */
 export const MAX_LOCAL_HEARTBEATS = 1000;
 
 /** The backoff after attempt `number` (from one): the policy's entry, the last one repeating, or none. */
@@ -122,10 +122,7 @@ export function logLeftOutDetails({ logger }: Pick<WorkerContext, 'logger'>, act
 }
 
 /** The attempt a settled local activity ends as: its encoded result, or a failure. */
-export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: Error) => void): LocalAttempt {
-  if (overflow) {
-    return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
-  }
+export function settledLocalAttempt(settled: Settled, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: Error) => void): LocalAttempt {
   if (!settled.ok) {
     return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure', leftOut), heartbeats };
   }

@@ -1,5 +1,6 @@
 // The requests that a workflow task makes before it completes.
 
+import { utf8Length } from '../failure.ts';
 import { randomUUID } from '../random.ts';
 import { segment, ServerError, TransportError } from '../transport/http.ts';
 import type { Command, DeliveryAnswer, HistoryBudgetFigures, HistoryEvent, LocalActivityReport, LocalActivityRequest, WorkflowTaskRoutes } from '../workflow/protocol.ts';
@@ -18,6 +19,24 @@ import type { WorkflowTask } from './workflow-tasks.ts';
  */
 const TIMEOUT_MS = 10_000;
 
+/** When unrecorded steps make more events, they are recorded before the next local activity. One completion may write 5,000 by default. */
+const MAX_WAITING_EVENTS = 1_000;
+
+/** What a step takes up in a completion. */
+interface Size {
+  /** Whether it is a local activity that has ended. Before that, its outcome is missing. */
+  readonly ended: boolean;
+  readonly bytes: number;
+  /** About how many events it writes. */
+  readonly events: number;
+}
+
+/** A local activity writes its schedule, and each attempt its start, its heartbeats and its end. Most other steps write one event. */
+function eventsOf(step: Command): number {
+  const attempts = (step['attempts'] ?? []) as LocalActivityReport['attempts'];
+  return attempts.reduce((sum, { heartbeats }) => sum + 2 + (heartbeats?.length ?? 0), 1);
+}
+
 type Request<K extends keyof WorkflowTaskRoutes> = Parameters<NonNullable<WorkflowTaskRoutes[K]>>[0];
 
 /** The routes of one workflow task. */
@@ -30,6 +49,8 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   readonly #rawHistory: HistoryEvent[];
   /** The same with every payload in place. */
   readonly #history: HistoryEvent[];
+  /** The sizes of this task's steps. */
+  readonly #sizes = new Map<Command, Size>();
 
   constructor(worker: WorkerContext, warmRuns: WarmRuns, localActivities: LocalActivities, task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[]) {
     this.#worker = worker;
@@ -90,9 +111,13 @@ export class TaskRoutes implements WorkflowTaskRoutes {
     return { delivered: answer['delivered'] === true };
   }
 
-  async runLocalActivity(request: LocalActivityRequest, unrecorded: readonly Command[]): Promise<LocalActivityReport | null> {
+  async runLocalActivity(request: LocalActivityRequest, unrecorded: readonly Command[], record: () => Promise<void>): Promise<LocalActivityReport | null> {
     // The task fails with a step that can't be sent. What runs after such a step couldn't be recorded.
-    await checkSteps(this.#worker, toWireCommands(this.#task, unrecorded));
+    const { bytes, events } = await this.#checked(unrecorded);
+    if (bytes > this.#worker.payloads.limits.requestBytes || events > MAX_WAITING_EVENTS) {
+      // Together with the activity's report they could outgrow the completion, or wait for a storage that is away.
+      await record();
+    }
     const claim: LocalClaim = {
       renew: async () => {
         const cancelled = await this.#renew(); // also once the run was cancelled: a shielded activity goes on
@@ -103,6 +128,17 @@ export class TaskRoutes implements WorkflowTaskRoutes {
     };
     const report = await this.#localActivities.run(this.#task, request, claim);
     return report !== null && claim.cancelled ? { ...report, cancelled: true } : report;
+  }
+
+  /** Checks the steps that are new or have ended since the last local activity, and returns the size of all. */
+  async #checked(steps: readonly Command[]): Promise<Omit<Size, 'ended'>> {
+    const ended = (step: Command): boolean => step['outcome'] !== undefined;
+    const added = steps.filter((step) => this.#sizes.get(step)?.ended !== ended(step));
+    const commands = toWireCommands(this.#task, added);
+    await checkSteps(this.#worker, commands);
+    added.forEach((step, index) => this.#sizes.set(step, { ended: ended(step), bytes: utf8Length(JSON.stringify(commands[index])), events: eventsOf(step) }));
+    const sizes = steps.map((step) => this.#sizes.get(step) as Size);
+    return { bytes: sizes.reduce((sum, { bytes }) => sum + bytes, 0), events: sizes.reduce((sum, { events }) => sum + events, 0) };
   }
 
   historyBudget(): HistoryBudgetFigures {

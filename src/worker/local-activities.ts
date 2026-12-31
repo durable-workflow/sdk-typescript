@@ -3,8 +3,7 @@
 
 import { CodecError } from '../codec/errors.ts';
 import { utf8Length } from '../failure.ts';
-import { ExternalPayloadError } from '../transport/external-payload.ts';
-import { decodeArguments, encodeArguments } from '../transport/payload.ts';
+import { decodeArguments, encodeArguments, type PayloadEnvelope } from '../transport/payload.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
 import {
   type ActivityContext,
@@ -34,6 +33,7 @@ import {
 import { payloadRefused, type WorkerContext } from './context.ts';
 import { sha256Hex } from './digest.ts';
 import { sleep } from './sleep.ts';
+import { checkSteps, offloadSteps } from './wire.ts';
 
 /** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
 const LOCAL_LEASE_RENEWAL_MS = 1_000;
@@ -128,7 +128,8 @@ interface LocalBeats {
   last: number;
   elapsed: number;
   reports: LocalActivityHeartbeatReport[];
-  overflow: boolean;
+  /** The size of the last one's details. */
+  lastBytes: number;
 }
 
 /** What the heartbeats of a local activity may still have, those of all its attempts together. */
@@ -137,26 +138,36 @@ interface HeartbeatBudget {
   bytes: number;
 }
 
-/** Records one heartbeat of a local attempt, or throws once it has used its heartbeat budget. A single one may have `limit` bytes, as an ordinary activity's. */
+/**
+ * Records one heartbeat of a local attempt. A single one may have `limit`
+ * bytes, as an ordinary activity's. After as many as the Server takes, each
+ * replaces the attempt's last one, or is left out if there is none.
+ */
 function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: HeartbeatBudget, limit: number, started: number, progress: HeartbeatOptions): void {
   if (!beats.active || signal.aborted) {
     return;
   }
-  if (budget.reports === 0) {
-    beats.overflow = true;
-    throw new Error(`local_activity_heartbeat_limit_exceeded: a local activity records at most ${MAX_LOCAL_HEARTBEATS} heartbeats`);
-  }
   const details = heartbeatReport(progress, limit);
-  const bytes = utf8Length(JSON.stringify(details));
-  if (bytes > budget.bytes) {
-    throw heartbeatTooLarge(bytes, budget.bytes, "after a local activity's other heartbeats, one");
-  }
-  budget.reports--;
-  budget.bytes -= bytes;
   const now = Date.now();
+  beats.last = now;
+  const full = budget.reports === 0;
+  if (full && beats.reports.length === 0) {
+    return;
+  }
+  const bytes = utf8Length(JSON.stringify(details));
+  const free = budget.bytes + (full ? beats.lastBytes : 0);
+  if (bytes > free) {
+    throw heartbeatTooLarge(bytes, free, "after a local activity's other heartbeats, one");
+  }
+  if (full) {
+    beats.reports.pop();
+  } else {
+    budget.reports--;
+  }
+  budget.bytes = free - bytes;
+  beats.lastBytes = bytes;
   beats.elapsed = Math.max(beats.elapsed, now - started);
   beats.reports.push(Object.keys(details).length === 0 ? { elapsed_ms: beats.elapsed } : { elapsed_ms: beats.elapsed, details });
-  beats.last = now;
 }
 
 /** The nearest of a local attempt's deadlines, its kind, and how long to wait before the next lease renewal or that deadline. */
@@ -217,13 +228,6 @@ interface LocalTask {
   readonly workflow_type: string;
 }
 
-/** How a local activity ended, for the call it answers, and how much of a completion both take. */
-interface KeptOutcome {
-  readonly call: string;
-  readonly report: LocalActivityReport;
-  readonly bytes: number;
-}
-
 /** Runs the local activities of a worker's workflow tasks. */
 export class LocalActivities {
   readonly #worker: WorkerContext;
@@ -233,7 +237,7 @@ export class LocalActivities {
    * external storage refuses a value of a step before the activity. The next
    * try would then run the activity again.
    */
-  readonly #outcomes = new Map<string, Map<number, KeptOutcome>>();
+  readonly #outcomes = new Map<string, Map<number, { readonly call: string; readonly report: LocalActivityReport }>>();
 
   constructor(worker: WorkerContext) {
     this.#worker = worker;
@@ -254,10 +258,12 @@ export class LocalActivities {
 
   /** Runs a local activity, or returns how it ended in an earlier task of the run that the Server has no outcome from. */
   async run(task: LocalTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
-    const call = JSON.stringify([request.activity_type, encodeArguments(request.arguments)]);
+    const encoded = encodeArguments(request.arguments);
+    const call = JSON.stringify([request.activity_type, encoded]);
     const last = this.#outcomes.get(task.run_id)?.get(request.sequence);
     const kept = last?.call === call ? last.report : undefined;
-    const report = kept ?? (await this.#attempts(task, request, claim));
+    const stored = kept === undefined ? await this.#storeArguments(encoded) : encoded;
+    const report = kept ?? (await this.#attempts(task, request, encoded, claim));
     if (report === null) {
       return null;
     }
@@ -267,8 +273,21 @@ export class LocalActivities {
     }
     const sent = await this.#sendable(report);
     await claim.renew();
-    const waiting = [...(this.#outcomes.get(task.run_id)?.values() ?? [])].reduce((sum, { bytes }) => sum + bytes, 0);
-    return waiting > this.#worker.payloads.limits.requestBytes ? { ...sent, record_now: true } : sent;
+    return stored === encoded ? sent : { ...sent, arguments: stored };
+  }
+
+  /**
+   * Stores arguments that are too large to go inline, and returns what the
+   * Server is to record. The task fails if that isn't possible. It would fail
+   * with them anyway, but only after the activity had run.
+   */
+  async #storeArguments(encoded: PayloadEnvelope): Promise<unknown> {
+    const step: Record<string, unknown> = { type: 'record_local_activity', arguments: encoded };
+    await checkSteps(this.#worker, [step]);
+    if (encoded.blob.length > this.#worker.payloads.limits.requestBytes) {
+      await offloadSteps(this.#worker, step, [step]);
+    }
+    return step['arguments'];
   }
 
   /** The report as the Server takes it: failed for good if its result is too large. The result is kept, for a storage that is set up meanwhile. */
@@ -285,8 +304,8 @@ export class LocalActivities {
 
   /** Keeps how a local activity ended until its workflow task has recorded it. */
   #keep(task: LocalTask, request: LocalActivityRequest, call: string, report: LocalActivityReport): void {
-    const outcomes = this.#outcomes.get(task.run_id) ?? new Map<number, KeptOutcome>();
-    outcomes.set(request.sequence, { call, report, bytes: call.length + utf8Length(JSON.stringify(report)) });
+    const outcomes = this.#outcomes.get(task.run_id) ?? new Map<number, { call: string; report: LocalActivityReport }>();
+    outcomes.set(request.sequence, { call, report });
     this.#outcomes.delete(task.run_id);
     this.#outcomes.set(task.run_id, outcomes);
     const oldest = this.#outcomes.size > MAX_KEPT_LOCAL_RUNS ? this.#outcomes.keys().next().value : undefined;
@@ -307,18 +326,12 @@ export class LocalActivities {
    * backoff here, within the schedule-to-close timeout, as Go and Rust do.
    * Null when the run was cancelled before the activity had an outcome.
    */
-  async #attempts(task: LocalTask, request: LocalActivityRequest, claim: LocalClaim): Promise<LocalActivityReport | null> {
+  async #attempts(task: LocalTask, request: LocalActivityRequest, encoded: PayloadEnvelope, claim: LocalClaim): Promise<LocalActivityReport | null> {
     const implementation = this.#worker.activities.get(request.activity_type);
     if (implementation === undefined) {
       throw new Error(
         `local activity ${request.activity_type} is not registered on this worker; a local activity runs in the workflow worker, so register its implementation with implementActivity there`,
       );
-    }
-    const encoded = encodeArguments(request.arguments);
-    // The task would fail with them anyway, but only after the activity had run.
-    const refusal = await payloadRefused(this.#worker, encoded);
-    if (refusal !== null) {
-      throw new ExternalPayloadError(`send the arguments of local activity ${request.activity_type}`, 'payload_too_large', refusal);
     }
     const policy = request.retry_policy;
     const maxAttempts = Math.max(1, policy?.max_attempts ?? 1);
@@ -396,7 +409,7 @@ export class LocalActivities {
     const shutDown = (): void => controller.abort(over.reason);
     over.addEventListener('abort', shutDown, { once: true });
     const started = Date.now();
-    const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], overflow: false };
+    const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], lastBytes: 0 };
     const info: ActivityInfo = Object.freeze({
       activityType: request.activity_type,
       taskId: task.task_id,
@@ -451,7 +464,7 @@ export class LocalActivities {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
-          return settledLocalAttempt(outcome.value, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
+          return settledLocalAttempt(outcome.value, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
         if (over.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');
