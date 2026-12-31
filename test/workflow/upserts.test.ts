@@ -47,34 +47,41 @@ describe('memo and search-attribute upserts', () => {
     assert.equal(replayed.outcome, 'nondeterminism');
   });
 
-  test('spaces and empty texts that the Server refuses go out as Server 3.76 recorded them', async () => {
-    const long = 'é'.repeat(127);
-    const cases: Array<[value: unknown, type: SearchAttributeType | null, sent: unknown]> = [
-      // A date.
-      ['  2026-12-24T10:00:00Z ', 'datetime', '2026-12-24T10:00:00Z'],
-      ['\t2026-12-24T10:00:00.5+01:00\n', null, '2026-12-24T10:00:00.5+01:00'],
-      ['  2026-12-24T10:00:00Z ', 'keyword', '  2026-12-24T10:00:00Z '],
-      // Over the limit because of the spaces. The limits count bytes.
-      [`${long}  `, 'keyword', long],
-      [`${long}  `, 'string', `${long}  `],
-      [`${long} `, 'keyword', `${long} `],
-      [`${long}xy  `, 'keyword', `${long}xy  `],
-      [`${'y'.repeat(2048)}  `, 'string', 'y'.repeat(2048)],
-      [`${'y'.repeat(2048)}  `, null, 'y'.repeat(2048)],
-      [[`${long}  `, ' a ', ''], 'keyword_list', [long, ' a ', '']],
-      // An empty text clears an attribute whose type has none.
-      ...(['int', 'float', 'bool', 'datetime', 'keyword_list'] as const).flatMap((type): typeof cases => [['', type, null], ['  ', type, null]]),
-      // Everything else goes out as written.
-      ...(['keyword', 'string', null] as const).flatMap((type): typeof cases => [['', type, ''], ['  ', type, '  '], ['  x  ', type, '  x  ']]),
-      [2, 'int', 2],
-      [false, 'bool', false],
+  test('a search attribute goes out as written', async () => {
+    const cases: Array<[value: unknown, type: SearchAttributeType | null]> = [
+      ['  x  ', 'keyword'], ['', 'string'], ['  2026-12-24T10:00:00Z ', null], [['  a ', ''], 'keyword_list'], [2, 'int'], [false, 'bool'], [null, null],
+      // The longest that the Server takes, in bytes.
+      ['é'.repeat(1024), 'string'], ['é'.repeat(1024), null], [`${'é'.repeat(127)} `, 'keyword'], [['é'.repeat(127)], null],
     ];
-    for (const [value, type, sent] of cases) {
+    for (const [value, type] of cases) {
       const definition = defineWorkflow('test.attribute', async (ctx) => {
         ctx.upsertSearchAttributes({ A: value }, type === null ? undefined : { A: type });
       });
       const { results } = await drive(definition, []);
-      assert.deepEqual(commands(results[0])[0]?.['attributes'], { A: sent }, `${JSON.stringify(value).slice(0, 40)} as ${type}`);
+      assert.deepEqual(commands(results[0])[0]?.['attributes'], { A: value }, `${JSON.stringify(value).slice(0, 40)} as ${type}`);
+    }
+  });
+
+  test('a workflow can catch what the Server never takes', async () => {
+    const cases: Array<[attributes: Record<string, unknown>, types: Record<string, SearchAttributeType> | undefined, message: RegExp]> = [
+      [{ Note: 'é'.repeat(1025) }, undefined, /\[Note\]: a text can have 2048 bytes, and this one has 2050$/],
+      [{ Note: `${'y'.repeat(2048)} ` }, { Note: 'string' }, /\[Note\]: a text can have 2048 bytes, and this one has 2049$/],
+      [{ Stage: 'é'.repeat(128) }, { Stage: 'keyword' }, /\[Stage\]: a keyword can have 255 bytes, and this one has 256$/],
+      [{ Tags: ['a', 'é'.repeat(128)] }, undefined, /\[Tags\]: a list item can have 255 bytes, and this one has 256$/],
+      [{ 'order-total': 1 }, undefined, /\[order-total\]: a name has 1 to 64 letters/],
+      [Object.fromEntries(Array.from({ length: 101 }, (_, n) => [`A${n}`, n])), undefined, /100 attributes at once, not 101$/],
+    ];
+    for (const [attributes, types, message] of cases) {
+      const definition = defineWorkflow('test.attribute', async (ctx) => {
+        try {
+          ctx.upsertSearchAttributes(attributes, types);
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return null;
+      });
+      const { results } = await drive(definition, []);
+      assert.match(String(results[0]?.outcome === 'completed' ? results[0].result : ''), message);
     }
   });
 

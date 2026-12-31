@@ -664,28 +664,27 @@ export type SearchAttributeType = 'string' | 'keyword' | 'keyword_list' | 'int' 
 
 const SEARCH_ATTRIBUTE_TYPES: ReadonlySet<string> = new Set(['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime']);
 
-const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/i;
-
 /**
- * A search attribute as Server 3.77 takes it, where Server 3.76 dropped the
- * spaces itself: a date without spaces around it, a text without those that
- * put it over its limit, and null, which clears the attribute, for an empty
- * text that the declared type doesn't allow. Everything else stays as written.
+ * Refuses what the Server never takes. It would refuse the whole workflow
+ * task, on every try, and the run would stand still.
  */
-function sendableAttribute(value: unknown, type: string | undefined): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => sendableAttribute(item, 'keyword'));
+function checkSearchAttributes(attributes: Record<string, unknown>, types: Record<string, SearchAttributeType>): void {
+  const count = Object.keys(attributes).length;
+  if (count > 100) {
+    throw new TypeError(`upsertSearchAttributes() can set 100 attributes at once, not ${count}`);
   }
-  if (typeof value !== 'string') {
-    return value;
+  for (const [name, value] of Object.entries(attributes)) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) {
+      throw new TypeError(`search attribute [${name}]: a name has 1 to 64 letters, digits and underscores, and begins with a letter`);
+    }
+    const [what, limit] = Array.isArray(value) ? ['a list item', 255] : types[name] === 'keyword' ? ['a keyword', 255] : ['a text', 2048];
+    for (const text of Array.isArray(value) ? value : [value]) {
+      const size = typeof text === 'string' ? utf8Length(text) : 0;
+      if (size > limit) {
+        throw new TypeError(`search attribute [${name}]: ${what} can have ${limit} bytes, and this one has ${size}`);
+      }
+    }
   }
-  const trimmed = phpTrim(value);
-  if (trimmed === '' && type !== undefined && type !== 'string' && type !== 'keyword') {
-    return null;
-  }
-  const limits = type === 'string' ? [2048] : type === 'keyword' ? [255] : [255, 2048];
-  const date = type === 'datetime' || (type === undefined && RFC3339.test(trimmed));
-  return date || limits.some((limit) => utf8Length(value) > limit && utf8Length(trimmed) <= limit) ? trimmed : value;
 }
 
 const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
@@ -7770,6 +7769,14 @@ export class WorkflowContext {
    * listing can filter on. Each name must be a search attribute registered in
    * the namespace. `types` optionally declares each attribute's type.
    *
+   * It throws for what the Server never takes: a name that isn't 1 to 64
+   * letters, digits and underscores with a letter first, a text of more than
+   * 2,048 bytes, a declared keyword or a list item of more than 255 bytes, and
+   * more than 100 attributes at once. If a value doesn't fit the registered
+   * type, which only the Server knows, the Server refuses the workflow task.
+   * The run's description then names the attribute and the reason under
+   * `task_attention`, and the run goes on with corrected code.
+   *
    * ```ts
    * ctx.upsertSearchAttributes({ OrderTotal: 42.5 }, { OrderTotal: 'float' });
    * ```
@@ -7786,9 +7793,7 @@ export class WorkflowContext {
       }
       command['attribute_types'] = declared;
     }
-    for (const [name, value] of Object.entries(checked)) {
-      checked[name] = sendableAttribute(value, types?.[name]);
-    }
+    checkSearchAttributes(checked, types ?? {});
     const run = core(this);
     guarded(run, () => run.upsert('search attributes', command), () => undefined);
   }
