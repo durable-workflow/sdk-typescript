@@ -348,6 +348,8 @@ describe('local activities in workflow tasks', () => {
       await new Promise<void>((resolve) => {
         renewed = resolve;
       });
+      // A timer can fire a little early, so this makes sure that the activity took more than a second.
+      await new Promise((resolve) => setTimeout(resolve, 50));
       lost = true;
       return name;
     });
