@@ -227,8 +227,6 @@ export class LocalActivities {
    * try would then run the activity again.
    */
   readonly #outcomes = new Map<string, Map<number, { readonly call: string; readonly report: LocalActivityReport }>>();
-  /** Running local attempts and backoffs; shutdown aborts them after the grace period. */
-  #controllers = new Set<AbortController>();
 
   constructor(worker: WorkerContext) {
     this.#worker = worker;
@@ -244,13 +242,6 @@ export class LocalActivities {
     }
     if (kept?.size === 0) {
       this.#outcomes.delete(runId);
-    }
-  }
-
-  /** Stops what still runs. */
-  stop(reason: ActivityStopped): void {
-    for (const controller of this.#controllers) {
-      controller.abort(reason);
     }
   }
 
@@ -328,9 +319,6 @@ export class LocalActivities {
     const { limits } = this.#worker.payloads;
     const budget: HeartbeatBudget = { reports: MAX_LOCAL_HEARTBEATS, bytes: limits.completionBytes / 2 };
     for (let number = 1; ; number++) {
-      if (this.#worker.graceOver()) {
-        throw new LocalClaimLost('the worker is shutting down');
-      }
       const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
       await claim.renew();
       if (performance.now() >= this.#worker.claims.ends(task)) {
@@ -339,6 +327,9 @@ export class LocalActivities {
       }
       if (claim.stops()) {
         return null;
+      }
+      if (this.#worker.graceOver().aborted) {
+        throw new LocalClaimLost('the worker is shutting down');
       }
       const startedAt = Date.now();
       const attempt: LocalAttempt | null =
@@ -393,9 +384,9 @@ export class LocalActivities {
     claim: LocalClaim,
   ): Promise<LocalAttempt | null> {
     const controller = new AbortController();
-    const shutdown = new AbortController();
-    shutdown.signal.addEventListener('abort', () => controller.abort(shutdown.signal.reason), { once: true });
-    this.#controllers.add(shutdown);
+    const over = this.#worker.graceOver();
+    const shutDown = (): void => controller.abort(over.reason);
+    over.addEventListener('abort', shutDown, { once: true });
     const started = Date.now();
     const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], overflow: false };
     const info: ActivityInfo = Object.freeze({
@@ -429,7 +420,7 @@ export class LocalActivities {
     });
     const close = (): LocalActivityHeartbeatReport[] => {
       beats.active = false;
-      this.#controllers.delete(shutdown);
+      over.removeEventListener('abort', shutDown);
       return beats.reports;
     };
     let args: unknown[];
@@ -447,14 +438,14 @@ export class LocalActivities {
     try {
       for (;;) {
         const { next, kind, wait } = nearestLocalDeadline(request, total, attemptDeadline, beats.last);
-        const outcome = await within(settled, wait, shutdown.signal);
+        const outcome = await within(settled, wait, over);
         if (outcome !== null) {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
           return settledLocalAttempt(outcome.value, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
-        if (shutdown.signal.aborted) {
+        if (over.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');
         }
         const deadline = localDeadlineState(request, next, kind, beats.last);
@@ -478,18 +469,13 @@ export class LocalActivities {
   /** Waits out a retry's backoff, renewing the lease, until the schedule-to-close deadline or the run's cancellation at the latest. */
   async #waitToRetry(ms: number, total: number | null, claim: LocalClaim): Promise<void> {
     const wake = Math.min(Date.now() + ms, total ?? Number.POSITIVE_INFINITY);
-    const controller = new AbortController();
-    this.#controllers.add(controller);
-    try {
-      while (Date.now() < wake && !claim.stops()) {
-        await sleep(Math.min(wake - Date.now(), LOCAL_LEASE_RENEWAL_MS), controller.signal);
-        if (controller.signal.aborted) {
-          throw new LocalClaimLost('the worker shut down during a local activity retry backoff');
-        }
-        await claim.renew();
+    const over = this.#worker.graceOver();
+    while (Date.now() < wake && !claim.stops()) {
+      await sleep(Math.min(wake - Date.now(), LOCAL_LEASE_RENEWAL_MS), over);
+      if (over.aborted) {
+        throw new LocalClaimLost('the worker shut down during a local activity retry backoff');
       }
-    } finally {
-      this.#controllers.delete(controller);
+      await claim.renew();
     }
   }
 }

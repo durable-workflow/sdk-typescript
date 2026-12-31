@@ -305,8 +305,9 @@ export class ActivityTasks {
     this.active++;
     const controller = new AbortController();
     this.#controllers.set(controller, task);
-    if (this.#worker.graceOver()) {
-      controller.abort(new ActivityStopped('worker_shutdown', 'the worker is shutting down'));
+    const over = this.#worker.graceOver();
+    if (over.aborted) {
+      controller.abort(over.reason);
     }
     try {
       await this.#run(task, controller);

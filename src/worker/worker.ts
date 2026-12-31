@@ -245,8 +245,8 @@ export class Worker {
   #polls: AbortController | null = null;
   /** Tasks of every kind that run now. */
   #runningTasks = 0;
-  /** Whether the worker is stopping and its activities had their grace period. */
-  #graceOver = false;
+  /** Aborts when a stopping worker's activities have had their grace period. */
+  #graceOver = new AbortController();
   /** Takes the rejections that workflow and activity code leaves behind, while the worker runs. */
   #rejections: RejectionScope | null = null;
 
@@ -309,7 +309,7 @@ export class Worker {
       activities: this.#activities,
       token: () => this.#registrar.token(),
       stopping: () => this.#stop?.signal,
-      graceOver: () => this.#graceOver,
+      graceOver: () => this.#graceOver.signal,
       rejections: () => this.#rejections,
     };
     this.#sessionLeases = new SessionLeases(
@@ -367,7 +367,7 @@ export class Worker {
     this.#stop = stop;
     const polls = new AbortController();
     this.#polls = polls;
-    this.#graceOver = false;
+    this.#graceOver = new AbortController();
     this.#activityTasks.lost.length = 0;
     stop.signal.addEventListener('abort', () => {
       this.#stopEnds = performance.now() + (this.#options.activityShutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS);
@@ -632,9 +632,8 @@ export class Worker {
     if (idle.aborted) {
       return;
     }
-    this.#graceOver = true;
     const reason = new ActivityStopped('worker_shutdown', 'the worker is shutting down');
-    this.#localActivities.stop(reason);
+    this.#graceOver.abort(reason);
     this.#activityTasks.stop(reason);
   }
 }
