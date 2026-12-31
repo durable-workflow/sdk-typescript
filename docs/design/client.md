@@ -95,7 +95,8 @@ workflow, or upserted memo or search attributes before it failed
   (`query_rejected`): `WorkflowQueryFailedError`.
 - An update whose handler failed, or that the Server rejected (for example
   `invalid_update_arguments`): `WorkflowUpdateFailedError` with the failure
-  message and `reason`.
+  message, `reason`, and as `failureType` the type that the handler or the
+  validator failed with.
 - An external payload that cannot be stored, fetched or verified:
   `ExternalPayloadError`.
 - Any other refusal is the transport's `ServerError`.

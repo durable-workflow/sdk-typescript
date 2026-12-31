@@ -248,16 +248,16 @@ describe('Client', () => {
     assert.equal(read?.url.searchParams.get('wait_for'), 'completed');
 
     const failed = server({
-      'POST /workflows/w/update/bump': () => ({ status: 422, body: { update_id: 'u2', update_status: 'failed', failure_id: 'f', failure_message: 'bad input' } }),
+      'POST /workflows/w/update/bump': () => ({ status: 422, body: { update_id: 'u2', update_status: 'failed', failure_id: 'f', failure_message: 'bad input', failure_type: 'BadInput' } }),
     });
-    await assert.rejects(failed.client.handle('w').update('bump', []), (error: unknown) => error instanceof WorkflowUpdateFailedError && error.message === 'bad input');
+    await assert.rejects(failed.client.handle('w').update('bump', []), (error: unknown) => error instanceof WorkflowUpdateFailedError && error.message === 'bad input' && error.failureType === 'BadInput');
 
     const rejected = server({
       'POST /workflows/w/update/bump': () => ({ status: 422, body: { update_id: 'u3', run_id: 'r9', update_status: 'rejected', reason: 'invalid_update_arguments' } }),
     });
     await assert.rejects(rejected.client.handle('w').update('bump', []), (error: unknown) => {
       assert.ok(error instanceof WorkflowUpdateFailedError && error.cause instanceof ServerError);
-      assert.deepEqual([error.reason, error.runId, error.cause.status], ['invalid_update_arguments', 'r9', 422]);
+      assert.deepEqual([error.reason, error.failureType, error.runId, error.cause.status], ['invalid_update_arguments', null, 'r9', 422]);
       return true;
     });
   });
