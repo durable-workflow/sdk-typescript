@@ -32,8 +32,8 @@ set -euo pipefail
 umask 077
 
 # The Server that the release needs, and the one that the predecessor was published with.
-native_version=3.83.0
-image_index=sha256:3b73033f94a0ee55791f378e422cad6b39cd0df593cd9e757e00ffa241693cfe
+native_version=3.84.0
+image_index=sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573
 predecessor_native_version=3.83.0
 predecessor_image_index=sha256:3b73033f94a0ee55791f378e422cad6b39cd0df593cd9e757e00ffa241693cfe
 image=ghcr.io/durable-workflow/server@$image_index
