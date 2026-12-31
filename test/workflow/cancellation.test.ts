@@ -229,7 +229,7 @@ describe('cancellation scopes', () => {
     const routes: Partial<WorkflowTaskRoutes> = {
       deliverRunCancellation: (request) => {
         asked++;
-        return asked > 1 ? history.routes().deliverRunCancellation?.(request) as { delivered: boolean } : { delivered: false };
+        return asked > 1 ? history.routes().deliverRunCancellation(request) : { delivered: false };
       },
     };
     const script = [

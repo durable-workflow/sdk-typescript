@@ -307,7 +307,7 @@ export interface WorkflowTaskRoutes {
    * `{ delivered: false }` means Native released the task while it waits for
    * a child or an activity; the worker reports nothing for it.
    */
-  deliverRunCancellation?(request: {
+  deliverRunCancellation(request: {
     request_id: string;
     sequence: number;
     call_kind: string;

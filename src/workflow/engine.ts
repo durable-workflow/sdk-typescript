@@ -188,16 +188,9 @@ const CALL_KIND: Record<OpKind, string> = {
 /** The fences a run delivery records before `CooperativeCancellationDelivered`. */
 const RUN_DELIVERY_FENCES: ReadonlySet<string> = new Set(['ActivityCancelled', 'TimerCancelled', 'SignalWaitCancelled', 'ConditionWaitCancelled']);
 
-/** The `call_kind` of the run's delivery where a scope's error leaves the outermost scope. */
-const SCOPE_EXIT = 'cancellation_scope';
-
-function isDeliveryAtExit({ event_type: type, payload }: HistoryEvent): boolean {
-  return type === 'CooperativeCancellationDelivered' && payload['call_kind'] === SCOPE_EXIT;
-}
-
 interface Boundary {
   readonly call_kind: string;
-  /** The boundary's sequence, or null for a selection handle, which takes the next authored sequence. */
+  /** The boundary's sequence, or null for a selection handle or the exit of a scope, which take the next authored sequence. */
   readonly sequence: number | null;
   readonly sequence_span: number;
   readonly operation_sequence: number | null;
@@ -205,6 +198,9 @@ interface Boundary {
   readonly op: OpState | null;
   readonly combinator: CombinatorState | null;
 }
+
+/** The place of the run's delivery where a scope's error leaves the outermost scope. */
+const AT_EXIT: Boundary = { call_kind: 'cancellation_scope', sequence: null, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1, op: null, combinator: null };
 
 /** A boundary, and where its first unsent step is in the outbox (-1 when the Server has it), after `before` unsent steps. */
 interface UnsentBoundary {
@@ -1736,14 +1732,13 @@ class RunCore {
       }
     }
     for (;;) {
-      if (this.#leavesScope()) {
-        if (!(await this.#leaveScope())) {
-          break;
-        }
-        await this.#settleTurn();
+      let step: 'stop' | 'settle' | 'next' | 'again' | 'apply' = this.#leavesScope() ? this.#deliveryStep(await this.#leaveScope()) : 'next';
+      if (step === 'again') {
         continue;
       }
-      let step: 'stop' | 'settle' | 'next' | 'again' | 'apply' = this.#acknowledgeStep();
+      if (step === 'next') {
+        step = this.#acknowledgeStep();
+      }
       const end = step === 'next' ? this.#dueEnd() : null;
       if (end !== null) {
         if (!(await end.end())) {
@@ -6284,64 +6279,35 @@ class RunCore {
    * Lets an error of the run's cancellation leave the outermost scope. The
    * run's own cancellation is delivered with it, so the code outside gets one
    * error for both, and its next step is a cleanup step. If the workflow is in
-   * a shield or already waits outside every scope, it's delivered there. False
-   * if the task ends here.
+   * a shield or already waits outside every scope, it's delivered there.
    */
-  async #leaveScope(): Promise<boolean> {
+  async #leaveScope(): Promise<Delivery> {
     if (this.#runCancellationWaits() && this.#boundary(this.rootScope, false) === null) {
-      const recorded = this.#nextRecord();
-      if (recorded === undefined ? !(await this.#deliverAtExit()) : !this.#recordedAtExit(recorded)) {
-        return false;
+      // An outcome that history has before the delivery came while the task was running, and is seen after it.
+      const recorded = this.#nextRecord() ?? this.#history.slice(this.#cursor).find((event) => event.event_type === 'CooperativeCancellationDelivered');
+      if (recorded === undefined) {
+        if (this.#routes === undefined) {
+          return 'waiting';
+        }
+        if (await this.#sendBefore(this.#authored + 1)) {
+          return 'recorded';
+        }
+        // The Server refuses this delivery while one to a scope still waits for a step to stop.
+        return (await this.#deliverOwed()) ? 'released' : await this.#deliver(this.rootScope, AT_EXIT);
       }
-      const sequence = this.#allocate();
-      this.#push({ kind: 'route', route: 'deliver-cancellation', sequence, call_kind: SCOPE_EXIT }, sequence, (event) =>
-        isDeliveryAtExit(event) && event.payload['sequence'] === sequence ? null : `the workflow delivered the run's cancellation at the exit of a scope, where history records ${event.event_type}`,
-      );
-      (this.#runRequest as RunRequest).delivered = true;
-      this.rootScope.controller.abort(this.#runCancelled());
-      this.#passSignalsOn();
+      const { sequence, call_kind: kind } = recorded.payload;
+      if (recorded.event_type !== 'CooperativeCancellationDelivered' || kind !== AT_EXIT.call_kind) {
+        this.#nondeterministic(
+          `the run's cancellation arrives where the error leaves the outermost scope, and history records ${recordedLabel(recorded)} there`,
+          typeof sequence === 'number' ? sequence : null,
+          recorded.event_type,
+        );
+        return 'none';
+      }
+      this.#cancel(this.rootScope, AT_EXIT);
     }
     this.#exits.shift()?.();
-    return true;
-  }
-
-  /** Whether history has the run's delivery here. Any other step is one that this workflow didn't make. */
-  #recordedAtExit(event: HistoryEvent): boolean {
-    if (isDeliveryAtExit(event)) {
-      return true;
-    }
-    const { sequence } = event.payload;
-    this.#nondeterministic(
-      `the run's cancellation arrives where the error leaves the outermost scope, and history records ${recordedLabel(event)} there`,
-      typeof sequence === 'number' ? sequence : null,
-      event.event_type,
-    );
-    return false;
-  }
-
-  /** Asks the Server to deliver the run's cancellation at the exit of a scope, behind the steps that this task made before. False if the task ends first. */
-  async #deliverAtExit(): Promise<boolean> {
-    const routes = this.#routes;
-    const elsewhere = this.#history.slice(this.#cursor).find((event) => event.event_type === 'CooperativeCancellationDelivered');
-    if (elsewhere !== undefined) {
-      return this.#recordedAtExit(elsewhere);
-    }
-    if (routes?.deliverRunCancellation === undefined) {
-      return false;
-    }
-    const sequence = this.#authored + 1;
-    await this.#checkpoint(routes, sequence);
-    if (await this.#deliverOwed()) {
-      this.#halt = 'released'; // the scope's own delivery comes first, and still waits for a step to stop
-      return false;
-    }
-    const { delivered } = await this.#askForDelivery(this.rootScope, { call_kind: SCOPE_EXIT, sequence, sequence_span: 1, operation_sequence: null, operation_sequence_span: 1, op: null, combinator: null });
-    if (delivered) {
-      await this.#readRecorded();
-    } else {
-      this.#halt = 'released';
-    }
-    return delivered;
+    return 'delivered';
   }
 
   /**
@@ -6378,9 +6344,6 @@ class RunCore {
     const { call_kind, sequence_span, operation_sequence, operation_sequence_span } = boundary;
     const at = { sequence: boundary.sequence ?? this.#authored + 1, call_kind, sequence_span, operation_sequence, operation_sequence_span };
     if (scope.root) {
-      if (deliverRunCancellation === undefined) {
-        throw new Error("delivering the run's cancellation needs workflow-task routes");
-      }
       return await deliverRunCancellation.call(this.#routes, { request_id: (this.#runRequest as RunRequest).requestId, ...at });
     }
     if (await this.#deliverOwed((inner) => inner !== scope && isWithin(inner, scope))) {
@@ -6394,14 +6357,13 @@ class RunCore {
     const { root } = scope;
     const id = scope.id as string;
     const awaited = !root && this.#boundary(scope, true) !== null;
-    // A selection-handle boundary takes the next number.
     const sequence = boundary.sequence ?? this.#allocate();
     if (unsent) {
       // Native counts every member of a group that a scope's delivery replaces, and the run's delivery as one step.
       this.#withdraw(boundary, root ? sequence : sequence + boundary.sequence_span - 1);
     }
-    // The delivery is what history has next.
-    const following = this.#outbox.splice(0);
+    // The delivery is what history has next. At the exit of a scope, it comes behind every step so far.
+    const following = boundary === AT_EXIT ? [] : this.#outbox.splice(0);
     const fields = this.#boundaryFields(boundary, sequence);
     this.#push(
       root ? { kind: 'route', route: 'deliver-cancellation', ...fields } : { kind: 'route', route: 'cancellation-scopes/deliver', scope_id: id, ...fields },

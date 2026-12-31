@@ -94,7 +94,7 @@ async function play(body: (ctx: WorkflowContext) => Promise<unknown>, { runCance
       asked.push('run');
       // As the Server refuses the exit of a scope whose delivery it only prepared.
       assert.ok(request.call_kind !== 'cancellation_scope' || history.events.some(({ event_type: type }) => type === 'CancellationScopeDelivered'), 'cancellation_delivery_not_eligible');
-      return server.deliverRunCancellation?.(request) as { delivered: boolean };
+      return server.deliverRunCancellation(request);
     },
   };
   let run: WorkflowRun | null = null;

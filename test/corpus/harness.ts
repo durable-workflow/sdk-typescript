@@ -63,6 +63,7 @@ export function stubRoutes(scenario?: Scenario): WorkflowTaskRoutes {
       assert.partialDeepStrictEqual(request, expected);
       return { delivered: true };
     },
+    deliverRunCancellation: () => assert.fail('no scenario cancels the run'),
     recordedSince: (known) => scenario?.history.slice(known, 1 + scenario.history.findIndex(({ event_type: type }) => type === 'CancellationScopeDelivered')) ?? [],
   };
 }
