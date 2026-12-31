@@ -242,8 +242,8 @@ export interface LocalActivityReport {
   failure_details?: unknown;
   /** The run was cancelled while the activity ran. The task ends behind this outcome, and the next one delivers the cancellation. */
   cancelled?: boolean;
-  /** The Server should record it before the task goes on, because the task's completion would become too large. */
-  record_now?: boolean;
+  /** The stored arguments, if they are too large to go inline. */
+  arguments?: unknown;
 }
 
 /**
@@ -287,9 +287,9 @@ export interface WorkflowTaskRoutes {
    * the activity had an outcome: the task then ends with the steps before it.
    * `unrecorded` are the steps of the task that the Server doesn't have yet.
    * If one of them can't be sent, the activity must not run: its outcome
-   * couldn't be recorded either.
+   * couldn't be recorded either. `record` has the Server record them first.
    */
-  runLocalActivity?(request: LocalActivityRequest, unrecorded: readonly Command[]): Promise<LocalActivityReport | null>;
+  runLocalActivity?(request: LocalActivityRequest, unrecorded: readonly Command[], record: () => Promise<void>): Promise<LocalActivityReport | null>;
   /**
    * The history budget figures of the task being processed, which
    * `ctx.historyBudget()` records. Without them (offline replay, a Server

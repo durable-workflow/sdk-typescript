@@ -1383,7 +1383,7 @@ function localReportFields(report: LocalActivityReport): Record<string, unknown>
   if (last === undefined || last === null || last.outcome !== report.outcome) {
     throw new Error("the local activity route's last attempt does not end with the report's outcome");
   }
-  const fields: Record<string, unknown> = { outcome: report.outcome, attempts: report.attempts };
+  const fields: Record<string, unknown> = { outcome: report.outcome, attempts: report.attempts, ...(report.arguments === undefined ? {} : { arguments: report.arguments }) };
   if (report.outcome === 'completed') {
     if (!('result' in report)) {
       throw new Error('the local activity route reported a completion without a result');
@@ -5156,7 +5156,8 @@ class RunCore {
       await this.#recordNow(undecided);
     }
     const unrecorded = this.#unrecordedCommands().map((entry) => (entry.step as Extract<Step, { kind: 'command' }>).command);
-    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) }, unrecorded);
+    const record = (): Promise<void> => this.#recordNow(this.#outbox.slice(0, this.#outbox.findIndex((entry) => entry.sequence === sequence)));
+    const report = await run({ sequence, activity_type: slot.activityType, arguments: [...slot.args], ...slot.fields, ...(this.#shields.size > 0 ? { shielded: true } : {}) }, unrecorded, record);
     if (this.#disposed) {
       return false;
     }
@@ -5169,9 +5170,6 @@ class RunCore {
       this.#completion = null;
       this.#outbox = this.#outbox.filter((entry, index) => index <= last || isAnswer(entry));
       return false;
-    }
-    if (report.record_now === true) {
-      await this.#recordNow(this.#outbox.slice(0, this.#outbox.findIndex((entry) => entry.sequence === sequence) + 1));
     }
     this.#settleLocal(slot, ...localEnd(fields));
     return true;

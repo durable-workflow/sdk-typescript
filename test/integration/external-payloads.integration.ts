@@ -267,6 +267,43 @@ describe('external payloads against a real Native Server', { skip }, () => {
     assert.equal(externalIn((await handle.history()) as unknown), 0);
   });
 
+  test('a local activity behind a value that waits for the storage runs once, also in a new worker', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-between');
+    const ran: string[] = [];
+    const work = implementActivity(echo, async (_ctx, text) => {
+      ran.push(text.slice(0, 6));
+      return 'done';
+    });
+    const between = defineWorkflow('it.ext.between', async (ctx) => {
+      await ctx.localActivity(echo, 'first');
+      await ctx.sideEffect(() => big('large', 3_000_000));
+      await ctx.localActivity(echo, 'second');
+      return await ctx.localActivity(echo, big('third-', 3_000_000));
+    });
+    let away = true;
+    const fetch: typeof globalThis.fetch = async (url, init) =>
+      away && init?.method === 'POST' && String(url).includes('/external-payloads/')
+        ? new Response(JSON.stringify({ reason: 'external_payload_storage_disabled', retryable: false }), { status: 409, headers: { 'content-type': 'application/json' } })
+        : globalThis.fetch(url, init);
+    const { failed, logger } = failedTasks();
+    const options = { taskQueue, namespace: NAMESPACE, workflows: [between], activities: [work], stickyCacheSize: 0, fetch: fetch as NonNullable<WorkerOptions['fetch']>, logger };
+    const handle = await namespaced().start(between, { workflowId: unique('ext-between'), taskQueue });
+    for (const _restart of [1, 2]) {
+      failed.length = 0;
+      await withWorker(options, () => eventually(async () => (failed.length > 0 ? true : undefined)));
+      assert.deepEqual(ran, ['first']);
+    }
+    away = false;
+    await withWorker(options, async () => {
+      assert.equal(await handle.result({ signal: AbortSignal.timeout(30_000) }), 'done');
+    });
+    assert.deepEqual(ran, ['first', 'second', 'third-']);
+  });
+
   test('activity arguments and results over the request limit need no option', async (t) => {
     if (available !== false) {
       t.skip(available);

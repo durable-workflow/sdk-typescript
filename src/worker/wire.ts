@@ -15,11 +15,15 @@ export function toWireCommand(command: Command, taskIdentity?: string): Record<s
     case 'schedule_activity':
     case 'start_child_workflow':
     case 'continue_as_new':
-    case 'record_local_activity':
     case 'signal_external_workflow':
-      // A local activity's `result` and `failure_details` are already the
-      // envelopes the worker encoded when it ran the activity.
       wire['arguments'] = encodeArguments((command['arguments'] as unknown[] | undefined) ?? []);
+      break;
+    case 'record_local_activity':
+      // Its `result` and `failure_details` are already the envelopes the
+      // worker encoded when it ran the activity, and so are large arguments.
+      if (Array.isArray(command['arguments'])) {
+        wire['arguments'] = encodeArguments(command['arguments']);
+      }
       break;
     case 'start_service_operation':
       wire['request_payload'] = encodeArguments((command['request_payload'] as unknown[] | undefined) ?? []);

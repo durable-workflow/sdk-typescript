@@ -1,5 +1,6 @@
 // The requests that a workflow task makes before it completes.
 
+import { utf8Length } from '../failure.ts';
 import { randomUUID } from '../random.ts';
 import { segment, ServerError, TransportError } from '../transport/http.ts';
 import type { Command, DeliveryAnswer, HistoryBudgetFigures, HistoryEvent, LocalActivityReport, LocalActivityRequest, WorkflowTaskRoutes } from '../workflow/protocol.ts';
@@ -90,9 +91,14 @@ export class TaskRoutes implements WorkflowTaskRoutes {
     return { delivered: answer['delivered'] === true };
   }
 
-  async runLocalActivity(request: LocalActivityRequest, unrecorded: readonly Command[]): Promise<LocalActivityReport | null> {
+  async runLocalActivity(request: LocalActivityRequest, unrecorded: readonly Command[], record: () => Promise<void>): Promise<LocalActivityReport | null> {
     // The task fails with a step that can't be sent. What runs after such a step couldn't be recorded.
-    await checkSteps(this.#worker, toWireCommands(this.#task, unrecorded));
+    const commands = toWireCommands(this.#task, unrecorded);
+    await checkSteps(this.#worker, commands);
+    if (utf8Length(JSON.stringify(commands)) > this.#worker.payloads.limits.requestBytes) {
+      // Together with the activity's report they could outgrow the completion, or wait for a storage that is away.
+      await record();
+    }
     const claim: LocalClaim = {
       renew: async () => {
         const cancelled = await this.#renew(); // also once the run was cancelled: a shielded activity goes on

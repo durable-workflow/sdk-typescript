@@ -45,6 +45,8 @@
     Its limit is 256 KB, with or without storage.
   - Several results of local activities, or their heartbeats, no longer stop the run if only together they
     are too large for one completion (32 MB). The worker has them recorded in between.
+  - A local activity doesn't start while a value over the limit in a step before it, or in its own
+    arguments, waits for storage that can't be reached. Before, a restarted worker ran it again.
   - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
     `ServerError`.
 - **A run no longer waits for external storage that can't be reached if its values fit inline.** The worker

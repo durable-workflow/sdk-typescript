@@ -138,14 +138,15 @@ test('A local activity does not run if a step before it can not be sent', async 
 test('A local activity runs once if the external storage refuses the value of a step before it for a while', async () => {
   const storage = new ExternalStorage();
   storage.maxPayloadBytes = 5000;
-  storage.uploadRefusals = Array.from({ length: 4 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
+  storage.uploadRefusals = Array.from({ length: 2 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
   const run = async (ctx: WorkflowContext): Promise<string> => {
     await ctx.sideEffect(() => 'y'.repeat(5000));
     return ctx.localActivity(charge);
   };
   const completed = async (server: FakeServer): Promise<void> => {
     const [completion] = await server.until('/complete', 1, 6_000);
-    assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_side_effect', 'record_local_activity', 'complete_workflow']);
+    assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_local_activity', 'complete_workflow']);
+    assert.deepEqual((server.calls('/cancellation-scopes/checkpoint')[0]?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_side_effect']);
   };
   assert.equal(await charges(run, { runs: ['r1', 'r1', 'r1'], until: completed, storage }), 1);
 });
@@ -196,12 +197,9 @@ describe('The worker keeps the outcome of a local activity', () => {
     const storage = new ExternalStorage();
     storage.maxPayloadBytes = 5000;
     storage.uploadRefusals = Array.from({ length: 1_000 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
-    const run = async (ctx: WorkflowContext): Promise<void> => {
-      await ctx.sideEffect(() => 'y'.repeat(5000));
-      await ctx.localActivity(charge);
-    };
+    const run = (ctx: WorkflowContext): Promise<string> => ctx.localActivity(charge);
     const others = Array.from({ length: 99 }, (_, index) => `other-${index}`);
-    const count = (runs: readonly string[]): Promise<number> => charges(run, { runs, until: (server) => server.until('/fail', runs.length, 6_000), storage });
+    const count = (runs: readonly string[]): Promise<number> => charges(run, { runs, until: (server) => server.until('/fail', runs.length, 6_000), storage, result: 'y'.repeat(5000) });
     assert.equal(await count(['r1', ...others, 'r1']), 100);
     assert.equal(await count(['r1', ...others, 'one more', 'r1']), 102);
   });
