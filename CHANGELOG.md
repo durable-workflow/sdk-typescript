@@ -43,6 +43,8 @@
   - The details of a failure are left out with a warning, and the failure is reported.
   - The answer to an update fails the update, with `UpdateResultTooLarge`. Before, the caller got no answer.
     Its limit is 256 KB, with or without storage.
+  - An item of a workflow stream fails the workflow task, too. Before, the Server took it.
+  - The answer to a query has the same limit. The error now names the size and the limit.
   - Several results of local activities, or their heartbeats, no longer stop the run if only together they
     are too large for one completion (32 MB). The worker has them recorded in between.
   - A local activity doesn't start while a value over the limit in a step before it, or in its own

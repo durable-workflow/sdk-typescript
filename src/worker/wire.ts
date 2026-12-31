@@ -71,17 +71,23 @@ function streamDirective(directive: Record<string, unknown>, identity: string): 
   };
 }
 
-/** The Server's limit for the encoded answer to an update, inline or by reference. It doesn't tell it. */
-const MAX_UPDATE_RESULT_BYTES = 262_144;
+/** The Server's limit for the encoded answer to an update or a query, inline or by reference. It doesn't tell it. */
+const MAX_ANSWER_BYTES = 262_144;
+
+/** Why the Server doesn't take `answer`, or null. */
+export function largeAnswer(kind: 'update' | 'query', answer: PayloadEnvelope): string | null {
+  const bytes = answer.blob.length;
+  return bytes > MAX_ANSWER_BYTES ? `the ${kind}'s encoded answer of ${bytes} bytes is larger than the Server's limit of ${MAX_ANSWER_BYTES}` : null;
+}
 
 /** Fails an update instead of completing it if its answer is larger than the Server takes. */
 function refuseLargeAnswer(command: Record<string, unknown>): void {
-  const bytes = (command['result'] as PayloadEnvelope).blob.length;
-  if (bytes > MAX_UPDATE_RESULT_BYTES) {
+  const message = largeAnswer('update', command['result'] as PayloadEnvelope);
+  if (message !== null) {
     delete command['result'];
     Object.assign(command, {
       type: 'fail_update',
-      message: `the update's encoded answer of ${bytes} bytes is larger than the Server's limit of ${MAX_UPDATE_RESULT_BYTES}`,
+      message,
       exception_type: 'UpdateResultTooLarge',
       non_retryable: true,
     });
@@ -102,7 +108,8 @@ export function toWireCommands(task: WorkflowTask, commands: readonly Command[])
 
 /**
  * The payloads of steps: the results of workflows, updates and side effects,
- * the arguments of what they start, and both of a local activity. It fails an
+ * the items of streams, the arguments of what they start, and both of a local
+ * activity. It fails an
  * update whose answer the Server wouldn't take: the task would fail with it
  * each time, and the caller would wait.
  */
@@ -132,6 +139,8 @@ function payloadSlots(commands: readonly Record<string, unknown>[]): PayloadSlot
       default:
         break;
     }
+    const stream = command['workflow_stream'] as { items?: Record<string, unknown>[] } | undefined;
+    slots.push(...(stream?.items ?? []).map((item) => ({ holder: item, key: 'payload', inline: true })));
   }
   return slots;
 }

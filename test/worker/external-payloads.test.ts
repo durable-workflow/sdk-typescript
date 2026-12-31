@@ -305,6 +305,26 @@ describe('Worker external payloads', () => {
     }
   });
 
+  test('an item of a stream stays inline, and a too large one fails the task', async () => {
+    const writer = defineWorkflow('test.writer', async (ctx, text: string) => {
+      ctx.appendWorkflowStream('output', [{ payload: 'small' }, { payload: text }]);
+    });
+    const { server, storage, worker } = setup({ workflows: [writer], activities: [] });
+    storage.maxPayloadBytes = 9000;
+    const large = big.repeat(2);
+    for (const [run, text] of [['fits', big], ['large', large]] as const) {
+      server.workflowTasks.push(workflowTask({ run, type: 'test.writer', arguments: storage.store(encodeArguments([text]).blob), events: [['WorkflowStarted', {}]] }));
+    }
+    await running(worker, async () => {
+      const [completion] = await server.until('/complete');
+      assert.match(JSON.stringify(completion?.body['commands']), new RegExp(toEnvelope(big).blob.replaceAll('+', '\\+')));
+      const [failure] = await server.until('/fail');
+      assert.match(JSON.stringify(failure?.body['failure']), /payload_encode_failed/);
+      assert.match(JSON.stringify(failure?.body['failure']), /larger than the Server's limit of 9000, and external storage doesn't help here/);
+      assert.equal(storage.uploads.length, 0);
+    });
+  });
+
   test('large command arguments and workflow results are stored by reference', async () => {
     const passthrough = defineWorkflow('test.passthrough', async (ctx, text: string) => {
       const echoed = await ctx.activity(echo, text);
@@ -352,6 +372,27 @@ describe('Worker external payloads', () => {
     await running(worker, async () => {
       const [completion] = await server.until('/query-tasks/qt-1/complete');
       assert.equal(fromEnvelope(completion?.body['result_envelope']), 'echoed 5001');
+    });
+  });
+
+  test('a query whose answer is too large fails with the size and the limit', async () => {
+    const wordy = defineWorkflow('test.wordy', async (ctx) => {
+      ctx.setQueryHandler(status, () => 'y'.repeat(196_595));
+      await ctx.sleep(600);
+    }, { queries: [status] });
+    const { server, worker, queryTasks } = setup({ workflows: [wordy], activities: [] });
+    queryTasks.push({
+      query_task_id: 'qt-1',
+      query_task_attempt: 1,
+      workflow_type: 'test.wordy',
+      query_name: 'status',
+      query_arguments: encodeArguments([]),
+      workflow_arguments: encodeArguments([]),
+      history_events: [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }],
+    });
+    await running(worker, async () => {
+      const [failure] = await server.until('/query-tasks/qt-1/fail');
+      assert.match(JSON.stringify(failure?.body['failure']), /encoded answer of 262148 bytes is larger than the Server's limit of 262144/);
     });
   });
 });

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { ActivityFailure, ApplicationFailure, defineActivity, defineSignal, defineUpdate, defineWorkflow, implementActivity, toEnvelope, type WorkflowContext } from '../../src/index.ts';
+import { ActivityFailure, ApplicationFailure, defineActivity, defineQuery, defineSignal, defineUpdate, defineWorkflow, implementActivity, toEnvelope, type WorkflowContext } from '../../src/index.ts';
 import { client, eventTypes, eventually, history, skip, unique, withWorker } from './support.ts';
 
 /** Its payload has 4 MB, twice the limit. */
@@ -22,6 +22,7 @@ const weigh = defineActivity<[string], number>('it.large.weigh');
 const beat = defineActivity<[times: number, size: number], string>('it.large.beat');
 const fail = defineActivity<[], string>('it.large.fail');
 const ask = defineUpdate<[], string>('it.large.ask');
+const show = defineQuery<[], string>('it.large.show');
 const go = defineSignal<[]>('it.large.go');
 const tell = defineSignal<[string]>('it.large.tell');
 const child = defineWorkflow('it.large.child', async (_ctx, value: string) => value.length);
@@ -78,6 +79,7 @@ const steps: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown> | nul
   'the arguments of a child': (ctx) => ctx.child(child, { args: [text(size)] }),
   'a signal to another run': (ctx) => ctx.signalExternalWorkflow(`${ctx.workflowId}-listener`, tell, text(size)),
   'a side effect': (ctx) => ctx.sideEffect(() => text(size)),
+  'an item of a stream': async (ctx) => ctx.appendWorkflowStream('large', [{ payload: text(size) }]),
   "the workflow's result": () => null,
 };
 
@@ -138,7 +140,10 @@ const answering = defineWorkflow('it.large.answering', async (ctx) => {
   await ctx.waitForSignal(go);
   return asked;
 }, { signals: [go], updates: [ask] });
-const workflows = [many, failing, correctable, ahead, listener, answering, piling, child];
+const showing = defineWorkflow('it.large.showing', async (ctx) => {
+  ctx.setQueryHandler(show, () => text(size));
+}, { queries: [show] });
+const workflows = [showing, many, failing, correctable, ahead, listener, answering, piling, child];
 
 describe('a value that is too large for the Server', { skip }, () => {
   for (const [name, [type]] of Object.entries(failures)) {
@@ -188,7 +193,7 @@ describe('a value that is too large for the Server', { skip }, () => {
     });
   }
 
-  for (const name of ['a side effect', 'the arguments of an activity', 'the arguments of a child']) {
+  for (const name of ['a side effect', 'an item of a stream', 'the arguments of an activity', 'the arguments of a child']) {
     test(`${name} fails the task before a local activity after it runs`, { timeout: 60_000 }, async () => {
       const taskQueue = unique('large');
       [ran, size] = [0, LARGE];
@@ -231,6 +236,18 @@ describe('a value that is too large for the Server', { skip }, () => {
       await handle.signal(go);
       assert.equal(await handle.result({ timeoutMs: 30_000 }), 3);
       assert.equal(ran, 1);
+    });
+  });
+
+  test('an answer to a query of more than 262,144 encoded bytes fails the query', { timeout: 60_000 }, async () => {
+    const taskQueue = unique('large');
+    const handle = await client().start(showing, { workflowId: taskQueue, taskQueue });
+    await withWorker({ taskQueue, workflows, activities }, async () => {
+      await handle.result({ timeoutMs: 30_000 });
+      size = 196_594;
+      assert.equal(await handle.query(show), text(size));
+      size++;
+      await assert.rejects(handle.query(show), /the query's encoded answer of 262148 bytes is larger than the Server's limit of 262144/);
     });
   });
 
