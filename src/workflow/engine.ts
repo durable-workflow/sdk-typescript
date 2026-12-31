@@ -31,7 +31,7 @@ import {
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { promiseHints } from '../codec/hints.ts';
-import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf, utf8Length } from '../failure.ts';
+import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
@@ -662,48 +662,26 @@ export type UpdateValidation =
 /** A search attribute type Native indexes. */
 export type SearchAttributeType = 'string' | 'keyword' | 'keyword_list' | 'int' | 'float' | 'bool' | 'datetime';
 
-const SEARCH_ATTRIBUTE_TYPES: ReadonlySet<string> = new Set(['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime']);
-
-/**
- * Refuses what the Server never takes. It would refuse the whole workflow
- * task, on every try, and the run would stand still.
- */
-function checkSearchAttributes(attributes: Record<string, unknown>, types: Record<string, SearchAttributeType>): void {
-  const count = Object.keys(attributes).length;
-  if (count > 100) {
-    throw new TypeError(`upsertSearchAttributes() can set 100 attributes at once, not ${count}`);
-  }
-  for (const [name, value] of Object.entries(attributes)) {
-    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) {
-      throw new TypeError(`search attribute [${name}]: a name has 1 to 64 letters, digits and underscores, and begins with a letter`);
-    }
-    const [what, limit] = Array.isArray(value) ? ['a list item', 255] : types[name] === 'keyword' ? ['a keyword', 255] : ['a text', 2048];
-    for (const text of Array.isArray(value) ? value : [value]) {
-      const size = typeof text === 'string' ? utf8Length(text) : 0;
-      if (size > limit) {
-        throw new TypeError(`search attribute [${name}]: ${what} can have ${limit} bytes, and this one has ${size}`);
-      }
-    }
-  }
-}
-
 const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
+
+/** A copy of the entries as they are now. An undefined value is sent as null. */
+function named(values: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value === undefined ? null : snapshot(value)]));
+}
 
 function namedValues(label: string, values: Record<string, unknown>): Record<string, unknown> {
   if (values === null || typeof values !== 'object' || Array.isArray(values)) {
     throw new TypeError(`${label}() takes an object of named values`);
   }
-  const copy: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(values)) {
+  for (const key of Object.keys(values)) {
     if (!MEMO_KEY.test(key)) {
       throw new TypeError(`${label}() key ${JSON.stringify(key)} must be 1 to 64 letters, digits or _.:- and not a number`);
     }
-    copy[key] = value === undefined ? null : snapshot(value);
   }
-  if (Object.keys(copy).length === 0) {
+  if (Object.keys(values).length === 0) {
     throw new TypeError(`${label}() needs at least one entry`);
   }
-  return copy;
+  return named(values);
 }
 
 /** Options for `ctx.setUpdateHandler()`. */
@@ -7769,31 +7747,21 @@ export class WorkflowContext {
    * listing can filter on. Each name must be a search attribute registered in
    * the namespace. `types` optionally declares each attribute's type.
    *
-   * It throws for what the Server never takes: a name that isn't 1 to 64
-   * letters, digits and underscores with a letter first, a text of more than
-   * 2,048 bytes, a declared keyword or a list item of more than 255 bytes, and
-   * more than 100 attributes at once. If a value doesn't fit the registered
-   * type, which only the Server knows, the Server refuses the workflow task.
-   * The run's description then names the attribute and the reason under
-   * `task_attention`, and the run goes on with corrected code.
+   * A value goes out as written. The Server takes 2,048 bytes for a text, 255
+   * for a keyword or a list item, and names of 1 to 64 letters, digits and
+   * underscores with a letter first. If it refuses an attribute, the run waits,
+   * its description says why under `task_attention`, and it goes on with
+   * corrected code.
    *
    * ```ts
    * ctx.upsertSearchAttributes({ OrderTotal: 42.5 }, { OrderTotal: 'float' });
    * ```
    */
   upsertSearchAttributes(attributes: Record<string, unknown>, types?: Record<string, SearchAttributeType>): void {
-    const checked = namedValues('upsertSearchAttributes', attributes);
-    const command: Command = { type: 'upsert_search_attributes', attributes: checked };
+    const command: Command = { type: 'upsert_search_attributes', attributes: named(attributes) };
     if (types !== undefined) {
-      const declared = namedValues('upsertSearchAttributes types', types as Record<string, unknown>);
-      for (const [name, type] of Object.entries(declared)) {
-        if (!SEARCH_ATTRIBUTE_TYPES.has(String(type)) || !(name in checked)) {
-          throw new TypeError(`upsertSearchAttributes() types names ${name} as ${String(type)}; types must name upserted attributes and one of ${[...SEARCH_ATTRIBUTE_TYPES].join(', ')}`);
-        }
-      }
-      command['attribute_types'] = declared;
+      command['attribute_types'] = { ...types };
     }
-    checkSearchAttributes(checked, types ?? {});
     const run = core(this);
     guarded(run, () => run.upsert('search attributes', command), () => undefined);
   }

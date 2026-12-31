@@ -50,8 +50,8 @@ describe('memo and search-attribute upserts', () => {
   test('a search attribute goes out as written', async () => {
     const cases: Array<[value: unknown, type: SearchAttributeType | null]> = [
       ['  x  ', 'keyword'], ['', 'string'], ['  2026-12-24T10:00:00Z ', null], [['  a ', ''], 'keyword_list'], [2, 'int'], [false, 'bool'], [null, null],
-      // The longest that the Server takes, in bytes.
-      ['é'.repeat(1024), 'string'], ['é'.repeat(1024), null], [`${'é'.repeat(127)} `, 'keyword'], [['é'.repeat(127)], null],
+      // Too long, or of another type: the Server says so, and the run waits for corrected code.
+      ['é'.repeat(1025), 'string'], [`${'y'.repeat(255)} `, 'keyword'], [['é'.repeat(128)], null], ['', 'int'],
     ];
     for (const [value, type] of cases) {
       const definition = defineWorkflow('test.attribute', async (ctx) => {
@@ -59,29 +59,6 @@ describe('memo and search-attribute upserts', () => {
       });
       const { results } = await drive(definition, []);
       assert.deepEqual(commands(results[0])[0]?.['attributes'], { A: value }, `${JSON.stringify(value).slice(0, 40)} as ${type}`);
-    }
-  });
-
-  test('a workflow can catch what the Server never takes', async () => {
-    const cases: Array<[attributes: Record<string, unknown>, types: Record<string, SearchAttributeType> | undefined, message: RegExp]> = [
-      [{ Note: 'é'.repeat(1025) }, undefined, /\[Note\]: a text can have 2048 bytes, and this one has 2050$/],
-      [{ Note: `${'y'.repeat(2048)} ` }, { Note: 'string' }, /\[Note\]: a text can have 2048 bytes, and this one has 2049$/],
-      [{ Stage: 'é'.repeat(128) }, { Stage: 'keyword' }, /\[Stage\]: a keyword can have 255 bytes, and this one has 256$/],
-      [{ Tags: ['a', 'é'.repeat(128)] }, undefined, /\[Tags\]: a list item can have 255 bytes, and this one has 256$/],
-      [{ 'order-total': 1 }, undefined, /\[order-total\]: a name has 1 to 64 letters/],
-      [Object.fromEntries(Array.from({ length: 101 }, (_, n) => [`A${n}`, n])), undefined, /100 attributes at once, not 101$/],
-    ];
-    for (const [attributes, types, message] of cases) {
-      const definition = defineWorkflow('test.attribute', async (ctx) => {
-        try {
-          ctx.upsertSearchAttributes(attributes, types);
-        } catch (error) {
-          return (error as Error).message;
-        }
-        return null;
-      });
-      const { results } = await drive(definition, []);
-      assert.match(String(results[0]?.outcome === 'completed' ? results[0].result : ''), message);
     }
   });
 

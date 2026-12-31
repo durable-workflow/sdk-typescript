@@ -19,16 +19,13 @@
   ([#330](https://github.com/durable-workflow/sdk-typescript/issues/330)).
 - **A local activity doesn't run again if a workflow task's completion is refused with `413`,** for example
   by a proxy in front of the Server. The worker records it before it reports the task.
-- **A search attribute that is too long no longer makes a run stand still.** The Server refused the workflow
-  task on every try. `ctx.upsertSearchAttributes()` now throws an error that names the attribute, and the
-  workflow can catch it. The limits are 2,048 bytes for a text, 255 bytes for a declared keyword and for a
-  list item, 64 letters, digits and underscores for a name, and 100 attributes at once.
 
 ### Changed
 
 - **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a
-  text that is too long with it, out of the value, and no longer clears an attribute for an empty text. An
-  open run that recorded such a value otherwise than its workflow writes it can't go on: write it as recorded.
+  text that is too long with it, out of the value, and no longer clears an attribute for an empty text. If
+  the Server refuses a value, the run waits, and its description names the attribute and the reason. An open run
+  that recorded a value otherwise than its workflow writes it can't go on: write it as recorded.
 
 ## 0.12.0 - 2026-12-31
 
