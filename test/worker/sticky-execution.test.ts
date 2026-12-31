@@ -426,6 +426,30 @@ describe('Sticky histories that cannot be replayed', () => {
     });
   }
 
+  test('a suffix whose pages go past the end of the claim is cut there and goes on with the warm run', async () => {
+    const server = new FakeServer();
+    const signal = (sequence: number, id: string): HistoryEvent[] => [
+      { sequence, id: `ev-${sequence}`, event_type: 'SignalReceived', payload: { signal_id: id, signal_name: 'sticky.ping', signal_wait_id: `signal-command:${id}`, arguments: encodeArguments([id]) } },
+      { sequence: sequence + 1, id: `ev-${sequence + 1}`, event_type: 'SignalApplied', payload: { signal_id: id, signal_name: 'sticky.ping' } },
+    ];
+    const claim = (id: string, fields: Record<string, unknown>): Record<string, unknown> =>
+      rawWorkflowTask({ task_id: id, workflow_id: 'wf-busy', run_id: 'run-busy', workflow_type: 'sticky.signal-flow', arguments: encodeArguments([]), ...fields });
+    server.handlers.set('/wt-b2/history', ({ next_history_page_token: token }) => {
+      assert.equal(token, 'second', 'reads no page that starts behind the claim');
+      return { status: 200, body: { history_events: [signal(2, 'a')[1], ...signal(4, 'b')], next_history_page_token: 'third' } };
+    });
+    server.workflowTasks.push(claim('wt-b1', { sticky_replay_mode: 'cold_replay', history_after_sequence: 0, history_last_sequence: 1, history_events: [started(1, [])] }));
+    await running(createWorker(server, { workflows: [signalWorkflow] }), async () => {
+      await server.until('/wt-b1/complete');
+      server.workflowTasks.push(claim('wt-b2', { sticky_replay_mode: 'sticky_hit_expected', history_after_sequence: 1, history_last_sequence: 3, history_events: [signal(2, 'a')[0]], next_history_page_token: 'second' }));
+      server.wake();
+      const [completion] = await server.until('/wt-b2/complete');
+      const sticky = completion?.body['sticky_cache'] as Record<string, unknown>;
+      assert.equal(sticky['history_last_sequence'], 3);
+      assert.deepEqual(sticky['metrics'], { hit: 1, miss: 1, eviction: 0, forced_cold_replay: 0 });
+    });
+  });
+
   test('a full claim whose history ends early fails the task', async () => {
     const server = new FakeServer();
     server.workflowTasks.push({ ...suffixClaim('full', [started(1)]), sticky_replay_mode: 'cold_replay', history_after_sequence: 0 });

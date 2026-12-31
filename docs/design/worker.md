@@ -292,7 +292,7 @@ SDKs share these rules.
 | --- | --- |
 | Confirmation that a reserved activity starts | The reservation ends. |
 | Activity result or failure | The attempt's lease ends. The end is the time between two times of the Server's clock, counted from when the request was sent, and each accepted heartbeat moves it. |
-| Workflow task completion or failure, history page | The task's lease ends. |
+| Workflow task completion or failure, history page of any task | The task's lease ends. |
 | Status of a cancelled attempt | The attempt's lease ends, and for at least a minute. |
 | Confirmation that a cancelled activity stopped | The run's cleanup time ends, and for at least 5 seconds. Without it, the run closes without its cleanup. |
 | Query answer, update validation | 10 seconds, because a caller is waiting. |
@@ -391,7 +391,8 @@ durable-workflow/.github). Arguments that can't be read are not compared.
    worker merges the suffix onto the cached run's events only when the warm
    run matches `run_id`, `build_id`, and `history_after_sequence` and the
    claim is not `forced_cold_replay`; otherwise it discards the suffix and
-   refetches the full history from sequence 1 before activating.
+   refetches the full history from sequence 1 before activating. A history
+   that has a gap, or ends before the claim's last event, fails the task.
 2. Take the warm run for `run_id` from the `RunCache`, or create one from the
    task's decoded `arguments`. For full-history deliveries, cached prefix
    events are compared with incoming events under the late
@@ -484,22 +485,27 @@ workflow code runs. When `stickyCacheSize` is `0` or the worker runs only activi
 
 ## Query tasks
 
-A query task carries the run's history and the workflow's arguments. The
-worker replays them into a fresh run, calls the handler set with
-`setQueryHandler`, and completes the task with `result_envelope`. A missing
-handler fails it with reason `rejected_unknown_query`; a handler that throws,
-or a history that cannot be replayed, fails it with `query_rejected`. Query
-handlers answer synchronously and must not change state.
+A query task carries the first page of the run's history and the workflow's
+arguments. `WarmRuns.read()` loads the rest as for a workflow task, from
+`/worker/query-tasks/{id}/history`. It adds a suffix to the events kept for the
+run, and leaves those and the warm run for the next workflow task. A query is
+never answered from a part of the history. The worker replays the history into
+a fresh run, calls the handler set with `setQueryHandler`, and completes the
+task with `result_envelope`. A missing handler fails it with reason
+`rejected_unknown_query`; a handler that throws, or a history that cannot be
+read or replayed, fails it with `query_rejected`. Query handlers answer
+synchronously and must not change state.
 
 ## Update validation tasks
 
 When the Server advertises `synchronous_update_validation`, it holds each
 update named in a run's `update_validators` until a worker approves it. The
-worker polls `/worker/update-validation-tasks/poll`. A task carries the run's
-history, the workflow's arguments, the update name and its arguments. The
-worker replays the history into a fresh run, as for a query, and calls the
-`validator` passed to `setUpdateHandler`; the handler never runs, and the
-run is discarded.
+worker polls `/worker/update-validation-tasks/poll`. A task carries the first
+page of the run's history, the workflow's arguments, the update name and its
+arguments. The worker reads the other pages from
+`/worker/update-validation-tasks/{id}/history`, replays the history into a
+fresh run, as for a query, and calls the `validator` passed to
+`setUpdateHandler`; the handler never runs, and the run is discarded.
 
 - The validator returns: `POST .../{taskId}/approve` with `lease_owner`,
   `update_validation_attempt` and the registration token. Native then
@@ -510,7 +516,7 @@ run is discarded.
   the client gets that reason, and the workflow never sees the update.
   Replay passes over `UpdateRejected`.
 - The validator is async, makes a durable call, or is missing, or the
-  history cannot be replayed: `.../reject` with reason
+  history cannot be read or replayed: `.../reject` with reason
   `update_validation_worker_failed`.
 - A completion refused because the task is no longer this attempt's
   (`update_validation_task_not_found`, `stale_update_validation_completion`

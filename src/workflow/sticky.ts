@@ -264,6 +264,12 @@ export class StickyState {
     return this.#records.size;
   }
 
+  /** The record for `runId`, which stays kept; drops every expired entry first. */
+  peek(runId: string): StickyRunRecord | undefined {
+    this.#expire();
+    return this.#records.get(runId);
+  }
+
   /** Takes the record for `runId` if present; drops every expired entry first. */
   take(runId: string): StickyRunRecord | undefined {
     this.#expire();

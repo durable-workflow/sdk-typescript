@@ -326,7 +326,7 @@ export class Worker {
     this.#warmRuns = new WarmRuns(this.#context, options);
     const code = new WorkflowCode(this.#context);
     this.#workflowTasks = new WorkflowTasks(this.#context, code, this.#warmRuns, this.#localActivities, changedArguments);
-    this.#queryTasks = new QueryTasks(this.#context, code);
+    this.#queryTasks = new QueryTasks(this.#context, code, this.#warmRuns);
     this.#registrar = new Registrar(this.#context, options, {
       activityTasks: this.#activityTasks,
       workflowTasks: this.#workflowTasks,
@@ -468,10 +468,10 @@ export class Worker {
       });
     }
     if ([...this.#workflows.values()].some((definition) => definition.queries.length > 0)) {
-      queues.push({ kind: 'query', path: 'query-tasks', slots: 2, handle: ({ task }) => this.#queryTasks.query(task as QueryTask) });
+      queues.push({ kind: 'query', path: 'query-tasks', slots: 2, handle: ({ task, receivedAt, answer }) => this.#queryTasks.query(this.#claims.leased(task as QueryTask, receivedAt, answer)) });
     }
     if (this.#registrar.validates()) {
-      queues.push({ kind: 'update validation', path: 'update-validation-tasks', slots: 2, handle: ({ task }) => this.#queryTasks.validate(task as UpdateValidationTask) });
+      queues.push({ kind: 'update validation', path: 'update-validation-tasks', slots: 2, handle: ({ task, receivedAt, answer }) => this.#queryTasks.validate(this.#claims.leased(task as UpdateValidationTask, receivedAt, answer)) });
     }
     if (this.#activities.size > 0) {
       queues.push({

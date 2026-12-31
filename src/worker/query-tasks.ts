@@ -10,36 +10,33 @@ import type { HistoryEvent } from '../workflow/protocol.ts';
 import type { WorkflowDefinition } from '../workflow/references.ts';
 import { undelivered } from './answers.ts';
 import { resolvePayloads, type WorkerContext } from './context.ts';
+import type { HistoryTask, WarmRuns } from './warm-runs.ts';
 import { largeAnswer } from './wire.ts';
 import type { WorkflowCode } from './workflow-code.ts';
 
-export interface QueryTask {
+export interface QueryTask extends HistoryTask {
   replay_clock?: unknown;
   query_task_id: string;
   query_task_attempt: number;
-  workflow_id?: string;
-  run_id?: string;
   workflow_type: string;
   query_name: string;
   query_arguments?: unknown;
   workflow_arguments?: unknown;
-  history_events?: HistoryEvent[];
+  lease_expires_at?: string | null;
   lease_owner?: string;
 }
 
-export interface UpdateValidationTask {
+export interface UpdateValidationTask extends HistoryTask {
   replay_clock?: unknown;
   task_kind?: string;
   update_validation_task_id: string;
   update_validation_attempt: number;
   update_id?: string;
-  workflow_id?: string;
-  run_id?: string;
   workflow_type: string;
   update_name?: string;
   update_arguments?: unknown;
   workflow_arguments?: unknown;
-  history_events?: HistoryEvent[];
+  lease_expires_at?: string | null;
   lease_owner?: string;
   signal_name?: string;
   protected_update?: unknown;
@@ -58,6 +55,14 @@ const VALIDATION_FENCED = new Set([
 ]);
 
 const CALLER_WAITS_MS = 10_000;
+
+function queryPath(task: QueryTask): string {
+  return `/worker/query-tasks/${segment(task.query_task_id)}`;
+}
+
+function validationPath(task: UpdateValidationTask): string {
+  return `/worker/update-validation-tasks/${segment(task.update_validation_task_id)}`;
+}
 
 /**
  * The run identity a query or validation task names, for `ctx.workflowId`
@@ -83,10 +88,11 @@ function validationWorkerFailure(message: string): Record<string, unknown> {
 async function validationOutcome(
   task: UpdateValidationTask,
   run: WorkflowRun,
+  history: HistoryEvent[],
   name: string,
   longs: LongDecoding,
 ): Promise<Record<string, unknown> | null> {
-  const replayed = await run.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true });
+  const replayed = await run.activate(history, { readOnly: true });
   if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
     const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
     return validationWorkerFailure(`the run could not be replayed for the validator: ${message}`);
@@ -129,10 +135,27 @@ function verdictFailure(verdict: ReturnType<WorkflowRun['validateUpdate']>, name
 export class QueryTasks {
   readonly #worker: WorkerContext;
   readonly #code: WorkflowCode;
+  readonly #warmRuns: WarmRuns;
 
-  constructor(worker: WorkerContext, code: WorkflowCode) {
+  constructor(worker: WorkerContext, code: WorkflowCode, warmRuns: WarmRuns) {
     this.#worker = worker;
     this.#code = code;
+    this.#warmRuns = warmRuns;
+  }
+
+  /** The run a task is about, not yet replayed, and its whole history. */
+  async #open(task: QueryTask | UpdateValidationTask, definition: WorkflowDefinition<readonly unknown[], unknown>, path: string, attempt: Record<string, unknown>): Promise<{ run: WorkflowRun; history: HistoryEvent[] }> {
+    const longs = this.#worker.longs;
+    task.history_events = await this.#warmRuns.read(task, { path: `${path}/history`, claim: { lease_owner: task.lease_owner ?? this.#worker.workerId, ...attempt } });
+    await resolvePayloads(this.#worker, task, ['workflow_arguments', 'history_events']);
+    const history = task.history_events;
+    const run = new WorkflowRun(definition, {
+      input: decodeArguments(task.workflow_arguments, { longs }),
+      decodePayload: (payload) => fromEnvelope(payload, { longs }),
+      ...replayIdentity(task),
+      startedAt: provedStart(task.replay_clock, task.run_id, history),
+    });
+    return { run, history };
   }
 
   /** Replays the run's history into a fresh run and asks its query handler. */
@@ -148,18 +171,12 @@ export class QueryTasks {
     const longs = this.#worker.longs;
     let run: WorkflowRun | undefined;
     try {
-      await resolvePayloads(this.#worker, task, ['workflow_arguments', 'query_arguments', 'history_events']);
-      run = new WorkflowRun(definition, {
-        input: decodeArguments(task.workflow_arguments, { longs }),
-        decodePayload: (payload) => fromEnvelope(payload, { longs }),
-        ...replayIdentity(task),
-        startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
-      });
-      const replaying = run;
+      await resolvePayloads(this.#worker, task, ['query_arguments']);
+      const opened = await this.#open(task, definition, queryPath(task), { query_task_attempt: task.query_task_attempt });
+      const replaying = opened.run;
+      run = replaying;
       const workflow = { workflowType: task.workflow_type, ...replayIdentity(task) };
-      const replayed = await this.#code.run(replaying, workflow, () =>
-        replaying.activate(Array.isArray(task.history_events) ? task.history_events : [], { readOnly: true }),
-      );
+      const replayed = await this.#code.run(replaying, workflow, () => replaying.activate(opened.history, { readOnly: true }));
       if (replayed.outcome === 'refused' || replayed.outcome === 'nondeterminism') {
         const message = replayed.outcome === 'refused' ? replayed.refusal.message : replayed.nondeterminism.message;
         await fail('query_rejected', `the run could not be replayed for the query: ${message}`);
@@ -202,7 +219,7 @@ export class QueryTasks {
     };
     try {
       await this.#worker.claims.deliver(operation, performance.now() + CALLER_WAITS_MS, { queryTaskId: task.query_task_id }, (signal) =>
-        this.#worker.transport.request(operation, `/worker/query-tasks/${segment(task.query_task_id)}/${action}`, { plane: 'worker', body, signal, timeoutMs: CALLER_WAITS_MS }),
+        this.#worker.transport.request(operation, `${queryPath(task)}/${action}`, { plane: 'worker', body, signal, timeoutMs: CALLER_WAITS_MS }),
       );
     } catch (error) {
       if (undelivered(error)) {
@@ -232,18 +249,14 @@ export class QueryTasks {
     const longs = this.#worker.longs;
     let run: WorkflowRun | undefined;
     try {
-      await resolvePayloads(this.#worker, task, ['workflow_arguments', 'update_arguments', 'history_events']);
-      run = new WorkflowRun(definition, {
-        input: decodeArguments(task.workflow_arguments, { longs }),
-        decodePayload: (payload) => fromEnvelope(payload, { longs }),
-        ...replayIdentity(task),
-        startedAt: provedStart(task.replay_clock, task.run_id, task.history_events ?? []),
-      });
-      const replaying = run;
+      await resolvePayloads(this.#worker, task, ['update_arguments']);
+      const opened = await this.#open(task, definition, validationPath(task), { update_validation_attempt: task.update_validation_attempt });
+      const replaying = opened.run;
+      run = replaying;
       const outcome = await this.#code.run(
         replaying,
         { workflowType: task.workflow_type, ...replayIdentity(task) },
-        () => validationOutcome(task, replaying, name, longs),
+        () => validationOutcome(task, replaying, opened.history, name, longs),
         true,
       );
       await this.#reportValidation(task, outcome);
@@ -284,7 +297,7 @@ export class QueryTasks {
     const fields = { taskId: task.update_validation_task_id };
     try {
       await this.#worker.claims.deliver(operation, performance.now() + CALLER_WAITS_MS, fields, (signal) =>
-        this.#worker.transport.request(operation, `/worker/update-validation-tasks/${segment(task.update_validation_task_id)}/${action}`, {
+        this.#worker.transport.request(operation, `${validationPath(task)}/${action}`, {
           plane: 'worker',
           body,
           signal,

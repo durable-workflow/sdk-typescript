@@ -1,5 +1,5 @@
-// A workflow task's history, and the runs that the worker keeps in memory
-// between their tasks, so that the Server sends only what is new.
+// The history of a task that replays a run, and the runs that the worker keeps
+// in memory between their tasks, so that the Server sends only what is new.
 
 import { segment, TransportError } from '../transport/http.ts';
 import { SDK_IDENTITY } from '../version.ts';
@@ -22,17 +22,72 @@ import { REQUEST_TIMEOUT_MS, type WorkerContext } from './context.ts';
 import { positiveInteger } from './options.ts';
 import type { WorkflowTask } from './workflow-tasks.ts';
 
+/** A task that replays a run: a workflow task, a query or the validation of an update. */
+export interface HistoryTask {
+  workflow_id?: string;
+  run_id?: string;
+  /** The first page, from the event after `history_after_sequence`. */
+  history_events?: HistoryEvent[];
+  next_history_page_token?: string | null;
+  /** The task's last event, on whichever page it is. */
+  last_history_sequence?: unknown;
+  sticky_replay_mode?: string | null;
+  history_after_sequence?: number | null;
+  history_last_sequence?: number | null;
+}
+
+/** Where the pages of a task's history are, and what the Server wants to see with each request for one. */
+interface HistoryPages {
+  readonly path: string;
+  readonly claim: Record<string, unknown>;
+}
+
+/** What a task says about its history. */
+interface HistoryClaim {
+  readonly initial: HistoryEvent[];
+  readonly token: string | null;
+  readonly after: number;
+  readonly expectedLast: number | null;
+  readonly forced: boolean;
+}
+
+function pageToken(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+function historyClaim(task: HistoryTask): HistoryClaim {
+  const sequence = (value: unknown): number | null => (Number.isSafeInteger(value) ? (value as number) : null);
+  return {
+    initial: Array.isArray(task.history_events) ? task.history_events : [],
+    token: pageToken(task.next_history_page_token),
+    after: sequence(task.history_after_sequence) ?? 0,
+    expectedLast: sequence(task.history_last_sequence) ?? sequence(task.last_history_sequence),
+    forced: task.sticky_replay_mode === FORCED_COLD_REPLAY,
+  };
+}
+
+function workflowPages(task: WorkflowTask): HistoryPages {
+  return {
+    path: `/worker/workflow-tasks/${segment(task.task_id)}/history`,
+    claim: { lease_owner: task.lease_owner, workflow_task_attempt: task.workflow_task_attempt },
+  };
+}
+
 /**
- * Refuses a history that ends before the claim does: replaying it would run
- * workflow code against a past the Server never recorded.
+ * Refuses a history that ends before the claim does or has a gap: replaying it
+ * would run workflow code against a past the Server never recorded.
  */
-function reachingEnd(events: HistoryEvent[], expectedLast: number | null): HistoryEvent[] {
-  const last = events.at(-1)?.sequence ?? 0;
-  if (expectedLast !== null && last < expectedLast) {
-    throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history does not reach the end of the claim');
+function wholeHistory(events: HistoryEvent[], expectedLast: number | null): HistoryEvent[] {
+  if (expectedLast !== null && (events.at(-1)?.sequence ?? 0) < expectedLast) {
+    throw new TransportError(READ_HISTORY, 'invalid_response', 'the workflow history does not reach the end of the claim');
+  }
+  if (!isContiguousHistory(events)) {
+    throw new TransportError(READ_HISTORY, 'invalid_response', 'the workflow history has a gap');
   }
   return events;
 }
+
+const READ_HISTORY = 'read workflow history';
 
 /** The worker's options about warm runs. */
 interface WarmRunOptions {
@@ -41,7 +96,7 @@ interface WarmRunOptions {
   readonly buildId?: string;
 }
 
-/** Loads the histories of a worker's workflow tasks, and keeps their runs warm. */
+/** Loads the histories that a worker's tasks replay, and keeps the runs of its workflow tasks warm. */
 export class WarmRuns {
   readonly #worker: WorkerContext;
   readonly #options: WarmRunOptions;
@@ -75,26 +130,33 @@ export class WarmRuns {
     return this.#options.buildId ?? SDK_IDENTITY;
   }
 
-  /** Reads a claim's remaining history pages. */
-  async #page(task: WorkflowTask, initial: HistoryEvent[], firstToken: string | null, fetchFirstPage = false): Promise<HistoryEvent[]> {
+  /**
+   * Reads a claim's remaining history pages, up to the claim's last event. A
+   * run can go on meanwhile, and the pages of a workflow task then do too.
+   */
+  async #page(
+    task: HistoryTask,
+    { path, claim }: HistoryPages,
+    initial: HistoryEvent[],
+    firstToken: string | null,
+    expectedLast: number | null,
+    fetchFirstPage = false,
+  ): Promise<HistoryEvent[]> {
+    const end = expectedLast ?? Number.POSITIVE_INFINITY;
     const events = [...initial];
     const seen = new Set<string>();
     let token = firstToken;
-    for (let first = fetchFirstPage; first || (typeof token === 'string' && token !== ''); first = false) {
-      const body: Record<string, unknown> = {
-        lease_owner: task.lease_owner,
-        workflow_task_attempt: task.workflow_task_attempt,
-        registration_token: this.#worker.token(),
-      };
-      if (typeof token === 'string' && token !== '') {
+    for (let first = fetchFirstPage; first || (token !== null && (events.at(-1)?.sequence ?? 0) < end); first = false) {
+      const body: Record<string, unknown> = { ...claim, registration_token: this.#worker.token() };
+      if (token !== null) {
         if (seen.has(token)) {
-          throw new TransportError('read workflow task history', 'invalid_response', 'a history page repeats an earlier next_history_page_token');
+          throw new TransportError(READ_HISTORY, 'invalid_response', 'a history page repeats an earlier next_history_page_token');
         }
         seen.add(token);
         body['next_history_page_token'] = token;
       }
-      const page = await this.#worker.claims.deliver('read workflow task history', this.#worker.claims.ends(task), { runId: task.run_id }, (signal) =>
-        this.#worker.transport.request<Record<string, unknown>>('read workflow task history', `/worker/workflow-tasks/${segment(task.task_id)}/history`, {
+      const page = await this.#worker.claims.deliver(READ_HISTORY, this.#worker.claims.ends(task), { runId: task.run_id }, (signal) =>
+        this.#worker.transport.request<Record<string, unknown>>(READ_HISTORY, path, {
           plane: 'worker',
           body,
           signal,
@@ -103,13 +165,12 @@ export class WarmRuns {
       );
       const more = page['history_events'];
       if (!Array.isArray(more)) {
-        throw new TransportError('read workflow task history', 'invalid_response', 'a history page has no history_events');
+        throw new TransportError(READ_HISTORY, 'invalid_response', 'a history page has no history_events');
       }
       events.push(...(more as HistoryEvent[]));
-      const next = page['next_history_page_token'];
-      token = typeof next === 'string' && next !== '' ? next : null;
+      token = pageToken(page['next_history_page_token']);
     }
-    return events;
+    return events.filter((event) => event.sequence <= end);
   }
 
   /**
@@ -125,28 +186,15 @@ export class WarmRuns {
    * rule; any other difference drops the cached run and replays cold.
    */
   async load(task: WorkflowTask): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
-    const rawInitial = Array.isArray(task.history_events) ? task.history_events : [];
-    const initialToken = typeof task.next_history_page_token === 'string' && task.next_history_page_token !== '' ? task.next_history_page_token : null;
-    const after =
-      typeof task.history_after_sequence === 'number' && Number.isSafeInteger(task.history_after_sequence)
-        ? task.history_after_sequence
-        : 0;
-    const expectedLast =
-      typeof task.history_last_sequence === 'number' && Number.isSafeInteger(task.history_last_sequence)
-        ? task.history_last_sequence
-        : typeof task.last_history_sequence === 'number' && Number.isSafeInteger(task.last_history_sequence)
-          ? task.last_history_sequence
-          : null;
-    const forced = task.sticky_replay_mode === FORCED_COLD_REPLAY;
-
+    const pages = workflowPages(task);
+    const claim = historyClaim(task);
     if (!this.enabled()) {
-      const events = after > 0 ? await this.#refetch(task, expectedLast) : reachingEnd(await this.#page(task, rawInitial, initialToken), expectedLast);
-      return { events, warmRun: undefined };
+      return { events: await this.#whole(task, pages, claim), warmRun: undefined };
     }
 
     const cachedRun = this.#cache.take(task.run_id);
     try {
-      return await this.#loadSticky(task, cachedRun, { initial: rawInitial, token: initialToken, after, expectedLast, forced });
+      return await this.#loadSticky(task, cachedRun, pages, claim);
     } catch (error) {
       cachedRun?.dispose();
       throw error;
@@ -157,9 +205,10 @@ export class WarmRuns {
   async #loadSticky(
     task: WorkflowTask,
     cachedRun: WorkflowRun | undefined,
-    claim: { initial: HistoryEvent[]; token: string | null; after: number; expectedLast: number | null; forced: boolean },
+    pages: HistoryPages,
+    claim: HistoryClaim,
   ): Promise<{ events: HistoryEvent[]; warmRun: WorkflowRun | undefined }> {
-    const { initial: rawInitial, token: initialToken, after, expectedLast, forced } = claim;
+    const { after, expectedLast, forced } = claim;
     const record = this.#sticky.take(task.run_id);
     const buildId = this.#buildId();
     const recordUsable =
@@ -176,15 +225,15 @@ export class WarmRuns {
         record.events.length === after &&
         (expectedLast === null || after <= expectedLast);
       if (suffixValid) {
-        const suffix = await this.#page(task, rawInitial, initialToken);
-        if (isContiguousSuffix(suffix, after) && (expectedLast === null || after + suffix.length === expectedLast)) {
+        const suffix = await this.#suffix(task, pages, claim);
+        if (suffix !== null) {
           this.#sticky.recordHit();
           return { events: [...record.events, ...suffix], warmRun: cachedRun };
         }
         // Suffix was discontinuous: drop the cached run and refetch from sequence 1.
         cachedRun.dispose();
         this.#sticky.recordForcedColdReplay();
-        return { events: await this.#refetch(task, expectedLast), warmRun: undefined };
+        return { events: await this.#refetch(task, pages, expectedLast), warmRun: undefined };
       }
       cachedRun?.dispose();
       if (forced) {
@@ -192,11 +241,11 @@ export class WarmRuns {
       } else {
         this.#sticky.recordMiss();
       }
-      return { events: await this.#refetch(task, expectedLast), warmRun: undefined };
+      return { events: await this.#refetch(task, pages, expectedLast), warmRun: undefined };
     }
 
     // Full history delivered (after === 0).
-    const fullEvents = reachingEnd(await this.#page(task, rawInitial, initialToken), expectedLast);
+    const fullEvents = await this.#whole(task, pages, claim);
     if (forced) {
       cachedRun?.dispose();
       this.#sticky.recordForcedColdReplay();
@@ -218,13 +267,38 @@ export class WarmRuns {
     return { events: fullEvents, warmRun: undefined };
   }
 
-  /** Refetches a task's entire history from sequence 1 after a sticky suffix miss. */
-  async #refetch(task: WorkflowTask, expectedLast: number | null): Promise<HistoryEvent[]> {
-    const events = reachingEnd(await this.#page(task, [], null, true), expectedLast);
-    if (!isContiguousHistory(events)) {
-      throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
+  /** The events after the ones that the worker keeps, or null if they don't fit. */
+  async #suffix(task: HistoryTask, pages: HistoryPages, { initial, token, after, expectedLast }: HistoryClaim): Promise<HistoryEvent[] | null> {
+    const suffix = await this.#page(task, pages, initial, token, expectedLast);
+    return isContiguousSuffix(suffix, after) && (expectedLast === null || after + suffix.length === expectedLast) ? suffix : null;
+  }
+
+  /** The task's whole history, without what the worker keeps. */
+  async #whole(task: HistoryTask, pages: HistoryPages, { initial, token, after, expectedLast }: HistoryClaim): Promise<HistoryEvent[]> {
+    return after > 0 ? this.#refetch(task, pages, expectedLast) : wholeHistory(await this.#page(task, pages, initial, token, expectedLast), expectedLast);
+  }
+
+  /**
+   * Loads the whole history for a task that only reads the run. It uses the
+   * events that the worker keeps for the run's next workflow task and leaves
+   * them there. The caller may change the events it gets.
+   */
+  async read(task: HistoryTask, pages: HistoryPages): Promise<HistoryEvent[]> {
+    const claim = historyClaim(task);
+    const { after, forced } = claim;
+    const kept = after > 0 && !forced && task.run_id !== undefined ? this.#sticky.peek(task.run_id) : undefined;
+    if (kept !== undefined && kept.workflowId === task.workflow_id && kept.buildId === this.#buildId() && kept.events.length === after) {
+      const suffix = await this.#suffix(task, pages, claim);
+      if (suffix !== null) {
+        return [...structuredClone(kept.events), ...suffix];
+      }
     }
-    return expectedLast !== null && events.length > expectedLast ? events.slice(0, expectedLast) : events;
+    return this.#whole(task, pages, claim);
+  }
+
+  /** Refetches a task's entire history from sequence 1 after a sticky suffix miss. */
+  async #refetch(task: HistoryTask, pages: HistoryPages, expectedLast: number | null): Promise<HistoryEvent[]> {
+    return wholeHistory(await this.#page(task, pages, [], null, expectedLast, true), expectedLast);
   }
 
   remember(task: WorkflowTask, run: WorkflowRun, rawHistory: readonly HistoryEvent[]): void {
@@ -273,10 +347,7 @@ export class WarmRuns {
    * those after the first `known`.
    */
   async recordedSince(task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[], known: number): Promise<HistoryEvent[]> {
-    const events = await this.#page(task, [], null, true);
-    if (!isContiguousHistory(events)) {
-      throw new TransportError('read workflow task history', 'invalid_response', 'the workflow history has a gap');
-    }
+    const events = await this.#refetch(task, workflowPages(task), null);
     const added = events.slice(rawHistory.length);
     const resolved = await this.#worker.payloads.resolve(structuredClone(added));
     rawHistory.push(...added);
