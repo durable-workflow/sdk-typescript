@@ -145,8 +145,7 @@ in every SDK:
   `ActivityResultTooLarge`;
 - the answer to an update fails the update, as `UpdateResultTooLarge`, because
   the task would otherwise fail each time and the caller would wait. The Server
-  takes 262,144 encoded bytes there, also by reference, and doesn't tell this
-  limit;
+  takes 262,144 encoded bytes there, also by reference. This limit is fixed;
 - the arguments of a local activity fail the task before the activity runs;
 - any other value of workflow code fails the task, which goes on with corrected
   code. A local activity after such a step doesn't run, because the worker

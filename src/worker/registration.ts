@@ -55,12 +55,6 @@ function processMetrics(host: { process?: { pid?: unknown }; performance?: { tim
 /** The registration capability of a worker that confirms an activity before it runs it. */
 const ACTIVITY_DELIVERY = 'activity_delivery_release_v1';
 
-/** Whether the Server only reserves an activity for a worker that confirms it. */
-function reservesActivities(served: Record<string, unknown> | null): boolean {
-  const delivery = objectBlock(served?.[ACTIVITY_DELIVERY]);
-  return delivery?.['supported'] === true && delivery['version'] === 1;
-}
-
 /** The protocol version from which Native accepts `local_activities`. */
 const LOCAL_ACTIVITIES_PROTOCOL_VERSION = '1.18';
 
@@ -128,7 +122,6 @@ export class Registrar {
   #confirmedStalePolls = 0;
   /** The limits of the failure causes the Server takes, or null when it is set to take none. */
   causeLimits: CauseLimits | null = null;
-  #reservesActivities = false;
 
   constructor(worker: WorkerContext, options: { readonly workerId?: string; readonly buildId?: string }, parts: RegisteredParts) {
     this.#worker = worker;
@@ -195,7 +188,6 @@ export class Registrar {
     });
     const served = objectBlock(answer['server_capabilities']);
     this.causeLimits = causeLimits(served?.['activity_failure_cause_chain']);
-    this.#reservesActivities = reservesActivities(served);
     this.#worker.logger.info?.('worker registered', { workerId: this.#worker.workerId, taskQueue: this.#worker.taskQueue });
     return this.current;
   }
@@ -218,7 +210,6 @@ export class Registrar {
     }
     checkServerVersion(info['version'], this.#worker.transport.endpoint, refusal);
     this.#worker.payloads.learn(info);
-    this.#reservesActivities = reservesActivities(objectBlock(objectBlock(info['worker_protocol'])?.['server_capabilities']));
   }
 
   #body(): Record<string, unknown> {
@@ -242,7 +233,7 @@ export class Registrar {
         'typed_search_attributes',
         'worker_sessions',
         ...this.#parts.sessions.capabilities,
-        ...(this.#worker.activities.size > 0 && this.#reservesActivities ? [ACTIVITY_DELIVERY] : []),
+        ...(this.#worker.activities.size > 0 ? [ACTIVITY_DELIVERY] : []),
       ],
       max_concurrent_worker_sessions: this.#parts.sessions.maxConcurrentSessions,
       workflow_command_contracts: this.#commandContracts(),

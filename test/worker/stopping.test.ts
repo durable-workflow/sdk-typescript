@@ -21,7 +21,6 @@ const flow = defineWorkflow(
   { queries: [state], updates: [change], updateValidators: [change] },
 );
 const run = { workflow_id: 'wf-1', run_id: 'one', workflow_type: 'test.flow', lease_owner: 'worker-1', workflow_arguments: encodeArguments([]), history_events: [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }] };
-const RESERVES = { activity_delivery_release_v1: { supported: true, version: 1, receipt_retention_seconds: 600 } };
 
 const POLLS = ['/worker/workflow-tasks/poll', '/worker/query-tasks/poll', '/worker/update-validation-tasks/poll', '/worker/activity-tasks/poll'];
 
@@ -35,11 +34,10 @@ interface Stopping {
 }
 
 /** A worker whose polls all stay open, with one activity that runs, unless `idle`. */
-async function working(options: Partial<WorkerOptions> & { idle?: boolean; capabilities?: Record<string, unknown> } = {}): Promise<Stopping> {
-  const { idle = false, capabilities = {}, ...rest } = options;
+async function working(options: Partial<WorkerOptions> & { idle?: boolean } = {}): Promise<Stopping> {
+  const { idle = false, ...rest } = options;
   const server = new FakeServer();
   server.pollMs = 20_000;
-  server.capabilities = capabilities;
   let finish: () => void = () => undefined;
   const finished = new Promise<string>((resolve) => {
     finish = () => resolve('done');
@@ -109,7 +107,7 @@ describe('A worker that stops while it runs an activity', () => {
   }
 
   test('gives back an activity that the Server only reserved', async () => {
-    const { server, stop, finish, done, starts } = await working({ capabilities: RESERVES });
+    const { server, stop, finish, done, starts } = await working();
     stop();
     server.activityTasks.push({ ...activityTask({ id: 'quick', type: 'test.quick', arguments: encodeArguments([]) }), admission_required: true, lease_expires_at: new Date(Date.now() + 60_000).toISOString() });
     server.wake();

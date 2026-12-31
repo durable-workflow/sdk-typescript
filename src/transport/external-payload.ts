@@ -14,11 +14,9 @@ import { HttpTransport, ServerError, TransportError } from './http.ts';
 
 
 const REFERENCE_SCHEMA = 'durable-workflow.v2.runtime-external-payload-reference.v1';
-const TRANSPORT_SCHEMA = 'durable-workflow.v2.runtime-external-payload-transport.v1';
 const UPLOAD_SCHEMA = 'durable-workflow.v2.runtime-external-payload-upload.v1';
 const COMPLETION_SCHEMA = 'durable-workflow.v2.payload-completion-context.v1';
 const COMPLETION_HEADER = 'X-Durable-Workflow-Payload-Completion';
-const COMPLETION_USE = 'retry_draining_refusal_for_current_worker_completion_only';
 const ROUTE = '/external-payloads/v1';
 const CONTENT_TYPE = 'application/octet-stream';
 const CODEC_HEADER = 'X-Durable-Workflow-Payload-Codec';
@@ -223,21 +221,10 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return hex;
 }
 
-interface CompletionContext {
-  readonly maxBytes: number;
-  readonly maxSlots: number;
-}
-
 /** What one discovery read says about external payloads. */
 export interface PayloadPolicy {
   /** When it was read (ms since the epoch). */
   readonly read: number;
-  /** Whether the advertised fetch route is the one this SDK speaks. */
-  readonly fetchable: boolean;
-  /** Whether the advertised upload route is the one this SDK speaks. */
-  readonly uploadable: boolean;
-  /** The completion allowance for a draining refusal, when advertised in the v1 shape. */
-  readonly completion: CompletionContext | null;
   /** The largest payload stored by reference. */
   readonly maxBytes: number;
   /** The per-request transfer timeout. */
@@ -281,32 +268,6 @@ function positive(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-function readTransport(raw: unknown): { fetchable: boolean; uploadable: boolean; completion: CompletionContext | null; maxBytes: number | null; timeoutMs: number | null } {
-  const transport = record(raw);
-  const none = { fetchable: false, uploadable: false, completion: null, maxBytes: null, timeoutMs: null };
-  if (transport === null || transport['schema'] !== TRANSPORT_SCHEMA || transport['reference_schema'] !== REFERENCE_SCHEMA) {
-    return none;
-  }
-  const limits = record(transport['limits']);
-  const maxBytes = positive(limits?.['max_payload_bytes']);
-  const timeout = positive(limits?.['request_timeout_seconds']);
-  if (maxBytes === null || timeout === null || timeout > 86_400) {
-    return none;
-  }
-  const fetch = record(transport['fetch']);
-  const upload = record(transport['upload']);
-  const fetchable = fetch?.['method'] === 'GET' && fetch['path_template'] === `/api${ROUTE}/{referenceId}` && fetch['content_type'] === CONTENT_TYPE;
-  const uploadable = transport['version'] === 1 && upload?.['method'] === 'POST' && upload['path'] === `/api${ROUTE}` && upload['content_type'] === CONTENT_TYPE;
-  const context = record(upload?.['completion_context']);
-  const contextBytes = positive(context?.['max_bytes_per_lease']);
-  const contextSlots = positive(context?.['max_slots_per_lease']);
-  const completion =
-    context !== null && context['schema'] === COMPLETION_SCHEMA && context['header'] === COMPLETION_HEADER && context['use'] === COMPLETION_USE && contextBytes !== null && contextSlots !== null
-      ? { maxBytes: contextBytes, maxSlots: contextSlots }
-      : null;
-  return { fetchable, uploadable, completion, maxBytes, timeoutMs: timeout * 1000 };
-}
-
 /** Reads the external payload policy out of a `GET /api/cluster/info` answer for `namespace`. */
 export function payloadPolicy(info: Record<string, unknown>, namespace: string, read: number): PayloadPolicy {
   const limits = record(info['limits']);
@@ -314,12 +275,8 @@ export function payloadPolicy(info: Record<string, unknown>, namespace: string, 
   const completionBytes = positive(limits?.['max_workflow_task_completion_bytes']) ?? DEFAULT_COMPLETION_BYTES;
   const current = record(info['namespace']);
   const storage = record(current?.['external_payload_storage']);
-  const workerProtocol = record(info['worker_protocol']);
-  const capabilities = record(workerProtocol?.['server_capabilities']);
-  // The fetch route comes from the worker capability, as Go reads it; the
-  // upload route from the namespace policy, which names the storage it uses.
-  const capability = readTransport(capabilities?.['runtime_external_payload_transport'] ?? storage?.['transport']);
-  const namespaced = readTransport(storage?.['transport']);
+  const capabilities = record(record(info['worker_protocol'])?.['server_capabilities']);
+  const transfer = record(record(capabilities?.['runtime_external_payload_transport'])?.['limits']);
   const threshold = positive(storage?.['threshold_bytes']) ?? requestBytes;
   const configured = storage?.['configured'] === true && storage['enabled'] === true;
   const available =
@@ -332,11 +289,8 @@ export function payloadPolicy(info: Record<string, unknown>, namespace: string, 
     storage['schema'] === REFERENCE_SCHEMA;
   return Object.freeze({
     read,
-    fetchable: capability.fetchable,
-    uploadable: namespaced.uploadable,
-    completion: namespaced.completion,
-    maxBytes: namespaced.maxBytes ?? capability.maxBytes ?? requestBytes,
-    timeoutMs: namespaced.timeoutMs ?? capability.timeoutMs ?? 30_000,
+    maxBytes: positive(transfer?.['max_payload_bytes']) ?? requestBytes,
+    timeoutMs: (positive(transfer?.['request_timeout_seconds']) ?? 30) * 1000,
     threshold,
     requestBytes,
     completionBytes,
@@ -703,9 +657,6 @@ export class ExternalPayloads {
   async #fetch(reference: ExternalPayloadReference): Promise<string> {
     const operation = 'fetch external payload';
     const policy = await this.policy();
-    if (!policy.fetchable) {
-      throw new ExternalPayloadError(operation, 'external_payload_unsupported', 'the Server advertises no external payload fetch route this SDK speaks');
-    }
     if (reference.size_bytes > policy.maxBytes) {
       throw new ExternalPayloadError(operation, 'external_payload_oversized', `the reference names ${reference.size_bytes} bytes; the Server's limit is ${policy.maxBytes}`);
     }
@@ -809,7 +760,7 @@ export class ExternalPayloads {
       if (selected === 0) {
         return;
       }
-      if (!policy.available || !policy.uploadable) {
+      if (!policy.available) {
         throw new ExternalPayloadError(operation, 'external_payload_unavailable', 'a payload must be stored by reference, but the external payload storage of the namespace is not available', { retryable: true });
       }
       await this.#storeByReference(candidates.slice(0, selected), owner, fits ? performance.now() + OPTIONAL_STORE_MS : Infinity);
@@ -839,7 +790,7 @@ export class ExternalPayloads {
   /**
    * Uploads one encoded blob and returns the Server's reference, checked
    * against the bytes sent. An activity result whose upload meets a draining
-   * refusal is retried once with the advertised completion context, bound to
+   * refusal is retried once with a completion context, bound to
    * its live claim. Native admits that retry for an activity result only, so
    * a workflow-task upload that meets it is refused with
    * `external_payload_completion_unsupported`.
@@ -847,9 +798,6 @@ export class ExternalPayloads {
   async upload(blob: string, owner: UploadOwner, ends = Infinity): Promise<ExternalPayloadReference> {
     const operation = 'upload external payload';
     const policy = await this.policy();
-    if (!policy.uploadable) {
-      throw new ExternalPayloadError(operation, 'external_payload_unsupported', 'the Server advertises no external payload upload route this SDK speaks');
-    }
     if (blob === '' || blob.length > policy.maxBytes) {
       throw new ExternalPayloadError(operation, 'external_payload_oversized', `an encoded payload of ${blob.length} bytes cannot be stored`);
     }
@@ -867,8 +815,7 @@ export class ExternalPayloads {
           { status: 503, retryable: true, cause: error },
         );
       }
-      const completion = policy.completion;
-      if (owner.kind !== 'activity' || completion === null || completion.maxSlots < 1 || completion.maxBytes < blob.length) {
+      if (owner.kind !== 'activity') {
         throw transferError(operation, error);
       }
       if (owner.taskId === '' || owner.attemptId === '' || owner.leaseOwner === '') {

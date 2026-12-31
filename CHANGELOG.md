@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version
+doesn't start with an older one, and says why. Its runs wait until a worker can start.
+
+### Changed
+
+- **A workflow can pass on large values.** With external payload storage, the arguments of a child workflow, of
+  `continueAsNew()` and of a signal to another workflow may now have more than 2 MB. Until now, they failed the
+  workflow task ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)).
+
 ### Removed
 
 - **`payloadReference` of `WorkflowStreamItem`.** Server 3.84.0 takes no reference in a stream item, so the
@@ -19,6 +28,10 @@
   ([#330](https://github.com/durable-workflow/sdk-typescript/issues/330)).
 - **A local activity doesn't run again if a workflow task's completion is refused with `413`,** for example
   by a proxy in front of the Server. The worker records it before it reports the task.
+- **`replay()` of a run that failed accepted another error.** It now reports a workflow that fails with
+  another type of error than the recorded one, as the other SDKs do. Its message may still differ.
+- **`replay()` of a run with a large result rejected,** because the Server stores such a result outside the
+  history. It now names the result in `notCompared`, and goes on.
 
 ### Changed
 
