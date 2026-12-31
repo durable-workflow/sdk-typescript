@@ -141,11 +141,17 @@ in every SDK:
 - an activity's result fails the activity as the non-retryable
   `ActivityResultTooLarge`;
 - the answer to an update fails the update, as `UpdateResultTooLarge`, because
-  the task would otherwise fail each time and the caller would wait;
+  the task would otherwise fail each time and the caller would wait. The Server
+  takes 262,144 encoded bytes there, also by reference, and doesn't tell this
+  limit;
+- the arguments of a local activity fail the task before the activity runs;
 - any other value of workflow code fails the task, which goes on with corrected
   code.
 
-An unavailable storage is an outage, and the worker repeats the upload.
+An unavailable storage is an outage, and the worker repeats the upload. So is a
+policy that can't be read. Before the worker refuses a local result, it makes
+sure that its policy is at most a minute old, because someone may have set up
+storage after an earlier failure. It keeps the result meanwhile.
 
 The body is measured with each stored payload replaced by a reference of its
 final size, so nothing is uploaded until the plan fits. Identical blobs in
@@ -156,7 +162,7 @@ per namespace.
 | --- | --- |
 | Client | the `input` of `start`, signals, queries and updates; `input` and `signal_input` of `signalWithStart` |
 | Worker, activity tasks | the activity `result` |
-| Worker, workflow tasks | `complete_workflow.result`, `complete_update.result`, `record_side_effect.result` and the `arguments` of `schedule_activity`, `start_child_workflow` and `continue_as_new` |
+| Worker, workflow tasks | `complete_workflow.result`, `complete_update.result`, `record_side_effect.result`, the `arguments` of `schedule_activity`, and both of `record_local_activity` |
 
 Commands sent through a cancellation-scope
 checkpoint follow the same rules as a completion.
@@ -219,14 +225,12 @@ by status. The SDK adds `external_payload_completion_unsupported`,
   refused like any other unknown envelope when it is decoded.
 - Query results stay inline: Native resolves a query result reference only
   for a protected frame, and this SDK sends no protected frames.
-- Failure `details`, heartbeat `details`, schedule inputs and
-  `signal_external_workflow` arguments stay inline, as in Go: Native's
-  reference resolution covers only the payloads listed under Writing.
-- A local activity's `record_local_activity` `arguments`, `result` and
-  `failure_details` stay inline. Native accepts references for the
-  arguments and result, and this SDK does not store them. A recorded
-  reference in a local activity's history events is resolved like any
-  other before replay.
+- Failure `details`, heartbeat `details`, schedule inputs and the arguments of
+  `signal_external_workflow`, `start_child_workflow` and `continue_as_new` stay
+  inline: Native's reference resolution covers only the payloads listed under
+  Writing.
+- A local activity's `failure_details` stay inline: Native takes no reference
+  there.
 
 ## Avro JSON payloads
 

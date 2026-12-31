@@ -33,10 +33,15 @@
   - The result of an activity fails it once, with `ActivityResultTooLarge`. The worker could not report
     it, so the run stood still, and the activity ran again when its lease had ended. The same limit now
     goes for the result of a local activity.
+  - With storage, a large argument or result of a local activity is now stored there too. The arguments of
+    a child and of continue-as-new stay inline, because the Server takes no reference there and the run
+    stood still.
+  - The arguments of a local activity fail the workflow task before the activity runs.
   - A heartbeat rejects with `ActivityCodecError`, and the activity fails once. Before, it was retried
     without end. The heartbeats of one local activity may have 16 MB together.
   - The details of a failure are left out with a warning, and the failure is reported.
   - The answer to an update fails the update, with `UpdateResultTooLarge`. Before, the caller got no answer.
+    Its limit is 256 KB, with or without storage.
   - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
     `ServerError`.
 

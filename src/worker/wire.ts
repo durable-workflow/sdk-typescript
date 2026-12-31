@@ -1,7 +1,7 @@
 // Workflow task commands as they go to the Server.
 
 import { encodeStreamItem } from '../streams.ts';
-import { encodeArguments, toEnvelope } from '../transport/payload.ts';
+import { encodeArguments, type PayloadEnvelope, toEnvelope } from '../transport/payload.ts';
 import type { Command } from '../workflow/protocol.ts';
 
 /** Translates one engine step into a workflow-task command, encoding payloads at the wire boundary. */
@@ -61,4 +61,21 @@ function streamDirective(directive: Record<string, unknown>, identity: string): 
     command_identity: identity,
     ...(items === undefined ? {} : { items: items.map((item, index) => ({ ...encodeStreamItem(item), idempotency_key: `${keys}:${index}` })) }),
   };
+}
+
+/** The Server's limit for the encoded answer to an update, inline or by reference. It doesn't tell it. */
+const MAX_UPDATE_RESULT_BYTES = 262_144;
+
+/** Fails an update instead of completing it if its answer is larger than the Server takes. */
+export function refuseLargeAnswer(command: Record<string, unknown>): void {
+  const bytes = (command['result'] as PayloadEnvelope).blob.length;
+  if (bytes > MAX_UPDATE_RESULT_BYTES) {
+    delete command['result'];
+    Object.assign(command, {
+      type: 'fail_update',
+      message: `the update's encoded answer of ${bytes} bytes is larger than the Server's limit of ${MAX_UPDATE_RESULT_BYTES}`,
+      exception_type: 'UpdateResultTooLarge',
+      non_retryable: true,
+    });
+  }
 }

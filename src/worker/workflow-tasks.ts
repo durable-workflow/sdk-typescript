@@ -19,7 +19,7 @@ import { PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerConte
 import { LOCAL_LEASE_MARGIN_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
 import { sleep } from './sleep.ts';
 import type { WarmRuns } from './warm-runs.ts';
-import { toWireCommand } from './wire.ts';
+import { refuseLargeAnswer, toWireCommand } from './wire.ts';
 import { UnhandledWorkflowRejection, type WorkflowCode } from './workflow-code.ts';
 
 export interface WorkflowTask {
@@ -552,26 +552,18 @@ export class WorkflowTasks {
     };
   }
 
-  /** Fails an update whose answer the Server wouldn't take. The task would fail with it each time, and the caller would wait. */
-  async #refuseLargeAnswer(command: Record<string, unknown>): Promise<void> {
-    const reason = await this.#worker.payloads.refusal(command['result']);
-    if (reason !== null) {
-      delete command['result'];
-      Object.assign(command, { type: 'fail_update', message: `the update's answer is too large: ${reason}`, exception_type: 'UpdateResultTooLarge', non_retryable: true });
-    }
-  }
-
   /**
    * Stores the command payloads the policy keeps by reference: the results of
-   * workflows, updates and side effects, and the arguments of activities,
-   * children and continue-as-new.
+   * workflows, updates and side effects, the arguments of activities, and both
+   * of a local activity. It fails an update whose answer the Server wouldn't
+   * take: the task would fail with it each time, and the caller would wait.
    */
   async #offloadCommands(body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
     const slots: PayloadSlot[] = [];
     for (const command of commands) {
       switch (command['type']) {
         case 'complete_update':
-          await this.#worker.claims.deliver('read the payload limits', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#refuseLargeAnswer(command));
+          refuseLargeAnswer(command);
           slots.push({ holder: command, key: 'result' });
           break;
         case 'complete_workflow':
@@ -579,9 +571,15 @@ export class WorkflowTasks {
           slots.push({ holder: command, key: 'result' });
           break;
         case 'schedule_activity':
+          slots.push({ holder: command, key: 'arguments' });
+          break;
         case 'start_child_workflow':
         case 'continue_as_new':
-          slots.push({ holder: command, key: 'arguments' });
+        case 'signal_external_workflow':
+          slots.push({ holder: command, key: 'arguments', inline: true });
+          break;
+        case 'record_local_activity':
+          slots.push({ holder: command, key: 'arguments' }, { holder: command, key: 'result' });
           break;
         default:
           break;
