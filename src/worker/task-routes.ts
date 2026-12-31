@@ -31,6 +31,8 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   readonly #rawHistory: HistoryEvent[];
   /** The same with every payload in place. */
   readonly #history: HistoryEvent[];
+  /** What this task's steps take up in a request. A local activity counts again once it has ended. */
+  readonly #sizes = new Map<Command, { readonly ended: boolean; readonly bytes: number }>();
 
   constructor(worker: WorkerContext, warmRuns: WarmRuns, localActivities: LocalActivities, task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[]) {
     this.#worker = worker;
@@ -93,9 +95,7 @@ export class TaskRoutes implements WorkflowTaskRoutes {
 
   async runLocalActivity(request: LocalActivityRequest, unrecorded: readonly Command[], record: () => Promise<void>): Promise<LocalActivityReport | null> {
     // The task fails with a step that can't be sent. What runs after such a step couldn't be recorded.
-    const commands = toWireCommands(this.#task, unrecorded);
-    await checkSteps(this.#worker, commands);
-    if (utf8Length(JSON.stringify(commands)) > this.#worker.payloads.limits.requestBytes) {
+    if ((await this.#checkedSize(unrecorded)) > this.#worker.payloads.limits.requestBytes) {
       // Together with the activity's report they could outgrow the completion, or wait for a storage that is away.
       await record();
     }
@@ -109,6 +109,16 @@ export class TaskRoutes implements WorkflowTaskRoutes {
     };
     const report = await this.#localActivities.run(this.#task, request, claim);
     return report !== null && claim.cancelled ? { ...report, cancelled: true } : report;
+  }
+
+  /** Checks the steps that are new since the last local activity, and returns the size of all. */
+  async #checkedSize(steps: readonly Command[]): Promise<number> {
+    const ended = (step: Command): boolean => step['outcome'] !== undefined;
+    const added = steps.filter((step) => this.#sizes.get(step)?.ended !== ended(step));
+    const commands = toWireCommands(this.#task, added);
+    await checkSteps(this.#worker, commands);
+    added.forEach((step, index) => this.#sizes.set(step, { ended: ended(step), bytes: utf8Length(JSON.stringify(commands[index])) }));
+    return steps.reduce((sum, step) => sum + (this.#sizes.get(step)?.bytes ?? 0), 0);
   }
 
   historyBudget(): HistoryBudgetFigures {

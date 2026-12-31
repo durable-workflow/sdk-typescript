@@ -708,6 +708,7 @@ export class WorkflowTestEnvironment {
     const record = (step: Step): void => {
       this.#at(run).record([this.#wire(run, step)]);
     };
+    const checked = new WeakSet<Command>();
     return {
       openScope: (request) => {
         const scope_id = `scope-${1 + run.history.events.filter((event) => event.event_type === 'CancellationScopeOpened').length}`;
@@ -723,7 +724,10 @@ export class WorkflowTestEnvironment {
       recordedSince: (known) => run.history.events.slice(known),
       runLocalActivity: (request, unrecorded) => {
         // As in a worker: a step that can't be sent fails the task before the activity runs.
-        unrecorded.forEach((command) => toWireCommand(command));
+        for (const command of unrecorded.filter((command) => !checked.has(command))) {
+          toWireCommand(command);
+          checked.add(command);
+        }
         return this.#localActivity(run, request);
       },
     };
