@@ -4,6 +4,7 @@ import { describe, test } from 'node:test';
 import {
   defineActivity,
   defineQuery,
+  defineSignal,
   defineWorkflow,
   encodeArguments,
   encodePayload,
@@ -13,6 +14,7 @@ import {
   toEnvelope,
   Worker,
   type WorkerOptions,
+  type WorkflowContext,
   type WorkflowDefinition,
 } from '../../src/index.ts';
 import { ExternalStorage } from '../transport/external-storage.ts';
@@ -284,23 +286,26 @@ describe('Worker external payloads', () => {
     });
   });
 
-  test('the arguments of a child and of the next run stay inline, and too large ones fail the task', async () => {
+  test('what a workflow passes to a child, to its next run and to another workflow goes by reference', async () => {
     const inner = defineWorkflow('test.inner', async (_ctx, text: string) => text.length);
-    const outer = defineWorkflow('test.outer', async (ctx, next: boolean, text: string) => (next ? ctx.continueAsNew([next, text]) : ctx.child(inner, { args: [text] })));
-    for (const next of [false, true]) {
+    const said = defineSignal<[string]>('test.said');
+    const passes = {
+      start_child_workflow: (ctx: WorkflowContext, text: string) => ctx.child(inner, { args: [text] }),
+      continue_as_new: (ctx: WorkflowContext, text: string) => ctx.continueAsNew([text]),
+      signal_external_workflow: (ctx: WorkflowContext, text: string) => ctx.signalExternalWorkflow('other', said, text),
+    };
+    for (const [type, pass] of Object.entries(passes)) {
+      const outer = defineWorkflow('test.outer', async (ctx, text: string) => {
+        await pass(ctx, text);
+      });
       const { server, storage, worker } = setup({ workflows: [outer, inner], activities: [] });
-      storage.maxPayloadBytes = 9000;
-      for (const [run, text] of [['fits', big], ['large', big.repeat(2)]] as const) {
-        server.workflowTasks.push(workflowTask({ run, type: 'test.outer', arguments: encodeArguments([next, text]), events: [['WorkflowStarted', {}]] }));
-      }
+      server.workflowTasks.push(workflowTask({ run: 'r', type: 'test.outer', arguments: encodeArguments([big]), events: [['WorkflowStarted', {}]] }));
       await running(worker, async () => {
         const [completion] = await server.until('/complete');
         const [command] = completion?.body['commands'] as Array<Record<string, unknown>>;
-        assert.equal(command?.['type'], next ? 'continue_as_new' : 'start_child_workflow');
-        assert.ok(!isExternalEnvelope(command?.['arguments']));
-        const [failure] = await server.until('/fail');
-        assert.match(JSON.stringify(failure?.body['failure']), /larger than the Server's limit of 9000, and external storage doesn't help here/);
-        assert.equal(storage.uploads.length, 0);
+        assert.equal(command?.['type'], type);
+        assert.ok(isExternalEnvelope(command?.['arguments']));
+        assert.equal(storage.uploads.length, 1);
       });
     }
   });
