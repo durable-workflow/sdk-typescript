@@ -63,3 +63,31 @@ test('a task runs more local activities than the Server records at once', { skip
   });
   assert.equal(ran, 2_000);
 });
+
+for (const [name, times, bytes, says] of [
+  ['many', 5_100, 1, /5000/],
+  ['large', 17, 1_500_000, /33554432/],
+] as const) {
+  test(`too ${name} steps in one task fail the task, and corrected code goes on behind the local activity`, { skip, timeout: 60_000 }, async () => {
+    const taskQueue = unique('many');
+    let steps: number = times;
+    let ran = 0;
+    const flow = defineWorkflow('it.many.behind', async (ctx) => {
+      const first = await ctx.localActivity(count);
+      for (let index = 0; index < steps; index++) {
+        await ctx.sideEffect(() => 'x'.repeat(bytes));
+      }
+      return first;
+    });
+    const { failed, logger } = failedTasks();
+    const options = { taskQueue, workflows: [flow], activities: [implementActivity(count, async () => String(++ran))], logger, stickyCacheSize: 0 };
+    const handle = await client().start(flow, { workflowId: taskQueue, taskQueue });
+    await withWorker(options, () => eventually(async () => (failed.length > 1 ? true : undefined)));
+    assert.match(failed.join(), says);
+    steps = 10;
+    await withWorker(options, async () => {
+      assert.equal(await handle.result({ timeoutMs: 20_000 }), '1');
+    });
+    assert.equal(ran, 1);
+  });
+}

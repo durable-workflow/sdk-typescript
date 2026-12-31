@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Fewer pointless requests after a refused checkpoint.** The Server records the local activities in it
+  itself and takes the task back. The worker sent the checkpoint a second time, and logged an error when
+  its report about the task was refused, too
+  ([#330](https://github.com/durable-workflow/sdk-typescript/issues/330)).
+- **A local activity doesn't run again if a workflow task's completion is refused with `413`,** for example
+  by a proxy in front of the Server. The worker records it before it reports the task.
+
 ## 0.12.0 - 2026-12-31
 
 This version needs Durable Workflow Server 3.83.0 or later, like 0.11.0.

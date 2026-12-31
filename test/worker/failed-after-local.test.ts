@@ -205,3 +205,65 @@ describe('The worker keeps the outcome of a local activity', () => {
     assert.equal(await count(['r1', ...others, 'one more', 'r1']), 102);
   });
 });
+
+for (const { name, refused, answer, steps, requests } of [
+  {
+    name: 'a refused checkpoint, which is not sent again',
+    refused: '/cancellation-scopes/checkpoint',
+    answer: { status: 422, body: { reason: 'validation_failed' } },
+    steps: (ctx: WorkflowContext) => ctx.cancellationScope((scope) => scope.sleep(1)),
+    requests: ['checkpoint', 'fail'],
+  },
+  {
+    name: 'a refused completion',
+    refused: '/complete',
+    answer: { status: 409, body: { reason: 'completion_budget_exceeded' } },
+    steps: (ctx: WorkflowContext) => ctx.sleep(1),
+    requests: ['complete', 'fail'],
+  },
+  {
+    name: 'a completion that was too large to be read, so its local activity is recorded',
+    refused: '/complete',
+    answer: { status: 413, body: { reason: 'payload_too_large' } },
+    steps: (ctx: WorkflowContext) => ctx.sleep(1),
+    requests: ['complete', 'checkpoint', 'fail'],
+  },
+]) {
+  test(`After ${name}, the worker reports the task once and does not mind if the Server has taken it back`, async () => {
+    const flow = defineWorkflow('test.flow', async (ctx) => {
+      await ctx.localActivity(charge);
+      await steps(ctx);
+    });
+    const server = new FakeServer();
+    server.capabilities = { ...server.capabilities, local_activities: { supported: true, version: 1, command_type: 'record_local_activity' } };
+    server.handlers.set('/cancellation-scopes/checkpoint', () => ({ status: 200, body: { checkpointed: true, next_sequence: 2 } }));
+    server.handlers.set(refused, () => answer);
+    server.handlers.set('/fail', () => ({ status: 409, body: { reason: 'workflow_task_attempt_mismatch' } }));
+    server.workflowTasks.push({
+      ...workflowTask({ run: 'r1', type: 'test.flow', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }),
+      lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const logged: string[] = [];
+    const keep = (message: string): void => void logged.push(message);
+    const controller = new AbortController();
+    const done = new Worker({
+      endpoint: 'http://server',
+      token: 'secret',
+      taskQueue: 'q',
+      fetch: server.fetch,
+      logger: { warn: keep, error: keep },
+      workflows: [flow],
+      activities: [implementActivity(charge, async () => 'charged')],
+    }).run({ signal: controller.signal });
+    try {
+      await server.until('/fail', 1, 6_000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    } finally {
+      controller.abort();
+      await done;
+    }
+    const paths = server.received.map(({ path }) => path).filter((path) => /\/(checkpoint|complete|fail)$/.test(path));
+    assert.deepEqual(paths.map((path) => path.split('/').at(-1)), requests);
+    assert.deepEqual(logged, ['workflow task failed']);
+  });
+}
