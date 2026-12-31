@@ -19,6 +19,11 @@ doesn't start with an older one, and says why. Its runs wait until a worker can 
 
 ### Fixed
 
+- **A local activity doesn't run behind a step that the Server refuses,** for example a search attribute that
+  is too long. It ran before the Server had seen the step, so it could run again with another worker. Now the
+  Server accepts such a step first. This costs one more request for each local activity with a new search
+  attribute, memo, timer or similar step in front of it
+  ([durable-workflow/.github#1089](https://github.com/durable-workflow/.github/issues/1089)).
 - **A run that is cancelled while a workflow task records its local activities ends as cancelled.** If the
   remaining local activities took less than a second together, the worker didn't hear of the cancellation,
   and the run completed ([#334](https://github.com/durable-workflow/sdk-typescript/issues/334)).
