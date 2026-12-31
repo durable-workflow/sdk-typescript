@@ -1558,14 +1558,14 @@ function later(from: number, seconds: unknown): number | undefined {
 
 /** How an attempt ended, on a Server without external payload storage. */
 function endedAttempt(settled: Settled): LocalAttempt {
-  const attempt = settledLocalAttempt(settled, false, []);
+  const attempt = settledLocalAttempt(settled, []);
   const refusal = attempt.kind === 'completed' ? payloadRefusal(attempt.result, DEFAULT_LIMITS) : null;
   return refusal === null ? attempt : { kind: 'failed', failure: resultTooLarge(refusal), heartbeats: [] };
 }
 
 /** What a mocked child workflow or service operation comes to. */
 function mockOutcome(settled: Awaited<ReturnType<typeof settleActivity>>): Outcome {
-  const attempt = settledLocalAttempt(settled, false, []);
+  const attempt = settledLocalAttempt(settled, []);
   if (attempt.kind === 'completed') {
     return { status: 'completed', result: attempt.result };
   }

@@ -31,6 +31,24 @@ test('a local activity does not run behind more steps than the Server records at
   });
 });
 
+test('a local activity sends more heartbeats than the Server records at once', { skip, timeout: 60_000 }, async () => {
+  const taskQueue = unique('many');
+  let ran = 0;
+  const flow = defineWorkflow('it.many.heartbeats', async (ctx) => await ctx.localActivity(count));
+  const progress = implementActivity(count, async (ctx) => {
+    ran++;
+    for (let current = 1; current <= 5_100; current++) {
+      await ctx.heartbeat({ current });
+    }
+    return 'done';
+  });
+  const handle = await client().start(flow, { workflowId: taskQueue, taskQueue });
+  await withWorker({ taskQueue, workflows: [flow], activities: [progress] }, async () => {
+    assert.equal(await handle.result({ timeoutMs: 30_000 }), 'done');
+  });
+  assert.equal(ran, 1);
+});
+
 test('a task runs more local activities than the Server records at once', { skip, timeout: 90_000 }, async () => {
   const taskQueue = unique('many');
   let ran = 0;

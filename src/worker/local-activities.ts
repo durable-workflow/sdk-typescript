@@ -128,7 +128,8 @@ interface LocalBeats {
   last: number;
   elapsed: number;
   reports: LocalActivityHeartbeatReport[];
-  overflow: boolean;
+  /** The size of the last one's details. */
+  lastBytes: number;
 }
 
 /** What the heartbeats of a local activity may still have, those of all its attempts together. */
@@ -137,26 +138,36 @@ interface HeartbeatBudget {
   bytes: number;
 }
 
-/** Records one heartbeat of a local attempt, or throws once it has used its heartbeat budget. A single one may have `limit` bytes, as an ordinary activity's. */
+/**
+ * Records one heartbeat of a local attempt. A single one may have `limit`
+ * bytes, as an ordinary activity's. After as many as the Server takes, each
+ * replaces the attempt's last one, or is left out if there is none.
+ */
 function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: HeartbeatBudget, limit: number, started: number, progress: HeartbeatOptions): void {
   if (!beats.active || signal.aborted) {
     return;
   }
-  if (budget.reports === 0) {
-    beats.overflow = true;
-    throw new Error(`local_activity_heartbeat_limit_exceeded: a local activity records at most ${MAX_LOCAL_HEARTBEATS} heartbeats`);
-  }
   const details = heartbeatReport(progress, limit);
-  const bytes = utf8Length(JSON.stringify(details));
-  if (bytes > budget.bytes) {
-    throw heartbeatTooLarge(bytes, budget.bytes, "after a local activity's other heartbeats, one");
-  }
-  budget.reports--;
-  budget.bytes -= bytes;
   const now = Date.now();
+  beats.last = now;
+  const full = budget.reports === 0;
+  if (full && beats.reports.length === 0) {
+    return;
+  }
+  const bytes = utf8Length(JSON.stringify(details));
+  const free = budget.bytes + (full ? beats.lastBytes : 0);
+  if (bytes > free) {
+    throw heartbeatTooLarge(bytes, free, "after a local activity's other heartbeats, one");
+  }
+  if (full) {
+    beats.reports.pop();
+  } else {
+    budget.reports--;
+  }
+  budget.bytes = free - bytes;
+  beats.lastBytes = bytes;
   beats.elapsed = Math.max(beats.elapsed, now - started);
   beats.reports.push(Object.keys(details).length === 0 ? { elapsed_ms: beats.elapsed } : { elapsed_ms: beats.elapsed, details });
-  beats.last = now;
 }
 
 /** The nearest of a local attempt's deadlines, its kind, and how long to wait before the next lease renewal or that deadline. */
@@ -398,7 +409,7 @@ export class LocalActivities {
     const shutDown = (): void => controller.abort(over.reason);
     over.addEventListener('abort', shutDown, { once: true });
     const started = Date.now();
-    const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], overflow: false };
+    const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], lastBytes: 0 };
     const info: ActivityInfo = Object.freeze({
       activityType: request.activity_type,
       taskId: task.task_id,
@@ -453,7 +464,7 @@ export class LocalActivities {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
-          return settledLocalAttempt(outcome.value, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
+          return settledLocalAttempt(outcome.value, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
         if (over.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');

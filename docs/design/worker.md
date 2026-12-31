@@ -551,9 +551,9 @@ worker:
    the command's sequence and the attempt number (as Go and Rust derive it),
    `activityExecutionId` is `local:<run id>:<sequence>` and `idempotencyKey`
    is `null`. `heartbeat(progress)` keeps `{ elapsed_ms, details }` with the
-   attempt and resolves at once; past 1,000 heartbeats in one command it
-   rejects, and the attempt fails as the non-retryable
-   `LocalActivityHeartbeatLimit`.
+   attempt and resolves at once. The Server takes 1,000 heartbeats for all
+   attempts of a call together. After that, each new one replaces the attempt's
+   last, or is left out if the attempt has none.
 3. While the attempt runs, renews the lease every second, as Go and Rust do,
    and enforces the timeouts. At a deadline the attempt's signal aborts with
    `ActivityStopped` reason `timed_out`, and the attempt is reported
