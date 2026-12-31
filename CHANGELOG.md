@@ -4,8 +4,9 @@
 
 ### Changed
 
-- **`WorkflowTaskRoutes` requires `recordedSince`.** The replay engine shows the workflow a cancellation
-  only once it has read it from history. This matters only for code that drives the engine itself.
+- **`WorkflowTaskRoutes` requires `recordedSince` and `deliverRunCancellation`,** and `deliverScope` has to
+  give an answer. The replay engine shows the workflow a cancellation only once it has read it from
+  history. This matters only for code that drives the engine itself.
 
 ## 0.11.0 - 2026-12-31
 
