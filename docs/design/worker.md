@@ -881,5 +881,5 @@ their work here:
   run, failed for a child, and the refused start), and the async-ordering corpus scenarios,
   whose recorded histories are then replayed offline under many seeds.
   The CI job `Native Server integration` runs it against Native Server
-  3.82.0 (SQLite, pinned by digest) as a service container on every pull
+  3.83.0 (SQLite, pinned by digest) as a service container on every pull
   request and push to `main`.

@@ -52,7 +52,7 @@ function startStandIn(sdk) {
         }
       };
       if (path === '/cluster/info') {
-        json(200, { version: '3.82.0' });
+        json(200, { version: '3.83.0' });
         return;
       }
       if (path === '/worker/register') {
