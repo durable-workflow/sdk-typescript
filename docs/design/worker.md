@@ -594,7 +594,8 @@ worker:
 **When a renewal is due.** Before and after an activity, the worker renews at most
 once a second, so many short activities don't cost two requests each. The renewals
 while an activity runs don't count for this. After an activity of more than a second,
-the worker therefore always asks before it starts another.
+the worker therefore always asks before it starts another. It also asks after a
+checkpoint, which can take a while and whose answer doesn't tell of a cancellation.
 
 **Many or large steps.** All steps of a task go to the Server in one
 completion, of at most 32 MiB. When those that the Server hasn't recorded add up

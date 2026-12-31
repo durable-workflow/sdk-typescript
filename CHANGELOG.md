@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **A run that is cancelled while a workflow task records its local activities ends as cancelled.** If the
+  remaining local activities took less than a second together, the worker didn't hear of the cancellation,
+  and the run completed ([#334](https://github.com/durable-workflow/sdk-typescript/issues/334)).
 - **Fewer pointless requests after a refused checkpoint.** The Server records the local activities in it
   itself and takes the task back. The worker sent the checkpoint a second time, and logged an error when
   its report about the task was refused, too
