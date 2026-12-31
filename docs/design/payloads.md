@@ -131,9 +131,12 @@ them, following the Go, PHP and Rust SDKs:
    requests and activity results, and
    `limits.max_workflow_task_completion_bytes` for a workflow-task
    completion or scope checkpoint.
-4. A payload that must be stored while the storage isn't available is
-   refused with `external_payload_unavailable`. Nothing falls back to
-   inline, and on any refusal every payload keeps its inline envelope.
+4. If the policy says that the storage isn't available, or an upload fails,
+   every payload keeps its inline envelope. The request goes out if they and
+   its body are within the limits, also over the threshold. Otherwise it fails,
+   for example with `external_payload_unavailable`. All uploads of a request
+   that fits inline have 5 seconds together, so that a storage that hangs
+   doesn't use up the lease of a workflow task.
 
 What follows a payload that is too large, with or without storage, is the same
 in every SDK:
@@ -146,9 +149,11 @@ in every SDK:
   limit;
 - the arguments of a local activity fail the task before the activity runs;
 - any other value of workflow code fails the task, which goes on with corrected
-  code.
+  code. A local activity after such a step doesn't run, because the worker
+  checks the steps before it first.
 
-An unavailable storage is an outage, and the worker repeats the upload. So is a
+An unavailable storage is an outage, and the worker repeats the upload of what
+doesn't fit inline. So is a
 policy that can't be read. Before the worker refuses a local result, it makes
 sure that its policy is at most a minute old, because someone may have set up
 storage after an earlier failure. It keeps the result meanwhile.

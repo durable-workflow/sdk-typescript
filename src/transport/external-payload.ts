@@ -28,6 +28,8 @@ const REFERENCE_ID = /^ep_[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{26}$/;
 const SHA256_HEX = /^[0-9a-fA-F]{64}$/;
 /** How long the Server may take to answer what its policy is. */
 const DISCOVERY_TIMEOUT_MS = 10_000;
+/** How long the uploads of a request may take together if it fits inline. A storage that hangs mustn't use up the lease of a workflow task. */
+const OPTIONAL_STORE_MS = 5_000;
 /** The SDK reuses the Server's storage policy for this long, as the Go, PHP and Rust SDKs do. */
 const POLICY_TTL_MS = 60_000;
 /** Native's ordinary request body limit when discovery names none. */
@@ -257,11 +259,22 @@ export type PayloadLimits = Pick<PayloadPolicy, 'requestBytes' | 'completionByte
 
 export const DEFAULT_LIMITS: PayloadLimits = { requestBytes: DEFAULT_REQUEST_BYTES, completionBytes: DEFAULT_COMPLETION_BYTES, maxBytes: DEFAULT_REQUEST_BYTES, configured: false };
 
-/** Why the Server takes `envelope` neither inline nor by reference, or null. */
-export function payloadRefusal(envelope: unknown, { requestBytes, maxBytes, configured }: PayloadLimits): string | null {
+/** Why the Server takes `envelope` neither inline nor by reference, or null. With `inline`, it takes no reference there. */
+export function payloadRefusal(envelope: unknown, { requestBytes, maxBytes, configured }: PayloadLimits, inline = false): string | null {
   const { length } = inlineBlob(envelope) ?? '';
-  const most = configured ? maxBytes : requestBytes;
-  return length > most ? `an encoded payload of ${length} bytes is larger than the Server's limit of ${most}${configured ? '' : `; ${STORAGE_ADVICE}`}` : null;
+  const most = configured && !inline ? maxBytes : requestBytes;
+  const advice = inline ? ', and external storage doesn\'t help here' : configured ? '' : `; ${STORAGE_ADVICE}`;
+  return length > most ? `an encoded payload of ${length} bytes is larger than the Server's limit of ${most}${advice}` : null;
+}
+
+/** Throws if the Server doesn't take one of the payloads in `slots`. */
+function assertSendable(slots: readonly PayloadSlot[], limits: PayloadLimits): void {
+  for (const { holder, key, inline } of slots) {
+    const refusal = payloadRefusal(holder[key], limits, inline);
+    if (refusal !== null) {
+      throw new ExternalPayloadError('store external payload', limits.configured && inline !== true ? 'external_payload_oversized' : 'payload_too_large', refusal);
+    }
+  }
 }
 
 function positive(value: unknown): number | null {
@@ -607,6 +620,13 @@ export class ExternalPayloads {
     return payloadRefusal(envelope, this.limits) === null ? null : payloadRefusal(envelope, await this.policy());
   }
 
+  /** Throws if the Server doesn't take one of the payloads in `slots`. It asks for the policy again only before that. */
+  async check(slots: readonly PayloadSlot[]): Promise<void> {
+    if (slots.some(({ holder, key, inline }) => payloadRefusal(holder[key], this.limits, inline) !== null)) {
+      assertSendable(slots, await this.policy());
+    }
+  }
+
   /**
    * Returns `value` with every external payload envelope inside it replaced
    * by the inline envelope it stands for, after fetching and verifying the
@@ -748,8 +768,9 @@ export class ExternalPayloads {
    *    request limit, is stored.
    * 3. While the body is over its limit, the largest remaining payload is
    *    stored too; if none is left, `payload_too_large`.
-   * 4. A payload that must be stored while the storage isn't available is
-   *    refused (`external_payload_unavailable`). Nothing falls back to inline.
+   * 4. If the storage isn't available, an upload fails, or the uploads take
+   *    more than 5 seconds, everything goes inline if it fits. Otherwise the
+   *    request fails.
    *
    * Nothing is uploaded until the plan fits. On failure every slot keeps its
    * inline envelope.
@@ -772,50 +793,43 @@ export class ExternalPayloads {
       }
       throw error;
     }
-    const candidates = payloads.filter(({ slot }) => slot.inline !== true);
-    const largest = (policy.configured ? candidates : payloads)[0]?.blob.length ?? 0;
+    assertSendable(payloads.map(({ slot }) => slot), policy);
     const bodyLimit = limit === 'completion' ? policy.completionBytes : policy.requestBytes;
-    const perPayload = policy.requestBytes;
     const size = (): number => utf8Length(JSON.stringify(body));
     if (!policy.configured) {
-      const [bytes, most, what] = largest > perPayload ? [largest, perPayload, 'an encoded payload'] : [size(), bodyLimit, 'the request'];
-      if (bytes > most) {
-        throw new ExternalPayloadError(operation, 'payload_too_large', `${what} of ${bytes} bytes is larger than the Server's limit of ${most}; ${STORAGE_ADVICE}`);
+      if (size() > bodyLimit) {
+        throw new ExternalPayloadError(operation, 'payload_too_large', `the request of ${size()} bytes is larger than the Server's limit of ${bodyLimit}; ${STORAGE_ADVICE}`);
       }
       return;
     }
-    const inline = payloads.find(({ slot }) => slot.inline === true)?.blob.length ?? 0;
-    if (inline > perPayload) {
-      throw new ExternalPayloadError(operation, 'payload_too_large', `an encoded payload of ${inline} bytes is larger than the Server's limit of ${perPayload}, and the Server doesn't take this one from external storage`);
-    }
-    if (largest > policy.maxBytes) {
-      throw new ExternalPayloadError(operation, 'external_payload_oversized', `an encoded payload of ${largest} bytes is larger than the Server's limit of ${policy.maxBytes}`);
-    }
-    const threshold = this.#threshold ?? policy.threshold;
+    const candidates = payloads.filter(({ slot }) => slot.inline !== true);
+    const fits = candidates.every(({ blob }) => blob.length <= policy.requestBytes) && size() <= bodyLimit;
     try {
-      const selected = selectForReference(candidates, threshold, perPayload, size, bodyLimit);
+      const selected = selectForReference(candidates, this.#threshold ?? policy.threshold, policy.requestBytes, size, bodyLimit);
       if (selected === 0) {
         return;
       }
       if (!policy.available || !policy.uploadable) {
         throw new ExternalPayloadError(operation, 'external_payload_unavailable', 'a payload must be stored by reference, but the external payload storage of the namespace is not available', { retryable: true });
       }
-      await this.#storeByReference(candidates.slice(0, selected), owner);
+      await this.#storeByReference(candidates.slice(0, selected), owner, fits ? performance.now() + OPTIONAL_STORE_MS : Infinity);
     } catch (error) {
       for (const candidate of candidates) {
         candidate.slot.holder[candidate.slot.key] = candidate.original;
       }
-      throw error;
+      if (!fits) {
+        throw error;
+      }
     }
   }
 
   /** Uploads each selected blob once and puts its reference in every slot that holds it. */
-  async #storeByReference(selected: readonly OffloadCandidate[], owner: UploadOwner): Promise<void> {
+  async #storeByReference(selected: readonly OffloadCandidate[], owner: UploadOwner, ends: number): Promise<void> {
     const uploaded = new Map<string, unknown>();
     for (const candidate of selected) {
       let reference = uploaded.get(candidate.blob);
       if (reference === undefined) {
-        reference = await this.upload(candidate.blob, owner);
+        reference = await this.upload(candidate.blob, owner, ends);
         uploaded.set(candidate.blob, reference);
       }
       candidate.slot.holder[candidate.slot.key] = { codec: 'avro', external_payload: reference };
@@ -830,7 +844,7 @@ export class ExternalPayloads {
    * a workflow-task upload that meets it is refused with
    * `external_payload_completion_unsupported`.
    */
-  async upload(blob: string, owner: UploadOwner): Promise<ExternalPayloadReference> {
+  async upload(blob: string, owner: UploadOwner, ends = Infinity): Promise<ExternalPayloadReference> {
     const operation = 'upload external payload';
     const policy = await this.policy();
     if (!policy.uploadable) {
@@ -840,7 +854,7 @@ export class ExternalPayloads {
       throw new ExternalPayloadError(operation, 'external_payload_oversized', `an encoded payload of ${blob.length} bytes cannot be stored`);
     }
     try {
-      return await this.#upload(policy, blob, null);
+      return await this.#upload(policy, blob, null, ends);
     } catch (error) {
       if (!draining(error)) {
         throw transferError(operation, error);
@@ -873,14 +887,14 @@ export class ExternalPayloads {
         throw new ExternalPayloadError(operation, 'external_payload_completion_invalid', 'the completion context is larger than 4,096 bytes');
       }
       try {
-        return await this.#upload(policy, blob, header);
+        return await this.#upload(policy, blob, header, ends);
       } catch (retryError) {
         throw transferError(operation, retryError);
       }
     }
   }
 
-  async #upload(policy: PayloadPolicy, blob: string, completion: string | null): Promise<ExternalPayloadReference> {
+  async #upload(policy: PayloadPolicy, blob: string, completion: string | null, ends: number): Promise<ExternalPayloadReference> {
     const operation = 'upload external payload';
     const bytes = encoder.encode(blob);
     const digest = await sha256Hex(bytes);
@@ -894,7 +908,7 @@ export class ExternalPayloads {
     if (completion !== null) {
       headers[COMPLETION_HEADER] = completion;
     }
-    const answer = await timed(operation, policy.timeoutMs, (signal) =>
+    const answer = await timed(operation, Math.max(0, Math.min(policy.timeoutMs, ends - performance.now())), (signal) =>
       this.#transport.exchange(operation, ROUTE, { method: 'POST', headers, body: bytes, maxResponseBytes: MAX_RECEIPT_BYTES, signal }),
     );
     const invalid = (detail: string): ExternalPayloadError => new ExternalPayloadError(operation, 'invalid_external_payload_receipt', detail, { status: answer.status });

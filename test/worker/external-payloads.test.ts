@@ -231,7 +231,7 @@ describe('Worker external payloads', () => {
         assert.equal(command?.['type'], next ? 'continue_as_new' : 'start_child_workflow');
         assert.ok(!isExternalEnvelope(command?.['arguments']));
         const [failure] = await server.until('/fail');
-        assert.match(JSON.stringify(failure?.body['failure']), /larger than the Server's limit of 9000, and the Server doesn't take this one from external storage/);
+        assert.match(JSON.stringify(failure?.body['failure']), /larger than the Server's limit of 9000, and external storage doesn't help here/);
         assert.equal(storage.uploads.length, 0);
       });
     }

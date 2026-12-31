@@ -24,9 +24,10 @@ import {
   isExternalEnvelope,
   replay,
   ServerError,
+  type WorkerOptions,
   type WorkflowDefinition,
 } from '../../src/index.ts';
-import { eventually, serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
+import { eventually, failedTasks, serverToken, serverUrl, skip, unique, withWorker } from './support.ts';
 
 const NAMESPACE = 'ts-it-external-payloads';
 const big = (label: string, size = 4096): string => `${label}:${'x'.repeat(size)}`;
@@ -230,6 +231,40 @@ describe('external payloads against a real Native Server', { skip }, () => {
       const handle = await namespaced().start(parent, { workflowId: unique('ext-inline'), taskQueue, args: [null] });
       assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [4101, 4101]);
     });
+  });
+
+  test('while the storage is away, values over its threshold go inline, and a local activity runs once', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-away');
+    let [ran, tried] = [0, 0];
+    const make = implementActivity(echo, async (_ctx, text) => {
+      ran++;
+      return big(text);
+    });
+    const away = defineWorkflow('it.ext.away', async (ctx) => {
+      const before = await ctx.sideEffect(() => big('before'));
+      const local = await ctx.localActivity(echo, before);
+      return [local, await ctx.activity(echo, local)].map((text) => text.length);
+    });
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      if (init?.method === 'POST' && String(url).includes('/external-payloads/')) {
+        tried++;
+        throw new TypeError('the storage is away');
+      }
+      return globalThis.fetch(url, init);
+    };
+    const { failed, logger } = failedTasks();
+    const handle = await namespaced().start(away, { workflowId: unique('ext-away'), taskQueue });
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [away], activities: [make], stickyCacheSize: 0, fetch: fetch as NonNullable<WorkerOptions['fetch']>, logger }, async () => {
+      assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [8200, 12297]);
+    });
+    assert.deepEqual(failed, []);
+    assert.equal(ran, 2); // the local activity and the ordinary one
+    assert.ok(tried > 0);
+    assert.equal(externalIn((await handle.history()) as unknown), 0);
   });
 
   test('activity arguments and results over the request limit need no option', async (t) => {

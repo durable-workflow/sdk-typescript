@@ -86,6 +86,12 @@ const correctable = defineWorkflow('it.large.correctable', async (ctx, name: str
   await (steps[name] as (typeof steps)[string])(ctx);
   return name === "the workflow's result" ? text(size) : 'done';
 });
+const ahead = defineWorkflow('it.large.ahead', async (ctx, name: string) => {
+  const step = (steps[name] as (typeof steps)[string])(ctx);
+  await ctx.localActivity(count);
+  await step;
+  return 'done';
+});
 const listener = defineWorkflow('it.large.listener', async (ctx) => {
   await ctx.waitForSignal(tell);
 }, { signals: [tell] });
@@ -100,7 +106,7 @@ const answering = defineWorkflow('it.large.answering', async (ctx) => {
   await ctx.waitForSignal(go);
   return asked;
 }, { signals: [go], updates: [ask] });
-const workflows = [failing, correctable, listener, answering, child];
+const workflows = [failing, correctable, ahead, listener, answering, child];
 
 describe('a value that is too large for the Server', { skip }, () => {
   for (const [name, [type]] of Object.entries(failures)) {
@@ -133,6 +139,24 @@ describe('a value that is too large for the Server', { skip }, () => {
         assert.equal(await handle.result({ timeoutMs: 30_000 }), name === "the workflow's result" ? text(10) : 'done');
         assert.equal(ran, 1);
         assert.deepEqual(weighed.splice(0), name === 'the arguments of a local activity' ? [10] : []);
+      });
+    });
+  }
+
+  for (const name of ['a side effect', 'the arguments of an activity', 'the arguments of a child']) {
+    test(`${name} fails the task before a local activity after it runs`, { timeout: 60_000 }, async () => {
+      const taskQueue = unique('large');
+      [ran, size] = [0, LARGE];
+      const refusals: string[] = [];
+      const logger = { warn: (message: string, fields?: object) => void (message === 'workflow task failed' && refusals.push(JSON.stringify(fields))) };
+      const handle = await client().start(ahead, { workflowId: taskQueue, taskQueue, args: [name] });
+      await withWorker({ taskQueue, workflows, activities, logger }, () => eventually(async () => (refusals.length > 0 ? true : undefined)));
+      assert.match(refusals[0] as string, /larger than the Server's limit of 2097152/);
+      size = 10;
+      // Another worker doesn't know what ran in the first one.
+      await withWorker({ taskQueue, workflows, activities }, async () => {
+        assert.equal(await handle.result({ timeoutMs: 40_000 }), 'done');
+        assert.equal(ran, 1);
       });
     });
   }
