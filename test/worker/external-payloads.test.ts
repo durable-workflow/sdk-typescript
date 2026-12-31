@@ -139,12 +139,19 @@ describe('Worker external payloads', () => {
       }
       return info();
     };
+    server.handlers.set('/cancellation-scopes/checkpoint', (body) => ({
+      status: 200,
+      body: { checkpointed: true, next_sequence: Number(body['start_sequence']) + (body['commands'] as unknown[]).length },
+    }));
     server.workflowTasks.push(workflowTask({ run: 'k', type: 'test.local', arguments: encodeArguments([]), events: [['WorkflowStarted', {}]] }));
     await running(worker, async () => {
-      const [completion] = await server.until('/complete', 1, 70_000);
-      const [record] = completion?.body['commands'] as Array<Record<string, unknown>>;
+      // The result alone is larger than the limit, so it is recorded before the task ends.
+      const [checkpoint] = await server.until('/cancellation-scopes/checkpoint', 1, 70_000);
+      const [record] = checkpoint?.body['commands'] as Array<Record<string, unknown>>;
       assert.equal(record?.['outcome'], 'completed');
       assert.ok(isExternalEnvelope(record?.['result']));
+      const [completion] = await server.until('/complete', 1, 70_000);
+      assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['complete_workflow']);
       assert.equal(ran, 1);
     });
   });

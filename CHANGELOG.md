@@ -43,6 +43,8 @@
   - The details of a failure are left out with a warning, and the failure is reported.
   - The answer to an update fails the update, with `UpdateResultTooLarge`. Before, the caller got no answer.
     Its limit is 256 KB, with or without storage.
+  - Several results of local activities, or their heartbeats, no longer stop the run if only together they
+    are too large for one completion (32 MB). The worker has them recorded in between.
   - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
     `ServerError`.
 - **A run no longer waits for external storage that can't be reached if its values fit inline.** The worker

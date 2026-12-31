@@ -575,6 +575,14 @@ worker:
    result, or the terminal message, type, `non_retryable`, `timeout_kind`
    and, for a failure, `failure_details` of at most 64 KiB.
 
+**Many or large reports.** All of a task's local activities go to the Server in
+one completion, of at most 32 MiB. When the finished ones that the Server
+hasn't recorded add up to more than its limit for one request (2 MiB), the
+report says `record_now`, and the engine has them recorded through
+`cancellation-scopes/checkpoint` before workflow code goes on. That always
+fits: at most 2 MiB wait, and one activity adds at most 2 MiB of arguments,
+2 MiB of result and 16 MiB of heartbeats.
+
 **A lost claim.** A renewal that fails, is refused or does not answer
 `renewed: true` ends the claim. The attempt's signal aborts with `lease_lost`
 and the worker reports nothing for the task: no completion, no failure.
