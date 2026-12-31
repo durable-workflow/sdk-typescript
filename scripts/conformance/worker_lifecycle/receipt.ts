@@ -11,11 +11,11 @@ export const CORPUS_COMMIT = 'f0f484a603187f6898be946b3694e9ff6a342815';
 export const LIFECYCLE_FIXTURE_SHA256 = '22ccc7cb685e8a329e386f491cb2502c4a99806dedb7b64409a83d3c60b85897';
 export const FAILURE_FIXTURE_SHA256 = '20d4d01945448d890cac9a6761251fd304ef3fc2e095200396300bf83cb3780b';
 
-/** Native Server 3.83.0, the image index CI runs. */
+/** Native Server 3.84.0, the image index CI runs. */
 export const RUNTIME = Object.freeze({
   name: 'durable-workflow/server',
-  version: '3.83.0',
-  sha256: '3b73033f94a0ee55791f378e422cad6b39cd0df593cd9e757e00ffa241693cfe',
+  version: '3.84.0',
+  sha256: '6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573',
 });
 
 export const RECEIPT_SCHEMA = 'durable-workflow.worker-lifecycle-receipts/v1';
