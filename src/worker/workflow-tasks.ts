@@ -552,6 +552,15 @@ export class WorkflowTasks {
     };
   }
 
+  /** Fails an update whose answer the Server wouldn't take. The task would fail with it each time, and the caller would wait. */
+  async #refuseLargeAnswer(command: Record<string, unknown>): Promise<void> {
+    const reason = await this.#worker.payloads.refusal(command['result']);
+    if (reason !== null) {
+      delete command['result'];
+      Object.assign(command, { type: 'fail_update', message: `the update's answer is too large: ${reason}`, exception_type: 'UpdateResultTooLarge', non_retryable: true });
+    }
+  }
+
   /**
    * Stores the command payloads the policy keeps by reference: the results of
    * workflows, updates and side effects, and the arguments of activities,
@@ -561,8 +570,11 @@ export class WorkflowTasks {
     const slots: PayloadSlot[] = [];
     for (const command of commands) {
       switch (command['type']) {
-        case 'complete_workflow':
         case 'complete_update':
+          await this.#worker.claims.deliver('read the payload limits', performance.now() + PAYLOAD_RETRY_MS, {}, () => this.#refuseLargeAnswer(command));
+          slots.push({ holder: command, key: 'result' });
+          break;
+        case 'complete_workflow':
         case 'record_side_effect':
           slots.push({ holder: command, key: 'result' });
           break;

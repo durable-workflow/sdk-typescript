@@ -62,6 +62,8 @@ export class ExternalStorage {
   status = 'available';
   threshold: number | null = 1024;
   maxPayloadBytes = 2 * 1024 * 1024;
+  /** The largest payload that the storage takes. */
+  storageMaxBytes = 64 * 1024 * 1024;
   /** Answers the next uploads with this refusal instead of storing. */
   uploadRefusals: Array<{ status: number; body: Record<string, unknown> }> = [];
   /** Changes the fetched bytes or headers, to test verification. */
@@ -82,7 +84,7 @@ export class ExternalStorage {
           enabled: this.configured,
           status: this.status,
           threshold_bytes: this.threshold,
-          transport: transport(),
+          transport: transport({ limits: { max_payload_bytes: this.storageMaxBytes, request_timeout_seconds: 30 } }),
         },
       },
       worker_protocol: { server_capabilities: { runtime_external_payload_transport: transport() } },

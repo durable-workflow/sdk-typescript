@@ -3,7 +3,7 @@
 
 import { encodeValue } from '../codec/encode.ts';
 import { CodecError } from '../codec/errors.ts';
-import { ApplicationFailure, type FailureReport, failureReport, messageOf } from '../failure.ts';
+import { ApplicationFailure, type FailureReport, failureReport, messageOf, utf8Length } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { toEnvelope } from '../transport/payload.ts';
 import type { ActivityContext, ActivityImplementation, HeartbeatOptions } from './activity.ts';
@@ -73,10 +73,10 @@ function changesInJson(value: unknown): boolean {
 /**
  * A copy of what a heartbeat reports. It goes to the Server as plain JSON, as
  * from the other SDKs, and the next attempt has to get back what was given
- * here. The activity fails for good otherwise: each attempt would report the
- * same.
+ * here. The activity fails for good otherwise, or if it is larger than `limit`
+ * bytes: each attempt would report the same.
  */
-export function heartbeatReport(progress: HeartbeatOptions): Record<string, unknown> {
+export function heartbeatReport(progress: HeartbeatOptions, limit: number): Record<string, unknown> {
   const report: Record<string, unknown> = {};
   for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
     if (progress[key] !== undefined) {
@@ -88,28 +88,41 @@ export function heartbeatReport(progress: HeartbeatOptions): Record<string, unkn
     if (levels(report['details']) > MAX_DETAILS_LEVELS) {
       throw new CodecError('unsupported_value_type', `nesting exceeds ${MAX_DETAILS_LEVELS} levels`, '.details');
     }
-    return JSON.parse(
-      // Its second argument could be what a `toJSON` made of the value.
-      JSON.stringify(report, function (this: Record<string, unknown>, key) {
-        const value = this[key];
-        if (changesInJson(value)) {
-          throw new CodecError('unsupported_value_type', `the value at ${JSON.stringify(key)} is a ${typeof value === 'object' ? (value as object).constructor.name : typeof value}, which JSON would change`);
-        }
-        return value;
-      }),
-    ) as Record<string, unknown>;
+    // Its second argument could be what a `toJSON` made of the value.
+    const json = JSON.stringify(report, function (this: Record<string, unknown>, key) {
+      const value = this[key];
+      if (changesInJson(value)) {
+        throw new CodecError('unsupported_value_type', `the value at ${JSON.stringify(key)} is a ${typeof value === 'object' ? (value as object).constructor.name : typeof value}, which JSON would change`);
+      }
+      return value;
+    });
+    const bytes = utf8Length(json);
+    if (bytes > limit) {
+      throw heartbeatTooLarge(bytes, limit);
+    }
+    return JSON.parse(json) as Record<string, unknown>;
   } catch (error) {
     throw error instanceof CodecError ? ApplicationFailure.nonRetryable(`a heartbeat can't report this value: ${error.message}`, 'ActivityCodecError') : error;
   }
 }
 
+/** What `heartbeat()` throws for a report that the Server wouldn't take. */
+export function heartbeatTooLarge(bytes: number, limit: number, what = 'a heartbeat'): ApplicationFailure {
+  return ApplicationFailure.nonRetryable(`${what} of ${bytes} bytes is larger than the limit of ${limit}`, 'ActivityCodecError');
+}
+
+/** The failure of an activity whose result the Server wouldn't take. Another attempt would return the same. */
+export function resultTooLarge(message: string): FailureReport {
+  return { type: 'ActivityResultTooLarge', message, non_retryable: true };
+}
+
 /** Logs that an activity's failure is reported without its details. */
-export function logLeftOutDetails({ logger }: Pick<WorkerContext, 'logger'>, activityType: string): (reason: CodecError) => void {
+export function logLeftOutDetails({ logger }: Pick<WorkerContext, 'logger'>, activityType: string): (reason: Error) => void {
   return (reason) => logger.warn?.("the details of an activity's failure can't be sent; it is reported without them", { activityType, error: reason.message });
 }
 
-/** The attempt a settled local activity ends as: its encoded result, or a failure. */
-export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: CodecError) => void): LocalAttempt {
+/** The attempt a settled local activity ends as: its encoded result, or a failure. A result may have `limit` bytes, as an ordinary activity's. */
+export function settledLocalAttempt(settled: Settled, limit: number, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: Error) => void): LocalAttempt {
   if (overflow) {
     return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
   }
@@ -117,7 +130,12 @@ export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbe
     return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure', leftOut), heartbeats };
   }
   try {
-    return { kind: 'completed', result: toEnvelope(settled.value === undefined ? null : settled.value), heartbeats };
+    const result = toEnvelope(settled.value === undefined ? null : settled.value);
+    const bytes = result.blob.length;
+    if (bytes > limit) {
+      return { kind: 'failed', failure: resultTooLarge(`the activity's encoded result of ${bytes} bytes is larger than the Server's limit of ${limit}`), heartbeats };
+    }
+    return { kind: 'completed', result, heartbeats };
   } catch (error) {
     if (error instanceof CodecError) {
       return { kind: 'failed', failure: { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'malformed_output' }, heartbeats };
@@ -165,12 +183,17 @@ export function localRetries(number: number, maxAttempts: number, failed: LocalF
 }
 
 /** The report of a local activity whose last attempt failed or timed out. */
-export function terminalLocalReport(outcome: LocalActivityReport['outcome'], attempts: LocalActivityAttemptReport[], failed: LocalFailure): LocalActivityReport {
+export function terminalLocalReport(outcome: LocalActivityReport['outcome'], attempts: LocalActivityAttemptReport[], failed: LocalFailure, leftOut?: (reason: Error) => void): LocalActivityReport {
   const terminal: LocalActivityReport = { outcome, attempts, message: failed.message, exception_type: failed.type, non_retryable: failed.nonRetryable };
   if (failed.timeoutKind !== null) {
     terminal.timeout_kind = failed.timeoutKind;
-  } else if (failed.failure.details !== undefined && JSON.stringify(failed.failure.details).length <= MAX_LOCAL_FAILURE_DETAILS_BYTES) {
-    terminal.failure_details = failed.failure.details;
+  } else if (failed.failure.details !== undefined) {
+    const bytes = JSON.stringify(failed.failure.details).length;
+    if (bytes <= MAX_LOCAL_FAILURE_DETAILS_BYTES) {
+      terminal.failure_details = failed.failure.details;
+    } else {
+      leftOut?.(new Error(`${bytes} bytes are more than the ${MAX_LOCAL_FAILURE_DETAILS_BYTES} that a local activity's may have`));
+    }
   }
   return terminal;
 }

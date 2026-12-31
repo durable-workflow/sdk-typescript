@@ -31,9 +31,11 @@ const DISCOVERY_TIMEOUT_MS = 10_000;
 /** The SDK reuses the Server's storage policy for this long, as the Go, PHP and Rust SDKs do. */
 const POLICY_TTL_MS = 60_000;
 /** Native's ordinary request body limit when discovery names none. */
-const DEFAULT_REQUEST_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_REQUEST_BYTES = 2 * 1024 * 1024;
 /** Native's workflow-task completion body limit when discovery names none. */
-const DEFAULT_COMPLETION_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_COMPLETION_BYTES = 32 * 1024 * 1024;
+/** What helps against a value that is too large. */
+const STORAGE_ADVICE = 'external payload storage for the namespace takes larger ones';
 const DEFAULT_CACHE_BYTES = 16 * 1024 * 1024;
 const FETCH_CONCURRENCY = 4;
 const MAX_RECEIPT_BYTES = 64 * 1024;
@@ -558,6 +560,17 @@ export class ExternalPayloads {
     this.#now = now;
   }
 
+  /** The Server's limits: of one request and one payload, and of a workflow task's completion. Its defaults until the policy was read. */
+  get limits(): Pick<PayloadPolicy, 'requestBytes' | 'completionBytes'> {
+    return this.#policy ?? { requestBytes: DEFAULT_REQUEST_BYTES, completionBytes: DEFAULT_COMPLETION_BYTES };
+  }
+
+  /** Takes the policy from an answer of `GET /api/cluster/info` that was read for something else. */
+  learn(info: Record<string, unknown>): PayloadPolicy {
+    this.#policy = payloadPolicy(info, this.#transport.namespace, this.#now());
+    return this.#policy;
+  }
+
   /** The Server's external payload policy, read at most once a minute. */
   async policy(): Promise<PayloadPolicy> {
     const now = this.#now();
@@ -567,10 +580,7 @@ export class ExternalPayloads {
     }
     this.#discovering ??= (async () => {
       try {
-        const info = await this.#transport.request<Record<string, unknown>>('discover external payload storage', '/cluster/info', { plane: 'control', timeoutMs: DISCOVERY_TIMEOUT_MS });
-        const policy = payloadPolicy(info, this.#transport.namespace, this.#now());
-        this.#policy = policy;
-        return policy;
+        return this.learn(await this.#transport.request<Record<string, unknown>>('discover external payload storage', '/cluster/info', { plane: 'control', timeoutMs: DISCOVERY_TIMEOUT_MS }));
       } finally {
         this.#discovering = null;
       }
@@ -702,6 +712,17 @@ export class ExternalPayloads {
     return blob;
   }
 
+  /** Why the Server takes `envelope` neither inline nor by reference, or null. */
+  async refusal(envelope: unknown): Promise<string | null> {
+    const { length } = inlineBlob(envelope) ?? '';
+    if (length <= this.limits.requestBytes) {
+      return null;
+    }
+    const policy = await this.policy();
+    const most = policy.configured ? policy.maxBytes : policy.requestBytes;
+    return length > most ? `${length} bytes are more than the Server's limit of ${most}${policy.configured ? '' : `; ${STORAGE_ADVICE}`}` : null;
+  }
+
   /**
    * Stores the inline payloads in `slots` that the policy keeps by
    * reference, and puts each reference in its slot. `body` is the whole
@@ -709,9 +730,9 @@ export class ExternalPayloads {
    * request limit, or the workflow-task completion limit. It follows the
    * Go, PHP and Rust SDKs:
    *
-   * 0. In a namespace without storage nothing changes, and the Server
-   *    refuses what is too large. If the policy can't be read, only a
-   *    payload over 2 MiB fails.
+   * 0. In a namespace without storage nothing is stored, and what is over a
+   *    limit is refused (`payload_too_large`). If the policy can't be read,
+   *    only a payload over 2 MiB fails.
    * 1. A payload larger than the storage maximum is refused
    *    (`external_payload_oversized`).
    * 2. Every payload larger than the threshold, or than the per-payload
@@ -742,16 +763,21 @@ export class ExternalPayloads {
       }
       throw error;
     }
-    if (!policy.configured) {
-      return;
-    }
-    if (candidates[0]!.blob.length > policy.maxBytes) {
-      throw new ExternalPayloadError(operation, 'external_payload_oversized', `an encoded payload of ${candidates[0]!.blob.length} bytes is larger than the Server's limit of ${policy.maxBytes}`);
-    }
+    const largest = candidates[0]!.blob.length;
     const bodyLimit = limit === 'completion' ? policy.completionBytes : policy.requestBytes;
     const perPayload = policy.requestBytes;
-    const threshold = this.#threshold ?? policy.threshold;
     const size = (): number => utf8Length(JSON.stringify(body));
+    if (!policy.configured) {
+      const [bytes, most, what] = largest > perPayload ? [largest, perPayload, 'an encoded payload'] : [size(), bodyLimit, 'the request'];
+      if (bytes > most) {
+        throw new ExternalPayloadError(operation, 'payload_too_large', `${what} of ${bytes} bytes is larger than the Server's limit of ${most}; ${STORAGE_ADVICE}`);
+      }
+      return;
+    }
+    if (largest > policy.maxBytes) {
+      throw new ExternalPayloadError(operation, 'external_payload_oversized', `an encoded payload of ${largest} bytes is larger than the Server's limit of ${policy.maxBytes}`);
+    }
+    const threshold = this.#threshold ?? policy.threshold;
     try {
       const selected = selectForReference(candidates, threshold, perPayload, size, bodyLimit);
       if (selected === 0) {

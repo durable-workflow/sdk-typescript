@@ -12,11 +12,11 @@ itself.push(itself);
 
 test('a report is a copy of what was given', () => {
   const details = { rows: [1, 2.5, null, true, 'x'], at: { deep: [[{}]] } };
-  const report = heartbeatReport({ message: 'half', current: 1, details });
+  const report = heartbeatReport({ message: 'half', current: 1, details }, 1000);
   assert.deepEqual(report, { message: 'half', current: 1, details });
   details.rows.push('later');
   assert.equal((report['details'] as typeof details).rows.length, 5);
-  assert.deepEqual(heartbeatReport({}), {});
+  assert.deepEqual(heartbeatReport({}, 1000), {});
 });
 
 for (const [name, value] of Object.entries({
@@ -35,7 +35,7 @@ for (const [name, value] of Object.entries({
 })) {
   test(`a report with this value is refused for good: ${name}`, () => {
     assert.throws(
-      () => heartbeatReport({ details: { rows: [value] } }),
+      () => heartbeatReport({ details: { rows: [value] } }, 100_000),
       (error) => error instanceof ApplicationFailure && error.type === 'ActivityCodecError' && error.nonRetryable && /^a heartbeat can't report this value: /.test(error.message),
     );
   });
@@ -44,8 +44,8 @@ for (const [name, value] of Object.entries({
 test('the details nest at most 16 levels, and are the first themselves', () => {
   const nested = (levels: number): Record<string, unknown> => ({ at: Array.from({ length: levels - 1 }).reduce<unknown>((inner, _none, index) => (index % 2 === 0 ? [inner] : { inner }), 1) });
   const deepest = nested(16);
-  assert.deepEqual(heartbeatReport({ details: deepest }), { details: deepest });
-  assert.throws(() => heartbeatReport({ details: nested(17) }), (error) => error instanceof ApplicationFailure && error.nonRetryable && /\.details: nesting exceeds 16 levels$/.test(error.message));
+  assert.deepEqual(heartbeatReport({ details: deepest }, 1000), { details: deepest });
+  assert.throws(() => heartbeatReport({ details: nested(17) }, 1000), (error) => error instanceof ApplicationFailure && error.nonRetryable && /\.details: nesting exceeds 16 levels$/.test(error.message));
 });
 
 test("a failure's details that can't be sent are left out, and the log says so once", async () => {

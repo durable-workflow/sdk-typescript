@@ -202,7 +202,7 @@ function boundedMessage(message: string, type: string): string {
 }
 
 /** The report of an application failure, with its details when the codec accepts them. */
-function applicationReport(classified: NonNullable<ReturnType<typeof classifyFailure>>, leftOut?: (reason: CodecError) => void): FailureReport {
+function applicationReport(classified: NonNullable<ReturnType<typeof classifyFailure>>, leftOut?: (reason: Error) => void): FailureReport {
   const { failure } = classified;
   const report: FailureReport = {
     type: failure.type === '' ? 'ApplicationFailure' : failure.type,
@@ -224,7 +224,7 @@ function applicationReport(classified: NonNullable<ReturnType<typeof classifyFai
 }
 
 /** Builds the portable failure report for a thrown value. `leftOut` hears why its details aren't in it. */
-export function failureReport(error: unknown, fallbackType = 'TypeScriptFailure', leftOut?: (reason: CodecError) => void): FailureReport {
+export function failureReport(error: unknown, fallbackType = 'TypeScriptFailure', leftOut?: (reason: Error) => void): FailureReport {
   const classified = classifyFailure(error);
   if (classified !== null) {
     return applicationReport(classified, leftOut);

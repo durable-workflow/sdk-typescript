@@ -99,6 +99,20 @@ describe('Worker external payloads', () => {
     });
   });
 
+  test('a result that the Server takes neither inline nor by reference fails the activity for good', async () => {
+    for (const configured of [true, false]) {
+      const { server, storage, worker } = setup();
+      Object.assign(storage, configured ? { storageMaxBytes: 9000 } : { configured, status: 'unconfigured', threshold: null, maxPayloadBytes: 9000 });
+      server.activityTasks.push(activityTask({ id: 'a4', type: 'test.echo', arguments: encodeArguments([big]) }));
+      await running(worker, async () => {
+        const [failure] = await server.until('/activity-tasks/at-a4/fail');
+        const report = failure?.body['failure'] as Record<string, unknown>;
+        assert.deepEqual([report['type'], report['non_retryable']], ['ActivityResultTooLarge', true]);
+        assert.match(String(report['message']), /an encoded payload of 13\d{3} bytes is larger than the Server's limit of 9000/);
+      });
+    }
+  });
+
   test('an activity whose argument reference cannot be read fails with the typed outcome', async () => {
     const { server, worker } = setup();
     const missing = new ExternalStorage().store(encodeArguments(['gone']).blob);

@@ -217,6 +217,7 @@ export class Registrar {
       refusal = error;
     }
     checkServerVersion(info['version'], this.#worker.transport.endpoint, refusal);
+    this.#worker.payloads.learn(info);
     this.#reservesActivities = reservesActivities(objectBlock(objectBlock(info['worker_protocol'])?.['server_capabilities']));
   }
 

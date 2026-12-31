@@ -104,7 +104,8 @@ A failed read fails the work, not the run:
 
 `Client` and `Worker` store large payloads by reference in every namespace that
 has external storage, as in PHP, Python and Rust. In a namespace without storage
-every payload stays inline, and the Server refuses what is too large. Both read
+every payload stays inline, and one that is larger than the Server takes is
+refused with `payload_too_large` before it is sent. Both read
 the namespace's policy from `GET /api/cluster/info`, at most once a minute and
 only before a request that carries a payload. If that read fails, a payload of up
 to 2 MiB still goes inline. A threshold of its own takes the
@@ -133,6 +134,18 @@ them, following the Go, PHP and Rust SDKs:
 4. A payload that must be stored while the storage isn't available is
    refused with `external_payload_unavailable`. Nothing falls back to
    inline, and on any refusal every payload keeps its inline envelope.
+
+What follows a payload that is too large, with or without storage, is the same
+in every SDK:
+
+- an activity's result fails the activity as the non-retryable
+  `ActivityResultTooLarge`;
+- the answer to an update fails the update, as `UpdateResultTooLarge`, because
+  the task would otherwise fail each time and the caller would wait;
+- any other value of workflow code fails the task, which goes on with corrected
+  code.
+
+An unavailable storage is an outage, and the worker repeats the upload.
 
 The body is measured with each stored payload replaced by a reference of its
 final size, so nothing is uploaded until the plan fits. Identical blobs in

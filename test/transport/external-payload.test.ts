@@ -175,11 +175,18 @@ describe('fetching external payloads', () => {
 });
 
 describe('storing external payloads', () => {
-  test('in a namespace without storage every payload stays inline, whatever its size', async () => {
-    const { storage, payloads } = setup({ thresholdBytes: 10 });
-    Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null, maxPayloadBytes: 100 });
+  test('in a namespace without storage every payload stays inline, and what is over a limit is refused', async () => {
+    const { storage } = setup();
     const body: Record<string, unknown> = { input: toEnvelope([big]) };
-    await payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' });
+    const offload = (maxPayloadBytes: number) => {
+      Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null, maxPayloadBytes });
+      return setup({}, storage).payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' });
+    };
+    const payload = (body['input'] as { blob: string }).blob.length;
+    const request = JSON.stringify(body).length;
+    await offload(request);
+    await rejectsWith(offload(request - 1), 'payload_too_large');
+    await rejectsWith(offload(payload - 1), 'payload_too_large');
     assert.equal(storage.uploads.length, 0);
     assert.ok('blob' in (body['input'] as object));
   });
