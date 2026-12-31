@@ -208,7 +208,7 @@ for (const mode of ['warm', 'cold'] as const) {
           { script: [(h) => (cancel(h), h.fire(1))] },
         );
         assert.deepEqual(live(), ['near', 'cancelled']);
-        assert.deepEqual(results.slice(1).map(sent), [['cancellation-scopes/checkpoint', 'deliver-cancellation', '4 schedule_activity']]);
+        assert.deepEqual(results.slice(1).map(sent), [['cancellation-scopes/checkpoint', 'cancellation-scopes/checkpoint', 'deliver-cancellation', '4 schedule_activity']]);
         assert.equal(ran(), 1);
       });
     }
@@ -231,7 +231,7 @@ for (const mode of ['warm', 'cold'] as const) {
         { script: [(h) => (cancel(h), h.fire(1))] },
       );
       assert.deepEqual(live(), ['near', 'cancelled']);
-      assert.deepEqual(sent(results[1]), ['cancellation-scopes/checkpoint', 'deliver-cancellation', '5 schedule_activity']);
+      assert.deepEqual(sent(results[1]), ['cancellation-scopes/checkpoint', 'cancellation-scopes/checkpoint', 'deliver-cancellation', '5 schedule_activity']);
     });
   });
 }
@@ -432,4 +432,53 @@ describe('what happens while a local activity runs', () => {
     );
     assert.deepEqual(live, ['note', 'side effect', 'note']);
   });
+});
+
+describe('a step in front of a local activity', () => {
+  const kinds: Array<[string, (ctx: WorkflowContext) => unknown, string[]]> = [
+    ['a search attribute', (ctx) => ctx.upsertSearchAttributes({ Stage: 'new' }), ['upsert_search_attributes']],
+    ['a memo', (ctx) => ctx.upsertMemo({ stage: 'new' }), ['upsert_memo']],
+    ['a timer', (ctx) => ctx.sleep(60).ignore(), ['start_timer']],
+    ['an activity', (ctx) => ctx.activity(work, 'x').ignore(), ['schedule_activity']],
+    ['a child workflow', (ctx) => ctx.child(kid).ignore(), ['start_child_workflow']],
+    ['a service call', (ctx) => ctx.serviceOperation(service).ignore(), ['start_service_operation']],
+    ['a new condition that already holds', (ctx) => ctx.condition('ready', () => true), ['open_condition_wait']],
+    ['a local activity', (ctx) => ctx.localActivity(near), []],
+    ['a side effect', (ctx) => ctx.sideEffect(() => 1), []],
+    ['a patch', (ctx) => ctx.patched('fix'), []],
+  ];
+  for (const [what, step, first] of kinds) {
+    test(`is ${first.length > 0 ? 'recorded before it runs' : 'sent with it'}: ${what}`, async () => {
+      const recorded: string[][] = [];
+      let before = -1;
+      let history: History | undefined;
+      const definition = defineWorkflow('test.front', async (ctx) => {
+        await step(ctx);
+        await ctx.localActivity(near);
+        await ctx.sleep(1);
+      });
+      await drive(
+        definition as Definition,
+        [],
+        options({
+          routes: {
+            checkpoint: async (request) => {
+              recorded.push(request.commands.map(({ type }) => type));
+              await history?.routes().checkpoint?.(request);
+            },
+            async runLocalActivity(): Promise<LocalActivityReport> {
+              before = recorded.length;
+              return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
+            },
+          },
+        }),
+        'warm',
+        (created) => {
+          history = created;
+        },
+      );
+      assert.deepEqual(recorded, first.length > 0 ? [first] : []);
+      assert.equal(before, recorded.length);
+    });
+  }
 });

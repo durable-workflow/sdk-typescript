@@ -699,6 +699,10 @@ in the Server). A task then runs in this order:
   sends a condition of an earlier task through `cancellation-scopes/checkpoint`
   before the task runs a local activity or a side effect. Otherwise the next
   task would run that code again.
+- The same goes for every step in front of a local activity that the Server may
+  refuse for its content, for example a search attribute or a timer. If it
+  refuses the checkpoint, the activity hasn't run, and the task fails with the
+  reason. `ACCEPTED_COMMANDS` in `engine.ts` names the steps that don't need this.
 - `ConditionWaitSatisfied.history_sequence` is the last event that the task knew
   when it named the condition. An outcome recorded while the task ran stands
   between the two, and replay goes on from the condition first, as the task did.

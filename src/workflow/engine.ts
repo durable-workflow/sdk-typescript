@@ -1168,6 +1168,17 @@ const DELIVERY_EVENTS: ReadonlySet<string> = new Set(['CancellationScopeDelivery
 /** The commands that close the run. A checkpoint takes none of them. */
 const END_COMMANDS: ReadonlySet<string> = new Set(['complete_workflow', 'fail_workflow', 'continue_as_new']);
 
+/** Commands that the Server takes as this SDK sends them, except a side effect that appends to a stream. */
+const ACCEPTED_COMMANDS: ReadonlySet<string> = new Set([
+  'record_local_activity',
+  'record_side_effect',
+  'record_version_marker',
+  'cancel_selection_operation',
+  'complete_update',
+  'fail_update',
+  'update_argument_decode_failed',
+]);
+
 /** A scope's or the run's cancellation, from its request to its delivery. */
 const CANCELLATION_EVENTS: ReadonlySet<string> = new Set([...DELIVERY_EVENTS, 'CancellationScopeRequested', 'CancellationScopeDelivered', 'CooperativeCancellationRequested']);
 
@@ -5099,20 +5110,31 @@ class RunCore {
    * member of its race, or its time limit, can have ended while the task runs.
    * `unsent` are the steps that the Server doesn't have.
    */
-  #mayBeRefused(op: OpState | undefined, unsent: readonly OutboxEntry[]): boolean {
+  #isContested(op: OpState | undefined, unsent: readonly OutboxEntry[]): boolean {
     return op !== undefined && (op.combinator !== null || op.fields['timeout_seconds'] !== undefined) && !unsent.some(({ sequence }) => sequence === op.seq);
   }
 
   /**
    * The steps to send by themselves before the task runs more code whose step it
-   * records only afterwards, or null: the last of them ends a condition, which
-   * the Server may refuse. The task is repeated then, and would run that code
-   * again.
+   * records only afterwards, or null: the last of them is one that the Server
+   * may refuse. The task is repeated then, and would run that code again.
+   *
+   * For a side effect, that is the end of a contested condition. In front of the
+   * local activity at `local`, it is also each step that the Server may refuse
+   * for its content (durable-workflow/.github#1089).
    */
-  #undecided(): OutboxEntry[] | null {
+  #undecided(local: number | null = null): OutboxEntry[] | null {
     const unsent = this.#unrecordedCommands();
-    const last = unsent.findLast(({ step }) => step.kind === 'command' && step.command.type === 'resolve_condition_wait' && this.#mayBeRefused(this.#ops.get(step.command['sequence'] as number), unsent));
-    return last === undefined ? null : this.#outbox.slice(0, this.#outbox.indexOf(last) + 1);
+    const refusable = unsent.filter(({ step }) => {
+      const { command } = step as Extract<Step, { kind: 'command' }>;
+      return command.type === 'resolve_condition_wait' ? this.#isContested(this.#ops.get(command['sequence'] as number), unsent) : local !== null && mayBeRefused(command);
+    });
+    if (refusable.length === 0) {
+      return null;
+    }
+    const before = local === null ? this.#outbox.length : this.#outbox.findIndex(({ sequence }) => sequence === local);
+    const last = Math.max(...refusable.map((entry) => this.#outbox.indexOf(entry)).filter((index) => index < before), -1);
+    return last < 0 ? null : this.#outbox.slice(0, last + 1);
   }
 
   /**
@@ -5140,7 +5162,7 @@ class RunCore {
    * was cancelled: the task then sends nothing that the workflow did behind it.
    */
   async #runLocal({ slot, sequence, command, run }: DueLocal): Promise<boolean> {
-    const undecided = this.#undecided();
+    const undecided = this.#undecided(sequence);
     if (undecided !== null) {
       await this.#recordNow(undecided);
     }
@@ -6772,6 +6794,15 @@ function predicateHolds(condition: { readonly predicate: () => boolean }): boole
 function answersFirst(entries: readonly OutboxEntry[]): OutboxEntry[] {
   const answers = entries.filter(isAnswer);
   return answers.length === 0 ? [...entries] : [...answers, ...entries.filter((entry) => !answers.includes(entry))];
+}
+
+/**
+ * Whether the Server may refuse `command` for its content. It takes a local
+ * activity that has run, a side effect, a version marker, the end of a race's
+ * member and the answer to an update, or the SDK has checked them.
+ */
+function mayBeRefused(command: Command): boolean {
+  return command['workflow_stream'] !== undefined || !ACCEPTED_COMMANDS.has(command.type);
 }
 
 /** Whether the step answers an update, which the Server takes only from the task that got the update. */
