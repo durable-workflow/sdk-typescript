@@ -284,6 +284,20 @@ describe('mocks', () => {
     await (await env.start(defineWorkflow('imports', async (ctx) => ctx.activity(load)))).result();
     assert.deepEqual(seen, [null, { row: 100 }, { row: 200 }]);
   });
+
+  test('a heartbeat with a value that a Server would not get fails the activity for good', async () => {
+    for (const local of [false, true]) {
+      let ran = 0;
+      const env = new WorkflowTestEnvironment().mockActivity('import', async (ctx) => {
+        ran += 1;
+        await ctx.heartbeat({ details: { at: new Date(0) } });
+      });
+      const load = defineActivity<[], void>('import');
+      const flow = defineWorkflow('imports', (ctx) => (local ? ctx.localActivity(load) : ctx.activity(load)).catch((error: unknown) => (error as { failureType?: string }).failureType));
+      assert.equal(await (await env.start(flow)).result(), 'ActivityCodecError');
+      assert.equal(ran, 1);
+    }
+  });
 });
 
 describe('cancellation and timeouts', () => {

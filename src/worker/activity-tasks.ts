@@ -18,7 +18,7 @@ import {
   NoWorkerSessionError,
 } from './activity.ts';
 import { backoff, REGISTRATION_LOST, repeatDelay, unanswered, undelivered } from './answers.ts';
-import { runAttempt } from './attempts.ts';
+import { heartbeatReport, runAttempt } from './attempts.ts';
 import { leaseEnd, UNKNOWN_LEASE_MS } from './claims.ts';
 import { HEARTBEAT_TIMEOUT_MS, PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
 import type { SessionLeases } from './session-leases.ts';
@@ -535,16 +535,7 @@ export class ActivityTasks {
     if (controller.signal.aborted) {
       return;
     }
-    const body: Record<string, unknown> = {
-      activity_attempt_id: task.activity_attempt_id,
-      lease_owner: task.lease_owner,
-      registration_token: this.#worker.token(),
-    };
-    for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
-      if (progress[key] !== undefined) {
-        body[key] = progress[key];
-      }
-    }
+    const body = { ...this.#fence(task), ...heartbeatReport(progress) };
     const startedAt = Date.now();
     const sentAt = performance.now();
     let answer: Record<string, unknown>;

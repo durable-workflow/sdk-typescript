@@ -704,12 +704,13 @@ or `null`. It throws `ActivityHeartbeatResumeUnavailable` when the claim
 carries neither field, as for a local activity, which has no claim (as in Go
 and Rust).
 
-The details are plain JSON, never a payload envelope, so no codec or `longs`
-mode applies. Native 3.71.0 records a heartbeat's details as a flat object:
-keys of 1 to 64 characters from `A-Z a-z 0-9 _ . : -` that are not
-integers, with string (cut to 191 characters), number, boolean or null
-values. It drops other entries, and an array, so a checkpoint holds only
-what fits that shape.
+The details are plain JSON, as from the Go, PHP and Python SDKs, never a
+payload envelope, so no codec or `longs` mode applies. Native records them as
+they are. `heartbeatReport` refuses what the next attempt wouldn't get back
+as it was: a value that the codec refuses, and a map, bytes, a `bigint` or an
+`avroDouble`, which JSON would change. `ctx.heartbeat()` then rejects before
+anything is sent, with a non-retryable `ActivityCodecError`. That also goes
+for a local activity and the test environment.
 
 A claim whose fields do not hold together is refused before the activity
 runs, as in the other SDKs: only one of the two fields, a checkpoint on a
