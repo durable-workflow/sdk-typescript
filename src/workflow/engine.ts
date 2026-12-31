@@ -4753,7 +4753,7 @@ class RunCore {
       { kind: 'command', sequence: null, command: { type: 'complete_workflow', result } },
       null,
       (event) =>
-        (event.event_type === 'WorkflowCompleted' && deepEqual(this.#recordedValue(event.payload['output'], event), result)) ||
+        (event.event_type === 'WorkflowCompleted' && this.#sameResult(event, result)) ||
         (this.#cancelledClose(event) && cleanupOutcome(event) !== 'failed')
           ? null
           : `the workflow completed with a different result than history records`,
@@ -4761,6 +4761,21 @@ class RunCore {
         this.#closed = true;
       },
     );
+  }
+
+  /** Whether history records this result. One that can't be read, for example because the Server stores it outside the history, is named and counts as the same. */
+  #sameResult(event: HistoryEvent, result: unknown): boolean {
+    try {
+      return deepEqual(this.#recordedValue(event.payload['output'], event), result);
+    } catch (error) {
+      this.notCompared.push(`the workflow's result: ${errorMessage(error)}`);
+      return true;
+    }
+  }
+
+  /** The type of the error that the workflow failed with, as the Server records it. */
+  get failureType(): string | null {
+    return this.#completion?.kind === 'failed' ? String(failWorkflowCommand(this.#completion.error)['exception_type']) : null;
   }
 
   /** Fails the workflow with the error its code threw. */
@@ -8347,6 +8362,11 @@ export class WorkflowRun {
     return this.#core.notCompared;
   }
 
+  /** The type of the error that the workflow failed with, or null. */
+  get failureType(): string | null {
+    return this.#core.failureType;
+  }
+
   /** Whether history has recorded the run's completion, failure or continue-as-new. */
   get closed(): boolean {
     return this.#core.closed;
@@ -8367,7 +8387,8 @@ export type ReplayResult = ActivationResult & {
   /**
    * The recorded steps whose arguments couldn't be compared with the ones that
    * the code gives them now, each with the reason. Their payloads may be
-   * encrypted, or stored outside the history.
+   * encrypted, or stored outside the history. If the run's recorded result
+   * can't be read, it's named here, too.
    */
   readonly notCompared: readonly string[];
 };
@@ -8487,6 +8508,8 @@ function withRecorded(run: RecordedRun, options: ReplayOptions): ReplayOptions {
  * local activity or a signal to another workflow that gets other arguments than
  * the recorded ones, as after a renamed input field. If you changed them on
  * purpose, name the activity or the signal in `acceptChangedArguments`.
+ * It also includes a run that has ended and would now end in another way: with
+ * another result, with an error of another type, or not at all.
  * The input and the start time
  * come from the export, or from the events if a client started the run. The
  * events of a child, a scheduled run or a run that continued another one lack
@@ -8519,7 +8542,14 @@ export async function replay(
   });
   try {
     const result = await run.activate(recorded.events);
-    return { ...result, notCompared: [...run.notCompared] };
+    const notCompared = [...run.notCompared];
+    const failed = result.outcome === 'failed' ? recorded.events.findLast(({ event_type: type }) => type === 'WorkflowFailed') : undefined;
+    const type = failed?.payload['exception_type'];
+    if (typeof type === 'string' && type !== run.failureType) {
+      const message = `the workflow failed with ${run.failureType}, where history records a failure with ${type}`;
+      return { outcome: 'nondeterminism', steps: [], nondeterminism: { at_sequence: null, recorded_event_type: 'WorkflowFailed', message }, notCompared };
+    }
+    return { ...result, notCompared };
   } finally {
     run.dispose();
   }
