@@ -74,8 +74,8 @@ function workflowPages(task: WorkflowTask): HistoryPages {
 }
 
 /**
- * Refuses a history that ends before the claim does or has a gap: replaying it would run workflow code against a past the Server
- * never recorded.
+ * Refuses a history that ends before the claim does or has a gap: replaying it
+ * would run workflow code against a past the Server never recorded.
  */
 function wholeHistory(events: HistoryEvent[], expectedLast: number | null): HistoryEvent[] {
   if (expectedLast !== null && (events.at(-1)?.sequence ?? 0) < expectedLast) {
