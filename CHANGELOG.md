@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Removed
+
+- **`payloadReference` of `WorkflowStreamItem`.** Server 3.84.0 takes no reference in a stream item, so the
+  field would always be null. This SDK never wrote one. The item's value is in `payload`
+  ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)).
+
 ### Fixed
 
 - **A run that is cancelled while a workflow task records its local activities ends as cancelled.** If the
