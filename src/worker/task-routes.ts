@@ -7,7 +7,7 @@ import type { Command, DeliveryAnswer, HistoryBudgetFigures, HistoryEvent, Local
 import { unanswered } from './answers.ts';
 import { leaseEnd } from './claims.ts';
 import type { WorkerContext } from './context.ts';
-import { LOCAL_LEASE_MARGIN_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
+import { LOCAL_LEASE_MARGIN_MS, LOCAL_LEASE_RENEWAL_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
 import type { WarmRuns } from './warm-runs.ts';
 import { checkSteps, offloadSteps, toWireCommands } from './wire.ts';
 import type { WorkflowTask } from './workflow-tasks.ts';
@@ -51,6 +51,12 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   readonly #history: HistoryEvent[];
   /** The sizes of this task's steps. */
   readonly #sizes = new Map<Command, Size>();
+  /**
+   * When the lease was last renewed before or after a local activity. The
+   * renewals while one runs don't count. So after a long one the worker always
+   * asks, and starts no other on a lost claim or in a cancelled run.
+   */
+  #renewedBetween = Number.NEGATIVE_INFINITY;
 
   constructor(worker: WorkerContext, warmRuns: WarmRuns, localActivities: LocalActivities, task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[]) {
     this.#worker = worker;
@@ -122,6 +128,12 @@ export class TaskRoutes implements WorkflowTaskRoutes {
       renew: async () => {
         const cancelled = await this.#renew(); // also once the run was cancelled: a shielded activity goes on
         claim.cancelled ||= cancelled;
+      },
+      renewIfDue: async () => {
+        if (performance.now() - this.#renewedBetween >= LOCAL_LEASE_RENEWAL_MS) {
+          this.#renewedBetween = performance.now();
+          await claim.renew();
+        }
       },
       cancelled: false,
       stops: () => claim.cancelled && request.shielded !== true,

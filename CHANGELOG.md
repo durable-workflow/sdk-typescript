@@ -10,6 +10,9 @@
   the pages, it read those events too, and didn't use the run that it had in memory.
 - **A history with a gap fails the task.** The worker checked that before only when it read the history
   again from the start.
+- **Many short local activities run faster.** The worker renews the workflow task's lease at most once a
+  second between them. Before, it did so twice for each. If the run is cancelled between two of them, the
+  workflow gets the cancellation within about a second, and those that start until then still run.
 - **`WorkflowTaskRoutes` requires `recordedSince` and `deliverRunCancellation`,** and `deliverScope` has to
   give an answer. The replay engine shows the workflow a cancellation only once it has read it from
   history. This matters only for code that drives the engine itself.

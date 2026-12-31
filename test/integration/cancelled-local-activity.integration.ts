@@ -1,6 +1,8 @@
 // The run is cancelled while a local activity runs. An activity that ends by
 // itself keeps its outcome, and the workflow's next call is cancelled. One that
 // stops for the cancellation has no outcome, and its own call is cancelled.
+// After a short one the worker may not know of the cancellation yet: what it
+// still starts runs once, and the workflow's next wait is cancelled.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -22,6 +24,10 @@ const next: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown>> = {
   'a side effect and a local activity': async (ctx) => {
     await ctx.sideEffect(() => 1);
     await ctx.localActivity(work, 'next');
+  },
+  'another local activity and a timer': async (ctx) => {
+    await ctx.localActivity(work, 'next');
+    await ctx.sleep(600);
   },
   'a race': (ctx) => ctx.race({ never: ctx.condition('never', () => false), late: ctx.sleep(600) }),
   'a cancellation scope': (ctx) => ctx.cancellationScope((scope) => scope.sleep(600)),
@@ -50,6 +56,10 @@ async function cancelledDuring(first: string, then: string, cache: boolean): Pro
   const running = new Promise<void>((resolve) => {
     begun = resolve;
   });
+  let requested!: () => void;
+  const cancelled = new Promise<void>((resolve) => {
+    requested = resolve;
+  });
   const activities = [
     implementActivity(work, async (ctx, name) => {
       ran.push(name);
@@ -57,6 +67,8 @@ async function cancelledDuring(first: string, then: string, cache: boolean): Pro
       if (name === 'shielded') {
         await new Promise((resolve) => setTimeout(resolve, 2500));
         assert.equal(ctx.signal.aborted, false);
+      } else if (name === 'short') {
+        await cancelled;
       } else if (name !== 'next') {
         await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
       }
@@ -80,6 +92,7 @@ async function cancelledDuring(first: string, then: string, cache: boolean): Pro
     await running;
     const from = performance.now();
     await handle.cancel('stop', { cleanupTimeoutSeconds: 40 });
+    requested();
     await assert.rejects(handle.result());
     assert.ok(performance.now() - from < 15_000, 'the cancellation had to wait for a deadline');
     const events = await history(taskQueue, String(handle.runId));
@@ -97,6 +110,12 @@ describe('a run cancelled while a local activity runs', { skip }, () => {
     for (const then of Object.keys(next)) {
       test(`it ends by itself, then ${then}${how}`, { timeout: 60_000 }, async () => {
         assert.deepEqual(await cancelledDuring('ends', then, cache), { ran: ['ends', 'clean after the next call'], recorded: ['it.local-cancel.work'] });
+      });
+    }
+    for (const then of ['a timer', 'a condition', 'an activity', 'a child workflow', 'another local activity and a timer', 'a race', 'a cancellation scope']) {
+      test(`it is short, then ${then}${how}`, { timeout: 60_000 }, async () => {
+        const more = then.startsWith('another') ? ['next'] : [];
+        assert.deepEqual(await cancelledDuring('short', then, cache), { ran: ['short', ...more, 'clean after the next call'], recorded: ['short', ...more].map(() => 'it.local-cancel.work') });
       });
     }
     test(`it stops for the cancellation${how}`, { timeout: 60_000 }, async () => {

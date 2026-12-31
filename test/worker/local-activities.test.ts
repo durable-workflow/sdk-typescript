@@ -158,7 +158,7 @@ describe('local activities in workflow tasks', () => {
       assert.equal(seen?.activityAttemptId, attempts[0]?.['attempt_id']);
       assert.equal(seen?.activityExecutionId, 'local:r1:1');
       const renewals = server.calls('/worker/workflow-tasks/wt-r1-1/heartbeat');
-      assert.ok(renewals.length >= 2, 'the lease is renewed before the attempt and before the report');
+      assert.equal(renewals.length, 1, 'the lease is renewed before the attempt');
       assert.equal(renewals[0]?.body['lease_owner'], 'worker-1');
       assert.equal(renewals[0]?.body['workflow_task_attempt'], 1);
       assert.equal(renewals[0]?.body['registration_token'], server.token);
@@ -310,6 +310,56 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
+  test('many short activities share a renewal', async () => {
+    const server = new FakeServer();
+    const definition = defineWorkflow('test.local.short', async (ctx) => {
+      for (let index = 0; index < 100; index++) {
+        await ctx.localActivity(charge, 'x');
+      }
+    });
+    server.workflowTasks.push(startTask('r7s', 'test.local.short'));
+    const started = performance.now();
+    await running(worker(server, { workflows: [definition], activities: [implementActivity(charge, async (_ctx, name) => name)] }), async () => {
+      const [completion] = await server.until('/complete');
+      const renewals = server.calls('/worker/workflow-tasks/wt-r7s-1/heartbeat').length;
+      assert.equal(commandsOf(completion?.body).length, 101);
+      assert.ok(renewals >= 1 && renewals <= 1 + (performance.now() - started) / 1_000, `${renewals} renewals`);
+    });
+  });
+
+  test('no activity starts on a claim that a long one lost, although its lease was renewed just before', async () => {
+    const server = new FakeServer();
+    let calls = 0;
+    let lost = false;
+    let renewed = (): void => undefined;
+    server.handlers.set('/heartbeat', (_body, path) => {
+      if (!path.startsWith('/worker/workflow-tasks/')) {
+        return undefined;
+      }
+      renewed();
+      return lost ? { status: 409, body: { reason: 'lease_owner_mismatch', message: 'another worker has the task' } } : undefined;
+    });
+    const definition = defineWorkflow('test.local.long', async (ctx) => {
+      await ctx.localActivity(charge, 'a');
+      await ctx.localActivity(charge, 'b');
+    });
+    const implementation = implementActivity(charge, async (_ctx, name) => {
+      calls++;
+      await new Promise<void>((resolve) => {
+        renewed = resolve;
+      });
+      lost = true;
+      return name;
+    });
+    server.workflowTasks.push(startTask('r7l', 'test.local.long'));
+    await running(worker(server, { workflows: [definition], activities: [implementation] }), async () => {
+      await server.until('/worker/workflow-tasks/wt-r7l-1/heartbeat', 3);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(calls, 1);
+      assert.equal(server.calls('/complete').length, 0);
+    });
+  });
+
   test('a worker that stood still until its lease had ended asks again before it starts anything', async () => {
     const server = new FakeServer();
     let calls = 0;
@@ -408,8 +458,17 @@ describe('local activities in workflow tasks', () => {
     }
 
     test('the next activity does not start, and the task sends the outcomes it has', async () => {
-      const { renewals: _, ...sent } = await cancelledAfter('next', 1, twice, async (_signal, value) => value);
+      const { renewals: _, ...sent } = await cancelledAfter('next', 1, twice, async (_signal, value) => {
+        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        return value;
+      });
       assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
+    });
+
+    test('one that starts within a second of the last renewal still runs, and its outcome is sent', async () => {
+      const { renewals, ...sent } = await cancelledAfter('soon', 1, twice, async (_signal, value) => value);
+      assert.deepEqual(sent, { started: 2, commands: ['record_local_activity completed', 'record_local_activity completed', 'complete_workflow'], failed: 0 });
+      assert.equal(renewals, 1);
     });
 
     test('an activity that stops leaves the outcomes before it', async () => {

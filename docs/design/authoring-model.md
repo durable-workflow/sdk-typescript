@@ -890,8 +890,8 @@ through the prepared routes. History like that is refused with
   the Server also states where it fences cancellation cleanup. This SDK does
   not use the prepared routes, so it refuses a scoped local activity, as Go
   does without them. A scope's cancellation is therefore never delivered at a
-  local activity. The run's cancellation is, if it was requested before the
-  activity started: the delivery (`call_kind` `local_activity`) takes the
+  local activity. The run's cancellation is, if the worker knows of it before the
+  activity starts: the delivery (`call_kind` `local_activity`) takes the
   place of the step, and the activity does not run. The engine keeps the steps
   behind it until then. [worker.md](worker.md)
   has what happens when the request arrives while the activity runs.

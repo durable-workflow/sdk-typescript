@@ -558,7 +558,7 @@ worker:
    task before anything runs. The function gets the arguments decoded again,
    as an activity task would.
 2. Before each attempt, renews the claim with `POST
-   /worker/workflow-tasks/{id}/heartbeat`, then calls the function with an
+   /worker/workflow-tasks/{id}/heartbeat` if it's due, then calls the function with an
    `ActivityContext` whose `info.local` is `true`, `taskId` is the workflow
    task, `activityAttemptId` is a SHA-256 of the task id, the task attempt,
    the command's sequence and the attempt number (as Go and Rust derive it),
@@ -585,9 +585,14 @@ worker:
    `timeout` and `backoff_seconds` from the policy (the last entry repeats;
    no list means 0), and the worker waits out the backoff, renewing the
    lease, until the schedule-to-close deadline at the latest.
-6. Renews once more and returns the report: the attempts and the encoded
+6. Renews once more if it's due, and returns the report: the attempts and the encoded
    result, or the terminal message, type, `non_retryable`, `timeout_kind`
    and, for a failure, `failure_details` of at most 64 KiB.
+
+**When a renewal is due.** Before and after an activity, the worker renews at most
+once a second, so many short activities don't cost two requests each. The renewals
+while an activity runs don't count for this. After an activity of more than a second,
+the worker therefore always asks before it starts another.
 
 **Many or large steps.** All steps of a task go to the Server in one
 completion, of at most 32 MiB. When those that the Server hasn't recorded add up
@@ -624,6 +629,11 @@ then aborts with `cancelled`, and the attempt goes on until it settles:
   call.
 - In a shield, the signal does not abort, and further attempts run. The task
   still ends behind the outcome.
+
+Between short activities, the worker learns of the cancellation only with the next
+renewal that is due. Those that start before that run once, and their outcomes are
+recorded. If the task ends before, the Server keeps the steps up to the last local
+activity, and the next task delivers the cancellation.
 
 **Shutdown.** Running local attempts and backoffs get
 `activityShutdownGraceMs`. After that their signals abort with
