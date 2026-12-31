@@ -172,14 +172,12 @@ jobs:
         run: npm publish --dry-run --access public --tag dry-run test/consumers/.pack/durable-workflow-sdk.tgz
 
   consumer-node:
-    name: Consumer Node ${{ matrix.node }}
+    # One job for all versions: if a run is cancelled early, a matrix that waits
+    # for another job leaves a failed check that no later run replaces.
+    name: Consumer Node
     needs: [pack]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ["22.18.0", "22", "24", "26"]
     defaults:
       run:
         working-directory: test/consumers/node
@@ -187,23 +185,23 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-          cache-dependency-path: test/consumers/node/package-lock.json
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: sdk-tarball
           path: test/consumers/.pack
-      - name: Report the runtime
-        run: node --version
       - name: Install the fixture tools and the packed SDK
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm install --no-save --ignore-scripts --no-audit --no-fund ../.pack/durable-workflow-sdk.tgz
       - name: ESM, require(esm), type stripping, node:test and tsc
-        run: timeout 300 npm test
+        run: |
+          . "$NVM_DIR/nvm.sh" --no-use
+          for version in 22.18.0 22 24 26; do
+            echo "::group::Node $version"
+            nvm install "$version"
+            timeout 120 npm test
+            echo "::endgroup::"
+          done
 
   consumer-bundlers:
     name: Consumer Next.js and Vite
