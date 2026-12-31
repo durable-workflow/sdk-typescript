@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, replay, type WorkflowContext } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const step = defineActivity<[string], string>('test.step', { retryPolicy: { maxAttempts: 1 } });
@@ -44,7 +43,7 @@ describe('a group of children in a race', () => {
           },
           { signals: [go] },
         );
-        const { history } = await drive(definition, [(h) => h.signal('test.go', []), () => undefined], options({ routes: stubRoutes() }), mode);
+        const { history } = await drive(definition, [(h) => h.signal('test.go', []), () => undefined], options(), mode);
         const deliveries = history.events.filter(({ event_type: type }) => type === 'CancellationScopeDelivered');
         assert.deepEqual(deliveries.map(({ payload }) => [payload['call_kind'], payload['sequence'], payload['sequence_span']]), [['parallel', 2, 2]], JSON.stringify(history.events));
         assert.equal((await replay(definition, history.events)).outcome, 'open');
@@ -53,7 +52,7 @@ describe('a group of children in a race', () => {
 
     test(`lost, and awaited, is cancelled with the run (${mode})`, async () => {
       const definition = defineWorkflow('test.open-members', (ctx) => shapes['lost, and awaited'](ctx, () => undefined), { signals: [go] });
-      const { results, history } = await drive(definition, [(h) => h.signal('test.go', []), (h) => h.requestRunCancellation('stop')], options({ routes: stubRoutes() }), mode);
+      const { results, history } = await drive(definition, [(h) => h.signal('test.go', []), (h) => h.requestRunCancellation('stop')], options(), mode);
       const deliveries = history.events.filter(({ event_type: type }) => type === 'CooperativeCancellationDelivered');
       assert.deepEqual(deliveries.map(({ payload }) => [payload['call_kind'], payload['sequence'], payload['sequence_span']]), [['parallel', 1, 2]], JSON.stringify(history.events));
       assert.equal(results.at(-1)?.outcome, 'failed', JSON.stringify(results));
@@ -72,7 +71,7 @@ describe('a group of children in a race', () => {
           };
           await (where === 'run' ? work(ctx, () => undefined) : ctx.cancellationScope((scope) => work(scope as unknown as WorkflowContext, () => ctx.setSignalHandler(go, () => scope.cancel('stop')))));
         }, { signals: [go] });
-        const { results, history } = await drive(definition, [(h) => (where === 'run' ? h.requestRunCancellation('stop') : h.signal('test.go', [])), () => undefined], options({ routes: stubRoutes() }), mode);
+        const { results, history } = await drive(definition, [(h) => (where === 'run' ? h.requestRunCancellation('stop') : h.signal('test.go', [])), () => undefined], options(), mode);
         const last = results.at(-1);
         assert.match(last?.outcome === 'failed' ? last.failure.message : JSON.stringify(results), /^(the workflow run|cancellation scope .*) was cancelled/);
         assert.equal((await replay(definition, history.events)).outcome, 'failed');
@@ -101,7 +100,7 @@ describe('a step whose group has failed', () => {
             }).catch(() => undefined);
             await ctx.activity(step, 'next');
           });
-          const { history } = await drive(definition, [fail, () => undefined], options({ routes: stubRoutes() }), mode);
+          const { history } = await drive(definition, [fail, () => undefined], options(), mode);
           const deliveries = history.events.filter(({ event_type: type }) => type === 'CancellationScopeDelivered');
           assert.deepEqual(deliveries.map(({ payload }) => [payload['call_kind'], payload['sequence']]), [[kind, 3]], JSON.stringify(history.events));
           assert.equal((await replay(definition, history.events)).outcome, 'open');

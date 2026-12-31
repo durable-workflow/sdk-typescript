@@ -6,9 +6,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay, type WorkflowContext, WorkflowRun, withActivityOptions } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, History, options } from './support.ts';
+import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, replay, type WorkflowContext, withActivityOptions } from '../../src/index.ts';
+import { drive, History, options, task } from './support.ts';
 
 const decodePayload = (payload: unknown): unknown => fromEnvelope(payload);
 const work = defineActivity<[number], string>('work');
@@ -64,7 +63,7 @@ test('a child whose recorded policy request_cancel is gone goes on with request_
 describe('a step that is in history', () => {
   /** Records `before`'s first task, and replays it with `after`. */
   const replayed = async (before: Body, after: Body) => {
-    const { history } = await drive(flow(before), [], options({ routes: stubRoutes() }), 'warm', undefined, new History({ whole: true }));
+    const { history } = await drive(flow(before), [], options(), 'warm', undefined, new History({ whole: true }));
     return replay(flow(after), history.events);
   };
   const never = () => false;
@@ -109,13 +108,11 @@ describe('a step that is in history', () => {
         });
         return scope.cancellationScope((shield) => shield.sleep(5), { shieldParent });
       });
-    const stub = () => options({ routes: stubRoutes() });
+    const stub = () => options();
     const { history } = await drive(flow(body(true)), [(events) => events.signal('go')], stub(), 'warm', undefined, new History({ whole: true }));
     assert.equal(history.events.at(-1)?.event_type, 'ScopeCancellationRequested');
     const steps = async (shieldParent: boolean) => {
-      const run = new WorkflowRun(flow(body(shieldParent)), stub());
-      const result = await run.activate(history.events);
-      run.dispose();
+      const result = await task(flow(body(shieldParent)), history.events);
       assert.equal(result.outcome, 'open', JSON.stringify(result));
       return result.steps;
     };

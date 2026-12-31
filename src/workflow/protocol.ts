@@ -277,7 +277,7 @@ export interface WorkflowTaskRoutes {
     sequence_span: number;
     operation_sequence: number | null;
     operation_sequence_span: number;
-  }): Promise<DeliveryAnswer | void> | DeliveryAnswer | void;
+  }): Promise<DeliveryAnswer> | DeliveryAnswer;
   /**
    * Runs a local activity's attempts in the worker's process and reports how
    * it ended. The engine records the report as `record_local_activity` and
@@ -317,11 +317,10 @@ export interface WorkflowTaskRoutes {
   }): Promise<DeliveryAnswer> | DeliveryAnswer;
   /**
    * The events recorded after the first `known` ones, while this task held
-   * its claim. The engine reads them after it delivered a cancellation, because
-   * the outcomes of other operations may have been recorded first. Without
-   * this route it assumes that there were none.
+   * its claim. The engine reads them after it delivered a cancellation: the
+   * workflow sees that only in history, behind what was recorded before.
    */
-  recordedSince?(known: number): Promise<HistoryEvent[]> | HistoryEvent[];
+  recordedSince(known: number): Promise<HistoryEvent[]> | HistoryEvent[];
 }
 
 /** How the Server answered a cancellation delivery route. */

@@ -5,10 +5,9 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineServiceOperation, defineWorkflow, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineServiceOperation, defineWorkflow } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { History, options } from './support.ts';
+import { drive, History } from './support.ts';
 
 const open = defineServiceOperation<[], string>('test', 'desk', 'open');
 
@@ -26,42 +25,11 @@ describe("the run's cancellation behind a service call that a scope sends ahead"
         return order;
       });
       const history = new History({ whole: true });
-      const delivered: unknown[] = [];
-      const routes: WorkflowTaskRoutes = {
-        ...stubRoutes(),
-        openScope: (request) => {
-          history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id: 'scope-1', ...request }]);
-          return { scope_id: 'scope-1' };
-        },
-        checkpoint: ({ start_sequence, commands }) => {
-          history.record([{ kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence, commands: commands.map((command, index) => ({ sequence: start_sequence + index, command })) }]);
-        },
-        deliverRunCancellation: ({ sequence, call_kind }) => {
-          delivered.push(call_kind);
-          history.record([{ kind: 'route', route: 'deliver-cancellation', sequence, call_kind }]);
-          return { delivered: true };
-        },
-        recordedSince: (known) => history.events.slice(known),
-      };
-      let run = new WorkflowRun(definition, options());
-      try {
-        for (let task = 0; task < 5 && !run.closed; task++) {
-          if (task === 1) {
-            history.requestRunCancellation('stop');
-            history.fire(1);
-          }
-          if (mode === 'cold') {
-            run.dispose();
-            run = new WorkflowRun(definition, options());
-          }
-          const result = await run.activate(history.events.slice(), history.handOut(), routes);
-          assert.notEqual(result.outcome, 'nondeterminism', JSON.stringify(result));
-          history.record(result.steps.filter(({ kind }) => kind !== 'route'));
-        }
-        assert.ok(run.closed);
-      } finally {
-        run.dispose();
-      }
+      const cancel = (h: History): void => void h.requestRunCancellation('stop').fire(1);
+      const { results } = await drive(definition, [cancel, () => undefined, () => undefined], undefined, mode, undefined, history);
+      const last = results.at(-1);
+      assert.equal(last?.outcome, 'completed', JSON.stringify(results));
+      const delivered = results.flatMap(({ steps }) => steps).flatMap((sent) => (sent.kind === 'route' && sent.route === 'deliver-cancellation' ? [sent.call_kind] : []));
       assert.deepEqual([seen, delivered], [['started', 'CancelledError'], ['timer']]);
       const live = seen;
       assert.equal((await replay(definition, history.events)).outcome, 'completed');

@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, replay, type Step, type WorkflowContext, type WorkflowDefinition, type WorkflowTaskRoutes } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, type History, options } from './support.ts';
 
 const prepare = defineActivity<[], string>('test.prepare');
@@ -61,8 +60,7 @@ describe('A scope that opens while a wait is open', () => {
     test(`${name}: the checkpoint opens the wait, and the scope goes on`, async () => {
       const definition = workflow(wait);
       for (const mode of ['warm', 'cold'] as const) {
-        const routes = stubRoutes();
-        const { results, history } = await drive(definition, [(h) => h.complete(opens.length + 2, 'ready'), end], options({ routes }), mode);
+        const { results, history } = await drive(definition, [(h) => h.complete(opens.length + 2, 'ready'), end], options(), mode);
         const first = results[0]?.steps ?? [];
         assert.deepEqual(names(first), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity'], JSON.stringify(results[0]));
         const [checkpoint] = first;
@@ -78,9 +76,9 @@ describe('A scope that opens while a wait is open', () => {
 
     test(`${name}: a repeated task goes on behind the checkpoint of the first`, async () => {
       const definition = workflow(wait);
-      const fresh = (await drive(definition, [], options({ routes: stubRoutes() }))).results[0]?.steps ?? [];
+      const fresh = (await drive(definition, [], options())).results[0]?.steps ?? [];
       for (const sent of [1, 2]) {
-        const again = await drive(definition, [], options({ routes: stubRoutes() }), 'cold', (history) => void history.record(fresh.slice(0, sent)));
+        const again = await drive(definition, [], options(), 'cold', (history) => void history.record(fresh.slice(0, sent)));
         assert.deepEqual(again.results[0]?.steps, fresh.slice(sent), `${sent}`);
       }
     });
@@ -102,7 +100,7 @@ describe('A scope that opens while a wait is open', () => {
       history.complete(1, 'ready');
       before = [...history.events];
     };
-    const { results } = await drive(definition, [goOn], options({ routes: stubRoutes() }));
+    const { results } = await drive(definition, [goOn], options());
     assert.deepEqual(names(results[1]?.steps ?? []), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
     const replayed = await replay(definition, before);
     assert.equal(replayed.outcome, 'open', JSON.stringify(replayed));
@@ -123,7 +121,7 @@ describe('A scope that opens while a wait is open', () => {
       { signals: [note] },
     );
     for (const mode of ['warm', 'cold'] as const) {
-      const { results, history } = await drive(definition, [(h) => h.signal('test.note'), (h) => h.complete(3, 'ready')], options({ routes: stubRoutes() }), mode);
+      const { results, history } = await drive(definition, [(h) => h.signal('test.note'), (h) => h.complete(3, 'ready')], options(), mode);
       assert.deepEqual(names(results[0]?.steps ?? []), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
       const last = results.at(-1);
       assert.deepEqual(last?.outcome === 'completed' ? last.result : JSON.stringify(last), ['ready', true]);
@@ -138,7 +136,7 @@ describe('A scope that opens while a wait is open', () => {
       await ctx.cancellationScope((scope) => scope.activity(prepare));
       await waiting;
     }, { signals: [approve] });
-    const [first] = (await drive(definition, [], options({ routes: stubRoutes() }))).results;
+    const [first] = (await drive(definition, [], options())).results;
     assert.deepEqual(names(first?.steps ?? []), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
   });
 });

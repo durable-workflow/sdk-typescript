@@ -5,9 +5,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { type ActivationResult, defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 const step = defineActivity<[string], string>('test.step');
@@ -26,6 +25,8 @@ const started: Record<string, { start: (scope: ScopeContext) => PromiseLike<unkn
     at: 'activity',
   },
 };
+
+const delivered = (results: readonly ActivationResult[]) => results.flatMap(({ steps }) => steps).flatMap((sent) => (sent.kind === 'route' && sent.route === 'cancellation-scopes/deliver' ? [sent] : []));
 
 describe('a scope cancelled while the workflow waits outside of it', () => {
   for (const mode of ['warm', 'cold'] as const) {
@@ -51,14 +52,6 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
             },
             { signals: [stop] },
           );
-          const asked: Parameters<NonNullable<WorkflowTaskRoutes['deliverScope']>>[0][] = [];
-          const routes: WorkflowTaskRoutes = {
-            ...stubRoutes(),
-            deliverScope: (request) => {
-              asked.push(request);
-              return { delivered: true };
-            },
-          };
           const timer = (h: History): number => h.events.findLast(({ event_type: type, payload }) => type === 'TimerScheduled' && payload['delay_seconds'] === 1)?.payload['sequence'] as number;
           const { results, history } = await drive(
             definition,
@@ -69,12 +62,12 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
               () => undefined,
               (h) => h.complete(h.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number, 'done'),
             ],
-            options({ routes }),
+            options(),
             mode,
           );
           const last = results.at(-1);
           assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(results), 'done');
-          assert.deepEqual(asked.map(({ sequence, call_kind, sequence_span }) => [sequence, call_kind, sequence_span ?? 1]), [[2, at, span ?? 1]]);
+          assert.deepEqual(delivered(results).map(({ sequence, call_kind, sequence_span }) => [sequence, call_kind, sequence_span ?? 1]), [[2, at, span ?? 1]]);
           assert.equal((await replay(definition, history.events)).outcome, 'completed');
         });
       }
@@ -90,11 +83,9 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
       });
       return await ctx.activity(step, 'after');
     });
-    let asked = 0;
-    const routes: WorkflowTaskRoutes = { ...stubRoutes(), deliverScope: () => ({ delivered: ++asked > 0 }) };
-    const { results } = await drive(definition, [(h) => h.fire(3), (h) => h.complete(5, 'done')], options({ routes }));
+    const { results } = await drive(definition, [(h) => h.fire(3), (h) => h.complete(5, 'done')]);
     assert.equal(results.at(-1)?.outcome, 'completed');
-    assert.equal(asked, 0);
+    assert.deepEqual(delivered(results), []);
   });
 
   for (const mode of ['warm', 'cold'] as const) {
@@ -108,16 +99,9 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
         return [await ctx.activity(step, 'first'), await ctx.activity(step, 'second')];
       });
       const history = new History({ whole: true });
-      let stopped = false;
+      history.holds = true;
       const asked: number[] = [];
-      const routes: WorkflowTaskRoutes = {
-        ...stubRoutes(),
-        deliverScope: (request) => {
-          asked.push(request.sequence);
-          history.meanwhile = (h) => (stopped ? h.deliverPrepared(request.scope_id) : h.prepareDelivery(request.scope_id, request));
-          return { delivered: stopped };
-        },
-      };
+      history.onDelivery = (_, sequence) => asked.push(sequence);
       const latest = (h: History): number => h.events.findLast(({ event_type: type }) => type === 'ActivityScheduled')?.payload['sequence'] as number;
       const { results } = await drive(
         definition,
@@ -126,12 +110,12 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
           () => undefined,
           (h) => h.complete(latest(h), 'one'),
           (h) => {
-            stopped = true;
+            h.holds = false;
             h.add('ChildRunCancelled', { sequence: 2 });
           },
           (h) => h.complete(latest(h), 'two'),
         ],
-        options({ routes }),
+        undefined,
         mode,
         undefined,
         history,
@@ -146,33 +130,24 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
 
   /**
    * Runs `definition` cold in each task on a Server whose history grows while a
-   * task runs. `deliver` answers a request, `after` acts once a task is over,
+   * task runs. `after` acts once a task is over,
    * and `before` once a task sends steps ahead of a delivery.
    */
-  const play = async (definition: Parameters<typeof replay>[0], history: History, deliver: (at: Parameters<NonNullable<WorkflowTaskRoutes['deliverScope']>>[0]) => boolean, after: (task: number) => void, before: () => void = () => undefined): Promise<string[]> => {
-    let scopes = 0;
-    const routes = {
-      ...stubRoutes(),
-      openScope: async (at: object) => {
-        const scope = `scope-${String(++scopes)}`;
-        history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id: scope, ...at } as never]);
-        return { scope_id: scope };
-      },
+  const play = async (definition: Parameters<typeof replay>[0], history: History, after: (task: number) => void, before: () => void = () => undefined): Promise<string[]> => {
+    const { checkpoint } = history.routes();
+    const routes = history.routes({
       runLocalActivity: async () => ({ outcome: 'completed', result: 'ok', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] }),
-      checkpoint: async (at: { start_sequence: number; commands: readonly { type: string }[] }) => {
+      checkpoint: (request) => {
         before();
-        let next = at.start_sequence;
-        history.record(at.commands.map((command) => ({ kind: 'command', sequence: command.type === 'resolve_condition_wait' ? null : next++, command })) as never);
+        return checkpoint?.(request);
       },
-      deliverScope: async (at: Parameters<typeof deliver>[0]) => ({ delivered: deliver(at) }),
-      recordedSince: (known: number) => history.events.slice(known),
-    } as unknown as WorkflowTaskRoutes;
+    });
     const types = (): string[] => history.events.map(({ event_type: type }) => type);
     for (let task = 0; task < 12 && !types().includes('WorkflowCompleted'); task++) {
       const start = history.handOut();
-      const run = new WorkflowRun(definition as never, options({ routes }));
+      const run = new WorkflowRun(definition as never);
       try {
-        const result = await run.activate([...history.events], start);
+        const result = await run.activate([...history.events], start, routes);
         assert.ok(result.outcome === 'open' || result.outcome === 'completed', JSON.stringify(result));
         const known = (sequence: unknown): boolean => history.events.some(({ event_type: type, payload }) => /Scheduled$/.test(type) && payload['sequence'] === sequence);
         history.record(result.steps.filter((entry) => entry.kind === 'command' && !known(entry.sequence)));
@@ -230,16 +205,10 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
           const timer = (): number => history.events.findLast(({ event_type: type, payload }) => type === 'TimerScheduled' && payload['delay_seconds'] === 1)?.payload['sequence'] as number;
           // The Server records the winner of a race right after its outcome.
           const finish = (): unknown => (name === 'a race' ? history.complete(2, 'done').resolve(2) : history.complete(2, 'done'));
+          history.onDelivery = () => (ends === 'before the delivery' ? finish() : undefined);
           await play(
             definition,
             history,
-            (at) => {
-              if (ends === 'before the delivery') {
-                finish();
-              }
-              history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
-              return true;
-            },
             (task) => {
               const done = history.events.some(({ event_type: type, payload }) => type === 'ActivityCompleted' && payload['sequence'] === latest(history));
               if (task < 2) {
@@ -276,15 +245,11 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
     );
     const history = new History();
     let tasks = 0;
-    const delivered: number[] = [];
+    const deliveries: number[] = [];
+    history.onDelivery = () => deliveries.push(tasks);
     await play(
       definition,
       history,
-      (at) => {
-        delivered.push(tasks);
-        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
-        return true;
-      },
       (task) => {
         tasks = task + 1;
         if (task === 0) {
@@ -295,7 +260,7 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
       },
     );
     // The Server has no reason for another task, so it is the one with the signal.
-    assert.deepEqual(delivered, [3]);
+    assert.deepEqual(deliveries, [3]);
   });
 
   test('a step that ends just before the delivery leads to an await of the race in the scope, also on replay', async () => {
@@ -313,14 +278,10 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
       return await Promise.resolve(race).catch((error: unknown) => (error as Error).name);
     });
     const history = new History();
+    history.onDelivery = () => history.complete(latest(history), 'done');
     const types = await play(
       definition,
       history,
-      (at) => {
-        history.complete(latest(history), 'done');
-        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
-        return true;
-      },
       (task) => (task === 0 ? void history.fire(4) : undefined),
     );
     assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('CancellationScopeDeliveryPrepared'), types.join(' '));
@@ -341,14 +302,10 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
       });
     });
     const history = new History();
+    history.onDelivery = () => history.complete(latest(history), 'done');
     const types = await play(
       definition,
       history,
-      (at) => {
-        history.complete(latest(history), 'done');
-        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
-        return true;
-      },
       (task) => (task === 0 ? void history.fire(3) : undefined),
     );
     const prepared = types.indexOf('CancellationScopeDeliveryPrepared');
@@ -366,14 +323,10 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
       return await ctx.cancellationScope((scope) => scope.activity(step, 'second'));
     });
     const history = new History();
+    history.onDelivery = () => history.complete(latest(history), 'done');
     const types = await play(
       definition,
       history,
-      (at) => {
-        history.complete(latest(history), 'done');
-        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
-        return true;
-      },
       (task) => {
         if (task === 0) {
           history.fire(3);
@@ -400,14 +353,10 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
       return await Promise.resolve(held).catch((error: unknown) => (error as Error).name);
     });
     const history = new History();
+    history.onDelivery = () => history.complete(latest(history), 'done');
     const types = await play(
       definition,
       history,
-      (at) => {
-        history.complete(latest(history), 'done');
-        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
-        return true;
-      },
       () => undefined,
     );
     const prepared = types.indexOf('CancellationScopeDeliveryPrepared');
@@ -434,26 +383,17 @@ describe('a scope cancelled while the workflow waits outside of it', () => {
     const asked: string[] = [];
     const answered = new Set<number>();
     let waited = 0;
-    let stopped = false;
+    history.holds = true;
+    history.onDelivery = (scope) => asked.push(`${scope === 'scope-2' ? 'inner' : 'outer'} ${String(!history.holds)}`);
     await play(
       definition,
       history,
-      (at) => {
-        const isInner = at.scope_id === 'scope-2';
-        asked.push(`${isInner ? 'inner' : 'outer'} ${String(stopped)}`);
-        if (isInner && !stopped) {
-          history.prepareDelivery(at.scope_id, at);
-        } else if (!isInner || !history.deliverPrepared(at.scope_id)) {
-          history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', ...at } as never]);
-        }
-        return !isInner || stopped;
-      },
       (task) => {
         const requests = history.events.filter(({ event_type: type }) => type === 'CancellationScopeRequested').length;
         if (task === 0) {
           history.fire(4);
-        } else if (requests === 2 && !stopped && ++waited > 1) {
-          stopped = true;
+        } else if (requests === 2 && history.holds && ++waited > 1) {
+          history.holds = false;
           history.add('ChildRunCancelled', { sequence: 3 });
         } else if (asked.length > 0 && !answered.has(latest(history))) {
           answered.add(latest(history));

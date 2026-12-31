@@ -46,29 +46,25 @@ export const corpus: Corpus = JSON.parse(
   readFileSync(join(import.meta.dirname, '..', '..', 'fixtures', 'async-ordering', 'scenarios-v1.json'), 'utf8'),
 );
 
-/** Routes a stub Server answers with the corpus's deterministic placeholders. */
-export function stubRoutes(): WorkflowTaskRoutes & { opened: number; delivered: number; checkpoints: number; runDeliveries: number } {
-  const routes = {
-    opened: 0,
-    delivered: 0,
-    checkpoints: 0,
-    runDeliveries: 0,
-    openScope() {
-      routes.opened++;
-      return { scope_id: `scope-${routes.opened}` };
-    },
-    checkpoint() {
-      routes.checkpoints++;
-    },
-    deliverScope() {
-      routes.delivered++;
-    },
-    deliverRunCancellation() {
-      routes.runDeliveries++;
+type DeliveryStep = Extract<Step, { route: 'cancellation-scopes/deliver' }>;
+const isDelivery = (step: Step): step is DeliveryStep => step.kind === 'route' && step.route === 'cancellation-scopes/deliver';
+
+/** What the turn's completion sends. The task that delivers has seen its delivery in history, and the route below checks it. */
+export const completed = ({ steps }: Turn): Step[] => steps.filter((step) => !isDelivery(step));
+
+/** The routes of a Server that has the scenario's history, for a run that delivers its cancellation. */
+export function stubRoutes(scenario?: Scenario): WorkflowTaskRoutes {
+  let opened = 0;
+  return {
+    openScope: () => ({ scope_id: `scope-${++opened}` }),
+    checkpoint: () => undefined,
+    deliverScope: (request) => {
+      const { kind: _kind, route: _route, ...expected } = scenario?.turns.flatMap(({ steps }) => steps).find(isDelivery) as DeliveryStep;
+      assert.partialDeepStrictEqual(request, expected);
       return { delivered: true };
     },
+    recordedSince: (known) => scenario?.history.slice(known, 1 + scenario.history.findIndex(({ event_type: type }) => type === 'CancellationScopeDelivered')) ?? [],
   };
-  return routes;
 }
 
 /** A small seeded PRNG (mulberry32), so every randomized replay can be reproduced. */
@@ -88,7 +84,7 @@ export type Body = ReturnType<typeof scenarioBody>;
 export function newRun(scenario: Scenario, body: Body, j: Jitter, random?: () => number): WorkflowRun {
   const options = {
     input: scenario.workflow.input,
-    routes: stubRoutes(),
+    routes: stubRoutes(scenario),
     ...(random === undefined ? {} : { chaos: { random } }),
   };
   return new WorkflowRun(workflowFor(scenario.workflow.type, body, j), options);
@@ -111,7 +107,7 @@ export function assertTurn(scenario: Scenario, turn: Turn, result: ActivationRes
     assert.deepEqual(result.steps, [], context);
     return;
   }
-  assert.deepEqual(result.steps, turn.steps, `${context}: steps differ`);
+  assert.deepEqual(result.steps, completed(turn), `${context}: steps differ`);
   if (last) {
     assert.equal(result.outcome, 'completed', `${context}: expected completion`);
     if (result.outcome === 'completed') {

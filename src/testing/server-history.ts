@@ -19,6 +19,9 @@ const FRAME = [
   'parallel_group_path',
 ];
 
+/** The commands that take no sequence. */
+export const UNNUMBERED: ReadonlySet<string> = new Set(['complete_update', 'fail_update', 'resolve_condition_wait', 'cancel_selection_operation']);
+
 /** The scope a wait was opened in, as Native records it on the wait's event. */
 function scoped(command: Record<string, unknown>): Record<string, unknown> {
   return command['cancellation_scope_id'] === undefined ? {} : { cancellation_scope_id: command['cancellation_scope_id'] };
@@ -118,7 +121,6 @@ export class ServerHistory {
   #arrivals: Array<{ kind: 'signal' | 'update'; id: string }> = [];
   /** The last event of the history that the current task has, and when it was handed out. */
   #claimed: { through: number; at: number } | null = null;
-  #scopeRequests = new Map<string, string>();
   /** The scopes that the run's own cancellation reached. Its delivery there counts as the run's. */
   readonly #runScopes = new Set<string>();
   /** The run's cooperative cancellation request id, once requested. */
@@ -195,21 +197,26 @@ export class ServerHistory {
   requestBehind(scopeId: string | null): { readonly id: string | null; readonly reason: string | null } {
     return scopeId === null
       ? { id: this.runCancellation, reason: this.#cancelReason }
-      : { id: this.#scopeRequests.get(scopeId) ?? null, reason: this.#scopeReasons.get(scopeId) ?? null };
+      : { id: this.#scopeRequest(scopeId), reason: this.#scopeReasons.get(scopeId) ?? null };
   }
 
   /** Native propagates a cancellation request to a scope (from the run, or an ancestor's delivery). */
   propagateScopeRequest(scopeId: string, parent: string): this {
-    const requestId = `scope-request-${this.#scopeRequests.size + 1}`;
-    this.#scopeRequests.set(scopeId, requestId);
     if (parent === 'root' || this.#runScopes.has(parent)) {
       this.#runScopes.add(scopeId);
     }
     const reason = parent === 'root' ? this.#cancelReason : (this.#scopeReasons.get(parent) ?? null);
-    return this.#scopeRequested(scopeId, requestId, reason, parent);
+    return this.#scopeRequested(scopeId, reason, parent);
   }
 
-  #scopeRequested(scopeId: string, requestId: string, reason: string | null, parent?: string): this {
+  /** The ID of the request that has reached the scope. */
+  #scopeRequest(scopeId: string): string | null {
+    const request = this.events.findLast(({ event_type: type, payload }) => type === 'CancellationScopeRequested' && payload['scope_id'] === scopeId);
+    return request === undefined ? null : String(request.payload['request_id']);
+  }
+
+  #scopeRequested(scopeId: string, reason: string | null, parent?: string): this {
+    const requestId = `scope-request-${1 + this.events.filter(({ event_type: type }) => type === 'CancellationScopeRequested').length}`;
     this.#scopeReasons.set(scopeId, reason);
     return this.add('CancellationScopeRequested', {
       scope_id: scopeId,
@@ -240,7 +247,7 @@ export class ServerHistory {
     for (const { event_type: type, payload } of [...this.events]) {
       const scopeId = String(payload['scope_id']);
       if (type === 'CancellationScopeOpened' && payload['parent_scope_id'] === from && payload['shield_parent'] !== true) {
-        if (!this.#scopeRequests.has(scopeId)) {
+        if (this.#scopeRequest(scopeId) === null) {
           this.propagateScopeRequest(scopeId, from);
         }
         this.#propagate(scopeId);
@@ -542,7 +549,7 @@ export class ServerHistory {
             this.#whole &&
             this.runCancellation !== null &&
             step.shield_parent !== true &&
-            (step.parent_scope_id === 'root' || this.#scopeRequests.has(step.parent_scope_id)) &&
+            (step.parent_scope_id === 'root' || this.#scopeRequest(step.parent_scope_id) !== null) &&
             !this.events.some(({ event_type }) => event_type === 'CooperativeCancellationDelivered')
           ) {
             this.propagateScopeRequest(step.scope_id, step.parent_scope_id);
@@ -590,17 +597,15 @@ export class ServerHistory {
           break;
         case 'request_scope_cancellation': {
           const scopeId = String(command['scope_id']);
-          const existing = this.#scopeRequests.get(scopeId);
-          const requestId = existing ?? `scope-request-${this.#scopeRequests.size + 1}`;
-          if (existing === undefined) {
-            this.#scopeRequests.set(scopeId, requestId);
-            this.#scopeRequested(scopeId, requestId, typeof command['reason'] === 'string' ? command['reason'] : null);
+          const existing = this.#scopeRequest(scopeId);
+          if (existing === null) {
+            this.#scopeRequested(scopeId, typeof command['reason'] === 'string' ? command['reason'] : null);
           }
           this.add('ScopeCancellationRequested', {
             sequence,
             scope_id: scopeId,
-            request_outcome: existing === undefined ? 'accepted' : 'existing',
-            request_id: requestId,
+            request_outcome: existing === null ? 'accepted' : 'existing',
+            request_id: this.#scopeRequest(scopeId),
             reason: command['reason'] ?? null,
           });
           break;
@@ -878,14 +883,15 @@ export class ServerHistory {
     }
   }
 
-  /** The scopes whose delivery is prepared. One that waits for a child is prepared once and made again. */
-  readonly #prepared = new Map<string, DeliveryBoundary>();
+  /** Where the scope's delivery is prepared. One that waits for a child is prepared once and made again. */
+  #prepared(scopeId: string): DeliveryBoundary | undefined {
+    return this.events.find(({ event_type: type, payload }) => type === 'CancellationScopeDeliveryPrepared' && payload['scope_id'] === scopeId)?.payload as DeliveryBoundary | undefined;
+  }
 
   /** What Native records before a delivery: the scope's preparation, and in order what happens to each step in the boundary. */
   prepareDelivery(scopeId: string | null, boundary: DeliveryBoundary): void {
-    if (scopeId !== null && !this.#prepared.has(scopeId)) {
-      this.#prepared.set(scopeId, boundary);
-      this.add('CancellationScopeDeliveryPrepared', { scope_id: scopeId, request_id: this.#scopeRequests.get(scopeId), ...boundaryFields(boundary) });
+    if (scopeId !== null && this.#prepared(scopeId) === undefined) {
+      this.add('CancellationScopeDeliveryPrepared', { scope_id: scopeId, request_id: this.#scopeRequest(scopeId), ...boundaryFields(boundary) });
     }
     this.#fence(boundary, scopeId === null ? null : { scope_id: scopeId });
   }
@@ -920,7 +926,7 @@ export class ServerHistory {
    * wait. True if it was: history then has the delivery without a step for it.
    */
   deliverPrepared(scopeId: string): boolean {
-    const boundary = this.#prepared.get(scopeId);
+    const boundary = this.#prepared(scopeId);
     if (boundary === undefined || this.#isDelivered(scopeId)) {
       return false;
     }
@@ -930,7 +936,7 @@ export class ServerHistory {
 
   #deliverScope(scopeId: string, boundary: DeliveryBoundary): void {
     this.prepareDelivery(scopeId, boundary);
-    this.add('CancellationScopeDelivered', { scope_id: scopeId, request_id: this.#scopeRequests.get(scopeId), ...boundaryFields(boundary) });
+    this.add('CancellationScopeDelivered', { scope_id: scopeId, request_id: this.#scopeRequest(scopeId), ...boundaryFields(boundary) });
     this.#propagate(scopeId);
   }
 

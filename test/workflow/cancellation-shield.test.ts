@@ -4,9 +4,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineSignal, defineWorkflow, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, History, options } from './support.ts';
+import { CancelledError, defineActivity, defineSignal, defineWorkflow, type WorkflowContext } from '../../src/index.ts';
+import { drive, History, task } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
 const isCancelled = (error: unknown): string => (error instanceof CancelledError ? `cancelled ${error.scopeId === 'root' ? 'root' : 'scope'}` : String(error));
@@ -37,9 +36,7 @@ async function outcome(body: (ctx: WorkflowContext) => Promise<unknown>, turns: 
   const { results, history } = await drive(definition, turns, undefined, mode);
   const last = results.at(-1);
   assert.equal(last?.outcome, 'completed', JSON.stringify(last));
-  const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-  const replayed = await run.activate(history.events);
-  run.dispose();
+  const replayed = await task(definition, history.events);
   assert.ok(replayed.outcome === 'completed' || replayed.outcome === 'open', JSON.stringify(replayed));
   return { result: last?.outcome === 'completed' ? last.result : undefined, history };
 }
@@ -209,9 +206,7 @@ describe('ctx.cancellationShield()', () => {
       });
     const { history } = await drive(flow(false), [cancelRun], undefined, 'cold');
     assert.deepEqual(deliveredAt(history), [1]);
-    const run = new WorkflowRun(flow(true), options({ routes: stubRoutes() }));
-    const replayed = await run.activate(history.events);
-    run.dispose();
+    const replayed = await task(flow(true), history.events);
     assert.equal(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
   });
 

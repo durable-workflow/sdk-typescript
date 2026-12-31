@@ -5,9 +5,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, History, options } from './support.ts';
+import { CancelledError, defineActivity, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, type ActivationResult } from '../../src/index.ts';
+import { drive, History, task } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
 const cleanup = defineActivity<[], string>('test.cleanup');
@@ -92,13 +91,8 @@ const cleanups = (history: History): unknown[] =>
 /** Every prefix that a task can start from replays without a difference. */
 async function replaysEverywhere(definition: ReturnType<typeof workflow>, history: History, from: number): Promise<void> {
   for (let length = from; length <= history.events.length; length++) {
-    const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-    try {
-      const result = await run.activate(history.events.slice(0, length));
-      assert.ok(result.outcome === 'open' || result.outcome === 'completed', `after ${history.events[length - 1]?.event_type}: ${JSON.stringify(result)}`);
-    } finally {
-      run.dispose();
-    }
+    const result = await task(definition, history.events.slice(0, length));
+    assert.ok(result.outcome === 'open' || result.outcome === 'completed', `after ${history.events[length - 1]?.event_type}: ${JSON.stringify(result)}`);
   }
 }
 
@@ -133,26 +127,18 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
         history.record([{ kind: 'route', route: 'cancellation-scopes/open', sequence: 1, scope_id: 'scope-1', parent_scope_id: 'root', shield_parent: false }]);
         cancelRun(history);
         const requested = history.events.length;
-        let workflowRun = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-        const first = await workflowRun.activate(history.events);
+        const { results } = await drive(definition, [(h) => h.complete(3 + span, 'ok')], undefined, mode, undefined, history);
         assert.deepEqual(
-          first.steps.map((sentStep) => (sentStep.kind === 'route' ? sentStep.route : sentStep.command.type)),
+          results[0]?.steps.map((sentStep) => (sentStep.kind === 'route' ? sentStep.route : sentStep.command.type)),
           ['cancellation-scopes/deliver', 'deliver-cancellation', 'schedule_activity'],
         );
-        history.record(first.steps);
         assert.deepEqual(deliveries(history), [
           ['scope', unsent, 2, span],
           ['root', 'cancellation_scope', 2 + span, 1],
         ]);
         assert.deepEqual(cleanups(history), [3 + span]);
-        history.complete(3 + span, 'ok');
-        if (mode === 'cold') {
-          workflowRun.dispose();
-          workflowRun = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-        }
-        const last = await workflowRun.activate(history.events);
-        workflowRun.dispose();
-        assert.equal(last.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
+        const last = results.at(-1);
+        assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
         assert.deepEqual(seen, ['scope']);
         await replaysEverywhere(definition, history, requested);
       });
@@ -177,26 +163,16 @@ describe('A run cancelled while it waits in a cancellation scope', () => {
     const history = new History();
     history.record([{ kind: 'route', route: 'cancellation-scopes/open', sequence: 1, scope_id: 'scope-1', parent_scope_id: 'root', shield_parent: false }]);
     cancelRun(history);
-    const attempt = async (): Promise<Awaited<ReturnType<WorkflowRun['activate']>>> => {
-      const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-      try {
-        return await run.activate(history.events);
-      } finally {
-        run.dispose();
-      }
-    };
-    const first = await attempt();
+    const { results } = await drive(definition, [(h) => h.complete(5, 'ok')], undefined, 'cold', undefined, history);
+    const [first, last] = results as [ActivationResult, ActivationResult];
     assert.deepEqual(
       first.steps.map((sentStep) => (sentStep.kind === 'route' ? sentStep.route : sentStep.command.type)),
       ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver', 'deliver-cancellation', 'schedule_activity'],
     );
-    history.record(first.steps);
     assert.deepEqual(deliveries(history), [
       ['scope', 'signal', 3, 1],
       ['root', 'cancellation_scope', 4, 1],
     ]);
-    history.complete(5, 'ok');
-    const last = await attempt();
     assert.equal(last.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
     assert.equal(values, 1);
   });

@@ -6,8 +6,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineUpdate, defineWorkflow, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { drive, type History, options } from './support.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineUpdate, defineWorkflow, type WorkflowContext } from '../../src/index.ts';
+import { drive, type History, task } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
 const ask = defineUpdate<[string], string>('test.ask');
@@ -46,9 +46,7 @@ async function run(body: (ctx: WorkflowContext) => Promise<unknown>, mode: 'warm
   }
   const last = results.at(-1);
   // History after the request, as another worker reads it at the end.
-  const again = new WorkflowRun(definition, options());
-  const replayed = await again.activate(history.events);
-  again.dispose();
+  const replayed = await task(definition, history.events);
   assert.deepEqual([replayed.outcome, replayed.outcome === 'completed' ? replayed.result : replayed], [last?.outcome, last?.outcome === 'completed' ? last.result : last]);
   return { results, history, result: last?.outcome === 'completed' ? last.result : JSON.stringify(last) };
 }

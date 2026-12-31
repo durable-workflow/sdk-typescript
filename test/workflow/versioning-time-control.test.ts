@@ -17,7 +17,6 @@ import {
   type WorkflowDefinition,
   type WorkflowTaskRoutes,
 } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
@@ -117,9 +116,8 @@ describe('historyBudget', () => {
     return { first, second };
   });
 
-  function figures(sequence: { value: number }): WorkflowTaskRoutes {
+  function figures(sequence: { value: number }): Partial<WorkflowTaskRoutes> {
     return {
-      ...stubRoutes(),
       historyBudget: () => {
         sequence.value++;
         return sequence.value === 1
@@ -190,7 +188,7 @@ describe('historyBudget', () => {
 
   test('the last history sequence stands in for a missing total, and a bigint figure reads as a number', async () => {
     const one = defineWorkflow('test.budget-fallback', async (ctx) => ctx.historyBudget());
-    const routes: WorkflowTaskRoutes = { ...stubRoutes(), historyBudget: () => ({ last_history_sequence: 41, history_size_bytes: 10n, history_fan_out: 'many', history_budget_pressure: 'panic' }) };
+    const routes: Partial<WorkflowTaskRoutes> = { historyBudget: () => ({ last_history_sequence: 41, history_size_bytes: 10n, history_fan_out: 'many', history_budget_pressure: 'panic' }) };
     const { results } = await drive(one as Definition, [], options({ routes }));
     assert.deepEqual((results[0] as { result: unknown }).result, { eventCount: 41, sizeBytes: 10, fanOut: null, continueAsNewRecommended: false, pressure: null, pressureDimensions: [] });
   });

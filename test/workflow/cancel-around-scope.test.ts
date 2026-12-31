@@ -5,11 +5,10 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineWorkflow, type HistoryEvent, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineWorkflow, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
 import { replay, WorkflowTestEnvironment } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { child, clean, flow, forms, slow } from './around-scope.ts';
-import { drive, History, options } from './support.ts';
+import { drive, History, options, task } from './support.ts';
 
 describe('a cleanup around a scope, in the test environment', () => {
   for (const [name, form] of Object.entries(forms)) {
@@ -60,17 +59,11 @@ const scoped = defineWorkflow('around.scoped', async (ctx) => {
 describe('the delivery where an error leaves the outermost scope', () => {
   test('takes the next sequence behind the steps before it, which are sent first', async () => {
     for (const mode of ['warm', 'cold'] as const) {
-      const calls: unknown[] = [];
-      const routes: WorkflowTaskRoutes = {
-        ...stubRoutes(),
-        checkpoint: ({ start_sequence, commands }) => void calls.push(['checkpoint', start_sequence, commands.map(({ type }) => type)]),
-        deliverRunCancellation: (request) => {
-          calls.push(['deliver', request.call_kind, request.sequence]);
-          return { delivered: true };
-        },
-      };
-      const { results, history } = await drive(scoped, [cancelRun, (h) => h.complete(5, 'cleaned')], options({ routes }), mode);
-      assert.deepEqual(calls, [['checkpoint', 3, ['record_side_effect']], ['deliver', 'cancellation_scope', 4]]);
+      const { results, history } = await drive(scoped, [cancelRun, (h) => h.complete(5, 'cleaned')], undefined, mode);
+      assert.deepEqual(results[1]?.steps.slice(1, 3), [
+        { kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence: 3, commands: [{ sequence: 3, command: { type: 'record_side_effect', result: 'noted' } }] },
+        { kind: 'route', route: 'deliver-cancellation', sequence: 4, call_kind: 'cancellation_scope' },
+      ]);
       const last = results.at(-1);
       assert.equal(last?.outcome === 'completed' ? last.result : JSON.stringify(last), 'cleaned');
       assert.equal((await replay(scoped, history.events)).outcome, 'completed');
@@ -81,10 +74,8 @@ describe('the delivery where an error leaves the outermost scope', () => {
     const { history } = await drive(scoped, [cancelRun], options());
     const at = history.events.findIndex(({ event_type }) => event_type === 'CooperativeCancellationDelivered');
     for (const [length, asks] of [[at, 1], [at + 1, 0], [history.events.length, 0]] as const) {
-      let asked = 0;
-      const run = new WorkflowRun(scoped, options({ routes: { ...stubRoutes(), deliverRunCancellation: () => (asked++, { delivered: true }) } }));
-      const result = await run.activate(history.events.slice(0, length));
-      run.dispose();
+      const result = await task(scoped, history.events.slice(0, length));
+      const asked = result.steps.filter((sent) => sent.kind === 'route' && sent.route === 'deliver-cancellation').length;
       assert.deepEqual([asked, result.outcome], [asks, 'open'], `${String(length)} events: ${JSON.stringify(result)}`);
     }
   });
@@ -127,9 +118,7 @@ describe('the delivery where an error leaves the outermost scope', () => {
     const without = numbered(events.filter((_, index) => index !== at)).map((event) => (event.event_type === 'ActivityScheduled' ? { ...event, payload: { ...event.payload, sequence: 4 } } : event));
     const elsewhere = numbered(events).map((event, index) => (index === at ? { ...event, payload: { ...event.payload, call_kind: 'activity' } } : event));
     for (const recorded of [without, elsewhere]) {
-      const run = new WorkflowRun(scoped, options());
-      const result = await run.activate(recorded);
-      run.dispose();
+      const result = await task(scoped, recorded);
       assert.equal(result.outcome, 'nondeterminism', JSON.stringify(result));
     }
   });

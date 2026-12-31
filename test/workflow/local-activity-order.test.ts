@@ -7,7 +7,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { type ActivationResult, CancelledError, defineActivity, defineServiceOperation, defineSignal, defineWorkflow, type LocalActivityReport, replay, type ScopeContext, type Step, type WorkflowContext, type WorkflowDefinition, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
@@ -61,8 +60,7 @@ async function check(
   let history: History | undefined;
   let happens = during;
   let ran = 0;
-  const routes: WorkflowTaskRoutes = {
-    ...stubRoutes(),
+  const routes: Partial<WorkflowTaskRoutes> = {
     async runLocalActivity(request): Promise<LocalActivityReport> {
       ran++;
       await new Promise((resolve) => setImmediate(resolve));
@@ -246,8 +244,7 @@ test('a worker that takes over a task sends nothing again when the run is cancel
   }) as Definition;
   const history = new History();
   let ran = 0;
-  const routes: WorkflowTaskRoutes = {
-    ...stubRoutes(),
+  const routes: Partial<WorkflowTaskRoutes> = {
     async runLocalActivity(): Promise<LocalActivityReport | null> {
       if (++ran === 2) {
         return null; // the worker stops
@@ -293,15 +290,19 @@ describe('a condition of a race ends, and a local activity runs behind it', () =
           { signals: [note] },
         ) as Definition;
         const order: string[] = [];
-        const routes: WorkflowTaskRoutes = {
-          ...stubRoutes(),
-          checkpoint: ({ commands }) => void order.push(...commands.map((command) => command.type)),
+        const history = new History();
+        const { checkpoint } = history.routes();
+        const routes: Partial<WorkflowTaskRoutes> = {
+          checkpoint: (request) => {
+            order.push(...request.commands.map((command) => command.type));
+            return checkpoint?.(request);
+          },
           runLocalActivity: async () => {
             order.push('runs');
             return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
           },
         };
-        const { results, history } = await drive(definition, [(h) => h.complete(3, 'quick').resolve(3), (h) => h.signal('test.note')], options({ routes }), mode);
+        const { results } = await drive(definition, [(h) => h.complete(3, 'quick').resolve(3), (h) => h.signal('test.note')], options({ routes }), mode, undefined, history);
         assert.deepEqual(order, [type, 'resolve_condition_wait', 'runs']);
         const last = results.at(-1);
         assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['gone', 'near']);
@@ -326,26 +327,8 @@ describe('what happens while a local activity runs', () => {
       { signals: [note] },
     ) as Definition;
     const history = new History({ whole: true });
-    const record = (step: object): void => {
-      history.record([{ kind: 'route', ...step } as Step]);
-    };
-    let scopes = 0;
     let ran = 0;
-    const routes: WorkflowTaskRoutes = {
-      ...stubRoutes(),
-      openScope: (request) => {
-        const scope_id = `scope-${++scopes}`;
-        record({ route: 'cancellation-scopes/open', scope_id, ...request });
-        return { scope_id };
-      },
-      checkpoint: (request) => {
-        record({ route: 'cancellation-scopes/checkpoint', ...request, commands: request.commands.map((command, index) => ({ sequence: request.start_sequence + index, command })) });
-      },
-      deliverRunCancellation: (request) => {
-        record({ route: 'deliver-cancellation', ...request });
-        return { delivered: true };
-      },
-      recordedSince: (known) => history.events.slice(known),
+    const routes = history.routes({
       async runLocalActivity(): Promise<LocalActivityReport> {
         await new Promise((resolve) => setImmediate(resolve));
         if (++ran === 1) {
@@ -353,7 +336,7 @@ describe('what happens while a local activity runs', () => {
         }
         return { outcome: 'completed', result: 'near', attempts: [{ attempt_id: 'a1', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
       },
-    };
+    });
     const run = new WorkflowRun(definition, options());
     let live: string[] = [];
     for (const next of [...script, () => undefined]) {

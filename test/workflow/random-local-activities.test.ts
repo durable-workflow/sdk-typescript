@@ -26,7 +26,7 @@ import {
   type WorkflowTaskRoutes,
 } from '../../src/index.ts';
 import { OutdatedRunError } from '../../src/workflow/engine.ts';
-import { prng, stubRoutes } from '../corpus/harness.ts';
+import { prng } from '../corpus/harness.ts';
 import { History, options } from './support.ts';
 
 const PROGRAMS = Number(process.env['DW_PROGRAMS'] ?? 1500);
@@ -250,7 +250,6 @@ class Outside {
   readonly #random: () => number;
   #signals = 0;
   #notes = 0;
-  #scopes = 0;
   #cancelled = false;
   /** A race is decided only between two tasks. */
   taskRuns = false;
@@ -331,29 +330,16 @@ class Outside {
   /** Routes that record what the task sends through them, as the Server does. */
   routes(cancelsMidway: boolean): WorkflowTaskRoutes {
     const { history } = this;
-    const deliver = (step: object): { delivered: boolean } => {
-      this.happen(0.3);
-      history.record([step as Step]);
-      return { delivered: true };
-    };
+    history.onDelivery = () => this.happen(0.3);
+    const server = history.routes();
     return {
-      ...stubRoutes(),
-      openScope: (request) => {
-        const scope_id = `scope-${++this.#scopes}`;
-        history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id, ...request } as Step]);
-        return { scope_id };
-      },
+      ...server,
       checkpoint: (request) => {
-        let next = request.start_sequence;
-        const commands = request.commands.map((command) => ({ sequence: command.type === 'resolve_condition_wait' ? null : next++, command }));
-        for (const { command } of commands) {
+        for (const command of request.commands) {
           assert.ok(command.type !== 'record_local_activity' || command['outcome'] !== undefined, 'a local activity is sent without its outcome');
         }
-        history.record([{ kind: 'route', route: 'cancellation-scopes/checkpoint', ...request, commands } as Step]);
+        return server.checkpoint?.(request);
       },
-      deliverScope: (request) => deliver({ kind: 'route', route: 'cancellation-scopes/deliver', ...request }),
-      deliverRunCancellation: (request) => deliver({ kind: 'route', route: 'deliver-cancellation', ...request }),
-      recordedSince: (known) => history.events.slice(known),
       runLocalActivity: async (request) => {
         await new Promise((resolve) => setImmediate(resolve));
         this.happen(0.35);

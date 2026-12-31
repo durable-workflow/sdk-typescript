@@ -30,11 +30,10 @@ for (const [name, use] of Object.entries(uses)) {
     });
     const history = new History();
     const run = new WorkflowRun(flow, options());
-    history.record((await run.activate(history.events, history.handOut())).steps);
+    history.finish(await run.activate(history.events, history.handOut(), history.routes()));
     history.fire(1).fire(2);
-    const { steps } = await run.activate(history.events, history.handOut());
+    const { steps } = history.finish(await run.activate(history.events, history.handOut(), history.routes()));
     assert.deepEqual(steps.map((step) => 'sequence' in step && step.sequence), [3, 4, 5, 6]);
-    history.record(steps);
     history.complete(5, 'x');
     if (name === 'a race') {
       history.resolve(5);

@@ -6,8 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { type ActivationResult, CancelledError, defineActivity, defineQuery, defineSignal, defineWorkflow, replay, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History, options } from './support.ts';
+import { drive, type History, options, task } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
 const stop = defineSignal<[]>('test.stop');
@@ -39,9 +38,7 @@ async function replays(definition: ReturnType<typeof define>, history: History):
     if (['ScopeCancellationRequested', 'ConditionWaitSatisfied', 'ExternalSignalDelivered'].includes(String(history.events[length]?.event_type))) {
       continue; // recorded together with the event before it
     }
-    const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-    const replayed = await run.activate(history.events.slice(0, length));
-    run.dispose();
+    const replayed = await task(definition, history.events.slice(0, length));
     assert.ok(['open', 'completed', 'failed'].includes(replayed.outcome), `${length} events: ${JSON.stringify(replayed)}`);
   }
 }
@@ -141,9 +138,7 @@ describe('A scope opened right after scope.cancel()', () => {
     assert.deepEqual(sent(results[0]).slice(-3), ['request_scope_cancellation', 'record_side_effect', 'schedule_activity']);
     // Another attempt of a task of which history has only the request delivers it before the activity starts.
     const requested = history.events.findIndex((event) => event.event_type === 'ScopeCancellationRequested');
-    const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-    assert.deepEqual(sent(await run.activate(history.events.slice(0, requested + 1))), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver', 'complete_workflow']);
-    run.dispose();
+    assert.deepEqual(sent(await task(definition, history.events.slice(0, requested + 1))), ['cancellation-scopes/checkpoint', 'cancellation-scopes/deliver', 'complete_workflow']);
   });
 
   test('opens at once if that cancellation was requested before, because the workflow has nothing to request', async () => {
@@ -274,8 +269,6 @@ test('a scope that Native cancelled as it opened keeps the request that the work
   const opened = history.events.findIndex(({ event_type }) => event_type === 'CancellationScopeOpened');
   history.propagateScopeRequest(String(history.events[opened]?.payload['scope_id']), 'root');
   history.events.splice(opened + 1, 0, ...history.events.splice(-1));
-  const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-  const replayed = await run.activate(history.events.map((event, index) => ({ ...event, sequence: index + 1 })));
-  run.dispose();
+  const replayed = await task(definition, history.events.map((event, index) => ({ ...event, sequence: index + 1 })));
   assert.deepEqual(replayed.outcome === 'completed' ? replayed.result : replayed, ['cancelled', 'done']);
 });
