@@ -6095,66 +6095,37 @@ class RunCore {
   }
 
   /**
-   * The scope whose requested cancellation is still undelivered where `event`,
-   * an outcome no task has continued from, would end its wait. The request
-   * came first, so the workflow sees the cancellation. Continuing instead
-   * could lose it: Native may have offered only this task for the delivery.
+   * Delivers the cancellation of a scope or of the run at the wait that
+   * `event`, the next outcome in history, would end. The request came first,
+   * and no task has gone on from the outcome. If the workflow took it and had
+   * no further step, it would never learn of the cancellation.
    */
-  #overtakenScope(event: HistoryEvent | undefined): { scope: ScopeState; boundary: Boundary } | null {
+  #deliverOvertaken(event: HistoryEvent | undefined): Promise<Delivery> | null {
     if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#unsentSteps().length > 0 || !this.#endsWait(event)) {
       return null;
     }
-    for (const scope of this.#scopes) {
+    for (const scope of [...this.#scopes, this.rootScope]) {
       const boundary = this.#interrupted(scope);
       if (boundary !== null && this.#ends(boundary, event)) {
-        const continued = this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later));
-        return continued ? null : { scope, boundary };
+        const later = this.#history.slice(this.#cursor + 1);
+        // While the Server holds the run's delivery, other steps can be recorded.
+        const seen = scope.root && this.#heldRunBoundary() !== null ? later.some(({ event_type: type }) => type === 'CooperativeCancellationDelivered') : later.some((next) => this.#isRecord(next)) || (scope.root && this.#cleansUp(boundary));
+        return seen ? null : this.#deliver(scope, boundary);
       }
     }
     return null;
   }
 
-  /** Delivers the scope's or the run's cancellation at the wait that `event` would end, if the workflow must see it there. */
-  #deliverOvertaken(event: HistoryEvent | undefined): Promise<Delivery> | null {
-    const overtaken = this.#overtakenScope(event);
-    if (overtaken !== null) {
-      return this.#deliver(overtaken.scope, overtaken.boundary);
-    }
-    if (event === undefined || this.#routes === undefined || this.#completion !== null || this.#unsentSteps().length > 0 || !this.#endsWait(event)) {
-      return null;
-    }
-    const boundary = this.#heldRunBoundary() ?? this.#overtakenRunBoundary();
-    if (boundary === null || !this.#ends(boundary, event)) {
-      return null;
-    }
-    // History may have the delivery already, behind the outcome that it overtakes.
-    const delivered = this.#history.slice(this.#cursor).some(({ event_type: type }) => type === 'CooperativeCancellationDelivered');
-    return delivered ? null : this.#deliver(this.rootScope, boundary);
-  }
-
   /**
-   * The wait that still has to see the run's cancellation although its outcome
-   * is next in history: the request came first, and no task has gone on from
-   * the outcome. If the workflow took the outcome and had no further step, it
-   * would never learn of the cancellation.
-   *
-   * The same goes for a step that started after a scope had seen its
-   * cancellation: that is a cleanup in a shield, and what it achieved counts.
+   * Whether the wait began after a scope had seen the run's cancellation. That
+   * is a cleanup in a shield, and what it achieved counts.
    */
-  #overtakenRunBoundary(): Boundary | null {
-    if (!this.#runCancellationWaits() || this.#history.slice(this.#cursor + 1).some((later) => this.#isRecord(later))) {
-      return null;
-    }
-    const boundary = this.#boundary(this.rootScope, false);
-    if (boundary === null) {
-      return null;
-    }
+  #cleansUp(boundary: Boundary): boolean {
     const before = this.#history.slice(0, this.#cursor);
     const requested = before.findLastIndex(({ event_type: type }) => type === 'CooperativeCancellationRequested');
     const scopeSaw = before.findIndex(({ event_type: type }, index) => index > requested && type === 'CancellationScopeDelivered');
     const sequences = boundaryOps(boundary).map((op) => op.seq);
-    const cleansUp = scopeSaw !== -1 && before.slice(scopeSaw + 1).some((event) => this.#isRecord(event) && sequences.includes(event.payload['sequence'] as number));
-    return cleansUp ? null : boundary;
+    return scopeSaw !== -1 && before.slice(scopeSaw + 1).some((event) => this.#isRecord(event) && sequences.includes(event.payload['sequence'] as number));
   }
 
   /**
