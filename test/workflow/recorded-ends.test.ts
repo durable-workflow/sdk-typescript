@@ -47,6 +47,23 @@ describe('A replay of a run that has ended', () => {
     });
   }
 
+  for (const file of ['complete', 'fail', 'continue'] as const) {
+    for (const [what, step] of [
+      ['a wait for a condition that already holds', (ctx: WorkflowContext) => ctx.condition('ready', () => true)],
+      ['a side effect', (ctx: WorkflowContext) => ctx.sideEffect(() => 1)],
+      ['a search attribute', (ctx: WorkflowContext) => ctx.upsertSearchAttributes({ Stage: 'done' })],
+    ] as const) {
+      test(`${file}: ${what} before the same end is reported`, async () => {
+        assert.equal((await run(file, async (ctx) => { await step(ctx); return recorded[file](ctx); })).outcome, 'nondeterminism');
+      });
+    }
+
+    test(`${file}: a new patch takes the old code`, async () => {
+      const now: End = async (ctx) => { if (await ctx.patched('later')) await ctx.sleep(5_000); return recorded[file](ctx); };
+      assert.notEqual((await run(file, now)).outcome, 'nondeterminism');
+    });
+  }
+
   test('a result that the Server stores outside the history is named, and fits', async () => {
     const reference = { schema: 'durable-workflow.v2.runtime-external-payload-reference.v1', reference_id: `ep_${'0'.repeat(26)}`, codec: 'avro', size_bytes: 5, sha256: '0'.repeat(64) };
     const history = [
