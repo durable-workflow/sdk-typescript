@@ -121,8 +121,8 @@ export function logLeftOutDetails({ logger }: Pick<WorkerContext, 'logger'>, act
   return (reason) => logger.warn?.("the details of an activity's failure can't be sent; it is reported without them", { activityType, error: reason.message });
 }
 
-/** The attempt a settled local activity ends as: its encoded result, or a failure. A result may have `limit` bytes, as an ordinary activity's. */
-export function settledLocalAttempt(settled: Settled, limit: number, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: Error) => void): LocalAttempt {
+/** The attempt a settled local activity ends as: its encoded result, or a failure. */
+export function settledLocalAttempt(settled: Settled, overflow: boolean, heartbeats: LocalActivityHeartbeatReport[], leftOut?: (reason: Error) => void): LocalAttempt {
   if (overflow) {
     return { kind: 'failed', failure: { type: 'LocalActivityHeartbeatLimit', message: `local activity exceeded ${MAX_LOCAL_HEARTBEATS} heartbeat reports`, non_retryable: true }, heartbeats };
   }
@@ -130,12 +130,7 @@ export function settledLocalAttempt(settled: Settled, limit: number, overflow: b
     return { kind: 'failed', failure: failureReport(settled.error, 'TypeScriptActivityFailure', leftOut), heartbeats };
   }
   try {
-    const result = toEnvelope(settled.value === undefined ? null : settled.value);
-    const bytes = result.blob.length;
-    if (bytes > limit) {
-      return { kind: 'failed', failure: resultTooLarge(`the activity's encoded result of ${bytes} bytes is larger than the Server's limit of ${limit}`), heartbeats };
-    }
-    return { kind: 'completed', result, heartbeats };
+    return { kind: 'completed', result: toEnvelope(settled.value === undefined ? null : settled.value), heartbeats };
   } catch (error) {
     if (error instanceof CodecError) {
       return { kind: 'failed', failure: { type: 'ActivityCodecError', message: error.message, non_retryable: true, kind: 'malformed_output' }, heartbeats };

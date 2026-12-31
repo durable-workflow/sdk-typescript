@@ -37,6 +37,11 @@ export interface WorkerContext {
   rejections(): RejectionScope | null;
 }
 
+/** Why the Server doesn't take `payload`, or null. A policy that can't be read is asked for again, like a storage that can't be reached. */
+export function payloadRefused({ claims, payloads }: WorkerContext, payload: unknown): Promise<string | null> {
+  return claims.deliver('read the payload limits', performance.now() + PAYLOAD_RETRY_MS, {}, () => payloads.refusal(payload));
+}
+
 /** Replaces the external payloads in the named task fields with the inline envelopes they stand for. */
 export async function resolvePayloads<T extends object>({ claims, payloads }: WorkerContext, task: T, fields: readonly (keyof T & string)[]): Promise<void> {
   for (const field of fields) {

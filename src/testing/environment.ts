@@ -4,8 +4,8 @@
 import { type CleanupFailure, closedMessage, WorkflowClosedError, WorkflowFailedError, WorkflowQueryFailedError, WorkflowUpdateFailedError } from '../client/client.ts';
 import { decodeArguments, encodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
 import { type ActivityContext, type ActivityFunction, ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable, type ActivityImplementation, ActivityStopped, type HeartbeatOptions, NoWorkerSessionError } from '../worker/activity.ts';
-import { DEFAULT_REQUEST_BYTES } from '../transport/external-payload.ts';
-import { heartbeatReport, type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
+import { DEFAULT_LIMITS, payloadRefusal } from '../transport/external-payload.ts';
+import { heartbeatReport, type LocalAttempt, localBackoff, localFailure, type LocalFailure, localRetries, recordLocalFailure, resultTooLarge, type Settled, settleActivity, settledLocalAttempt, terminalLocalReport } from '../worker/attempts.ts';
 import { toWireCommand } from '../worker/wire.ts';
 import { CAUSE_LIMITS, failureCauses, failureReport } from '../failure.ts';
 import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../workflow/engine.ts';
@@ -1045,7 +1045,7 @@ export class WorkflowTestEnvironment {
       }
       const report = (): void => {
         if (current()) {
-          const attempt = settledLocalAttempt(settled, DEFAULT_REQUEST_BYTES, false, []);
+          const attempt = endedAttempt(settled);
           const causes = !settled.ok && attempt.kind === 'failed' ? failureCauses(settled.error, CAUSE_LIMITS) : [];
           this.#attemptEnded(run, sequence, execution, causes.length === 0 || attempt.kind !== 'failed' ? attempt : { ...attempt, failure: { ...attempt.failure, causes } }, null);
         }
@@ -1183,7 +1183,7 @@ export class WorkflowTestEnvironment {
       }),
       signal,
       heartbeat: async (progress = {}) => {
-        const { details } = signal.aborted ? {} : (heartbeatReport(progress, DEFAULT_REQUEST_BYTES) as HeartbeatOptions);
+        const { details } = signal.aborted ? {} : (heartbeatReport(progress, DEFAULT_LIMITS.requestBytes) as HeartbeatOptions);
         if (execution !== null && details !== undefined) {
           execution.heartbeat = { details, at: new Date(this.#now).toISOString() };
         }
@@ -1219,7 +1219,7 @@ export class WorkflowTestEnvironment {
       } else {
         const settled = await settleActivity(() => activity.run(context, ...decodeArguments(encoded)));
         this.#now += activity.takes * 1000;
-        attempt = settledLocalAttempt(settled, DEFAULT_REQUEST_BYTES, false, []);
+        attempt = endedAttempt(settled);
       }
       const report: LocalActivityAttemptReport = { attempt_number: number, outcome: 'completed', heartbeats: attempt.heartbeats };
       attempts.push(report);
@@ -1552,9 +1552,16 @@ function later(from: number, seconds: unknown): number | undefined {
   return typeof seconds === 'number' ? from + seconds * 1000 : undefined;
 }
 
+/** How an attempt ended, on a Server without external payload storage. */
+function endedAttempt(settled: Settled): LocalAttempt {
+  const attempt = settledLocalAttempt(settled, false, []);
+  const refusal = attempt.kind === 'completed' ? payloadRefusal(attempt.result, DEFAULT_LIMITS) : null;
+  return refusal === null ? attempt : { kind: 'failed', failure: resultTooLarge(refusal), heartbeats: [] };
+}
+
 /** What a mocked child workflow or service operation comes to. */
 function mockOutcome(settled: Awaited<ReturnType<typeof settleActivity>>): Outcome {
-  const attempt = settledLocalAttempt(settled, Number.POSITIVE_INFINITY, false, []);
+  const attempt = settledLocalAttempt(settled, false, []);
   if (attempt.kind === 'completed') {
     return { status: 'completed', result: attempt.result };
   }

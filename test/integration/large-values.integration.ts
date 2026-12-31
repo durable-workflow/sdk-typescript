@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { ActivityFailure, ApplicationFailure, defineActivity, defineSignal, defineUpdate, defineWorkflow, implementActivity, type WorkflowContext } from '../../src/index.ts';
+import { ActivityFailure, ApplicationFailure, defineActivity, defineSignal, defineUpdate, defineWorkflow, implementActivity, toEnvelope, type WorkflowContext } from '../../src/index.ts';
 import { client, eventTypes, eventually, history, skip, unique, withWorker } from './support.ts';
 
 /** Its payload has 4 MB, twice the limit. */
@@ -12,10 +12,13 @@ const LARGE = 3_000_000;
 const text = (size: number): string => 'x'.repeat(size);
 let size = LARGE;
 let ran = 0;
+/** The lengths of what `weigh` got. */
+const weighed: number[] = [];
 
 const make = defineActivity<[], string>('it.large.make');
 const count = defineActivity<[], number>('it.large.count');
 const measure = defineActivity<[string], number>('it.large.measure');
+const weigh = defineActivity<[string], number>('it.large.weigh');
 const beat = defineActivity<[times: number, size: number], string>('it.large.beat');
 const fail = defineActivity<[], string>('it.large.fail');
 const ask = defineUpdate<[], string>('it.large.ask');
@@ -30,6 +33,10 @@ const activities = [
   }),
   implementActivity(count, async () => ++ran),
   implementActivity(measure, async (_ctx, value) => value.length),
+  implementActivity(weigh, async (_ctx, value) => {
+    weighed.push(value.length);
+    return value.length;
+  }),
   implementActivity(beat, async (ctx, times, bytes) => {
     ran++;
     for (let index = 0; index < times; index++) {
@@ -57,6 +64,9 @@ const failures: Record<string, readonly [type: string, run: (ctx: WorkflowContex
 /** What only the workflow's code can correct. */
 const steps: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown> | null> = {
   'the arguments of an activity': (ctx) => ctx.activity(measure, text(size)),
+  'the arguments of a local activity': async (ctx) => {
+    await ctx.localActivity(weigh, text(size));
+  },
   'the arguments of a child': (ctx) => ctx.child(child, { args: [text(size)] }),
   'a signal to another run': (ctx) => ctx.signalExternalWorkflow(`${ctx.workflowId}-listener`, tell, text(size)),
   'a side effect': (ctx) => ctx.sideEffect(() => text(size)),
@@ -85,6 +95,8 @@ const answering = defineWorkflow('it.large.answering', async (ctx) => {
     asked++;
     return text(size);
   });
+  await ctx.waitForSignal(go);
+  await ctx.localActivity(count);
   await ctx.waitForSignal(go);
   return asked;
 }, { signals: [go], updates: [ask] });
@@ -116,24 +128,40 @@ describe('a value that is too large for the Server', { skip }, () => {
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
         assert.ok(!eventTypes(await history(taskQueue, String(handle.runId))).includes('WorkflowFailed'));
+        assert.deepEqual(weighed, []);
         size = 10;
         assert.equal(await handle.result({ timeoutMs: 30_000 }), name === "the workflow's result" ? text(10) : 'done');
         assert.equal(ran, 1);
+        assert.deepEqual(weighed.splice(0), name === 'the arguments of a local activity' ? [10] : []);
       });
     });
   }
 
-  test('the answer to an update fails the update, and the run goes on', { timeout: 60_000 }, async () => {
+  test('an answer to an update of more than 262,144 encoded bytes fails the update, and the run goes on', { timeout: 60_000 }, async () => {
     const taskQueue = unique('large');
-    size = LARGE;
-    await withWorker({ taskQueue, workflows, activities, stickyCacheSize: 0 }, async () => {
-      const handle = await client().start(answering, { workflowId: taskQueue, taskQueue });
-      await eventually(async () => (eventTypes(await history(taskQueue, String(handle.runId))).includes('SignalWaitOpened') ? true : undefined));
-      await assert.rejects(handle.update(ask, []), /the update's answer is too large: 4\d{6} bytes are more than the Server's limit of 2097152/);
+    ran = 0;
+    const options = { taskQueue, workflows, activities, stickyCacheSize: 0 };
+    const handle = await client().start(answering, { workflowId: taskQueue, taskQueue });
+    const waits = async (count: number) => ((await opened()) === count ? true : undefined);
+    const opened = async () => eventTypes(await history(taskQueue, String(handle.runId))).filter((type) => type === 'SignalWaitOpened').length;
+    await withWorker(options, async () => {
+      await eventually(() => waits(1));
+      size = 196_594;
+      assert.equal(toEnvelope(text(size)).blob.length, 262_144);
+      assert.equal(await handle.update(ask, []), text(size));
+    });
+    // The next task runs a local activity, too: both arrive while no worker runs.
+    size++;
+    await handle.signal(go);
+    const answer = assert.rejects(handle.update(ask, []), /the update's encoded answer of 262148 bytes is larger than the Server's limit of 262144/);
+    await eventually(async () => (eventTypes(await history(taskQueue, String(handle.runId))).filter((type) => type === 'UpdateAccepted').length === 2 ? true : undefined));
+    await withWorker(options, async () => {
+      await answer;
       size = 10;
       assert.equal(await handle.update(ask, []), text(10));
       await handle.signal(go);
-      assert.equal(await handle.result({ timeoutMs: 30_000 }), 2);
+      assert.equal(await handle.result({ timeoutMs: 30_000 }), 3);
+      assert.equal(ran, 1);
     });
   });
 });

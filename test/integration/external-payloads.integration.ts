@@ -162,6 +162,76 @@ describe('external payloads against a real Native Server', { skip }, () => {
     assert.deepEqual(replayed.steps, [], 'replaying the recorded history sends nothing new');
   });
 
+  test('a local activity with arguments and a result over the request limit runs once', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-local');
+    let ran = 0;
+    const twice = implementActivity(echo, async (_ctx, text) => {
+      ran++;
+      return `${text}${text}`;
+    });
+    const local = defineWorkflow('it.ext.local', async (ctx, length: number) => {
+      const echoed = await ctx.localActivity(echo, 'x'.repeat(length));
+      await ctx.sleep(1);
+      return echoed.length;
+    });
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [local], activities: [twice], stickyCacheSize: 0 }, async () => {
+      const handle = await namespaced().start(local, { workflowId: unique('ext-local'), taskQueue, args: [3 * 1024 * 1024] });
+      assert.equal(await handle.result({ signal: AbortSignal.timeout(20_000) }), 6 * 1024 * 1024);
+      const events = (await handle.history()) as unknown as HistoryEvent[];
+      for (const type of ['ActivityScheduled', 'ActivityCompleted']) {
+        assert.ok(externalIn(events.find((event) => event.event_type === type)?.payload) >= 1, type);
+      }
+    });
+    assert.equal(ran, 1);
+  });
+
+  test("a local activity's result goes by reference before a cancellation scope, and out of one", async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-scope');
+    let ran = 0;
+    const make = implementActivity(echo, async (_ctx, text) => {
+      ran++;
+      return big(text, 3 * 1024 * 1024);
+    });
+    const scoped = defineWorkflow('it.ext.scoped', async (ctx) => {
+      const before = await ctx.localActivity(echo, 'before');
+      const inside = await ctx.cancellationScope(async (scope) => {
+        await scope.sleep(1);
+        return await ctx.localActivity(echo, 'inside');
+      });
+      await ctx.sleep(1);
+      return [before.length, inside.length];
+    });
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [scoped], activities: [make], stickyCacheSize: 0 }, async () => {
+      const handle = await namespaced().start(scoped, { workflowId: unique('ext-scope'), taskQueue });
+      assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [3145735, 3145735]);
+    });
+    assert.equal(ran, 2);
+  });
+
+  test('the arguments of a child and of the next run stay inline, because the Server takes no reference there', async (t) => {
+    if (available !== false) {
+      t.skip(available);
+      return;
+    }
+    const taskQueue = unique('ts-it-ext-inline');
+    const child = defineWorkflow('it.ext.child', async (_ctx, text: string) => text.length);
+    const parent = defineWorkflow('it.ext.parent', async (ctx, text: string | null) =>
+      text === null ? ctx.continueAsNew([big('next')]) : [text.length, await ctx.child(child, { args: [text] })],
+    );
+    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [parent, child], stickyCacheSize: 0 }, async () => {
+      const handle = await namespaced().start(parent, { workflowId: unique('ext-inline'), taskQueue, args: [null] });
+      assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [4101, 4101]);
+    });
+  });
+
   test('activity arguments and results over the request limit need no option', async (t) => {
     if (available !== false) {
       t.skip(available);

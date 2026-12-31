@@ -3,6 +3,7 @@
 
 import { CodecError } from '../codec/errors.ts';
 import { utf8Length } from '../failure.ts';
+import { ExternalPayloadError } from '../transport/external-payload.ts';
 import { decodeArguments, encodeArguments } from '../transport/payload.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
 import {
@@ -24,12 +25,13 @@ import {
   logLeftOutDetails,
   MAX_LOCAL_HEARTBEATS,
   recordLocalFailure,
+  resultTooLarge,
   runAttempt,
   settleActivity,
   settledLocalAttempt,
   terminalLocalReport,
 } from './attempts.ts';
-import type { WorkerContext } from './context.ts';
+import { payloadRefused, type WorkerContext } from './context.ts';
 import { sha256Hex } from './digest.ts';
 import { sleep } from './sleep.ts';
 
@@ -265,8 +267,21 @@ export class LocalActivities {
     if (kept === undefined) {
       this.#keep(task, request, call, report);
     }
+    const sent = await this.#sendable(report);
     await claim.renew();
-    return report;
+    return sent;
+  }
+
+  /** The report as the Server takes it: failed for good if its result is too large. The result is kept, for a storage that is set up meanwhile. */
+  async #sendable(report: LocalActivityReport): Promise<LocalActivityReport> {
+    const refusal = report.outcome === 'completed' ? await payloadRefused(this.#worker, report.result) : null;
+    if (refusal === null) {
+      return report;
+    }
+    const failed = localFailure({ kind: 'failed', failure: resultTooLarge(refusal), heartbeats: [] }, undefined);
+    const last = { ...(report.attempts.at(-1) as LocalActivityAttemptReport) };
+    recordLocalFailure(last, failed);
+    return terminalLocalReport('failed', [...report.attempts.slice(0, -1), last], failed);
   }
 
   /** Keeps how a local activity ended until its workflow task has recorded it. */
@@ -301,12 +316,17 @@ export class LocalActivities {
       );
     }
     const encoded = encodeArguments(request.arguments);
+    // The task would fail with them anyway, but only after the activity had run.
+    const refusal = await payloadRefused(this.#worker, encoded);
+    if (refusal !== null) {
+      throw new ExternalPayloadError(`send the arguments of local activity ${request.activity_type}`, 'payload_too_large', refusal);
+    }
     const policy = request.retry_policy;
     const maxAttempts = Math.max(1, policy?.max_attempts ?? 1);
     const total = request.schedule_to_close_timeout === undefined ? null : Date.now() + request.schedule_to_close_timeout * 1000;
     const attempts: LocalActivityAttemptReport[] = [];
-    const { requestBytes, completionBytes } = this.#worker.payloads.limits;
-    const budget: HeartbeatBudget = { reports: MAX_LOCAL_HEARTBEATS, bytes: completionBytes / 2 };
+    const { limits } = this.#worker.payloads;
+    const budget: HeartbeatBudget = { reports: MAX_LOCAL_HEARTBEATS, bytes: limits.completionBytes / 2 };
     for (let number = 1; ; number++) {
       if (this.#worker.graceOver()) {
         throw new LocalClaimLost('the worker is shutting down');
@@ -324,7 +344,7 @@ export class LocalActivities {
       const attempt: LocalAttempt | null =
         total !== null && startedAt >= total
           ? { kind: 'timed_out', timeoutKind: 'schedule_to_close', heartbeats: [] }
-          : await this.#attempt(task, request, implementation, encoded, number, attemptId, total, budget, requestBytes, claim);
+          : await this.#attempt(task, request, implementation, encoded, number, attemptId, total, budget, limits.requestBytes, claim);
       if (attempt === null) {
         return null;
       }
@@ -432,7 +452,7 @@ export class LocalActivities {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
-          return settledLocalAttempt(outcome.value, limit, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
+          return settledLocalAttempt(outcome.value, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
         if (shutdown.signal.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');
