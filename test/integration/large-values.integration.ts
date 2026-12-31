@@ -73,6 +73,30 @@ const steps: Record<string, (ctx: WorkflowContext) => PromiseLike<unknown> | nul
   "the workflow's result": () => null,
 };
 
+/** What fits only if the worker has finished local activities recorded in between. */
+const together: Record<string, readonly [runs: number, run: (ctx: WorkflowContext) => Promise<void>]> = {
+  '20 results of local activities': [20, async (ctx) => {
+    for (let index = 0; index < 20; index++) {
+      await ctx.localActivity(make);
+    }
+  }],
+  'the heartbeats of four local activities': [4, async (ctx) => {
+    for (let index = 0; index < 4; index++) {
+      await ctx.localActivity(beat, 11, 1_400_000);
+    }
+  }],
+  'two results before a cancellation scope': [2, async (ctx) => {
+    await ctx.localActivity(make);
+    await ctx.localActivity(make);
+    await ctx.cancellationScope((scope) => scope.activity(measure, 'a'));
+  }],
+};
+
+const many = defineWorkflow('it.large.many', async (ctx, name: string) => {
+  await (together[name] as (typeof together)[string])[1](ctx);
+  await ctx.sleep(1);
+  return 'done';
+});
 const failing = defineWorkflow('it.large.failing', async (ctx, name: string) => {
   try {
     await (failures[name] as (typeof failures)[string])[1](ctx);
@@ -106,7 +130,7 @@ const answering = defineWorkflow('it.large.answering', async (ctx) => {
   await ctx.waitForSignal(go);
   return asked;
 }, { signals: [go], updates: [ask] });
-const workflows = [failing, correctable, ahead, listener, answering, child];
+const workflows = [many, failing, correctable, ahead, listener, answering, child];
 
 describe('a value that is too large for the Server', { skip }, () => {
   for (const [name, [type]] of Object.entries(failures)) {
@@ -139,6 +163,19 @@ describe('a value that is too large for the Server', { skip }, () => {
         assert.equal(await handle.result({ timeoutMs: 30_000 }), name === "the workflow's result" ? text(10) : 'done');
         assert.equal(ran, 1);
         assert.deepEqual(weighed.splice(0), name === 'the arguments of a local activity' ? [10] : []);
+      });
+    });
+  }
+
+  for (const [name, [runs]] of Object.entries(together)) {
+    test(`${name} fit into one task`, { timeout: 60_000 }, async () => {
+      const taskQueue = unique('large');
+      // Each result has 1.87 MB encoded, a little less than the limit.
+      [ran, size] = [0, 1_400_000];
+      await withWorker({ taskQueue, workflows, activities, stickyCacheSize: 0 }, async () => {
+        const handle = await client().start(many, { workflowId: taskQueue, taskQueue, args: [name] });
+        assert.equal(await handle.result({ timeoutMs: 40_000 }), 'done');
+        assert.equal(ran, runs);
       });
     });
   }

@@ -5170,6 +5170,9 @@ class RunCore {
       this.#outbox = this.#outbox.filter((entry, index) => index <= last || isAnswer(entry));
       return false;
     }
+    if (report.record_now === true) {
+      await this.#recordNow(this.#outbox.slice(0, this.#outbox.findIndex((entry) => entry.sequence === sequence) + 1));
+    }
     this.#settleLocal(slot, ...localEnd(fields));
     return true;
   }

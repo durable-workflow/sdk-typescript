@@ -217,6 +217,13 @@ interface LocalTask {
   readonly workflow_type: string;
 }
 
+/** How a local activity ended, for the call it answers, and how much of a completion both take. */
+interface KeptOutcome {
+  readonly call: string;
+  readonly report: LocalActivityReport;
+  readonly bytes: number;
+}
+
 /** Runs the local activities of a worker's workflow tasks. */
 export class LocalActivities {
   readonly #worker: WorkerContext;
@@ -226,7 +233,7 @@ export class LocalActivities {
    * external storage refuses a value of a step before the activity. The next
    * try would then run the activity again.
    */
-  readonly #outcomes = new Map<string, Map<number, { readonly call: string; readonly report: LocalActivityReport }>>();
+  readonly #outcomes = new Map<string, Map<number, KeptOutcome>>();
 
   constructor(worker: WorkerContext) {
     this.#worker = worker;
@@ -260,7 +267,8 @@ export class LocalActivities {
     }
     const sent = await this.#sendable(report);
     await claim.renew();
-    return sent;
+    const waiting = [...(this.#outcomes.get(task.run_id)?.values() ?? [])].reduce((sum, { bytes }) => sum + bytes, 0);
+    return waiting > this.#worker.payloads.limits.requestBytes ? { ...sent, record_now: true } : sent;
   }
 
   /** The report as the Server takes it: failed for good if its result is too large. The result is kept, for a storage that is set up meanwhile. */
@@ -277,8 +285,8 @@ export class LocalActivities {
 
   /** Keeps how a local activity ended until its workflow task has recorded it. */
   #keep(task: LocalTask, request: LocalActivityRequest, call: string, report: LocalActivityReport): void {
-    const outcomes = this.#outcomes.get(task.run_id) ?? new Map<number, { call: string; report: LocalActivityReport }>();
-    outcomes.set(request.sequence, { call, report });
+    const outcomes = this.#outcomes.get(task.run_id) ?? new Map<number, KeptOutcome>();
+    outcomes.set(request.sequence, { call, report, bytes: call.length + utf8Length(JSON.stringify(report)) });
     this.#outcomes.delete(task.run_id);
     this.#outcomes.set(task.run_id, outcomes);
     const oldest = this.#outcomes.size > MAX_KEPT_LOCAL_RUNS ? this.#outcomes.keys().next().value : undefined;

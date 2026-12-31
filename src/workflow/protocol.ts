@@ -242,6 +242,8 @@ export interface LocalActivityReport {
   failure_details?: unknown;
   /** The run was cancelled while the activity ran. The task ends behind this outcome, and the next one delivers the cancellation. */
   cancelled?: boolean;
+  /** The Server should record it before the task goes on, because the task's completion would become too large. */
+  record_now?: boolean;
 }
 
 /**

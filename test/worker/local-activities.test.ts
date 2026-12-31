@@ -69,6 +69,34 @@ describe('local activity registration', () => {
 });
 
 describe('local activities in workflow tasks', () => {
+  test('has finished local activities recorded in between when they grow too large for one completion', async () => {
+    const server = new FakeServer();
+    server.handlers.set('/cancellation-scopes/checkpoint', (body) => ({
+      status: 200,
+      body: { checkpointed: true, next_sequence: Number(body['start_sequence']) + (body['commands'] as unknown[]).length },
+    }));
+    const ran: string[] = [];
+    // Encoded, a result has 0.93 MB: two are below the 2 MB of one request, three aren't.
+    const implementation = implementActivity(charge, async (_ctx, name) => {
+      ran.push(name);
+      return 'x'.repeat(700_000);
+    });
+    const definition = defineWorkflow('test.local.many', async (ctx) => {
+      for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) {
+        await ctx.localActivity(charge, name);
+      }
+      return 'done';
+    });
+    server.workflowTasks.push(startTask('r1', 'test.local.many'));
+    await running(worker(server, { workflows: [definition], activities: [implementation] }), async () => {
+      const [completion] = await server.until('/complete');
+      const checkpoints = server.calls('/cancellation-scopes/checkpoint');
+      assert.deepEqual(checkpoints.map(({ body }) => [body['start_sequence'], commandsOf(body).length]), [[1, 3], [4, 3]]);
+      assert.deepEqual(commandsOf(completion?.body).map(({ type }) => type), ['record_local_activity', 'complete_workflow']);
+      assert.deepEqual(ran, ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+    });
+  });
+
   test('runs the attempt in the task, renews the lease and sends record_local_activity with the result', async () => {
     const server = new FakeServer();
     let seen: ActivityInfo | undefined;
