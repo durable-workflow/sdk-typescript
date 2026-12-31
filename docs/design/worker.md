@@ -578,8 +578,9 @@ worker:
 
 **Many or large steps.** All steps of a task go to the Server in one
 completion, of at most 32 MiB. When those that the Server hasn't recorded add up
-to more than its limit for one request (2 MiB), the worker has them recorded
-through `cancellation-scopes/checkpoint` before the next local activity starts.
+to more than its limit for one request (2 MiB), or to more than 1,000 events of
+history, the worker has them recorded through `cancellation-scopes/checkpoint`
+before the next local activity starts. One completion may write 5,000 events.
 That always fits: at most 2 MiB wait, and one activity adds at most 2 MiB of
 arguments, 2 MiB of result and 16 MiB of heartbeats. If a value among them needs
 external storage and the storage is away, the task fails, only the local
