@@ -35,8 +35,8 @@ import { sha256Hex } from './digest.ts';
 import { sleep } from './sleep.ts';
 import { checkSteps, offloadSteps } from './wire.ts';
 
-/** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
-const LOCAL_LEASE_RENEWAL_MS = 1_000;
+/** How often a worker renews a workflow task's lease while it runs local activities, as the Go and Rust SDKs do. */
+export const LOCAL_LEASE_RENEWAL_MS = 1_000;
 /** How long before its lease ends a local activity stops when the Server gives no answer to a renewal. */
 export const LOCAL_LEASE_MARGIN_MS = 1_000;
 /** For how many runs the worker keeps outcomes of local activities that the Server hasn't recorded yet. */
@@ -59,6 +59,8 @@ export class LocalClaimLost extends Error {
 export interface LocalClaim {
   /** Renews the lease, and notes when the run was cancelled. Throws when the claim is over. */
   readonly renew: () => Promise<void>;
+  /** The same before and after a local activity, but at most once a second: many short ones don't cost two requests each. */
+  readonly renewIfDue: () => Promise<void>;
   /** The run was cancelled after this task was handed out. */
   cancelled: boolean;
   /** Whether that stops the activity. In a shield it doesn't. */
@@ -272,7 +274,7 @@ export class LocalActivities {
       this.#keep(task, request, call, report);
     }
     const sent = await this.#sendable(report);
-    await claim.renew();
+    await claim.renewIfDue();
     return stored === encoded ? sent : { ...sent, arguments: stored };
   }
 
@@ -341,7 +343,7 @@ export class LocalActivities {
     const budget: HeartbeatBudget = { reports: MAX_LOCAL_HEARTBEATS, bytes: limits.completionBytes / 2 };
     for (let number = 1; ; number++) {
       const attemptId = await localAttemptId(task.task_id, task.workflow_task_attempt, request.sequence, number);
-      await claim.renew();
+      await claim.renewIfDue();
       if (performance.now() >= this.#worker.claims.ends(task)) {
         // This process stood still, and another worker may have the task by now. The Server knows.
         await claim.renew();
