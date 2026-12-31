@@ -56,16 +56,14 @@ describe('external payload references', () => {
     assert.throws(() => fromEnvelope({ codec: 'avro', external_payload: valid }), /resolve it before decoding/);
   });
 
-  test('the policy reads the namespace storage, limits and transport routes', () => {
+  test('the policy reads the namespace storage and the limits', () => {
     const storage = new ExternalStorage();
     const policy = payloadPolicy(storage.info(), 'DEFAULT', 0);
     assert.equal(policy.available, true);
-    assert.equal(policy.fetchable, true);
-    assert.equal(policy.uploadable, true);
     assert.equal(policy.threshold, 1024);
     assert.equal(policy.requestBytes, 2 * 1024 * 1024);
     assert.equal(policy.maxBytes, 67108864);
-    assert.deepEqual(policy.completion, { maxBytes: 67108864, maxSlots: 128 });
+    assert.equal(policy.timeoutMs, 30_000);
     assert.equal(payloadPolicy(storage.info(), 'other', 0).available, false);
     storage.configured = false;
     storage.status = 'unconfigured';
@@ -74,7 +72,7 @@ describe('external payload references', () => {
     assert.equal(unconfigured.available, false);
     assert.equal(unconfigured.configured, false);
     assert.equal(unconfigured.threshold, 2 * 1024 * 1024);
-    assert.equal(payloadPolicy({}, 'default', 0).fetchable, false);
+    assert.equal(payloadPolicy({}, 'default', 0).available, false);
   });
 });
 
@@ -149,15 +147,6 @@ describe('fetching external payloads', () => {
     const wrongCodec = { codec: 'avro-json', external_payload: missing.external_payload };
     await rejectsWith(payloads.resolve(wrongCodec), 'external_payload_unsupported');
     assert.equal(storage.fetches.length, 1);
-  });
-
-  test('a Server without a usable fetch route is refused with external_payload_unsupported', async () => {
-    const storage = new ExternalStorage();
-    const info = storage.info();
-    storage.info = () => ({ ...info, worker_protocol: { server_capabilities: {} }, namespace: { name: 'default', exists: true } });
-    const { payloads } = setup({}, storage);
-    const envelope = new ExternalStorage().store(encodePayload(1));
-    await rejectsWith(payloads.resolve(envelope), 'external_payload_unsupported');
   });
 
   test('the policy is read once a minute', async () => {
@@ -282,13 +271,7 @@ describe('storing external payloads', () => {
     assert.equal(tight.storage.uploads.length, 0);
 
     const capped = setup();
-    const info = capped.storage.info.bind(capped.storage);
-    capped.storage.info = () => {
-      const answer = info();
-      const storageBlock = (answer['namespace'] as Record<string, Record<string, Record<string, unknown>>>)['external_payload_storage']!;
-      storageBlock['transport'] = { ...storageBlock['transport'], limits: { max_payload_bytes: 100, request_timeout_seconds: 30 } };
-      return answer;
-    };
+    capped.storage.storageMaxBytes = 100;
     await rejectsWith(capped.payloads.offload({ input: toEnvelope([big]) }, [{ holder: { input: toEnvelope([big]) }, key: 'input' }], 'request', { kind: 'client' }), 'external_payload_oversized');
   });
 

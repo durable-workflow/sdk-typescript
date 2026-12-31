@@ -21,33 +21,6 @@ type FetchFunction = (url: string, init: RequestInit) => Promise<Response>;
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
-export function transport(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    schema: 'durable-workflow.v2.runtime-external-payload-transport.v1',
-    version: 1,
-    reference_schema: REFERENCE_SCHEMA,
-    mode: 'authenticated_namespace_runtime',
-    upload: {
-      method: 'POST',
-      path: '/api/external-payloads/v1',
-      content_type: 'application/octet-stream',
-      completion_context: {
-        schema: 'durable-workflow.v2.payload-completion-context.v1',
-        prepared_schema: null,
-        scope_schema: null,
-        header: 'X-Durable-Workflow-Payload-Completion',
-        use: 'retry_draining_refusal_for_current_worker_completion_only',
-        max_bytes_per_lease: 67108864,
-        max_slots_per_lease: 128,
-        fenced_or_stale_admission: 'refuse',
-      },
-    },
-    fetch: { method: 'GET', path_template: '/api/external-payloads/v1/{referenceId}', content_type: 'application/octet-stream' },
-    limits: { max_payload_bytes: 67108864, request_timeout_seconds: 30 },
-    ...overrides,
-  };
-}
-
 export function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -84,10 +57,9 @@ export class ExternalStorage {
           enabled: this.configured,
           status: this.status,
           threshold_bytes: this.threshold,
-          transport: transport({ limits: { max_payload_bytes: this.storageMaxBytes, request_timeout_seconds: 30 } }),
         },
       },
-      worker_protocol: { server_capabilities: { runtime_external_payload_transport: transport() } },
+      worker_protocol: { server_capabilities: { runtime_external_payload_transport: { limits: { max_payload_bytes: this.storageMaxBytes, request_timeout_seconds: 30 } } } },
     };
   }
 

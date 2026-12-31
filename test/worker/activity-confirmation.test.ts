@@ -9,18 +9,10 @@ import { defineActivity, defineWorkflow, encodeArguments, implementActivity, Wor
 import { activityTask, FakeServer } from './fake-server.ts';
 
 const charge = defineActivity<[], string>('test.charge');
-const RESERVES = { activity_delivery_release_v1: { supported: true, version: 1, receipt_retention_seconds: 600 } };
 const inMs = (ms: number): string => new Date(Date.now() + ms).toISOString();
 
 type Answer = { status: number; body: unknown } | undefined;
 const refused = (reason: string, status = 409): Answer => ({ status, body: { reason, message: reason } });
-
-function reserving(capabilities: Record<string, unknown> = RESERVES): FakeServer {
-  const server = new FakeServer();
-  server.capabilities = capabilities;
-  server.handlers.set('/cluster/info', () => ({ status: 200, body: { worker_protocol: { server_capabilities: capabilities } } }));
-  return server;
-}
 
 const reserved = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
   ...activityTask({ id: 'x', type: 'test.charge', arguments: encodeArguments([]) }),
@@ -69,7 +61,7 @@ const settle = (ms = 100): Promise<void> => new Promise((resolve) => setTimeout(
 
 describe('An activity that the Server only reserved', () => {
   test('is confirmed before it runs', async () => {
-    const server = reserving();
+    const server = new FakeServer();
     server.activityTasks.push(reserved());
     server.handlers.set('/admit', (body) => granted(body));
     const { starts } = await during(server, async () => void (await server.until('/complete')));
@@ -83,7 +75,7 @@ describe('An activity that the Server only reserved', () => {
 
   for (const reason of ['stale_activity_delivery', 'activity_delivery_cancelled', 'stale_worker_registration', 'activity_deadline_expired']) {
     test(`doesn't run after ${reason}, and the worker goes on`, async () => {
-      const server = reserving();
+      const server = new FakeServer();
       server.activityTasks.push(reserved());
       server.handlers.set('/admit', () => refused(reason));
       const { starts, errors } = await during(server, async () => {
@@ -97,7 +89,7 @@ describe('An activity that the Server only reserved', () => {
   }
 
   test('is confirmed with the same request again when the answer got lost', async () => {
-    const server = reserving();
+    const server = new FakeServer();
     server.activityTasks.push(reserved());
     let asked = 0;
     server.handlers.set('/admit', (body) => {
@@ -115,7 +107,7 @@ describe('An activity that the Server only reserved', () => {
   });
 
   test("doesn't run when the worker stood still until the confirmed lease had ended", async () => {
-    const server = reserving();
+    const server = new FakeServer();
     server.activityTasks.push(reserved());
     server.handlers.set('/admit', (body) => granted(body, { lease_expires_at: inMs(300) }));
     const fetch: typeof server.fetch = async (url, init) => {
@@ -135,7 +127,7 @@ describe('An activity that the Server only reserved', () => {
   test("isn't asked for again once the reservation has ended", async (t) => {
     // The pauses are random: 125, 250 and 500 ms now, so the third request would come after the end.
     t.mock.method(Math, 'random', () => 0.5);
-    const server = reserving();
+    const server = new FakeServer();
     server.activityTasks.push(reserved({ lease_expires_at: inMs(300) }));
     server.handlers.set('/admit', () => refused('unavailable', 503));
     const { starts } = await during(server, () => settle(1500));
@@ -144,7 +136,7 @@ describe('An activity that the Server only reserved', () => {
   });
 
   test("doesn't run when the answer confirms something else", async () => {
-    const server = reserving();
+    const server = new FakeServer();
     server.activityTasks.push(reserved());
     server.handlers.set('/admit', (body) => granted(body, { activity_attempt_id: 'another' }));
     const { starts, errors } = await during(server, async () => {
@@ -156,7 +148,7 @@ describe('An activity that the Server only reserved', () => {
   });
 
   test('goes back at once when the worker is stopping', async () => {
-    const server = reserving();
+    const server = new FakeServer();
     let stop = (): void => undefined;
     // The worker stops in the moment in which its poll is answered.
     const fetch = async (url: string, init: RequestInit): Promise<Response> => {
@@ -181,22 +173,16 @@ describe('An activity that the Server only reserved', () => {
   });
 });
 
-describe('A Server that reserves no activities', () => {
-  for (const [name, capabilities] of Object.entries({
-    'without the contract': {},
-    'with another version of it': { ...RESERVES, activity_delivery_release_v1: { supported: true, version: 2 } },
-  })) {
-    test(`${name}: the worker doesn't ask for reservations, and runs what it gets`, async () => {
-      const server = reserving(capabilities);
-      server.activityTasks.push(activityTask({ id: 'x', type: 'test.charge', arguments: encodeArguments([]) }));
-      const { starts } = await during(server, async () => void (await server.until('/complete')));
-      assert.equal(offers(server), false);
-      assert.deepEqual([starts, server.calls('/admit').length], [1, 0]);
-    });
-  }
+describe('An activity that is not reserved', () => {
+  test('runs without being confirmed', async () => {
+    const server = new FakeServer();
+    server.activityTasks.push(activityTask({ id: 'x', type: 'test.charge', arguments: encodeArguments([]) }));
+    const { starts } = await during(server, async () => void (await server.until('/complete')));
+    assert.deepEqual([offers(server), starts, server.calls('/admit').length], [true, 1, 0]);
+  });
 
-  test('a worker without activities asks for none', async () => {
-    const server = reserving();
+  test('a worker without activities asks for no reservations', async () => {
+    const server = new FakeServer();
     await during(server, () => settle(), { activities: [], workflows: [defineWorkflow('test.empty', async () => 'done')] });
     assert.equal(offers(server), false);
   });
