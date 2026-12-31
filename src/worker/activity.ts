@@ -48,7 +48,8 @@ export interface HeartbeatOptions {
   unit?: string;
   /**
    * An object or array of progress details: texts, finite numbers, booleans,
-   * nulls, arrays and plain objects. The next attempt gets them back as they
+   * nulls, arrays and plain objects. They nest at most 16 levels, and the
+   * details themselves are the first. The next attempt gets them back as they
    * are, in {@link ActivityContext.lastHeartbeatCheckpoint}.
    */
   details?: Record<string, unknown> | unknown[];

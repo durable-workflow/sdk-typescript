@@ -4,8 +4,11 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { ActivityFailure, defineActivity, defineWorkflow, implementActivity, type HeartbeatOptions } from '../../src/index.ts';
+import { ActivityFailure, ApplicationFailure, defineActivity, defineWorkflow, implementActivity, type HeartbeatOptions } from '../../src/index.ts';
 import { client, history, skip, unique, withWorker } from './support.ts';
+
+/** `levels` lists around a null. */
+const nested = (levels: number): unknown => Array.from({ length: levels }).reduce((inner) => [inner], null);
 
 const itself: Record<string, unknown> = {};
 itself['me'] = itself;
@@ -18,7 +21,9 @@ const refused: Record<string, unknown> = {
   'a Map': new Map([['a', 1]]),
   bytes: new Uint8Array([1]),
   'an object that contains itself': itself,
-  '1,100 levels': Array.from({ length: 1_100 }).reduce((inner) => [inner], null),
+  // With the details themselves, 17 levels.
+  '16 levels': nested(16),
+  '1,100 levels': nested(1_100),
 };
 
 const beat = defineActivity<[], string>('it.heartbeat-values.beat');
@@ -29,7 +34,7 @@ const run = async (work: Parameters<typeof implementActivity<[], string>>[1], lo
     try {
       return await (local ? ctx.localActivity(beat) : ctx.activity(beat));
     } catch (error) {
-      return error instanceof ActivityFailure ? { type: error.failureType, message: error.message } : String(error);
+      return error instanceof ActivityFailure ? { type: error.failureType, message: error.message, details: error.details ?? null } : String(error);
     }
   });
   return withWorker({ taskQueue: id, workflows: [flow], activities: [implementActivity(beat, work)] }, async () => {
@@ -53,6 +58,24 @@ describe('the values of a heartbeat', { skip }, () => {
         assert.equal((result as { type: string }).type, 'ActivityCodecError', JSON.stringify(result));
         assert.equal(ran, 1);
         assert.ok(!events.includes('ActivityHeartbeatRecorded') && !events.includes('ActivityRetryScheduled'), events.join(' '));
+      });
+    }
+
+    test(`the deepest details of ${kind} are recorded`, { timeout: 40_000 }, async () => {
+      const { result, events } = await run(async (ctx) => {
+        await ctx.heartbeat({ message: 'm', current: 1, details: { at: nested(15) } });
+        return 'done';
+      }, local);
+      assert.equal(result, 'done');
+      assert.ok(events.includes('ActivityHeartbeatRecorded'), events.join(' '));
+    });
+
+    for (const [name, details, arrives] of [['30 levels', nested(30), true], ['a function', () => 1, false]] as const) {
+      test(`${kind} fails with ${name} in the details of its failure`, { timeout: 40_000 }, async () => {
+        const { result } = await run(() => Promise.reject(ApplicationFailure.nonRetryable('declined', 'Declined', details)), local);
+        const seen = result as { type: string; details: unknown };
+        assert.equal(seen.type, 'Declined');
+        assert.deepEqual(seen.details, arrives ? details : null);
       });
     }
 

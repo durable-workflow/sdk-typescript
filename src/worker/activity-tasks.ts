@@ -18,7 +18,7 @@ import {
   NoWorkerSessionError,
 } from './activity.ts';
 import { backoff, REGISTRATION_LOST, repeatDelay, unanswered, undelivered } from './answers.ts';
-import { heartbeatReport, runAttempt } from './attempts.ts';
+import { heartbeatReport, logLeftOutDetails, runAttempt } from './attempts.ts';
 import { leaseEnd, UNKNOWN_LEASE_MS } from './claims.ts';
 import { HEARTBEAT_TIMEOUT_MS, PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
 import type { SessionLeases } from './session-leases.ts';
@@ -456,7 +456,7 @@ export class ActivityTasks {
       this.#causesWarned = true;
       this.#worker.logger.warn?.('an activity failure has a FailureCause, but the Server takes none; failures are reported without their causes. Start the Server with DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true', { activityType: task.activity_type });
     }
-    await this.#fail(task, { ...failureReport(error, 'TypeScriptActivityFailure'), ...(causes.length === 0 ? {} : { causes }) }, error);
+    await this.#fail(task, { ...failureReport(error, 'TypeScriptActivityFailure', logLeftOutDetails(this.#worker, task.activity_type)), ...(causes.length === 0 ? {} : { causes }) }, error);
   }
 
   /** Completes the activity task with its encoded result, stored by reference when it is large. */

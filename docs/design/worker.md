@@ -708,7 +708,8 @@ The details are plain JSON, as from the Go, PHP and Python SDKs, never a
 payload envelope, so no codec or `longs` mode applies. Native records them as
 they are. `heartbeatReport` refuses what the next attempt wouldn't get back
 as it was: a value that the codec refuses, and a map, bytes, a `bigint` or an
-`avroDouble`, which JSON would change. `ctx.heartbeat()` then rejects before
+`avroDouble`, which JSON would change. It also refuses details that nest
+more than 16 levels, the limit in every SDK. `ctx.heartbeat()` then rejects before
 anything is sent, with a non-retryable `ActivityCodecError`. That also goes
 for a local activity and the test environment.
 

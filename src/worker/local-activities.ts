@@ -19,6 +19,7 @@ import {
   localBackoff,
   localFailure,
   localRetries,
+  logLeftOutDetails,
   MAX_LOCAL_HEARTBEATS,
   recordLocalFailure,
   runAttempt,
@@ -416,7 +417,7 @@ export class LocalActivities {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
-          return settledLocalAttempt(outcome.value, beats.overflow, close());
+          return settledLocalAttempt(outcome.value, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
         if (shutdown.signal.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');

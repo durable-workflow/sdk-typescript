@@ -25,7 +25,7 @@
 - **A heartbeat with a value that can't be sent fails the activity once.** With a `bigint` or an object
   that contains itself, an activity ran again and again, and with a local activity the run stood still.
   `NaN`, functions, dates, maps and bytes reached the next attempt as something else. Now
-  `ctx.heartbeat()` refuses them all with a non-retryable `ActivityCodecError`. An activity that catches
+  `ctx.heartbeat()` refuses them all, and details that nest more than 16 levels, with a non-retryable `ActivityCodecError`. An activity that catches
   it goes on, and its last recorded heartbeat stays the checkpoint.
 
 ## 0.10.0 - 2026-12-30
