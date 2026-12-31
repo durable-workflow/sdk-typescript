@@ -19,6 +19,10 @@
   ([#330](https://github.com/durable-workflow/sdk-typescript/issues/330)).
 - **A local activity doesn't run again if a workflow task's completion is refused with `413`,** for example
   by a proxy in front of the Server. The worker records it before it reports the task.
+- **`replay()` of a run that failed accepted another error.** It now reports a workflow that fails with
+  another type of error than the recorded one, as the other SDKs do. Its message may still differ.
+- **`replay()` of a run with a large result rejected,** because the Server stores such a result outside the
+  history. It now names the result in `notCompared`, and goes on.
 
 ## 0.12.0 - 2026-12-31
 
