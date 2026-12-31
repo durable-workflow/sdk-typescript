@@ -270,6 +270,7 @@ describe('storing external payloads', () => {
     const body: Record<string, unknown> = { input: original };
     const slots = [{ holder: body, key: 'input' }];
     storage.status = 'disabled';
+    storage.maxPayloadBytes = 1000;
     await rejectsWith(payloads.offload(body, slots, 'request', { kind: 'client' }), 'external_payload_unavailable');
     assert.equal(body['input'], original);
 
@@ -289,6 +290,65 @@ describe('storing external payloads', () => {
       return answer;
     };
     await rejectsWith(capped.payloads.offload({ input: toEnvelope([big]) }, [{ holder: { input: toEnvelope([big]) }, key: 'input' }], 'request', { kind: 'client' }), 'external_payload_oversized');
+  });
+
+  test('while the storage is away, what fits inline goes inline after one try, and the rest waits', async () => {
+    const { storage, payloads } = setup();
+    const refuse = (): void => void storage.uploadRefusals.push({ status: 503, body: { reason: 'external_payload_storage_unavailable', retryable: true } });
+    const body: Record<string, unknown> = { a: toEnvelope([big]), b: toEnvelope([`${big}b`]) };
+    const slots = [{ holder: body, key: 'a' }, { holder: body, key: 'b' }];
+    refuse();
+    await payloads.offload(body, slots, 'request', { kind: 'client' });
+    assert.ok(!isExternalEnvelope(body['a']) && !isExternalEnvelope(body['b']));
+    assert.equal(storage.uploads.length, 1);
+    // Each payload fits, but the request doesn't.
+    const padded = { ...body, padding: 'p'.repeat(storage.maxPayloadBytes) };
+    refuse();
+    await assert.rejects(payloads.offload(padded, [{ holder: padded, key: 'a' }], 'request', { kind: 'client' }), ExternalPayloadError);
+
+    // The policy says it already, so there is nothing to try.
+    const away = setup();
+    away.storage.status = 'unavailable';
+    await away.payloads.offload(body, slots, 'request', { kind: 'client' });
+    assert.ok(!isExternalEnvelope(body['a']));
+    assert.equal(away.storage.uploads.length, 0);
+  });
+
+  test('the uploads of a request that fits inline have five seconds together, and others the time that the Server names', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const storage = new ExternalStorage();
+    const wrapped = storage.wrap(async () => json(404, {}));
+    let uploading = (): void => {};
+    const transport = new HttpTransport({
+      endpoint: 'http://server',
+      fetch: (url, init) => {
+        if (init.method !== 'POST') {
+          return wrapped(url, init);
+        }
+        uploading();
+        return new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(init.signal?.reason)));
+      },
+    });
+    for (const [limit, seconds] of [[storage.maxPayloadBytes, 5], [1000, 30]] as const) {
+      storage.maxPayloadBytes = limit;
+      const body: Record<string, unknown> = { input: toEnvelope([big]) };
+      const started = new Promise<void>((resolve) => {
+        uploading = resolve;
+      });
+      let ended = false;
+      const stored = new ExternalPayloads(transport).offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' }).then(
+        () => 'inline',
+        (error: ExternalPayloadError) => error.code,
+      ).finally(() => {
+        ended = true;
+      });
+      await started;
+      t.mock.timers.tick(seconds * 1000 - 500);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ended, false);
+      t.mock.timers.tick(501);
+      assert.equal(await stored, seconds === 5 ? 'inline' : 'external_payload_unavailable');
+    }
   });
 
   test('without configured storage a body that fits stays inline', async () => {
@@ -322,6 +382,7 @@ describe('storing external payloads', () => {
 
   test('a workflow-task upload that meets a draining refusal is refused with external_payload_completion_unsupported', async () => {
     const { storage, payloads } = setup();
+    storage.maxPayloadBytes = 1000;
     storage.uploadRefusals.push({ status: 503, body: { reason: 'storage_pressure', storage_state: 'draining', request_admitted: false } });
     const body: Record<string, unknown> = { result: toEnvelope([big]) };
     const error = await rejectsWith(payloads.offload(body, [{ holder: body, key: 'result' }], 'completion', { kind: 'workflow' }), 'external_payload_completion_unsupported');
@@ -331,6 +392,7 @@ describe('storing external payloads', () => {
 
   test('a client upload keeps the ordinary refusal, and quota refusals keep their retry delay', async () => {
     const { storage, payloads } = setup();
+    storage.maxPayloadBytes = 1000;
     storage.uploadRefusals.push({ status: 503, body: { reason: 'storage_pressure', storage_state: 'draining', request_admitted: false } });
     const body: Record<string, unknown> = { input: toEnvelope([big]) };
     const draining = await rejectsWith(payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' }), 'external_payload_unavailable');
@@ -343,6 +405,7 @@ describe('storing external payloads', () => {
 
   test('a receipt for other bytes is refused', async () => {
     const storage = new ExternalStorage();
+    storage.maxPayloadBytes = 1000;
     const wrapped = storage.wrap(async () => json(404, {}));
     const transport = new HttpTransport({
       endpoint: 'http://server',

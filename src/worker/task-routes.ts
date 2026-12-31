@@ -9,7 +9,7 @@ import type { WorkerContext } from './context.ts';
 import { LOCAL_LEASE_MARGIN_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
 import { sleep } from './sleep.ts';
 import type { WarmRuns } from './warm-runs.ts';
-import { offloadSteps, toWireCommands } from './wire.ts';
+import { checkSteps, offloadSteps, toWireCommands } from './wire.ts';
 import type { WorkflowTask } from './workflow-tasks.ts';
 
 /**
@@ -108,7 +108,8 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   }
 
   async runLocalActivity(request: LocalActivityRequest, unrecorded: readonly Command[]): Promise<LocalActivityReport | null> {
-    toWireCommands(this.#task, unrecorded);
+    // The task fails with a step that can't be sent. What runs after such a step couldn't be recorded.
+    await checkSteps(this.#worker, toWireCommands(this.#task, unrecorded));
     const claim: LocalClaim = {
       renew: async () => {
         const cancelled = await this.#renew(); // also once the run was cancelled: a shielded activity goes on

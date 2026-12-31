@@ -89,7 +89,7 @@ describe('A local activity is recorded before its task fails', () => {
  * Hands out a task for each of `runs`, the next one when the last has failed,
  * and then waits with `until`. Returns how often the activity ran.
  */
-async function charges(run: (ctx: WorkflowContext) => Promise<unknown>, { runs, until, storage }: { runs: readonly string[]; until: (server: FakeServer) => Promise<unknown>; storage?: ExternalStorage }): Promise<number> {
+async function charges(run: (ctx: WorkflowContext) => Promise<unknown>, { runs, until, storage, result = 'charged' }: { runs: readonly string[]; until: (server: FakeServer) => Promise<unknown>; storage?: ExternalStorage; result?: string }): Promise<number> {
   let charged = 0;
   const flow = defineWorkflow('test.flow', run);
   const server = new FakeServer();
@@ -98,7 +98,7 @@ async function charges(run: (ctx: WorkflowContext) => Promise<unknown>, { runs, 
   const activities = [
     implementActivity(charge, async () => {
       charged += 1;
-      return 'charged';
+      return result;
     }),
   ];
   const fetch = storage?.wrap(server.fetch) ?? server.fetch;
@@ -137,6 +137,7 @@ test('A local activity does not run if a step before it can not be sent', async 
 
 test('A local activity runs once if the external storage refuses the value of a step before it for a while', async () => {
   const storage = new ExternalStorage();
+  storage.maxPayloadBytes = 5000;
   storage.uploadRefusals = Array.from({ length: 4 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
   const run = async (ctx: WorkflowContext): Promise<string> => {
     await ctx.sideEffect(() => 'y'.repeat(5000));
@@ -147,6 +148,38 @@ test('A local activity runs once if the external storage refuses the value of a 
     assert.deepEqual((completion?.body['commands'] as Array<Record<string, unknown>>).map(({ type }) => type), ['record_side_effect', 'record_local_activity', 'complete_workflow']);
   };
   assert.equal(await charges(run, { runs: ['r1', 'r1', 'r1'], until: completed, storage }), 1);
+});
+
+describe('While the external storage is away, a value over its threshold goes inline', () => {
+  const text = 'y'.repeat(5000);
+  const runs: Record<string, (ctx: WorkflowContext) => Promise<unknown>> = {
+    'in a step before a local activity': async (ctx) => {
+      await ctx.sideEffect(() => text);
+      await ctx.localActivity(charge);
+    },
+    'as its result': (ctx) => ctx.localActivity(charge),
+    'in a step after it': async (ctx) => {
+      await ctx.localActivity(charge);
+      await ctx.activity(send, text);
+    },
+    "as the workflow's result": async (ctx) => {
+      await ctx.localActivity(charge);
+      return text;
+    },
+  };
+  for (const [name, run] of Object.entries(runs)) {
+    test(name, async () => {
+      const storage = new ExternalStorage();
+      storage.uploadRefusals = Array.from({ length: 10 }, () => ({ status: 503, body: { reason: 'external_payload_storage_unavailable', retryable: true } }));
+      const until = async (server: FakeServer): Promise<void> => {
+        const [completion] = await server.until('/complete', 1, 6_000);
+        assert.ok(JSON.stringify(completion?.body['commands']).length > 6_000);
+        assert.equal(server.calls('/fail').length, 0);
+      };
+      assert.equal(await charges(run, { runs: ['r1'], until, storage, result: name === 'as its result' ? text : 'charged' }), 1);
+      assert.equal(storage.uploads.length, 1);
+    });
+  }
 });
 
 describe('The worker keeps the outcome of a local activity', () => {
@@ -161,6 +194,7 @@ describe('The worker keeps the outcome of a local activity', () => {
 
   test('for the last 100 runs', async () => {
     const storage = new ExternalStorage();
+    storage.maxPayloadBytes = 5000;
     storage.uploadRefusals = Array.from({ length: 1_000 }, () => ({ status: 409, body: { reason: 'external_payload_storage_disabled', retryable: false } }));
     const run = async (ctx: WorkflowContext): Promise<void> => {
       await ctx.sideEffect(() => 'y'.repeat(5000));

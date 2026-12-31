@@ -36,7 +36,8 @@
   - With storage, a large argument or result of a local activity is now stored there too. The arguments of
     a child and of continue-as-new stay inline, because the Server takes no reference there and the run
     stood still.
-  - The arguments of a local activity fail the workflow task before the activity runs.
+  - The arguments of a local activity fail the workflow task before the activity runs. So does a step
+    before it that is too large. Before, a restarted worker ran the activity again.
   - A heartbeat rejects with `ActivityCodecError`, and the activity fails once. Before, it was retried
     without end. The heartbeats of one local activity may have 16 MB together.
   - The details of a failure are left out with a warning, and the failure is reported.
@@ -44,6 +45,9 @@
     Its limit is 256 KB, with or without storage.
   - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
     `ServerError`.
+- **A run no longer waits for external storage that can't be reached if its values fit inline.** The worker
+  and the client try to store a value over the namespace's threshold once, and then send it inline. Only
+  values over the Server's limit wait for the storage.
 - **An activity that takes long to stop no longer keeps a workflow task slot busy.** When a cancelled
   scope waited for such an activity, its workflow task held the slot for almost the whole lease. Four of
   them held up every other run of a worker with default settings.

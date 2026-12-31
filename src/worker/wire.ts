@@ -104,12 +104,12 @@ export function toWireCommands(task: WorkflowTask, commands: readonly Command[])
 }
 
 /**
- * Stores the command payloads the policy keeps by reference: the results of
- * workflows, updates and side effects, the arguments of activities, and both
- * of a local activity. It fails an update whose answer the Server wouldn't
- * take: the task would fail with it each time, and the caller would wait.
+ * The payloads of steps: the results of workflows, updates and side effects,
+ * the arguments of what they start, and both of a local activity. It fails an
+ * update whose answer the Server wouldn't take: the task would fail with it
+ * each time, and the caller would wait.
  */
-export async function offloadSteps(worker: WorkerContext, body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
+function payloadSlots(commands: readonly Record<string, unknown>[]): PayloadSlot[] {
   const slots: PayloadSlot[] = [];
   for (const command of commands) {
     switch (command['type']) {
@@ -136,5 +136,17 @@ export async function offloadSteps(worker: WorkerContext, body: Record<string, u
         break;
     }
   }
+  return slots;
+}
+
+/** Stores the payloads of steps that the policy keeps by reference. */
+export async function offloadSteps(worker: WorkerContext, body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
+  const slots = payloadSlots(commands);
   await worker.claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
+}
+
+/** Throws if a step has a value that is too large for the Server. */
+export async function checkSteps(worker: WorkerContext, commands: readonly Record<string, unknown>[]): Promise<void> {
+  const slots = payloadSlots(commands);
+  await worker.claims.deliver('read the payload limits', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.check(slots));
 }
