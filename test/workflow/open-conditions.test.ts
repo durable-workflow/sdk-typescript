@@ -5,9 +5,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, defineActivity, defineSignal, defineUpdate, defineWorkflow, type HistoryEvent, type WorkflowContext, type WorkflowDefinition, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History, options } from './support.ts';
+import { type ActivationResult, defineActivity, defineSignal, defineUpdate, defineWorkflow, type HistoryEvent, type WorkflowContext, type WorkflowDefinition } from '../../src/index.ts';
+import { drive, type History, options, task } from './support.ts';
 
 type Definition = WorkflowDefinition<readonly unknown[], unknown>;
 
@@ -38,12 +37,7 @@ function sent(result: ActivationResult | undefined): string[] {
 async function replayable(definition: Definition, events: readonly HistoryEvent[], extra: Parameters<typeof options>[0] = {}): Promise<ActivationResult> {
   let last: ActivationResult | undefined;
   for (let end = events.findIndex((event) => event.event_type === 'WorkflowStarted') + 1; end <= events.length; end++) {
-    const run = new WorkflowRun(definition, options({ routes: stubRoutes(), ...extra }));
-    try {
-      last = await run.activate(events.slice(0, end));
-    } finally {
-      run.dispose();
-    }
+    last = await task(definition, events.slice(0, end), options(extra));
     assert.ok(last.outcome === 'open' || last.outcome === 'completed', `after event ${end}: ${JSON.stringify(last)}`);
   }
   return last as ActivationResult;
@@ -155,9 +149,7 @@ test('a signal that arrives while the workflow ends gets a task before the end',
   });
   const { history } = await drive(definition, [], options());
   history.complete(2, 'done');
-  const run = new WorkflowRun(definition, options());
-  assert.deepEqual(sent(await run.activate(history.events, history.handOut())), ['complete_workflow']);
-  run.dispose();
+  assert.deepEqual(sent(await task(definition, history.events, {}, history.handOut())), ['complete_workflow']);
   // The Server drops the completion, because a signal waits.
   history.signal('go');
   history.record([]);

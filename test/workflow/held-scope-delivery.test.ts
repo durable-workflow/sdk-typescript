@@ -6,9 +6,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { CancelledError, defineActivity, defineWorkflow, type ScopeContext, type WorkflowContext, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { CancelledError, defineActivity, defineWorkflow, type ScopeContext, type WorkflowContext } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 const step = defineActivity<[string], string>('test.step');
@@ -41,40 +40,21 @@ describe('a scope whose delivery waits for a child', () => {
           return [...seen, await ctx.activity(step, 'after')];
         });
         const history = new History({ whole: true });
-        let waits = true;
-        let asked: Parameters<NonNullable<WorkflowTaskRoutes['deliverScope']>>[0] | null = null;
-        /** What the Server recorded when the delivery had to wait: behind the scope that the task opened before. */
-        const prepared = (h: History): void => {
-          if (asked !== null) {
-            h.prepareDelivery(asked.scope_id, asked);
-          }
-          asked = null;
-        };
-        const routes: WorkflowTaskRoutes = {
-          ...stubRoutes(),
-          deliverScope: (request) => {
-            asked = waits ? request : null;
-            if (!waits) {
-              history.meanwhile = (h) => h.deliverPrepared(request.scope_id);
-            }
-            return { delivered: !waits };
-          },
-        };
+        history.holds = true;
         const { results } = await drive(
           definition,
           [
             (h) => h.fire(3),
-            prepared,
+            () => undefined,
             // Something else gives the run a task while the child still stops.
-            prepared,
+            () => undefined,
             (h) => {
-              prepared(h);
-              waits = false;
+              h.holds = false;
               h.add('ChildRunCancelled', { sequence: 2 });
             },
             (h) => h.complete(h.events.findLast((event) => event.event_type === 'ActivityScheduled')?.payload['sequence'] as number, 'done'),
           ],
-          options({ routes }),
+          options(),
           mode,
           undefined,
           history,

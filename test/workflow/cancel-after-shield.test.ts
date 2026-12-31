@@ -6,9 +6,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type ScopeContext, type WorkflowContext, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, options } from './support.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type ScopeContext, type WorkflowContext, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { drive, options, task } from './support.ts';
 
 const work = defineActivity<[string], string>('work');
 const go = defineSignal('go');
@@ -39,9 +38,7 @@ async function replays(definition: ReturnType<typeof workflow>, events: HistoryE
     if (['CancellationScopeDelivered', 'ScopeCancellationRequested', 'CancellationScopeRequested', 'ExternalSignalDelivered'].includes(String(events[length]?.event_type))) {
       continue; // recorded together with the event before it
     }
-    const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-    const result = await run.activate(events.slice(0, length));
-    run.dispose();
+    const result = await task(definition, events.slice(0, length));
     assert.ok(['open', 'completed'].includes(result.outcome), `${length} events: ${JSON.stringify(result)}`);
   }
 }
@@ -121,8 +118,7 @@ describe('The next wait in a cancelled scope after a shield', () => {
           return await Promise.resolve(open).catch((error: unknown) => (error instanceof CancelledError ? 'cancelled' : error));
         });
         const ran: unknown[] = [];
-        const routes: WorkflowTaskRoutes = {
-          ...stubRoutes(),
+        const routes: Partial<WorkflowTaskRoutes> = {
           runLocalActivity: async ({ arguments: args }) => {
             ran.push(...args);
             return { outcome: 'completed', result: 'ok', attempts: [{ attempt_id: `a${ran.length}`, attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
@@ -287,10 +283,9 @@ describe('A workflow whose code changed before several cancelled scopes in a row
   for (const [name, first, message] of changes) {
     test(`${name}: is nondeterministic, and nothing is sent`, async () => {
       const { history } = await drive(definition((ctx) => ctx.sideEffect(() => 'noted')), []);
-      const routes = stubRoutes();
-      const result = await new WorkflowRun(definition(first), options({ routes })).activate(history.events);
+      const result = await task(definition(first), history.events);
       assert.equal(result.outcome === 'nondeterminism' ? result.nondeterminism.message : JSON.stringify(result), message);
-      assert.deepEqual([result.steps, routes.opened], [[], 0]);
+      assert.deepEqual(result.steps, []);
     });
   }
 });

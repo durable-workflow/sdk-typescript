@@ -6,9 +6,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { defineActivity, defineWorkflow, WorkflowRun, type WorkflowTaskRoutes } from '../../src/index.ts';
+import { defineActivity, defineWorkflow, WorkflowRun } from '../../src/index.ts';
 import { replay } from '../../src/testing/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { History, options } from './support.ts';
 
 const slow = defineActivity<[], string>('test.slow');
@@ -33,28 +32,14 @@ for (const ends of [true, false]) {
   test(`the loser ${ends ? 'ends by itself' : 'still runs'} when its cancellation arrives`, async () => {
     const history = new History({ whole: true });
     const recorded = (type: string): number => history.events.find(({ event_type }) => event_type === type)?.payload['sequence'] as number;
-    const routes: WorkflowTaskRoutes = {
-      ...stubRoutes(),
-      openScope: (request) => {
-        history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id: 'scope-1', ...request }]);
-        return { scope_id: 'scope-1' };
-      },
-      checkpoint: ({ start_sequence, commands }) => {
-        let next = start_sequence;
-        const steps = commands.map((command) => ({ sequence: command.type === 'cancel_selection_operation' ? null : next++, command }));
-        history.record([{ kind: 'route', route: 'cancellation-scopes/checkpoint', start_sequence, commands: steps }]);
-      },
-      deliverScope: ({ sequence, scope_id, call_kind }) => {
-        history.record([{ kind: 'route', route: 'cancellation-scopes/deliver', scope_id, sequence, call_kind }]);
-      },
-      recordedSince: (known) => history.events.slice(known),
+    const routes = history.routes({
       runLocalActivity: async () => {
         if (ends) {
           history.complete(recorded('ActivityScheduled'), 'slow');
         }
         return { outcome: 'completed', result: 'meanwhile', attempts: [{ attempt_id: 'a', attempt_number: 1, outcome: 'completed', duration_ms: 1, heartbeats: [] }] };
       },
-    };
+    });
     const run = new WorkflowRun(definition, options());
     try {
       history.record((await run.activate(history.events.slice(), history.handOut(), routes)).steps.filter(({ kind }) => kind !== 'route'));

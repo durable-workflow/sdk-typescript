@@ -12,7 +12,7 @@ import { type ActivationResult, WorkflowRun, type WorkflowLogSink } from '../wor
 import { NondeterminismError, ServiceOperationFailure, WorkflowShapeError } from '../workflow/errors.ts';
 import type { Command, DeliveryAnswer, HistoryEvent, HostFeature, LocalActivityAttemptReport, LocalActivityReport, LocalActivityRequest, Step, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import type { ActivityReference, CallOptions, QueryReference, ServiceOperationReference, SignalReference, UpdateReference, WorkflowDefinition } from '../workflow/references.ts';
-import { type DeliveryBoundary, ServerHistory } from './server-history.ts';
+import { type DeliveryBoundary, ServerHistory, UNNUMBERED } from './server-history.ts';
 
 /** The options of a {@link WorkflowTestEnvironment}. */
 export interface WorkflowTestEnvironmentOptions {
@@ -63,9 +63,6 @@ const HOPELESS_ATTEMPTS = 100;
 
 /** The commands that end a run without a failure. */
 const ENDS: ReadonlySet<string> = new Set(['complete_workflow', 'continue_as_new']);
-
-/** The commands that take no sequence. */
-const UNNUMBERED: ReadonlySet<string> = new Set(['complete_update', 'fail_update', 'resolve_condition_wait', 'cancel_selection_operation']);
 
 /** The longest delay `setTimeout` takes, in ms. */
 const MAX_TIMER_MS = 2 ** 31 - 1;

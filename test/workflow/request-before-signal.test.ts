@@ -9,8 +9,7 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, fromEnvelope, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { options } from './support.ts';
+import { task } from './support.ts';
 
 const stop = defineSignal('stop');
 const other = defineSignal('other');
@@ -46,12 +45,7 @@ const recording = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 
 type Result = Awaited<ReturnType<WorkflowRun['activate']>>;
 
 async function replay(history: HistoryEvent[]): Promise<Result> {
-  const run = new WorkflowRun(flow, { ...options({ routes: stubRoutes() }), decodePayload: (payload) => fromEnvelope(payload) });
-  try {
-    return await run.activate(structuredClone(history));
-  } finally {
-    run.dispose();
-  }
+  return await task(flow, history, { decodePayload: (payload) => fromEnvelope(payload) });
 }
 
 const steps = ({ steps: all }: Result): string[] => all.map((step) => (step.kind === 'route' ? step.route : step.kind === 'command' ? step.command.type : 'other'));

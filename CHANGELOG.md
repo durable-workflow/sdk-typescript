@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`WorkflowTaskRoutes` requires `recordedSince`.** The replay engine shows the workflow a cancellation
+  only once it has read it from history. This matters only for code that drives the engine itself.
+
 ## 0.11.0 - 2026-12-31
 
 This version needs Durable Workflow Server 3.83.0 or later. Update the Server first, then the workers.

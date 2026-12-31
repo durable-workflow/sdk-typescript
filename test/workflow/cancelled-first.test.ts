@@ -7,7 +7,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, type HistoryEvent, replay, type WorkflowContext } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, options } from './support.ts';
 
 const step = defineActivity<[], string>('test.step');
@@ -161,7 +160,7 @@ for (const mode of ['warm', 'cold'] as const) {
 }
 
 test('a read-only replay leaves a pending cancellation undelivered', async () => {
-  const { history } = await drive(workflow((ctx) => ctx.sleep(600)), [], options({ routes: stubRoutes() }), 'cold');
+  const { history } = await drive(workflow((ctx) => ctx.sleep(600)), [], options(), 'cold');
   for (const events of [history.events.slice(0, 1), history.events]) {
     const pending = [...events, { sequence: events.length + 1, id: 'request', event_type: 'CooperativeCancellationRequested', payload: { workflow_command_id: 'request-1', reason: null } }];
     const result = await replay(workflow((ctx) => ctx.sleep(600)), pending as HistoryEvent[]);

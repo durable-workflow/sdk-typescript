@@ -5,9 +5,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineQuery, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, History, options } from './support.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineQuery, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext } from '../../src/index.ts';
+import { drive, History, options, task } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
 const refundStep = defineActivity<[string], string>('test.refund');
@@ -66,9 +65,7 @@ async function replays(definition: ReturnType<typeof define>, history: History, 
     if (['ScopeCancellationRequested', 'CancellationScopeRequested'].includes(history.events[length]?.event_type ?? '')) {
       continue; // recorded together with the event before it
     }
-    const run = new WorkflowRun(definition, options({ routes: stubRoutes() }));
-    const replayed = await run.activate(history.events.slice(0, length));
-    run.dispose();
+    const replayed = await task(definition, history.events.slice(0, length));
     assert.ok(replayed.outcome === 'open' || replayed.outcome === 'completed', `${length} events: ${JSON.stringify(replayed)}`);
     results.push(replayed);
   }
@@ -150,7 +147,7 @@ describe('A shielded step in a scope that is already cancelled', () => {
   for (const [kind, step] of Object.entries(kinds)) {
     test(`${kind}: is sent outside the cancelled scope`, async () => {
       const definition = cancelledScope((scope, ctx) => ctx.cancellationShield(() => step(scope)));
-      const { results } = await drive(definition, byScope, options({ routes: stubRoutes() }));
+      const { results } = await drive(definition, byScope, options());
       const sent = results.at(-1);
       assert.equal(sent?.outcome, 'open', JSON.stringify(sent));
       const own = commands(sent);
@@ -205,11 +202,9 @@ describe('A shielded step in a scope that is already cancelled', () => {
           await scope.activity(work, 'again').catch(() => undefined);
         }
       });
-    const endless = await drive(loop(Infinity), byScope, options({ routes: stubRoutes() })).catch((error: unknown) => String(error));
-    const run = new WorkflowRun(loop(Infinity), options({ routes: stubRoutes() }));
+    const endless = await drive(loop(Infinity), byScope, options()).catch((error: unknown) => String(error));
     const recorded = (await drive(loop(10), byScope)).history;
-    const refused = await run.activate(recorded.events.slice(0, recorded.events.findIndex((event) => event.event_type === 'CancellationScopeDelivered') + 1));
-    run.dispose();
+    const refused = await task(loop(Infinity), recorded.events.slice(0, recorded.events.findIndex((event) => event.event_type === 'CancellationScopeDelivered') + 1));
     assert.equal(refused.outcome === 'refused' ? refused.refusal.kind : JSON.stringify([refused, endless]), 'cancelled_scope_loop');
     assert.deepEqual(last((await drive(loop(1500), byScope)).results), ['shielded step ran', 'scope cancelled scope']);
   });

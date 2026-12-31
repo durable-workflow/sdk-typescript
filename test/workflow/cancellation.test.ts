@@ -22,7 +22,6 @@ import {
   type WorkflowTaskRoutes,
   withActivityOptions,
 } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 const a = defineActivity<[], string>('test.a');
@@ -83,7 +82,7 @@ describe('cancellation scopes', () => {
       });
     const variants = [undefined, {}, { cleanupTimeoutSeconds: 300 }, { cleanupTimeoutSeconds: 3_600 }];
     for (const recorded of variants) {
-      const { results, history } = await drive(cancelling(recorded), [(h) => h.fire(1), () => undefined], options({ routes: stubRoutes() }));
+      const { results, history } = await drive(cancelling(recorded), [(h) => h.fire(1), () => undefined], options());
       const request = results.flatMap((task) => task.steps).find((step) => step.kind === 'command' && step.command.type === 'request_scope_cancellation');
       assert.deepEqual(request?.kind === 'command' ? { ...request.command, scope_id: 'x' } : null, {
         type: 'request_scope_cancellation',
@@ -109,13 +108,12 @@ describe('cancellation scopes', () => {
           return 'accepted';
         }),
       );
-      const { results } = await drive(definition, [], options({ routes: stubRoutes() }));
+      const { results } = await drive(definition, [], options());
       assert.match(String(result(results.at(-1))), /TypeError: cleanupTimeoutSeconds is a whole number of seconds from 1 to 3600/);
     }
   });
 
   test('a scope opened after other commands in the same task checkpoints them first', async () => {
-    const routes = stubRoutes();
     const definition = workflow(async (ctx) => {
       const tick = ctx.sleep(5);
       const inScope = await ctx.cancellationScope(async (scope) => {
@@ -126,8 +124,7 @@ describe('cancellation scopes', () => {
       });
       return inScope;
     });
-    const { results, history } = await drive(definition, [(h) => h.fire(1), () => undefined], options({ routes }));
-    assert.equal(routes.checkpoints, 1);
+    const { results, history } = await drive(definition, [(h) => h.fire(1), () => undefined]);
     const first = results[0]?.steps ?? [];
     assert.deepEqual(names(first), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'schedule_activity']);
     assert.deepEqual(first[0], {
@@ -154,23 +151,20 @@ describe('cancellation scopes', () => {
       return one;
     });
     const attempt = async (record: (history: History) => void) => {
-      const routes = stubRoutes();
-      const { results } = await drive(definition, [], options({ routes }), 'warm', record);
-      return { routes, steps: results[0]?.steps ?? [], result: results[0] };
+      const { results } = await drive(definition, [], options(), 'warm', record);
+      return results[0]?.steps ?? [];
     };
     const fresh = await attempt(() => undefined);
-    assert.deepEqual(names(fresh.steps), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'start_timer']);
+    assert.deepEqual(names(fresh), ['cancellation-scopes/checkpoint', 'cancellation-scopes/open', 'start_timer']);
 
     // The checkpoint was recorded, and its answer was lost or the scope was not opened.
-    const checkpointed = await attempt((history) => void history.record(fresh.steps.slice(0, 1)));
-    assert.equal(checkpointed.routes.checkpoints, 0);
-    assert.deepEqual(names(checkpointed.steps), ['cancellation-scopes/open', 'start_timer']);
-    assert.deepEqual(checkpointed.steps, fresh.steps.slice(1));
+    const checkpointed = await attempt((history) => void history.record(fresh.slice(0, 1)));
+    assert.deepEqual(names(checkpointed), ['cancellation-scopes/open', 'start_timer']);
+    assert.deepEqual(checkpointed, fresh.slice(1));
 
     // The scope was opened too, and the completion was lost.
-    const opened = await attempt((history) => void history.record(fresh.steps.slice(0, 2)));
-    assert.equal(opened.routes.checkpoints + opened.routes.opened, 0);
-    assert.deepEqual(names(opened.steps), ['start_timer']);
+    const opened = await attempt((history) => void history.record(fresh.slice(0, 2)));
+    assert.deepEqual(names(opened), ['start_timer']);
   });
 
   test('a scope cancelled while the workflow awaits a race is delivered at the selection handle', async () => {
@@ -212,10 +206,9 @@ describe('cancellation scopes', () => {
   });
 
   test('a delivery the Server holds (an activity has not acknowledged its stop) sends nothing and is retried next task', async () => {
-    const routes: WorkflowTaskRoutes = { ...stubRoutes(), deliverScope: () => ({ delivered: false }) };
     const waited = withActivityOptions(a, { cancellationPolicy: 'wait_cancellation_completed' });
     const definition = cancelledBySignal((scope) => scope.activity(waited).then(() => 'finished', outcome));
-    const { results } = await drive(definition, [(h) => h.signal('test.stop'), () => undefined], options({ routes }));
+    const { results } = await drive(definition, [(h) => h.signal('test.stop'), (h) => void (h.holds = true)]);
     const held = results[2] as ActivationResult;
     assert.equal(held.outcome, 'open');
     assert.deepEqual(held.steps, []);
@@ -233,11 +226,10 @@ describe('cancellation scopes', () => {
       }
     });
     const history = new History({ whole: true });
-    const routes: WorkflowTaskRoutes = {
-      ...stubRoutes(),
-      deliverRunCancellation: () => {
+    const routes: Partial<WorkflowTaskRoutes> = {
+      deliverRunCancellation: (request) => {
         asked++;
-        return { delivered: asked > 1 };
+        return asked > 1 ? history.routes().deliverRunCancellation?.(request) as { delivered: boolean } : { delivered: false };
       },
     };
     const script = [
@@ -312,12 +304,11 @@ describe('cooperative run cancellation', () => {
   });
 
   test('is delivered at the root await; cleanup runs and the run completes', async () => {
-    const routes = stubRoutes();
     for (const mode of ['warm', 'cold'] as const) {
       const { results, history } = await drive(
         definition,
         [(h) => h.requestRunCancellation('operator'), (h) => h.complete(2, 'cleaned')],
-        options({ routes }),
+        options(),
         mode,
       );
       const delivered = results[1]?.steps ?? [];
@@ -333,7 +324,7 @@ describe('cooperative run cancellation', () => {
   });
 
   test('a delivery whose claim Native released reports nothing', async () => {
-    const routes: WorkflowTaskRoutes = { ...stubRoutes(), deliverRunCancellation: () => ({ delivered: false }) };
+    const routes: Partial<WorkflowTaskRoutes> = { deliverRunCancellation: () => ({ delivered: false }) };
     const { results } = await drive(definition, [(h) => h.requestRunCancellation()], options({ routes }));
     const released = results[1] as ActivationResult;
     assert.equal(released.outcome, 'released');

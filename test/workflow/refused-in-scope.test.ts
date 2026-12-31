@@ -7,7 +7,6 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { type ActivationResult, defineActivity, defineServiceOperation, defineSignal, defineWorkflow, type ScopeContext, type WorkflowContext } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, options } from './support.ts';
 
 const work = defineActivity<[string], string>('work');
@@ -47,7 +46,7 @@ describe("a step that can't run in a cancellation scope", () => {
               await step(scope);
             });
           }));
-        const { results, history } = await drive(flow, [(h) => h.complete(2, 'ok'), (h) => h.complete(4, 'ok')], options({ routes: stubRoutes() }), mode);
+        const { results, history } = await drive(flow, [(h) => h.complete(2, 'ok'), (h) => h.complete(4, 'ok')], options(), mode);
         const scope = String(history.events.find(({ event_type }) => event_type === 'CancellationScopeOpened')?.payload['scope_id']);
         const message = refusal(results.at(-1));
         assert.equal(message.replace(/ \(called at .*\/refused-in-scope\.test\.ts:\d+:\d+\)+/, ''), `${what.replace('SCOPE', `cancellation scope ${scope}`)}. ${instead}`);

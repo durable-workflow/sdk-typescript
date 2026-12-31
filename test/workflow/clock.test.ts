@@ -11,7 +11,6 @@ import { provedStart } from '../../src/workflow/clock.ts';
 import type { WorkflowContext } from '../../src/workflow/index.ts';
 import { OutdatedRunError } from '../../src/workflow/engine.ts';
 import { conformanceFixture } from '../conformance/support.ts';
-import { stubRoutes } from '../corpus/harness.ts';
 import { drive, History, options } from './support.ts';
 
 type Definition = Parameters<typeof drive>[0];
@@ -467,25 +466,13 @@ describe('a result that the workflow has not awaited', () => {
             history.complete(1, 'done');
           }
         };
-        const delivers = (route: 'cancellation-scopes/deliver' | 'deliver-cancellation') => async (at: object) => {
-          finish();
-          history.record([{ kind: 'route', route, ...at } as never]);
-          return { delivered: true };
-        };
-        const routes = {
-          ...stubRoutes(),
-          openScope: async (at: object) => {
-            history.record([{ kind: 'route', route: 'cancellation-scopes/open', scope_id: 'scope-1', ...at } as never]);
-            return { scope_id: 'scope-1' };
-          },
-          deliverScope: delivers('cancellation-scopes/deliver'),
-          deliverRunCancellation: delivers('deliver-cancellation'),
-          recordedSince: (known: number) => history.events.slice(known),
+        history.onDelivery = finish;
+        const routes = history.routes({
           runLocalActivity: async () => {
             finish();
             return { outcome: 'completed' as const, attempts: [{ attempt_id: 'a', attempt_number: 1, duration_ms: 1, outcome: 'completed' as const }], result: 'local' };
           },
-        };
+        });
         for (let task = 0; task < 5 && !history.events.some((event) => event.payload['arguments'] !== undefined && JSON.stringify(event.payload['arguments']).includes('last')); task++) {
           const start = history.handOut();
           const run = new WorkflowRun(definition, options({ routes, startedAt }));

@@ -9,6 +9,7 @@ import {
   assertColdReplay,
   assertTurn,
   assertUpgrade,
+  completed,
   corpus,
   jitter,
   newRun,
@@ -43,7 +44,7 @@ for (const scenario of corpus.scenarios) {
     test('the task sequence kept warm concatenates to the full step sequence', async () => {
       const all = scenario.turns.map((_, index) => index);
       const sent = await runPlan(scenario, body, { turns: all, warm: all.map(() => true) }, undefined, scenario.id);
-      assert.deepEqual(sent.flat(), scenario.turns.flatMap((turn) => turn.steps));
+      assert.deepEqual(sent.flat(), scenario.turns.flatMap(completed));
     });
 
     test('a cold replay of the whole history sends no steps and gives the expected outcome', async () => {

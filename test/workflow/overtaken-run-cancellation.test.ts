@@ -5,9 +5,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, type WorkflowContext, WorkflowRun } from '../../src/index.ts';
-import { stubRoutes } from '../corpus/harness.ts';
-import { drive, type History, options } from './support.ts';
+import { type ActivationResult, CancelledError, defineActivity, defineSignal, defineWorkflow, type HistoryEvent, type WorkflowContext, replay as cold } from '../../src/index.ts';
+import { drive, type History, task } from './support.ts';
 
 const work = defineActivity<[string], string>('test.work');
 const child = defineWorkflow('test.child', async () => 'child');
@@ -24,18 +23,7 @@ const definition = (body: Body) =>
     }
   });
 
-async function replay(body: Body, events: HistoryEvent[], routes = true): Promise<ActivationResult> {
-  const all = options({ routes: stubRoutes() });
-  if (!routes) {
-    delete all.routes;
-  }
-  const run = new WorkflowRun(definition(body), all);
-  try {
-    return await run.activate(events);
-  } finally {
-    run.dispose();
-  }
-}
+const replay = (body: Body, events: HistoryEvent[], routes = true): Promise<ActivationResult> => (routes ? task(definition(body), events) : cold(definition(body), events));
 
 /** The events from the run's first task on, and then `turn`, which no worker has seen. */
 async function until(body: Body, turn: (history: History) => void): Promise<History> {
@@ -119,9 +107,7 @@ describe('A signal whose wait the cancellation takes', () => {
       }
       const start = history.handOut();
       const cleanup = (result: ActivationResult): unknown => result.steps.flatMap((step) => (step.kind === 'command' && step.command.type === 'schedule_activity' ? [step.command['arguments']] : []))[0];
-      const run = new WorkflowRun(cleansUp, options({ routes: stubRoutes() }));
-      const first = await run.activate(history.events, start);
-      run.dispose();
+      const first = await task(cleansUp, history.events, {}, start);
       assert.deepEqual(cleanup(first), ['0,1,2'], JSON.stringify(first));
     });
   }
@@ -163,9 +149,7 @@ describe('A signal whose wait the cancellation takes', () => {
         }
         const start = history.handOut();
         seen.length = 0;
-        const run = new WorkflowRun(plain, options({ routes: stubRoutes() }));
-        const result = await run.activate(history.events, start);
-        run.dispose();
+        const result = await task(plain, history.events, {}, start);
         const reads = readsAgain ? [`cleanup read ${first === 'signal' ? 1 : 0}`] : [];
         assert.deepEqual(seen, [...(first === 'signal' ? ['read 0'] : []), 'cancelled', ...reads], JSON.stringify(result));
         assert.deepEqual(steps(result), first === 'signal' ? ['deliver-cancellation 2', 'schedule_activity 3'] : ['deliver-cancellation 1', 'schedule_activity 2']);
