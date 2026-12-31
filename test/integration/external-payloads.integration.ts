@@ -190,6 +190,40 @@ describe('external payloads against a real Native Server', { skip }, () => {
     assert.equal(ran, 1);
   });
 
+  for (const stickyCacheSize of [0, 10]) {
+    test(`a workflow passes 3 MB to a child, to another workflow and to its next run, with a cache of ${stickyCacheSize}`, async (t) => {
+      if (available !== false) {
+        t.skip(available);
+        return;
+      }
+      const taskQueue = unique('ts-it-ext-pass');
+      const large = 'x'.repeat(3_000_000);
+      const child = defineWorkflow('it.ext.child', async (_ctx, text: string) => text.length);
+      const waits = defineWorkflow('it.ext.waits', async (ctx) => {
+        let length = 0;
+        ctx.setSignalHandler(note, (text) => {
+          length = text.length;
+        });
+        await ctx.condition('note', () => length > 0);
+        return length;
+      }, { signals: [note] });
+      const sends = defineWorkflow('it.ext.sends', async (ctx, to: string, ofChild: number, text: string): Promise<number[]> => {
+        if (text !== '') {
+          return [ofChild, text.length];
+        }
+        const length = await ctx.child(child, { args: [large] });
+        await ctx.signalExternalWorkflow(to, note, large);
+        return ctx.continueAsNew([to, length, large]);
+      });
+      await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [child, waits, sends], stickyCacheSize }, async () => {
+        const waiting = await namespaced().start(waits, { workflowId: unique('ext-waits'), taskQueue });
+        const sending = await namespaced().start(sends, { workflowId: unique('ext-sends'), taskQueue, args: [waiting.workflowId, 0, ''] });
+        assert.deepEqual(await sending.result({ signal: AbortSignal.timeout(20_000) }), [large.length, large.length]);
+        assert.equal(await waiting.result({ signal: AbortSignal.timeout(20_000) }), large.length);
+      });
+    });
+  }
+
   test("a local activity's result goes by reference before a cancellation scope, and out of one", async (t) => {
     if (available !== false) {
       t.skip(available);
@@ -215,22 +249,6 @@ describe('external payloads against a real Native Server', { skip }, () => {
       assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [3145735, 3145735]);
     });
     assert.equal(ran, 2);
-  });
-
-  test('the arguments of a child and of the next run stay inline, because the Server takes no reference there', async (t) => {
-    if (available !== false) {
-      t.skip(available);
-      return;
-    }
-    const taskQueue = unique('ts-it-ext-inline');
-    const child = defineWorkflow('it.ext.child', async (_ctx, text: string) => text.length);
-    const parent = defineWorkflow('it.ext.parent', async (ctx, text: string | null) =>
-      text === null ? ctx.continueAsNew([big('next')]) : [text.length, await ctx.child(child, { args: [text] })],
-    );
-    await withWorker({ taskQueue, namespace: NAMESPACE, workflows: [parent, child], stickyCacheSize: 0 }, async () => {
-      const handle = await namespaced().start(parent, { workflowId: unique('ext-inline'), taskQueue, args: [null] });
-      assert.deepEqual(await handle.result({ signal: AbortSignal.timeout(20_000) }), [4101, 4101]);
-    });
   });
 
   test('while the storage is away, values over its threshold go inline, and a local activity runs once', async (t) => {

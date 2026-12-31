@@ -71,7 +71,7 @@ function streamDirective(directive: Record<string, unknown>, identity: string): 
   };
 }
 
-/** The Server's limit for the encoded answer to an update or a query, inline or by reference. It doesn't tell it. */
+/** The Server's limit for the encoded answer to an update or a query, inline or by reference. It is fixed. */
 const MAX_ANSWER_BYTES = 262_144;
 
 /** Why the Server doesn't take `answer`, or null. */
@@ -126,12 +126,10 @@ function payloadSlots(commands: readonly Record<string, unknown>[]): PayloadSlot
         slots.push({ holder: command, key: 'result' });
         break;
       case 'schedule_activity':
-        slots.push({ holder: command, key: 'arguments' });
-        break;
       case 'start_child_workflow':
       case 'continue_as_new':
       case 'signal_external_workflow':
-        slots.push({ holder: command, key: 'arguments', inline: true });
+        slots.push({ holder: command, key: 'arguments' });
         break;
       case 'record_local_activity':
         slots.push({ holder: command, key: 'arguments' }, { holder: command, key: 'result' });
