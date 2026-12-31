@@ -5133,18 +5133,16 @@ class RunCore {
    */
   #undecided(local: number | null = null): OutboxEntry[] | null {
     const unsent = this.#unrecordedCommands();
-    const before = local === null ? this.#outbox.length : this.#outbox.findIndex(({ sequence }) => sequence === local);
-    const last = this.#outbox.slice(0, before).findLast((entry) => {
-      if (entry.step.kind !== 'command' || !unsent.includes(entry)) {
-        return false;
-      }
-      const { command } = entry.step;
-      if (command.type === 'resolve_condition_wait') {
-        return this.#isContested(this.#ops.get(command['sequence'] as number), unsent);
-      }
-      return local !== null && mayBeRefused(command);
+    const refusable = unsent.filter(({ step }) => {
+      const { command } = step as Extract<Step, { kind: 'command' }>;
+      return command.type === 'resolve_condition_wait' ? this.#isContested(this.#ops.get(command['sequence'] as number), unsent) : local !== null && mayBeRefused(command);
     });
-    return last === undefined ? null : this.#outbox.slice(0, this.#outbox.indexOf(last) + 1);
+    if (refusable.length === 0) {
+      return null;
+    }
+    const before = local === null ? this.#outbox.length : this.#outbox.findIndex(({ sequence }) => sequence === local);
+    const last = Math.max(...refusable.map((entry) => this.#outbox.indexOf(entry)).filter((index) => index < before), -1);
+    return last < 0 ? null : this.#outbox.slice(0, last + 1);
   }
 
   /**
