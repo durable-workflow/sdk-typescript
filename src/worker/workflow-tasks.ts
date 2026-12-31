@@ -326,8 +326,8 @@ export class WorkflowTasks {
       await run.recordFinished();
       run.dispose();
       this.#warmRuns.forget(task.run_id);
-      if (error instanceof ExternalPayloadError) {
-        await this.#fail(task, { type: 'ExternalPayloadFailure', message: error.message, reason: error.code });
+      if (error instanceof ExternalPayloadError || error instanceof UnsendableStep) {
+        await this.#fail(task, await this.#fault(error, rawHistory));
         return;
       }
       throw error;
@@ -397,7 +397,7 @@ export class WorkflowTasks {
       return { type: 'UnhandledRejection', message: error.message, reason: 'unhandled_rejection' };
     }
     if (error instanceof UnsendableStep) {
-      return { type: 'PayloadEncodeFailure', message: error.message, reason: error.refusal.code };
+      return { type: 'PayloadEncodeFailure', message: error.message, reason: 'payload_encode_failed' };
     }
     if (error instanceof HistoryPayloadError) {
       return {

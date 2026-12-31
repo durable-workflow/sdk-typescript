@@ -1,7 +1,7 @@
 // Workflow task commands as they go to the Server.
 
 import { CodecError } from '../codec/errors.ts';
-import type { PayloadSlot } from '../transport/external-payload.ts';
+import { ExternalPayloadError, type PayloadSlot } from '../transport/external-payload.ts';
 import { encodeStreamItem } from '../streams.ts';
 import { encodeArguments, type PayloadEnvelope, toEnvelope } from '../transport/payload.ts';
 import type { Command } from '../workflow/protocol.ts';
@@ -88,22 +88,15 @@ function refuseLargeAnswer(command: Record<string, unknown>): void {
   }
 }
 
-/** A step of a workflow has a value that no payload can hold. */
-export class UnsendableStep extends Error {
-  readonly refusal: CodecError;
-
-  constructor(refusal: CodecError) {
-    super(refusal.message);
-    this.refusal = refusal;
-  }
-}
+/** A step of a workflow has a value that no payload can hold, or that is too large for the Server. */
+export class UnsendableStep extends Error {}
 
 /** Translates the steps of a workflow task. */
 export function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
   try {
     return commands.map((command) => toWireCommand(command, task.workflow_command_id ?? task.task_id));
   } catch (error) {
-    throw error instanceof CodecError ? new UnsendableStep(error) : error;
+    throw error instanceof CodecError ? new UnsendableStep(error.message) : error;
   }
 }
 
@@ -143,14 +136,24 @@ function payloadSlots(commands: readonly Record<string, unknown>[]): PayloadSlot
   return slots;
 }
 
+/** Runs what checks or stores the payloads of steps. */
+async function sending(worker: WorkerContext, operation: string, run: () => Promise<void>): Promise<void> {
+  try {
+    await worker.claims.deliver(operation, performance.now() + PAYLOAD_RETRY_MS, {}, run);
+  } catch (error) {
+    const tooLarge = error instanceof ExternalPayloadError && (error.code === 'payload_too_large' || error.code === 'external_payload_oversized');
+    throw tooLarge ? new UnsendableStep(error.message) : error;
+  }
+}
+
 /** Stores the payloads of steps that the policy keeps by reference. */
 export async function offloadSteps(worker: WorkerContext, body: Record<string, unknown>, commands: readonly Record<string, unknown>[]): Promise<void> {
   const slots = payloadSlots(commands);
-  await worker.claims.deliver('store an external payload', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
+  await sending(worker, 'store an external payload', () => worker.payloads.offload(body, slots, 'completion', { kind: 'workflow' }));
 }
 
 /** Throws if a step has a value that is too large for the Server. */
 export async function checkSteps(worker: WorkerContext, commands: readonly Record<string, unknown>[]): Promise<void> {
   const slots = payloadSlots(commands);
-  await worker.claims.deliver('read the payload limits', performance.now() + PAYLOAD_RETRY_MS, {}, () => worker.payloads.check(slots));
+  await sending(worker, 'read the payload limits', () => worker.payloads.check(slots));
 }

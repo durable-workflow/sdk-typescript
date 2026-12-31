@@ -26,6 +26,14 @@ const go = defineSignal<[]>('it.large.go');
 const tell = defineSignal<[string]>('it.large.tell');
 const child = defineWorkflow('it.large.child', async (_ctx, value: string) => value.length);
 
+const piling = defineWorkflow('it.large.piling', async (ctx) => {
+  let sum = 0;
+  for (let index = 0; index < 20; index++) {
+    sum += (await ctx.activity(make)).length;
+  }
+  return sum;
+});
+
 const activities = [
   implementActivity(make, async () => {
     ran++;
@@ -130,7 +138,7 @@ const answering = defineWorkflow('it.large.answering', async (ctx) => {
   await ctx.waitForSignal(go);
   return asked;
 }, { signals: [go], updates: [ask] });
-const workflows = [many, failing, correctable, ahead, listener, answering, child];
+const workflows = [many, failing, correctable, ahead, listener, answering, piling, child];
 
 describe('a value that is too large for the Server', { skip }, () => {
   for (const [name, [type]] of Object.entries(failures)) {
@@ -225,4 +233,17 @@ describe('a value that is too large for the Server', { skip }, () => {
       assert.equal(ran, 1);
     });
   });
+
+  for (const stickyCacheSize of [0, 100]) {
+    test(`a run goes on when its history has more than 32 MB, ${stickyCacheSize === 0 ? 'without' : 'with'} the cache`, { timeout: 90_000 }, async () => {
+      const taskQueue = unique('large');
+      size = 1_400_000;
+      ran = 0;
+      const handle = await client().start(piling, { workflowId: taskQueue, taskQueue });
+      await withWorker({ taskQueue, workflows, activities, stickyCacheSize }, async () => {
+        assert.equal(await handle.result({ timeoutMs: 80_000 }), 20 * size);
+        assert.equal(ran, 20);
+      });
+    });
+  }
 });

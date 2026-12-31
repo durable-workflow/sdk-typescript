@@ -3,7 +3,6 @@
 
 import { CodecError } from '../codec/errors.ts';
 import { utf8Length } from '../failure.ts';
-import { ExternalPayloadError } from '../transport/external-payload.ts';
 import { decodeArguments, encodeArguments, type PayloadEnvelope } from '../transport/payload.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
 import {
@@ -34,7 +33,7 @@ import {
 import { payloadRefused, type WorkerContext } from './context.ts';
 import { sha256Hex } from './digest.ts';
 import { sleep } from './sleep.ts';
-import { offloadSteps } from './wire.ts';
+import { checkSteps, offloadSteps } from './wire.ts';
 
 /** How often a running local activity renews its workflow task's lease, as the Go and Rust SDKs do. */
 const LOCAL_LEASE_RENEWAL_MS = 1_000;
@@ -252,7 +251,7 @@ export class LocalActivities {
     const call = JSON.stringify([request.activity_type, encoded]);
     const last = this.#outcomes.get(task.run_id)?.get(request.sequence);
     const kept = last?.call === call ? last.report : undefined;
-    const stored = kept === undefined ? await this.#storeArguments(request, encoded) : encoded;
+    const stored = kept === undefined ? await this.#storeArguments(encoded) : encoded;
     const report = kept ?? (await this.#attempts(task, request, encoded, claim));
     if (report === null) {
       return null;
@@ -271,12 +270,9 @@ export class LocalActivities {
    * Server is to record. The task fails if that isn't possible. It would fail
    * with them anyway, but only after the activity had run.
    */
-  async #storeArguments(request: LocalActivityRequest, encoded: PayloadEnvelope): Promise<unknown> {
-    const refusal = await payloadRefused(this.#worker, encoded);
-    if (refusal !== null) {
-      throw new ExternalPayloadError(`send the arguments of local activity ${request.activity_type}`, 'payload_too_large', refusal);
-    }
+  async #storeArguments(encoded: PayloadEnvelope): Promise<unknown> {
     const step: Record<string, unknown> = { type: 'record_local_activity', arguments: encoded };
+    await checkSteps(this.#worker, [step]);
     if (encoded.blob.length > this.#worker.payloads.limits.requestBytes) {
       await offloadSteps(this.#worker, step, [step]);
     }

@@ -180,8 +180,8 @@ size and digest sent (`invalid_external_payload_receipt` or
 `external_payload_integrity_mismatch` otherwise).
 
 A failed upload fails the work it belongs to: a client call throws
-`ExternalPayloadError`; a workflow task fails with `ExternalPayloadFailure`
-and is retried; an activity attempt fails with `ExternalPayloadFailure`,
+`ExternalPayloadError`; a workflow task fails with `ExternalPayloadFailure`,
+or with `PayloadEncodeFailure` if the value is too large, and is retried; an activity attempt fails with `ExternalPayloadFailure`,
 retryable when the Server's outcome is.
 
 ### Uploads while storage drains

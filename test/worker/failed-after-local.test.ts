@@ -15,9 +15,10 @@ const undeclared = defineSignal<[]>('test.undeclared');
 const cases: Record<string, { reason: string; run: (ctx: WorkflowContext) => unknown }> = {
   'a wait for a signal that the workflow does not declare': { reason: 'undeclared_signal', run: (ctx) => ctx.waitForSignal(undeclared) },
   'a step that nothing awaits': { reason: 'step_never_awaited', run: (ctx) => void ctx.sleep(600) },
-  'an argument that no payload can hold': { reason: 'unsupported_value_type', run: (ctx) => ctx.activity(send, () => 1) },
+  'an argument that no payload can hold': { reason: 'payload_encode_failed', run: (ctx) => ctx.activity(send, () => 1) },
+  'an argument that is too large for the Server': { reason: 'payload_encode_failed', run: (ctx) => ctx.activity(send, 'x'.repeat(2_000_000)) },
   'a stream item that no payload can hold, whose error the workflow catches': {
-    reason: 'unsupported_value_type',
+    reason: 'payload_encode_failed',
     run: (ctx) => {
       try {
         ctx.appendWorkflowStream('output', [{ payload: () => 1 }]);
@@ -130,7 +131,7 @@ test('A local activity does not run if a step before it can not be sent', async 
   };
   const failed = async (server: FakeServer): Promise<void> => {
     const [failure] = await server.until('/fail', 3, 6_000);
-    assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'unsupported_value_type');
+    assert.equal((failure?.body['failure'] as Record<string, unknown>)['reason'], 'payload_encode_failed');
   };
   assert.equal(await charges(run, { runs: ['r1', 'r1', 'r1'], until: failed }), 0);
 });

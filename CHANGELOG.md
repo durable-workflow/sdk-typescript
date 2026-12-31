@@ -47,6 +47,8 @@
     are too large for one completion (32 MB). The worker has them recorded in between.
   - A local activity doesn't start while a value over the limit in a step before it, or in its own
     arguments, waits for storage that can't be reached. Before, a restarted worker ran it again.
+  - A workflow task that fails because of a value that is too large, or that no payload can hold, has the
+    reason `payload_encode_failed`, as in the other SDKs. The message still names the cause.
   - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
     `ServerError`.
 - **A run no longer waits for external storage that can't be reached if its values fit inline.** The worker

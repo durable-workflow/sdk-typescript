@@ -132,8 +132,9 @@ Decoding failures:
 
 Encoding failures:
 
-- a value the codec refuses in a workflow command fails the task
-  (`PayloadEncodeFailure`);
+- a value in a workflow command that the codec refuses, or that is too large for
+  the Server, fails the task (`PayloadEncodeFailure`, reason
+  `payload_encode_failed`, as in every SDK). The message has the cause;
 - an unencodable activity result is a non-retryable `ActivityCodecError` with
   `kind: malformed_output`;
 - the details of a failure are left out with a warning if they can't be encoded
