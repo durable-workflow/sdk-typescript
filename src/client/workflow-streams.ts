@@ -74,10 +74,8 @@ export interface WorkflowStreamItem<Payload = unknown> {
   readonly runId: string;
   /** The item's position in its run's stream, from 0. */
   readonly offset: number;
-  /** The decoded value. It is null, whatever `Payload` says, for an item that has a {@link payloadReference}, which this SDK never writes. */
+  /** The decoded value. */
   readonly payload: Payload;
-  /** Where the writer stored the value, when it isn't in the item, or null. The SDK doesn't fetch it: read it with the writer's storage. */
-  readonly payloadReference: string | null;
   /** The item's tag, or null. */
   readonly itemType: string | null;
   /** The payload's description, or null. */
@@ -223,14 +221,10 @@ export class WorkflowStreamHandle {
     }
     const read: WorkflowStreamItem<Payload>[] = [];
     for (const item of items as Record<string, unknown>[]) {
-      // Python writes the reference into the envelope, the others beside it.
-      const stored = object(object(item['payload'])?.['external_storage']);
-      const payloadReference = text(item['payload_reference']) ?? text(stored?.['uri']);
       read.push({
         runId: this.#runId as string,
         offset: Number(item['offset']),
-        payload: (stored === null ? await this.#client.read(item['payload'] ?? null) : null) as Payload,
-        payloadReference,
+        payload: (await this.#client.read(item['payload'] ?? null)) as Payload,
         itemType: text(item['item_type']),
         contentType: text(item['content_type']),
         idempotencyKey: text(item['idempotency_key']),
