@@ -216,7 +216,8 @@ export interface ActivityContext {
    * activity has recorded 1,000 heartbeats.
    *
    * A value that can't be reported as it is, for example a `Date`, a `Map` or
-   * `NaN`, rejects before anything is sent. The error is a non-retryable
+   * `NaN`, rejects before anything is sent. So does one that is larger than the
+   * Server's request limit, 2 MB by default. The error is a non-retryable
    * {@link ApplicationFailure} of type `ActivityCodecError`. An activity that
    * catches it goes on, and its last recorded heartbeat stays the checkpoint.
    */

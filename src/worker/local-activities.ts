@@ -2,6 +2,7 @@
 // retries, timeouts and heartbeats, and keeps its lease meanwhile.
 
 import { CodecError } from '../codec/errors.ts';
+import { utf8Length } from '../failure.ts';
 import { decodeArguments, encodeArguments } from '../transport/payload.ts';
 import type { LocalActivityAttemptReport, LocalActivityHeartbeatReport, LocalActivityReport, LocalActivityRequest } from '../workflow/protocol.ts';
 import {
@@ -15,6 +16,7 @@ import {
 } from './activity.ts';
 import {
   heartbeatReport,
+  heartbeatTooLarge,
   type LocalAttempt,
   localBackoff,
   localFailure,
@@ -127,16 +129,28 @@ interface LocalBeats {
   overflow: boolean;
 }
 
-/** Records one heartbeat of a local attempt, or throws once it has used its heartbeat budget. */
-function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: number, started: number, progress: HeartbeatOptions): void {
+/** What the heartbeats of a local activity may still have, those of all its attempts together. */
+interface HeartbeatBudget {
+  reports: number;
+  bytes: number;
+}
+
+/** Records one heartbeat of a local attempt, or throws once it has used its heartbeat budget. A single one may have `limit` bytes, as an ordinary activity's. */
+function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: HeartbeatBudget, limit: number, started: number, progress: HeartbeatOptions): void {
   if (!beats.active || signal.aborted) {
     return;
   }
-  if (beats.reports.length >= budget) {
+  if (budget.reports === 0) {
     beats.overflow = true;
     throw new Error(`local_activity_heartbeat_limit_exceeded: a local activity records at most ${MAX_LOCAL_HEARTBEATS} heartbeats`);
   }
-  const details = heartbeatReport(progress);
+  const details = heartbeatReport(progress, limit);
+  const bytes = utf8Length(JSON.stringify(details));
+  if (bytes > budget.bytes) {
+    throw heartbeatTooLarge(bytes, budget.bytes, "after a local activity's other heartbeats, one");
+  }
+  budget.reports--;
+  budget.bytes -= bytes;
   const now = Date.now();
   beats.elapsed = Math.max(beats.elapsed, now - started);
   beats.reports.push(Object.keys(details).length === 0 ? { elapsed_ms: beats.elapsed } : { elapsed_ms: beats.elapsed, details });
@@ -291,7 +305,8 @@ export class LocalActivities {
     const maxAttempts = Math.max(1, policy?.max_attempts ?? 1);
     const total = request.schedule_to_close_timeout === undefined ? null : Date.now() + request.schedule_to_close_timeout * 1000;
     const attempts: LocalActivityAttemptReport[] = [];
-    let budget = MAX_LOCAL_HEARTBEATS;
+    const { requestBytes, completionBytes } = this.#worker.payloads.limits;
+    const budget: HeartbeatBudget = { reports: MAX_LOCAL_HEARTBEATS, bytes: completionBytes / 2 };
     for (let number = 1; ; number++) {
       if (this.#worker.graceOver()) {
         throw new LocalClaimLost('the worker is shutting down');
@@ -309,11 +324,10 @@ export class LocalActivities {
       const attempt: LocalAttempt | null =
         total !== null && startedAt >= total
           ? { kind: 'timed_out', timeoutKind: 'schedule_to_close', heartbeats: [] }
-          : await this.#attempt(task, request, implementation, encoded, number, attemptId, total, budget, claim);
+          : await this.#attempt(task, request, implementation, encoded, number, attemptId, total, budget, requestBytes, claim);
       if (attempt === null) {
         return null;
       }
-      budget -= attempt.heartbeats.length;
       const report: LocalActivityAttemptReport = {
         attempt_id: attemptId,
         attempt_number: number,
@@ -336,7 +350,7 @@ export class LocalActivities {
         continue;
       }
       attempts.push(report);
-      return terminalLocalReport(report.outcome, attempts, failed);
+      return terminalLocalReport(report.outcome, attempts, failed, logLeftOutDetails(this.#worker, request.activity_type));
     }
   }
 
@@ -354,7 +368,8 @@ export class LocalActivities {
     number: number,
     attemptId: string,
     total: number | null,
-    budget: number,
+    budget: HeartbeatBudget,
+    limit: number,
     claim: LocalClaim,
   ): Promise<LocalAttempt | null> {
     const controller = new AbortController();
@@ -382,7 +397,7 @@ export class LocalActivities {
       info,
       signal: controller.signal,
       heartbeat: async (progress: HeartbeatOptions = {}): Promise<void> => {
-        recordLocalHeartbeat(beats, controller.signal, budget, started, progress);
+        recordLocalHeartbeat(beats, controller.signal, budget, limit, started, progress);
       },
       // A local attempt has no claim, so no checkpoint information, as in Go and Rust.
       lastHeartbeatCheckpoint: (): never => {
@@ -417,7 +432,7 @@ export class LocalActivities {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
-          return settledLocalAttempt(outcome.value, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
+          return settledLocalAttempt(outcome.value, limit, beats.overflow, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
         if (shutdown.signal.aborted) {
           throw new LocalClaimLost('the worker shut down while a local activity ran');

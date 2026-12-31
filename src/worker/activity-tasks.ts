@@ -2,7 +2,7 @@
 // runs, and reports its outcome until the Server answers.
 
 import { CodecError } from '../codec/errors.ts';
-import { CAUSE_LIMITS, type CauseLimits, classifyFailure, failureCauses, type FailureReport, failureReport } from '../failure.ts';
+import { CAUSE_LIMITS, type CauseLimits, classifyFailure, failureCauses, type FailureReport, failureReport, utf8Length } from '../failure.ts';
 import { ExternalPayloadError } from '../transport/external-payload.ts';
 import { segment, ServerError } from '../transport/http.ts';
 import { decodeArguments, toEnvelope } from '../transport/payload.ts';
@@ -18,7 +18,7 @@ import {
   NoWorkerSessionError,
 } from './activity.ts';
 import { backoff, REGISTRATION_LOST, repeatDelay, unanswered, undelivered } from './answers.ts';
-import { heartbeatReport, logLeftOutDetails, runAttempt } from './attempts.ts';
+import { heartbeatReport, heartbeatTooLarge, logLeftOutDetails, resultTooLarge, runAttempt } from './attempts.ts';
 import { leaseEnd, UNKNOWN_LEASE_MS } from './claims.ts';
 import { HEARTBEAT_TIMEOUT_MS, PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
 import type { SessionLeases } from './session-leases.ts';
@@ -500,7 +500,8 @@ export class ActivityTasks {
       return true;
     } catch (error) {
       if (error instanceof ExternalPayloadError) {
-        await this.#fail(task, { type: 'ExternalPayloadFailure', message: error.message, non_retryable: !error.retryable });
+        const tooLarge = error.code === 'payload_too_large' || error.code === 'external_payload_oversized';
+        await this.#fail(task, tooLarge ? resultTooLarge(error.message) : { type: 'ExternalPayloadFailure', message: error.message, non_retryable: !error.retryable });
         return false;
       }
       if (undelivered(error)) {
@@ -535,7 +536,12 @@ export class ActivityTasks {
     if (controller.signal.aborted) {
       return;
     }
-    const body = { ...this.#fence(task), ...heartbeatReport(progress) };
+    const { requestBytes } = this.#worker.payloads.limits;
+    const body = { ...this.#fence(task), ...heartbeatReport(progress, requestBytes) };
+    const bytes = utf8Length(JSON.stringify(body));
+    if (bytes > requestBytes) {
+      throw heartbeatTooLarge(bytes, requestBytes);
+    }
     const startedAt = Date.now();
     const sentAt = performance.now();
     let answer: Record<string, unknown>;
@@ -705,7 +711,8 @@ export class ActivityTasks {
   }
 
   /** Logs and reports a failed attempt. `thrown` is the error its function threw. */
-  async #fail(task: ActivityTask, failure: FailureReport, thrown?: unknown): Promise<void> {
+  async #fail(task: ActivityTask, reported: FailureReport, thrown?: unknown): Promise<void> {
+    const failure = this.#withoutLargeDetails(task, reported);
     const next = afterFailure(task, failure);
     const stack = thrown instanceof Error ? ownStack(thrown.stack) : undefined;
     this.#worker.logger.warn?.('activity attempt failed', {
@@ -720,6 +727,18 @@ export class ActivityTasks {
     });
     const { causes, ...bare } = failure;
     await this.#report(task, 'fail', { failure }, causes === undefined ? undefined : { failure: bare });
+  }
+
+  /** The failure as the Server takes it: without its details if they make the report too large. */
+  #withoutLargeDetails(task: ActivityTask, failure: FailureReport): FailureReport {
+    const { requestBytes } = this.#worker.payloads.limits;
+    const bytes = failure.details === undefined ? 0 : utf8Length(JSON.stringify({ ...this.#fence(task), failure }));
+    if (bytes <= requestBytes) {
+      return failure;
+    }
+    logLeftOutDetails(this.#worker, task.activity_type)(new Error(`with them, the report has ${bytes} bytes, more than the Server's limit of ${requestBytes}`));
+    const { details: _, ...bare } = failure;
+    return bare;
   }
 
   /**

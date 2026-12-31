@@ -25,8 +25,20 @@
 - **A heartbeat with a value that can't be sent fails the activity once.** With a `bigint` or an object
   that contains itself, an activity ran again and again, and with a local activity the run stood still.
   `NaN`, functions, dates, maps and bytes reached the next attempt as something else. Now
-  `ctx.heartbeat()` refuses them all, and details that nest more than 16 levels, with a non-retryable `ActivityCodecError`. An activity that catches
-  it goes on, and its last recorded heartbeat stays the checkpoint.
+  `ctx.heartbeat()` refuses them all, and details that nest more than 16 levels, with a non-retryable
+  `ActivityCodecError`. An activity that catches it goes on, and its last recorded heartbeat stays the
+  checkpoint.
+- **A value over the Server's size limit no longer stops a run.** The limit is 2 MB, encoded, if the
+  namespace has no external payload storage:
+  - The result of an activity fails it once, with `ActivityResultTooLarge`. The worker could not report
+    it, so the run stood still, and the activity ran again when its lease had ended. The same limit now
+    goes for the result of a local activity.
+  - A heartbeat rejects with `ActivityCodecError`, and the activity fails once. Before, it was retried
+    without end. The heartbeats of one local activity may have 16 MB together.
+  - The details of a failure are left out with a warning, and the failure is reported.
+  - The answer to an update fails the update, with `UpdateResultTooLarge`. Before, the caller got no answer.
+  - The client throws an `ExternalPayloadError` with the code `payload_too_large`, and no longer a
+    `ServerError`.
 
 ## 0.10.0 - 2026-12-30
 

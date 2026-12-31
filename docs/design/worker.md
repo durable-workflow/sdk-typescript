@@ -135,7 +135,11 @@ Encoding failures:
 - a value the codec refuses in a workflow command fails the task
   (`PayloadEncodeFailure`);
 - an unencodable activity result is a non-retryable `ActivityCodecError` with
-  `kind: malformed_output`.
+  `kind: malformed_output`;
+- the details of a failure are left out with a warning if they can't be encoded
+  or make the report larger than the Server takes, and the failure is reported.
+
+What happens to values that are too large is in [payloads.md](payloads.md).
 
 ## Registration and liveness
 
@@ -558,7 +562,8 @@ worker:
    that passes before an attempt starts is reported as a timed-out attempt
    without calling the function.
 4. Classifies the outcome as an activity task does: a returned value is
-   encoded (a codec refusal is the non-retryable `ActivityCodecError`), and a
+   encoded (a codec refusal is the non-retryable `ActivityCodecError`, and more
+   than the Server's limit for one payload `ActivityResultTooLarge`), and a
    throw reports its type, message, `non_retryable` and encoded details. A
    type in the policy's `non_retryable_error_types` is non-retryable.
 5. Retries while attempts remain, the failure is retryable and it was not a
@@ -709,9 +714,11 @@ payload envelope, so no codec or `longs` mode applies. Native records them as
 they are. `heartbeatReport` refuses what the next attempt wouldn't get back
 as it was: a value that the codec refuses, and a map, bytes, a `bigint` or an
 `avroDouble`, which JSON would change. It also refuses details that nest
-more than 16 levels, the limit in every SDK. `ctx.heartbeat()` then rejects before
-anything is sent, with a non-retryable `ActivityCodecError`. That also goes
-for a local activity and the test environment.
+more than 16 levels, the limit in every SDK, and more bytes than the Server
+takes in one request. `ctx.heartbeat()` then rejects before anything is sent,
+with a non-retryable `ActivityCodecError`. That also goes for a local activity
+and the test environment. The heartbeats of all attempts of a local activity go
+to the Server in one completion, so together they may have half of its limit.
 
 A claim whose fields do not hold together is refused before the activity
 runs, as in the other SDKs: only one of the two fields, a checkpoint on a

@@ -16,6 +16,7 @@ import {
   defineSignal,
   defineUpdate,
   defineWorkflow,
+  ExternalPayloadError,
   fromEnvelope,
   type HistoryEvent,
   HttpTransport,
@@ -175,7 +176,7 @@ describe('external payloads against a real Native Server', { skip }, () => {
     });
   });
 
-  test('in a namespace without storage a large input goes inline, and the Server refuses one over its request limit', async (t) => {
+  test("in a namespace without storage a large input goes inline, and one over the Server's request limit is refused", async (t) => {
     if (available !== false) {
       t.skip(available);
       return;
@@ -185,7 +186,7 @@ describe('external payloads against a real Native Server', { skip }, () => {
     const handle = await plain.start('it.ext.unused', { workflowId: unique('ext-inline'), taskQueue, args: [big('inline')] });
     assert.ok(!isExternalEnvelope((await handle.describe()).raw['input_envelope']));
     await handle.terminate('done');
-    await assert.rejects(plain.start('it.ext.unused', { workflowId: unique('ext-huge'), taskQueue, args: [big('huge', 3 * 1024 * 1024)] }), ServerError);
+    await assert.rejects(plain.start('it.ext.unused', { workflowId: unique('ext-huge'), taskQueue, args: [big('huge', 3 * 1024 * 1024)] }), (error) => error instanceof ExternalPayloadError && error.code === 'payload_too_large');
     const offloaded = await namespaced().start('it.ext.unused', { workflowId: unique('ext-huge'), taskQueue, args: [big('huge', 3 * 1024 * 1024)] });
     assert.ok(isExternalEnvelope((await offloaded.describe()).raw['input_envelope']));
     await offloaded.terminate('done');
