@@ -68,6 +68,7 @@ describe('update validators against a real Native Server', { skip }, () => {
         assert.ok(error instanceof WorkflowUpdateFailedError, String(error));
         assert.ok(error.runId !== null && error.cause instanceof ServerError);
         assert.equal(error.reason, 'update_validator_rejected');
+        assert.equal(error.failureType, 'InsufficientFunds');
         assert.match(error.message, /insufficient funds: 10 < 11/);
         return true;
       });

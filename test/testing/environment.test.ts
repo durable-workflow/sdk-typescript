@@ -14,6 +14,7 @@ import {
   implementActivity,
   type WorkflowContext,
   WorkflowFailedError,
+  WorkflowUpdateFailedError,
 } from '../../src/index.ts';
 import { NondeterminismError, replay, WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { type CaseResult, cases, comparable, playHere } from './cases.ts';
@@ -155,6 +156,23 @@ describe('messages', () => {
     assert.equal(await result, 10);
     assert.equal(await handle.query(total), 10, 'a closed run answers queries');
     await assert.rejects(handle.signal(add, 1), /it is closed \(completed\)/);
+  });
+
+  test('a failed update says which type its handler or its validator failed with', async () => {
+    const env = new WorkflowTestEnvironment();
+    const handle = await env.start(defineWorkflow('strict', async (ctx) => {
+      ctx.setUpdateHandler(raise, (by) => {
+        throw by === 1 ? new ApplicationFailure('no', { type: 'Refused' }) : new RangeError('no');
+      }, { validator: (by) => {
+        if (by < 0) {
+          throw new ApplicationFailure('no', { type: 'Negative' });
+        }
+      } });
+      return ctx.waitForSignal(add);
+    }, { signals: [add], updates: [raise], updateValidators: [raise] }));
+    for (const [by, type] of [[1, 'Refused'], [2, 'RangeError'], [-1, 'Negative']] as const) {
+      await assert.rejects(handle.update(raise, [by]), (error: unknown) => error instanceof WorkflowUpdateFailedError && error.message === 'no' && error.failureType === type);
+    }
   });
 
   test('a run that waits for a message says for which', async () => {
