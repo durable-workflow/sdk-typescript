@@ -57,6 +57,8 @@ export class TaskRoutes implements WorkflowTaskRoutes {
    * asks, and starts no other on a lost claim or in a cancelled run.
    */
   #renewedBetween = Number.NEGATIVE_INFINITY;
+  /** The Server's refusal of a checkpoint. It then records the local activities in it and takes the task back. */
+  #refusal: ServerError | null = null;
 
   constructor(worker: WorkerContext, warmRuns: WarmRuns, localActivities: LocalActivities, task: WorkflowTask, rawHistory: HistoryEvent[], history: HistoryEvent[]) {
     this.#worker = worker;
@@ -77,13 +79,21 @@ export class TaskRoutes implements WorkflowTaskRoutes {
   }
 
   async checkpoint(request: Request<'checkpoint'>): Promise<void> {
+    if (this.#refusal !== null) {
+      throw this.#refusal;
+    }
     const commands = toWireCommands(this.#task, request.commands);
     // One task can send several checkpoints from the same sequence, because
     // the answer to an update takes none. The Server refuses an ID that it
     // knows with other commands, so each has its own. A repeat keeps it.
     const body: Record<string, unknown> = { checkpoint_id: `ts:${randomUUID()}`, start_sequence: request.start_sequence, commands };
     await offloadSteps(this.#worker, body, commands);
-    const answer = await this.#deliver('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body);
+    const answer = await this.#deliver('checkpoint scope prefix', 'cancellation-scopes/checkpoint', body).catch((error: unknown) => {
+      if (error instanceof ServerError && (error.status === 409 || error.status === 422) && error.reason !== 'cancellation_requested') {
+        this.#refusal = error;
+      }
+      throw error;
+    });
     if (answer['checkpointed'] !== true) {
       throw new TransportError('checkpoint scope prefix', 'invalid_response', 'the Server did not confirm the scope prefix checkpoint');
     }

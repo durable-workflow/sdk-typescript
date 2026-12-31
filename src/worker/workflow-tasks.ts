@@ -369,6 +369,10 @@ export class WorkflowTasks {
         }),
       );
     } catch (error) {
+      if (error instanceof ServerError && error.status === 413) {
+        // It wasn't read, so the Server can't record the local activities in it, as it does with another one that it refuses.
+        await run.recordFinished();
+      }
       run.dispose();
       this.#warmRuns.forget(task.run_id);
       if (targeted?.['target_build'] === 'promoted' && error instanceof ServerError && error.status === 409 && error.reason === PROMOTED_BUILD_UNAVAILABLE) {
@@ -514,10 +518,11 @@ export class WorkflowTasks {
           timeoutMs: REQUEST_TIMEOUT_MS,
         });
       } catch (error) {
-        // The first report ended the claim, or its lease did: either way the task is no longer this worker's.
-        if (!(repeated && error instanceof ServerError && error.status === 409)) {
+        // The first report ended the claim, its lease did, or the Server took the task back when it refused a request of it.
+        if (!claimLost(error) && !(repeated && error instanceof ServerError && error.status === 409)) {
           throw error;
         }
+        this.#worker.logger.debug?.("the workflow task is no longer this worker's", { runId: task.run_id, error: String(error) });
       }
     });
   }
