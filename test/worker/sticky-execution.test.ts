@@ -405,7 +405,7 @@ describe('Sticky histories that cannot be replayed', () => {
   }
 
   for (const [name, pages, message] of [
-    ['ends before the claim does', () => ({ history_events: [started(1)], next_history_page_token: null }), /does not reach the end/],
+    ['ends before the claim does', () => ({ history_events: [started(1)], next_history_page_token: null }), /does not reach its end/],
     ['repeats a page cursor', () => ({ history_events: [], next_history_page_token: 'again' }), /repeats an earlier next_history_page_token/],
     ['has a gap', () => ({ history_events: [started(1), activityCompleted(3, 1, 'ok')], next_history_page_token: null }), /has a gap/],
   ] as const) {
@@ -455,7 +455,7 @@ describe('Sticky histories that cannot be replayed', () => {
     server.workflowTasks.push({ ...suffixClaim('full', [started(1)]), sticky_replay_mode: 'cold_replay', history_after_sequence: 0 });
     await running(createWorker(server), async () => {
       const [failed] = await server.until('/wt-full/fail');
-      assert.match(String((failed?.body['failure'] as Record<string, unknown>)['message']), /does not reach the end/);
+      assert.match(String((failed?.body['failure'] as Record<string, unknown>)['message']), /does not reach its end/);
     });
   });
 });

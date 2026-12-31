@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 - 2026-12-31
+
+This version needs Durable Workflow Server 3.83.0 or later, like 0.11.0.
 
 ### Added
 
@@ -13,9 +15,10 @@
 - **Queries and update validators read a run's history by pages, as workflow tasks do.** If the worker
   still has the run in memory, it reads only what is new.
 - **A workflow task's history ends with the task's last event.** If the run went on while the worker read
-  the pages, it read those events too, and didn't use the run that it had in memory.
-- **A history with a gap fails the task.** The worker checked that before only when it read the history
-  again from the start.
+  the pages, it read those events too, and didn't use the run that it had in memory. When a task reads
+  history again after a cancellation, the first page says where it ends.
+- **A history with a gap or without its last page fails the task.** The worker didn't check that for
+  every read.
 - **Many short local activities run faster.** The worker renews the workflow task's lease at most once a
   second between them. Before, it did so twice for each. If the run is cancelled between two of them, the
   workflow gets the cancellation within about a second, and those that start until then still run.
