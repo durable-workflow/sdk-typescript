@@ -74,7 +74,7 @@
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "check:edge": "node scripts/check-edge-imports.ts",
-    "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "test": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./test/died.ts --test-reporter-destination=stdout \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p site/snippets/tsconfig.json && tsc --noEmit -p scripts/conformance/tsconfig.json",
     "fixtures:verify": "node scripts/refresh-fixtures.ts --verify",
     "fixtures:refresh": "node scripts/refresh-fixtures.ts",
