@@ -4,13 +4,18 @@
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { defineActivity, defineServiceOperation, defineWorkflow, withActivityOptions, type WorkflowContext } from '../../src/index.ts';
+import { defineActivity, defineServiceOperation, defineSignal, defineUpdate, defineWorkflow, withActivityOptions, type WorkflowContext } from '../../src/index.ts';
 import { toWireCommands } from '../../src/worker/wire.ts';
-import { drive } from './support.ts';
+import { drive, type History } from './support.ts';
 
 const act = defineActivity<[], string>('test.act');
 const child = defineWorkflow('test.child', async () => 'child');
 const charge = defineServiceOperation('payments', 'ledger', 'charge');
+const change = defineUpdate<[], string>('change');
+const other = defineUpdate<[], string>('other');
+const go = defineSignal('go');
+const answers = (history: History): string[] =>
+  history.events.filter(({ event_type: type }) => type === 'UpdateCompleted').map(({ payload }) => String(payload['failure_message'] ?? payload['message'] ?? payload['result']));
 const long = 'n'.repeat(300);
 const shortened = `"${'n'.repeat(80)}…" with 300 characters`;
 const session = (workerSession: Record<string, unknown>, taskQueue?: string) => (ctx: WorkflowContext) =>
@@ -144,6 +149,98 @@ describe('A call that gets something it does not take', () => {
         const { results } = await drive(defineWorkflow('test.wrong-call', body, { signals: [], updates: [] }), []);
         assert.deepEqual(results[0], { outcome: 'refused', steps: [], refusal: { kind: 'wrong_call', message, before_steps: true } }, how);
       }
+    });
+  }
+
+  for (const [call, message] of wrong.filter(([call]) => !String(call).includes('ctx.all([(member)'))) {
+    test(`only the update fails if its handler makes the call: ${message}`, async () => {
+      for (const [catches, waitsFirst] of [[false, false], [false, true], [true, false], [true, true]]) {
+        const flow = defineWorkflow(
+          'test.wrong-update',
+          async (ctx) => {
+            ctx.setUpdateHandler(change, async () => {
+              try {
+                if (waitsFirst) await new Promise<void>((resolve) => queueMicrotask(resolve));
+                await call(ctx);
+              } catch (error) {
+                if (!catches) throw error;
+                return 'caught';
+              }
+              return 'went on';
+            });
+            await ctx.sleep(60);
+            await ctx.activity(act);
+          },
+          { signals: [], updates: [change] },
+        );
+        const { results, history } = await drive(flow, [(h) => void h.update('change'), (h) => h.fire(1)]);
+        const last = results.at(-1);
+        // A saga puts the error of a compensation into its own.
+        const answer = answers(history).map((text) => (message.startsWith('saga.compensate()') && text.includes(message) ? message : text));
+        assert.deepEqual([answer, last?.outcome, last?.steps.length], [[catches ? 'caught' : message], 'open', 1], waitsFirst ? 'behind an await' : 'at once');
+      }
+    });
+  }
+
+  for (const order of [['wrong', 'right'], ['right', 'wrong']]) {
+    test(`two updates arrive together, the ${order[0]} one first: each gets its own answer`, async () => {
+      const flow = defineWorkflow(
+        'test.two-updates',
+        async (ctx) => {
+          const started: unknown[] = [];
+          for (const update of [change, other]) {
+            ctx.setUpdateHandler(update, async () => {
+              await null;
+              await null;
+              started.push(ctx.activity(withActivityOptions(act, update === change ? { startToCloseTimeout: -5 } : {})));
+              return 'started';
+            });
+          }
+          await ctx.condition('started', () => started.length > 0);
+          await started[0];
+        },
+        { signals: [], updates: [change, other] },
+      );
+      const { results, history } = await drive(flow, [(h) => order.forEach((each) => void h.update(each === 'wrong' ? 'change' : 'other'))]);
+      const refused = 'ctx.activity(): activity test.act: startToCloseTimeout is a whole number of seconds, 1 or more, not -5';
+      assert.deepEqual(answers(history), order.map((each) => (each === 'wrong' ? refused : 'started')));
+      assert.equal(results.at(-1)?.outcome, 'open');
+    });
+  }
+
+  for (const who of ['the code of the workflow that a handler wakes up', 'what a handler leaves running behind its answer', 'the handler of a signal']) {
+    test(`the run waits for corrected code if the call comes from ${who}`, async () => {
+      const flow = defineWorkflow(
+        'test.whose-call',
+        async (ctx) => {
+          let wake = (): void => undefined;
+          const woken = new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          const call = () => ctx.sleep(Number.NaN);
+          ctx.setUpdateHandler(change, async () => {
+            if (who.startsWith('the code')) {
+              wake();
+              for (let turn = 0; turn < 20; turn++) await null;
+            } else {
+              void (async () => {
+                for (let turn = 0; turn < 20; turn++) await null;
+                await call();
+              })();
+            }
+            return 'done';
+          });
+          ctx.setSignalHandler(go, async () => {
+            await null;
+            await call();
+          });
+          await Promise.race([woken, ctx.sleep(60)]);
+          await call();
+        },
+        { signals: [go], updates: [change] },
+      );
+      const { results } = await drive(flow, [(h) => void (who.endsWith('signal') ? h.signal('go') : h.update('change'))]);
+      assert.deepEqual(results.at(-1), { outcome: 'refused', steps: [], refusal: { kind: 'wrong_call', message: 'ctx.sleep(): it takes a number of seconds, not NaN', before_steps: true } });
     });
   }
 
