@@ -111,7 +111,20 @@ describe('timed signal waits', () => {
       assert.equal(value(results[1]), 'in time');
     });
   });
+});
 
+test('a time has whole seconds on the Server: a fraction is rounded up, and a number below 0 is 0', async () => {
+  for (const [seconds, sent] of [[0, 0], [-0.5, 0], [-90, 0], [0.001, 1], [1.5, 2], [3, 3]] as const) {
+    const definition = workflow(async (ctx) => {
+      await ctx.sleep(seconds);
+      await ctx.all([(branch) => branch.sleep(seconds)]);
+      await ctx.condition('paid', () => false, { timeout: seconds });
+      await ctx.waitForSignal(first, { timeout: seconds });
+    });
+    await both(definition, [(h) => h.fire(1), (h) => h.fire(2), (h) => h.conditionTimeout(3)], (results) => {
+      assert.deepEqual(results.map((result) => commands(result)[0]).map((command) => command?.['delay_seconds'] ?? command?.['timeout_seconds']), [sent, sent, sent, sent]);
+    });
+  }
 });
 
 describe('waits without any time', () => {

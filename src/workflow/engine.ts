@@ -703,13 +703,13 @@ export interface UpdateHandlerOptions<Args extends readonly unknown[]> {
 
 /** Options for `ctx.waitForSignal()`. */
 export interface SignalWaitOptions {
-  /** Whole seconds to wait before resolving with `null`, 0 or more. */
+  /** Seconds to wait before resolving with `null`. A fraction is rounded up, and a number below 0 is 0. */
   timeout?: number;
 }
 
 /** Options for `ctx.condition()`. */
 export interface ConditionOptions {
-  /** Whole seconds to wait, 0 or more. The condition then resolves `false` if the predicate still does not hold. */
+  /** Seconds to wait. A fraction is rounded up, and a number below 0 is 0. The condition then resolves `false` if the predicate still does not hold. */
   timeout?: number;
   /**
    * The predicate's revision, recorded as its definition fingerprint. Change
@@ -6771,10 +6771,8 @@ function timerCall(
   member: { combinator: CombinatorState; member: MemberState } | null,
   seconds: number,
 ): DurablePromise<unknown> {
-  if (!Number.isSafeInteger(seconds) || seconds < 0) {
-    throw wrongCall('it takes a whole number of seconds, 0 or more', seconds);
-  }
-  return run.createOp(scope, member, 'timer', { delay_seconds: seconds }, `a ${seconds}-second timer`);
+  const delay = wholeSeconds('it', seconds);
+  return run.createOp(scope, member, 'timer', { delay_seconds: delay }, `a ${delay}-second timer`);
 }
 
 const scopeOf = new WeakMap<object, ScopeState>();
@@ -6783,14 +6781,13 @@ const MAX_CONDITION_KEY_LENGTH = 191;
 const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancellation', 'terminate']);
 const CHILD_CANCELLATION_POLICIES: ReadonlySet<string> = new Set(['try_cancel', 'wait_cancellation_completed', 'abandon']);
 
-function checkCondition(key: string, predicate: unknown, { timeout, revision }: ConditionOptions): void {
+function checkCondition(key: string, predicate: unknown, { revision }: ConditionOptions): void {
   if (wireName('condition', key).length > MAX_CONDITION_KEY_LENGTH) {
     throw wrongCall(`the key has at most ${MAX_CONDITION_KEY_LENGTH} characters`, key);
   }
   if (typeof predicate !== 'function') {
     throw wrongCall(`the condition ${key} takes a predicate function`, predicate);
   }
-  checkTimeout(`the condition ${key}`, timeout);
   if (revision !== undefined && (typeof revision !== 'string' || !REVISION_PATTERN.test(revision))) {
     throw wrongCall(`the revision of the condition ${key} is 1 to 128 letters, digits, dots, underscores or hyphens, and starts with a letter or digit`, revision);
   }
@@ -6811,11 +6808,22 @@ function continuation(args: unknown, { workflowType, taskQueue, targetBuild }: C
   };
 }
 
-/** Checks the time limit of a wait. */
-function checkTimeout(wait: string, timeout: number | undefined): void {
-  if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout < 0)) {
-    throw wrongCall(`the timeout of ${wait} is a whole number of seconds, 0 or more`, timeout);
+/**
+ * How long a timer or a wait takes. The Server counts whole seconds, so a
+ * fraction is rounded up. The time left until a deadline can be below 0, and
+ * then it is 0.
+ */
+function wholeSeconds(what: string, seconds: number): number {
+  const whole = Number.isFinite(seconds) ? Math.max(0, Math.ceil(seconds)) : Number.NaN;
+  if (!Number.isSafeInteger(whole)) {
+    throw wrongCall(`${what} takes a number of seconds`, seconds);
   }
+  return whole;
+}
+
+/** The time limit of a wait, if it has one. */
+function timeLimit<Options extends { readonly timeout?: number }>(wait: string, options: Options): Options {
+  return options.timeout === undefined ? options : { ...options, timeout: wholeSeconds(`the timeout of ${wait}`, options.timeout) };
 }
 
 function messageName(kind: 'signal' | 'query' | 'update', reference: { kind: string; name: string } | string): string {
@@ -7454,7 +7462,7 @@ export class WorkflowContext {
     ) as DurablePromise<Result>;
   }
 
-  /** Starts a durable timer of a whole number of seconds. */
+  /** Starts a durable timer. A fraction of a second is rounded up, and a number below 0 is 0: the timer fires at once. */
   sleep(seconds: number): DurablePromise<void> {
     const run = core(this);
     return guarded(
@@ -7622,7 +7630,7 @@ export class WorkflowContext {
       'ctx.condition()',
       () => {
         checkCondition(key, predicate, options);
-        return run.createCondition(scopeOf.get(this) as ScopeState, key, predicate, options);
+        return run.createCondition(scopeOf.get(this) as ScopeState, key, predicate, timeLimit(`the condition ${key}`, options));
       },
       () => run.inert(),
     ) as DurablePromise<boolean>;
@@ -7682,7 +7690,7 @@ export class WorkflowContext {
    * A signal Native applied earlier, while no wait could take it and no
    * handler was set, is taken first without opening a wait. Several waits
    * may be open at once; Native gives a signal to the newest open wait of
-   * its name. With `timeout` (whole seconds) the wait resolves with `null`
+   * its name. With `timeout` (seconds) the wait resolves with `null`
    * if no signal arrives in time. The workflow has to declare the signal in
    * the `signals` of `defineWorkflow()`.
    *
@@ -7710,8 +7718,7 @@ export class WorkflowContext {
       'ctx.waitForSignal()',
       () => {
         const name = messageName('signal', signal);
-        checkTimeout(`the signal ${name}`, options.timeout);
-        return run.createSignalWait(scopeOf.get(this) as ScopeState, name, options.timeout ?? null);
+        return run.createSignalWait(scopeOf.get(this) as ScopeState, name, timeLimit(`the signal ${name}`, options).timeout ?? null);
       },
       () => run.inert(),
     ) as DurablePromise<Payload | null>;
@@ -8376,7 +8383,7 @@ export class MemberContext {
     ) as DurablePromise<Result>;
   }
 
-  /** Starts a durable timer of a whole number of seconds as this branch's member. */
+  /** Starts a durable timer as this branch's member. A fraction of a second is rounded up, and a number below 0 is 0. */
   sleep(seconds: number): DurablePromise<void> {
     const slot = memberOf.get(this) as { combinator: CombinatorState; member: MemberState; scope: ScopeState };
     const run = core(this);
