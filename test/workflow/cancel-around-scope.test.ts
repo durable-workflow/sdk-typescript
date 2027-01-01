@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineWorkflow, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
+import { CancelledError, defineActivity, defineWorkflow, type HistoryEvent, WorkflowRun } from '../../src/index.ts';
 import { replay, WorkflowTestEnvironment } from '../../src/testing/index.ts';
 import { child, clean, flow, forms, slow } from './around-scope.ts';
 import { drive, History, options, task } from './support.ts';
@@ -80,14 +80,14 @@ describe('the delivery where an error leaves the outermost scope', () => {
     }
   });
 
-  test('an outcome that came while the task delivered is seen after it', async () => {
+  test('an outcome that came before the delivery is seen after it', async () => {
     const definition = defineWorkflow('around.beside', async (ctx) => {
       const beside = ctx.activity(step, 'beside');
       beside.ignore();
       const seen: string[] = [];
       await ctx.cancellationScope((scope) => scope.sleep(600)).catch(() => undefined);
       seen.push(await ctx.activity(step, 'cleanup'));
-      seen.push(await beside);
+      seen.push(await beside.catch((error: unknown) => (error instanceof CancelledError ? 'cancelled' : 'failed')));
       return seen;
     });
     for (const mode of ['warm', 'cold'] as const) {
@@ -95,9 +95,11 @@ describe('the delivery where an error leaves the outermost scope', () => {
       const events = run.history.events;
       const at = events.findIndex(({ event_type }) => event_type === 'CooperativeCancellationDelivered');
       const outcome: HistoryEvent = { event_type: 'ActivityCompleted', sequence: 0, payload: { sequence: 1, activity_type: 'around.step', result: 'beside' } } as unknown as HistoryEvent;
-      const mixed = [...events.slice(0, at), outcome, ...events.slice(at)].map((event, index) => ({ ...event, sequence: index + 1 }));
+      const mixed = [...events.slice(0, at), outcome, ...events.slice(at, -1)].map((event, index) => ({ ...event, sequence: index + 1 }));
       const replayed = await replay(definition, mixed);
-      assert.equal(replayed.outcome, 'completed', JSON.stringify(replayed));
+      const last = run.results.at(-1);
+      assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['cleanup', 'cancelled']);
+      assert.deepEqual(replayed.outcome === 'completed' ? replayed.result : replayed, ['cleanup', 'beside']);
     }
   });
 
