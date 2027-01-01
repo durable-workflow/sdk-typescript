@@ -148,6 +148,22 @@ describe('waits without any time', () => {
       assert.deepEqual(value(results[1]), ['paid', false]);
     });
   });
+
+  test('a race gives the cancellation of its scope, at the same place in each replay', async () => {
+    const definition = workflow(async (ctx) => {
+      const cancelled = await ctx
+        .cancellationScope(async (scope) => {
+          scope.cancel('no longer needed');
+          await ctx.cancellationShield(() => scope.sleep(1));
+          await scope.race({ slept: scope.sleep(60), paid: scope.condition('paid', () => false, { timeout: 0 }) });
+        })
+        .catch((error: unknown) => (error as Error).name);
+      return [cancelled, await ctx.activity(a)];
+    });
+    await both(definition, [(h) => h.fire(3), (h) => h.complete(5, 'did it')], (results) => {
+      assert.deepEqual(value(results[2]), ['CancelledError', 'did it']);
+    });
+  });
 });
 
 describe('waits as selection members', () => {

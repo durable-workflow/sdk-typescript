@@ -5522,6 +5522,9 @@ class RunCore {
     let op: OpState | undefined;
     if (recorded === undefined) {
       op = conditions.find(({ condition }) => holds(condition as ConditionState) || noTime(condition as ConditionState));
+    } else if (DELIVERY_EVENTS.has(recorded.event_type) && recorded.payload['call_kind'] === 'condition') {
+      // The cancellation arrived at the wait before it was opened.
+      op = conditions.find(({ condition }) => noTime(condition as ConditionState));
     } else {
       if (recorded.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && (recorded.payload['timeout_seconds'] === 0 || this.#openedAndNamed(recorded))) {
         op = conditions.find((candidate) => conditionWaitMismatch(candidate, recorded.payload) === null);

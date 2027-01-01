@@ -30,6 +30,10 @@ const waits: Record<string, [Wait, Boundary]> = {
   'group with a condition': [(ctx) => ctx.all([ctx.sleep(600), ctx.condition('open', () => false)]), { call_kind: 'parallel', sequence_span: 2 }],
   allSettled: [(ctx) => ctx.allSettled([ctx.activity(step), ctx.activity(step)]), { call_kind: 'parallel', sequence_span: 2 }],
   race: [(ctx) => ctx.race({ work: ctx.activity(step), timeout: ctx.sleep(600) }), { call_kind: 'parallel', sequence_span: 2 }],
+  'race without any time': [
+    (ctx) => ctx.race({ slept: ctx.sleep(600), paid: ctx.condition('paid', () => false, { timeout: 0 }) }),
+    { call_kind: 'condition' },
+  ],
   any: [(ctx) => ctx.any({ work: ctx.activity(step), timeout: ctx.sleep(600) }), { call_kind: 'parallel', sequence_span: 2 }],
 };
 
