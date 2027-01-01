@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { ApplicationFailure } from '../src/index.ts';
-import { failureReport } from '../src/failure.ts';
+import { ApplicationFailure, FailureCause, fromEnvelope } from '../src/index.ts';
+import { CAUSE_LIMITS, failureCauses, failureReport } from '../src/failure.ts';
 import { localFailure } from '../src/worker/attempts.ts';
 
 test('an error without a message gets a sentence that names its type', () => {
@@ -20,6 +20,17 @@ test('an error without a message gets a sentence that names its type', () => {
     const local = localFailure({ kind: 'failed', failure: report, heartbeats: [] }, null as never);
     assert.deepEqual([local.type, local.message, local.nonRetryable], [expected.type, expected.message, !retryable]);
   }
+});
+
+test('half an emoji in the type, message, details or cause becomes a replacement character', () => {
+  const half = 'said: 👍'.slice(0, 7);
+  const whole = 'said: \ufffd';
+  const error = new ApplicationFailure(half, { type: half, details: { rows: [half] }, cause: new FailureCause(half, { type: 'a.b' }) });
+  const report = failureReport(error);
+  assert.deepEqual([report.type, report.message, fromEnvelope(report.details as never)], [whole, whole, { rows: [whole] }]);
+  assert.deepEqual(failureCauses(error, CAUSE_LIMITS), [{ type: 'a.b', message: whole }]);
+  assert.deepEqual(failureReport(Object.assign(new Error(half), { name: half })), { type: whole, message: whole, non_retryable: false });
+  assert.equal(failureReport(new Error(`${'x'.repeat(4094)}👍 and more`)).message, `${'x'.repeat(4094)}\ufffd…`);
 });
 
 test('any other message stays as it is', () => {

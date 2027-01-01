@@ -6,7 +6,7 @@
 // minification, bundling and refactoring, and a changed identity would break
 // replay and cross-language calls.
 
-import { shown, WrongCallError, wrongCall } from '../wrong-call.ts';
+import { checkTexts, shown, WrongCallError, wrongCall } from '../wrong-call.ts';
 import type { WorkflowContext } from './engine.ts';
 
 const MAX_NAME_LENGTH = 255;
@@ -369,6 +369,7 @@ export function checkRetryPolicy(retry: ActivityRetryPolicy): void {
   if (retry.nonRetryableErrorTypes !== undefined && (!Array.isArray(retry.nonRetryableErrorTypes) || !retry.nonRetryableErrorTypes.every((value) => typeof value === 'string' && value !== ''))) {
     throw wrongCall('retryPolicy.nonRetryableErrorTypes is an array of failure type names', wrongItem(retry.nonRetryableErrorTypes, (value) => typeof value === 'string' && value !== ''));
   }
+  checkTexts('an entry of retryPolicy.nonRetryableErrorTypes', retry.nonRetryableErrorTypes);
 }
 
 /** A frozen copy of a checked retry policy, with frozen copies of its lists. */

@@ -6,6 +6,7 @@ import { CodecError } from '../codec/errors.ts';
 import { ApplicationFailure, type FailureReport, failureReport, messageOf, utf8Length } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { toEnvelope } from '../transport/payload.ts';
+import { wellFormed } from '../workflow/snapshot.ts';
 import type { ActivityContext, ActivityImplementation, HeartbeatOptions } from './activity.ts';
 import type { WorkerContext } from './context.ts';
 import { RejectionOwner } from './rejections.ts';
@@ -80,7 +81,7 @@ export function heartbeatReport(progress: HeartbeatOptions, limit: number): Reco
   const report: Record<string, unknown> = {};
   for (const key of ['message', 'current', 'total', 'unit', 'details'] as const) {
     if (progress[key] !== undefined) {
-      report[key] = progress[key];
+      report[key] = wellFormed(progress[key]);
     }
   }
   try {

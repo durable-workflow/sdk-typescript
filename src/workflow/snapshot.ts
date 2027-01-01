@@ -13,16 +13,28 @@
  */
 export function snapshot<T>(value: T): T {
   try {
-    return copy(value, new Map(), 0) as T;
+    return copy(value, new Map(), 0, (text) => text) as T;
   } catch {
     return value;
   }
 }
 
+/**
+ * A copy of a report's fields, in which "\uFFFD" stands for half an emoji, as
+ * `text.slice(0, 100)` can leave it. JSON can't hold that, so the Server would
+ * refuse the whole report, and nobody would hear of the failure.
+ */
+export function wellFormed<T>(report: T): T {
+  return copy(report, new Map(), 0, (text) => text.toWellFormed()) as T;
+}
+
 /** Deeper than the codec goes. */
 const DEEPEST = 1_100;
 
-function copy(value: unknown, seen: Map<object, unknown>, depth: number): unknown {
+function copy(value: unknown, seen: Map<object, unknown>, depth: number, write: (text: string) => string): unknown {
+  if (typeof value === 'string') {
+    return write(value);
+  }
   if (typeof value !== 'object' || value === null || depth > DEEPEST) {
     return value;
   }
@@ -38,7 +50,7 @@ function copy(value: unknown, seen: Map<object, unknown>, depth: number): unknow
     const items: unknown[] = [];
     seen.set(value, items);
     for (const item of value) {
-      items.push(copy(item, seen, depth + 1));
+      items.push(copy(item, seen, depth + 1, write));
     }
     return items;
   }
@@ -49,7 +61,7 @@ function copy(value: unknown, seen: Map<object, unknown>, depth: number): unknow
     const entries = new Map<unknown, unknown>();
     seen.set(value, entries);
     for (const [key, item] of value as Map<unknown, unknown>) {
-      entries.set(key, copy(item, seen, depth + 1));
+      entries.set(key, copy(item, seen, depth + 1, write));
     }
     return entries;
   }
@@ -61,7 +73,7 @@ function copy(value: unknown, seen: Map<object, unknown>, depth: number): unknow
   for (const key of Reflect.ownKeys(value)) {
     const field = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor;
     if ('value' in field) {
-      field.value = copy(field.value, seen, depth + 1);
+      field.value = copy(field.value, seen, depth + 1, write);
     }
     Object.defineProperty(fields, key, field);
   }

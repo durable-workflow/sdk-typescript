@@ -28,8 +28,17 @@ export function toWireCommand(command: Command, taskIdentity?: string): Record<s
     case 'start_service_operation':
       wire['request_payload'] = encodeArguments((command['request_payload'] as unknown[] | undefined) ?? []);
       break;
-    case 'complete_workflow':
     case 'complete_update':
+      try {
+        wire['result'] = toEnvelope(command['result'] ?? null);
+      } catch (error) {
+        if (!(error instanceof CodecError)) {
+          throw error;
+        }
+        failUpdate(wire, 'UpdateResultNotSendable', `the update's result can't be sent: ${error.message}`);
+      }
+      break;
+    case 'complete_workflow':
     case 'record_side_effect':
       wire['result'] = toEnvelope(command['result'] ?? null);
       if (command['workflow_stream'] !== undefined) {
@@ -80,17 +89,17 @@ export function largeAnswer(kind: 'update' | 'query', answer: PayloadEnvelope): 
   return bytes > MAX_ANSWER_BYTES ? `the ${kind}'s encoded answer of ${bytes} bytes is larger than the Server's limit of ${MAX_ANSWER_BYTES}` : null;
 }
 
+/** Makes the completion of an update its failure. The task would fail with its result each time, and the caller would wait. */
+function failUpdate(command: Record<string, unknown>, exceptionType: string, message: string): void {
+  delete command['result'];
+  Object.assign(command, { type: 'fail_update', message, exception_type: exceptionType, non_retryable: true });
+}
+
 /** Fails an update instead of completing it if its answer is larger than the Server takes. */
 function refuseLargeAnswer(command: Record<string, unknown>): void {
   const message = largeAnswer('update', command['result'] as PayloadEnvelope);
   if (message !== null) {
-    delete command['result'];
-    Object.assign(command, {
-      type: 'fail_update',
-      message,
-      exception_type: 'UpdateResultTooLarge',
-      non_retryable: true,
-    });
+    failUpdate(command, 'UpdateResultTooLarge', message);
   }
 }
 
@@ -124,8 +133,6 @@ function payloadOf(command: Command): string {
       return 'the arguments of ctx.continueAsNew()';
     case 'complete_workflow':
       return 'the result of the workflow';
-    case 'complete_update':
-      return 'the result of an update';
     case 'upsert_memo':
       return 'the entries of ctx.upsertMemo()';
     case 'fail_workflow':
@@ -139,8 +146,7 @@ function payloadOf(command: Command): string {
  * The payloads of steps: the results of workflows, updates and side effects,
  * the items of streams, the arguments of what they start, and both of a local
  * activity. It fails an
- * update whose answer the Server wouldn't take: the task would fail with it
- * each time, and the caller would wait.
+ * update whose answer the Server wouldn't take.
  */
 function payloadSlots(commands: readonly Record<string, unknown>[]): PayloadSlot[] {
   const slots: PayloadSlot[] = [];

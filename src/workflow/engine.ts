@@ -29,12 +29,12 @@ import {
   type WorkflowStreamItemInput,
 } from '../streams.ts';
 import { SDK_VERSION } from '../version.ts';
-import { shown, WrongCallError, wrongCall } from '../wrong-call.ts';
+import { checkTexts, shown, WrongCallError, wrongCall } from '../wrong-call.ts';
 import { CodecError } from '../codec/errors.ts';
 import { promiseHints } from '../codec/hints.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
-import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
+import { decodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
 import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onReceived, onText, passedSince, settle, turnAway, watch } from './durable-promise.ts';
@@ -96,7 +96,7 @@ import {
 } from './references.ts';
 import { HistoryIndex, type IndexedEvent } from './history-index.ts';
 import { newSaga, type Saga } from './saga.ts';
-import { snapshot } from './snapshot.ts';
+import { snapshot, wellFormed } from './snapshot.ts';
 import { handleUpdate, inUpdateHandler } from './update-context.ts';
 
 /** The outcomes that move `ctx.now()`. */
@@ -672,7 +672,39 @@ const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
 
 /** A copy of the entries as they are now. An undefined value is sent as null. */
 function named(values: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value === undefined ? null : snapshot(value)]));
+  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value === undefined ? null : given(value)]));
+}
+
+/**
+ * A value of a call, as it is now. Where no payload can hold it, the task
+ * fails when it ends. In the handler of an update the call is refused at once,
+ * so that only the update fails.
+ */
+function given<T>(value: T): T {
+  const copy = snapshot(value);
+  if (inUpdateHandler()) {
+    checkSendable(copy);
+  }
+  return copy;
+}
+
+function checkSendable(value: unknown, call = ''): void {
+  try {
+    toEnvelope(value);
+  } catch (error) {
+    throw error instanceof CodecError ? new WrongCallError(`${call}its value can't be sent: ${error.message}`) : error;
+  }
+}
+
+/** A side effect of an update's handler: it fails if no payload can hold its value, and the update with it. */
+function sendableEffect(fn: () => unknown): () => unknown {
+  return () => {
+    const value = fn();
+    if (value !== undefined && !isThenable(value)) {
+      checkSendable(value, 'ctx.sideEffect(): ');
+    }
+    return value;
+  };
 }
 
 function namedValues(values: Record<string, unknown>): Record<string, unknown> {
@@ -3213,6 +3245,7 @@ class RunCore {
     if (reason !== undefined && (typeof reason !== 'string' || reason.length > MAX_SCOPE_REASON_LENGTH)) {
       throw wrongCall(`the reason is a text of at most ${MAX_SCOPE_REASON_LENGTH} characters`, reason);
     }
+    checkTexts('the reason', reason);
     const seconds = options.cleanupTimeoutSeconds;
     if (seconds !== undefined && (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_SCOPE_CLEANUP_SECONDS)) {
       throw wrongCall(`cleanupTimeoutSeconds is a whole number of seconds from 1 to ${MAX_SCOPE_CLEANUP_SECONDS}`, seconds);
@@ -3466,7 +3499,7 @@ class RunCore {
     workflowType: string,
     options: ChildWorkflowOptions,
   ): DurablePromise<unknown> {
-    const fields: Record<string, unknown> = { workflow_type: workflowType, arguments: snapshot([...(options.args ?? [])]) };
+    const fields: Record<string, unknown> = { workflow_type: workflowType, arguments: given([...(options.args ?? [])]) };
     if (options.workflowId !== undefined) {
       fields['workflow_id'] = options.workflowId;
     }
@@ -3506,7 +3539,7 @@ class RunCore {
   createSideEffect(fn: () => unknown): DurablePromise<unknown> {
     this.#assertCanSchedule();
     const promise = this.#track(new DurablePromise<unknown>());
-    this.#slots.push({ type: 'side-effect', promise, fn });
+    this.#slots.push({ type: 'side-effect', promise, fn: inUpdateHandler() ? sendableEffect(fn) : fn });
     return promise;
   }
 
@@ -3576,7 +3609,7 @@ class RunCore {
     }
     const promise = this.#track(new DurablePromise<unknown>());
     this.#externalPromises.add(promise);
-    const command: Command = { type: 'signal_external_workflow', workflow_id: workflowId, run_id: runId, signal_name: signalName, arguments: snapshot([...args]) };
+    const command: Command = { type: 'signal_external_workflow', workflow_id: workflowId, run_id: runId, signal_name: signalName, arguments: given([...args]) };
     this.#slots.push({ type: 'external-signal', promise, command, label });
     this.#waitables.add({ promise, label });
     return promise;
@@ -3607,7 +3640,7 @@ class RunCore {
       settle(promise, false, this.#notStartedError(label, scope));
       return promise;
     }
-    this.#slots.push({ type: 'local', promise, activityType, args: snapshot([...args]), fields: checked.fields, label });
+    this.#slots.push({ type: 'local', promise, activityType, args: given([...args]), fields: checked.fields, label });
     this.#waitables.add({ promise, label });
     return promise;
   }
@@ -3636,7 +3669,7 @@ class RunCore {
 
   continueAsNew(args: readonly unknown[], options: ContinueAsNewOptions): DurablePromise<unknown> {
     this.#assertCanSchedule();
-    const command: Command = { type: 'continue_as_new', arguments: snapshot([...args]) };
+    const command: Command = { type: 'continue_as_new', arguments: given([...args]) };
     if (options.workflowType !== undefined) {
       command['workflow_type'] = options.workflowType;
     }
@@ -6680,6 +6713,7 @@ function externalTarget(target: unknown): { workflowId: string; runId: string | 
   if (runId !== null && (typeof runId !== 'string' || runId.trim() === '' || !runId.isWellFormed() || [...runId].length > 191)) {
     throw wrongCall('the runId of the target is a text of 1 to 191 characters, and not blank', runId);
   }
+  checkTexts('the target', [workflowId, runId]);
   return { workflowId, runId };
 }
 
@@ -6728,7 +6762,7 @@ function activityCall(
     throw wrongCall('it takes a reference from defineActivity(name)', reference);
   }
   const name = calledActivity(reference);
-  return run.createOp(scope, member, 'activity', { activity_type: name, arguments: snapshot([...args]), ...activityOptionFields(reference.options) }, `activity ${name}`);
+  return run.createOp(scope, member, 'activity', { activity_type: name, arguments: given([...args]), ...activityOptionFields(reference.options) }, `activity ${name}`);
 }
 
 const PROMISE_TEXT = '[object DurablePromise]';
@@ -7241,11 +7275,11 @@ function readHistoryBudget(record: unknown): HistoryBudget | undefined {
 function failWorkflowCommand(error: unknown, interruption: 'cancellation' | 'timeout_cleanup' | null = null): Command {
   const classified = classifyFailure(error);
   const type = classified !== null ? classified.failure.type : error instanceof Error ? error.name : 'Error';
-  const command: Command = { type: 'fail_workflow', message: messageOf(errorMessage(classified === null ? error : classified.failure), type), exception_type: type };
+  const command: Command = { type: 'fail_workflow', ...wellFormed({ message: messageOf(errorMessage(classified === null ? error : classified.failure), type), exception_type: type }) };
   if (classified !== null) {
     command['non_retryable'] = classified.nonRetryable;
     if (classified.failure.details !== undefined) {
-      command['details'] = classified.failure.details;
+      command['details'] = wellFormed(classified.failure.details);
     }
   }
   const boundary = failedActivityBoundary(error);
@@ -7262,22 +7296,12 @@ function failWorkflowCommand(error: unknown, interruption: 'cancellation' | 'tim
 /** The `fail_update` command for an update handler that threw `error`. */
 function failUpdateCommand(updateId: string, error: unknown): Command {
   const classified = classifyFailure(error);
-  if (classified !== null) {
-    return {
-      type: 'fail_update',
-      update_id: updateId,
-      message: messageOf(errorMessage(classified.failure), classified.failure.type),
-      exception_type: classified.failure.type,
-      non_retryable: classified.nonRetryable,
-    };
-  }
-  const type = error instanceof Error ? error.name : 'Error';
+  const type = classified !== null ? classified.failure.type : error instanceof Error ? error.name : 'Error';
   return {
     type: 'fail_update',
     update_id: updateId,
-    message: messageOf(errorMessage(error), type),
-    exception_type: type,
-    non_retryable: false,
+    ...wellFormed({ message: messageOf(errorMessage(classified === null ? error : classified.failure), type), exception_type: type }),
+    non_retryable: classified?.nonRetryable ?? false,
   };
 }
 
@@ -7308,7 +7332,7 @@ function serviceOperationFields(operation: ServiceOperationReference, options: S
     endpoint_name: wireName('service endpoint', operation.endpoint),
     service_name: wireName('service', operation.service),
     operation_name: wireName('service operation', operation.operation),
-    request_payload: snapshot([...(options.args ?? [])]),
+    request_payload: given([...(options.args ?? [])]),
     mode_override: waitFor === 'completed' ? 'sync' : 'async',
     wait_for: waitFor,
     metadata: { caller_sdk_language: 'sdk-typescript' },
@@ -7335,6 +7359,7 @@ function serviceOperationFields(operation: ServiceOperationReference, options: S
       if (value === null || typeof value !== 'object' || Array.isArray(value)) {
         throw wrongCall(`${option} is an object`, value);
       }
+      checkTexts(option, value);
       fields[field] = { ...value };
     }
   }
@@ -7925,6 +7950,7 @@ export class WorkflowContext {
           if (item !== undefined) {
             throw wrongCall(`the search attribute ${shown(name)} is a text, a finite number, a boolean, a date, a list of texts or null`, item);
           }
+          checkTexts('a search attribute', { [name]: value });
         }
         run.upsert('search attributes', { type: 'upsert_search_attributes', attributes: named(attributes), ...(types === undefined ? {} : { attribute_types: { ...types } }) });
       },
@@ -7951,7 +7977,7 @@ export class WorkflowContext {
       'ctx.appendWorkflowStream()',
       () => {
         const [stream_name, fields] = [streamName(name), streamAppendFields(options)];
-        const checked = snapshot(streamItems(items));
+        const checked = given(streamItems(items));
         for (let first = 0; first < checked.length; first += MAX_STREAM_ITEMS) {
           emitStream(run, { operation: 'append', stream_name, items: checked.slice(first, first + MAX_STREAM_ITEMS), ...fields }, 'an append');
         }

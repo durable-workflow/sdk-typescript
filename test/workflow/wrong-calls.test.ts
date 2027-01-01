@@ -16,6 +16,8 @@ const other = defineUpdate<[], string>('other');
 const go = defineSignal('go');
 const answers = (history: History): string[] =>
   history.events.filter(({ event_type: type }) => type === 'UpdateCompleted').map(({ payload }) => String(payload['failure_message'] ?? payload['message'] ?? payload['result']));
+/** What `slice()` can leave of a text. */
+const half = 'said: 👍'.slice(0, 7);
 const long = 'n'.repeat(300);
 const shortened = `"${'n'.repeat(80)}…" with 300 characters`;
 const session = (workerSession: Record<string, unknown>, taskQueue?: string) => (ctx: WorkflowContext) =>
@@ -24,7 +26,7 @@ const option = (options: Record<string, unknown>) => (ctx: WorkflowContext) => c
 const childOption = (options: unknown) => (ctx: WorkflowContext) => ctx.child(child, options as never);
 
 /** What workflow code calls, and the message that it gets. */
-const wrong: Array<[call: (ctx: WorkflowContext) => unknown, message: string]> = [
+const wrong = ([
   // Activities
   [(ctx) => ctx.activity('act' as never), 'ctx.activity(): it takes a reference from defineActivity(name), not "act"'],
   [(ctx) => ctx.activity(defineActivity(long)), `ctx.activity(): the name of an activity is 1 to 255 characters, not ${shortened}`],
@@ -112,8 +114,34 @@ const wrong: Array<[call: (ctx: WorkflowContext) => unknown, message: string]> =
   [(ctx) => ctx.saga().addCompensation(withActivityOptions(act, { startToCloseTimeout: -5 })), 'saga.addCompensation(): activity test.act: startToCloseTimeout is a whole number of seconds, 1 or more, not -5'],
   [async (ctx) => { const saga = ctx.saga(); await saga.compensate('x'); saga.addCompensation(act); }, `saga.addCompensation(): the saga has begun to compensate, so it can't register "test.act" any more`],
   [async (ctx) => { const saga = ctx.saga(); saga.addCompensation('again', () => saga.compensate('inner')); await saga.compensate('outer'); }, `saga.compensate(): a compensation can't start its saga's compensations again`],
+  // Texts that the Server can't take
+  [(ctx) => ctx.cancellationScope(async (scope) => scope.cancel('a\0b')), 'scope.cancel(): the reason %s "a\\u0000b"'],
+  [(ctx) => ctx.cancellationScope(async (scope) => scope.cancel(half)), 'scope.cancel(): the reason %s "said: \\ud83d"'],
+  [option({ retryPolicy: { nonRetryableErrorTypes: ['A', 'a\0b'] } }), 'ctx.activity(): activity test.act: an entry of retryPolicy.nonRetryableErrorTypes %s "a\\u0000b"'],
+  [childOption({ retryPolicy: { nonRetryableErrorTypes: [half] } }), 'ctx.child(): an entry of retryPolicy.nonRetryableErrorTypes %s "said: \\ud83d"'],
+  [(ctx) => ctx.upsertSearchAttributes({ ok: 1, tags: ['a', half] }), 'ctx.upsertSearchAttributes(): a search attribute %s "said: \\ud83d"'],
+  [(ctx) => ctx.upsertSearchAttributes({ 'a\0b': 1 }), 'ctx.upsertSearchAttributes(): a search attribute %s "a\\u0000b"'],
+  [(ctx) => ctx.signalExternalWorkflow('a\0b', 'go'), 'ctx.signalExternalWorkflow(): the target %s "a\\u0000b"'],
+  [(ctx) => ctx.signalExternalWorkflow({ workflowId: 'w', runId: 'a\0b' }, 'go'), 'ctx.signalExternalWorkflow(): the target %s "a\\u0000b"'],
+  [(ctx) => ctx.serviceOperation(charge, { memo: { note: { deep: [half] } } }), 'ctx.serviceOperation(): memo %s "said: \\ud83d"'],
+  [(ctx) => ctx.serviceOperation(charge, { labels: { note: 'a\0b' } }), 'ctx.serviceOperation(): labels %s "a\\u0000b"'],
+  [(ctx) => ctx.serviceOperation(charge, { memo: { count: 1n } }), "ctx.serviceOperation(): memo can't be sent: Do not know how to serialize a BigInt"],
+  [(ctx) => ctx.failWorkflowStream('x', half), `ctx.failWorkflowStream(): a workflow stream's error reason %s "said: \\ud83d"`],
+  [(ctx) => ctx.continueAsNew([], { workflowType: 'a\0b' }), 'ctx.continueAsNew(): the name of a workflow has no whitespace at its ends and no control characters, not "a\\u0000b"'],
   // Made by the workflow itself
   [() => defineWorkflow('', async () => 1), 'the name of a workflow is 1 to 255 characters, not ""'],
+] as Array<[call: (ctx: WorkflowContext) => unknown, message: string]>).map(([call, message]) => [call, message.replace('%s', 'is well-formed Unicode without a NUL character, not')] as [(ctx: WorkflowContext) => unknown, string]);
+
+/** Calls with a value that no payload can hold. */
+const unsendable: Array<(ctx: WorkflowContext) => unknown> = [
+  (ctx) => ctx.activity(defineActivity<[string], void>('test.act'), half),
+  (ctx) => ctx.localActivity(defineActivity<[string], void>('test.act'), half),
+  (ctx) => ctx.child('test.child', { args: [half] }),
+  (ctx) => ctx.signalExternalWorkflow('w', 'go', half),
+  (ctx) => ctx.serviceOperation(charge, { args: [half] }),
+  (ctx) => ctx.upsertMemo({ note: half }),
+  (ctx) => ctx.appendWorkflowStream('x', [{ payload: half }]),
+  (ctx) => ctx.continueAsNew([half]),
 ];
 
 describe('A call that gets something it does not take', () => {
@@ -179,6 +207,73 @@ describe('A call that gets something it does not take', () => {
         const answer = answers(history).map((text) => (message.startsWith('saga.compensate()') && text.includes(message) ? message : text));
         assert.deepEqual([answer, last?.outcome, last?.steps.length], [[catches ? 'caught' : message], 'open', 1], waitsFirst ? 'behind an await' : 'at once');
       }
+    });
+  }
+
+  for (const call of unsendable) {
+    test(`only the update fails if its handler gives a value that can't be sent: ${String(call)}`, async () => {
+      const flow = defineWorkflow(
+        'test.unsendable',
+        async (ctx) => {
+          ctx.setUpdateHandler(change, async () => {
+            await call(ctx);
+            return 'went on';
+          });
+          await ctx.sleep(60);
+        },
+        { signals: [], updates: [change] },
+      );
+      const { results, history } = await drive(flow, [(h) => void h.update('change')]);
+      assert.match(answers(history).join(), /^ctx\.\w+\(\): its value can't be sent: invalid_utf8_string: .*strings must not contain lone surrogates/);
+      assert.equal(results.at(-1)?.outcome, 'open');
+    });
+  }
+
+  test("a side effect of an update's handler fails if its value can't be sent", async () => {
+    const flow = defineWorkflow(
+      'test.unsendable-effect',
+      async (ctx) => {
+        ctx.setUpdateHandler(change, () => {
+          ctx.sideEffect(() => half).ignore();
+          return 'asked';
+        });
+        await ctx.sleep(60);
+      },
+      { signals: [], updates: [change] },
+    );
+    const { results } = await drive(flow, [(h) => void h.update('change')]);
+    assert.equal(results.at(-1)?.outcome, 'open');
+    assert.match(JSON.stringify(results.at(-1)?.steps), /"result":"asked".*side-effect-failure.*ctx\.sideEffect\(\): its value can't be sent/);
+  });
+
+  test("an update whose result can't be sent fails alone", () => {
+    const [command] = toWireCommands({ task_id: 't' } as never, [{ type: 'complete_update', update_id: 'u', result: half }]);
+    assert.deepEqual(command, {
+      type: 'fail_update',
+      update_id: 'u',
+      message: "the update's result can't be sent: invalid_utf8_string: strings must not contain lone surrogates; use Uint8Array for binary data",
+      exception_type: 'UpdateResultNotSendable',
+      non_retryable: true,
+    });
+  });
+
+  for (const how of ['the workflow', 'an update', 'a side effect']) {
+    test(`half an emoji in the error of ${how} is repaired`, async () => {
+      const fail = (): never => {
+        throw Object.assign(new Error(half), { name: half });
+      };
+      const flow = defineWorkflow(
+        'test.half',
+        async (ctx) => {
+          ctx.setUpdateHandler(change, fail);
+          await ctx.sleep(60);
+          await (how === 'a side effect' ? ctx.sideEffect(fail) : fail());
+        },
+        { signals: [], updates: [change] },
+      );
+      const { results } = await drive(flow, [(h) => void (how === 'an update' ? h.update('change') : h.fire(1))]);
+      const sent = JSON.stringify(results.at(-1)?.steps);
+      assert.ok(sent.includes('said: \ufffd') && !sent.includes('\\ud83d'), sent);
     });
   }
 
