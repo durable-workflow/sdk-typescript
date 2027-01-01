@@ -25,6 +25,10 @@
   race's condition is already true, the race starts nothing else. In front of a local activity, the worker had only the
   opening of that wait recorded, and its end later. If the worker stopped in between, the next one started the other steps
   of the race, and the task failed with a `NondeterminismError` at each try. Now both are recorded together.
+- **A run no longer stands still if an update and the run's cancellation reach it just before a local activity.** If one
+  workflow task brought both and the workflow called a local activity in it, the cancellation takes the activity's place
+  and the activity doesn't run. But because of the answer to the update, the worker sent the local activity to the Server
+  without an outcome. The Server refused it, and every further workflow task failed the same way.
 
 ## 0.14.2 - 2027-01-01
 

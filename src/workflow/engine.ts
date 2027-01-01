@@ -6168,8 +6168,10 @@ class RunCore {
         continue;
       }
       const { boundary, at } = waiting;
-      if (at >= 0 && this.#outbox.length - at <= boundary.sequence_span) {
-        return (await this.#sendBefore(boundary.sequence as number, this.#outbox.slice(0, at))) ? 'recorded' : await this.#deliver(scope, boundary, true);
+      // The answer to an update has no number, so it isn't a step that follows. It goes out with those before.
+      const before = this.#outbox.filter((entry, index) => index < at || isAnswer(entry));
+      if (at >= 0 && this.#outbox.length - before.length <= boundary.sequence_span) {
+        return (await this.#sendBefore(boundary.sequence as number, before)) ? 'recorded' : await this.#deliver(scope, boundary, true);
       }
       if (await this.#sendBefore(this.#authored + 1)) {
         return 'recorded';
