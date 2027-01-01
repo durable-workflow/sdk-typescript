@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 - 2027-01-01
 
 This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version
 doesn't start with an older one, and says why. Its runs wait until a worker can start.
@@ -10,6 +10,10 @@ doesn't start with an older one, and says why. Its runs wait until a worker can 
 - **A workflow can pass on large values.** With external payload storage, the arguments of a child workflow, of
   `continueAsNew()` and of a signal to another workflow may now have more than 2 MB. Until now, they failed the
   workflow task ([durable-workflow/server#2341](https://github.com/durable-workflow/server/issues/2341)).
+- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a
+  text that is too long with it, out of the value, and no longer clears an attribute for an empty text. If
+  the Server refuses a value, the run waits, and its description names the attribute and the reason. An open run
+  that recorded a value otherwise than its workflow writes it can't go on: write it as recorded.
 
 ### Removed
 
@@ -37,13 +41,6 @@ doesn't start with an older one, and says why. Its runs wait until a worker can 
   another type of error than the recorded one, as the other SDKs do. Its message may still differ.
 - **`replay()` of a run with a large result rejected,** because the Server stores such a result outside the
   history. It now names the result in `notCompared`, and goes on.
-
-### Changed
-
-- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a
-  text that is too long with it, out of the value, and no longer clears an attribute for an empty text. If
-  the Server refuses a value, the run waits, and its description names the attribute and the reason. An open run
-  that recorded a value otherwise than its workflow writes it can't go on: write it as recorded.
 
 ## 0.12.0 - 2026-12-31
 
