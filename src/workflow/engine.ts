@@ -36,7 +36,7 @@ import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onReceived, onText, passedSince, settle, watch } from './durable-promise.ts';
+import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onReceived, onText, passedSince, settle, turnAway, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   type CancellationRequest,
@@ -259,6 +259,8 @@ interface OpState {
   passedOn?: boolean;
   /** A member that lost its race and that workflow code awaited afterwards: another operation has its promise now. */
   replaced: boolean;
+  /** A wait that workflow code began again after it had lost its race. */
+  readonly again: boolean;
   /** Holds the stack of the call, to name its line. */
   readonly call: CallSite;
 }
@@ -2696,6 +2698,7 @@ class RunCore {
       at: null,
       condition: null,
       replaced: false,
+      again: existing !== undefined && (kind === 'condition' || kind === 'signal'),
       call: kind === 'activity' ? callSite(WorkflowContext.prototype.activity) : kind === 'timer' ? callSite(WorkflowContext.prototype.sleep) : null,
     };
     this.#opsByPromise.set(promise, op);
@@ -4202,7 +4205,7 @@ class RunCore {
   /** Cancels the signal or condition wait a recorded wait cancellation names. */
   #applyWaitCancelled(payload: Record<string, unknown>, sequence: unknown): void {
     const op = typeof sequence === 'number' ? this.#ops.get(sequence) : undefined;
-    if (op !== undefined && (op.kind === 'signal' || op.kind === 'condition')) {
+    if (op !== undefined && !op.replaced && (op.kind === 'signal' || op.kind === 'condition')) {
       const block = payload['cancellation_scope'];
       const scopeId = block !== null && typeof block === 'object' ? text((block as Record<string, unknown>)['scope_id']) : null;
       const scope = this.#scopes.find(({ id }) => id === scopeId) ?? op.scope;
@@ -5105,6 +5108,7 @@ class RunCore {
       at: null,
       condition: null,
       replaced: false,
+      again: false,
       call: null,
     };
     this.#ops.set(sequence, op);
@@ -6488,9 +6492,24 @@ class RunCore {
   #cancelAtBoundary({ combinator, op }: Boundary, reason: CancelledError): void {
     if (combinator !== null) {
       this.#cancelCombinator(combinator, reason);
+    } else if (op?.again) {
+      this.#endNewWait(op, reason);
     } else if (op !== null) {
       this.#cancelOp(op, reason);
     }
+  }
+
+  /** The run's cancellation ends a wait that began again after its race. The cleanup can await it once more, and gets a new one. */
+  #endNewWait(op: OpState, reason: CancelledError): void {
+    op.replaced = true;
+    op.scope.ops.delete(op);
+    this.#messageWaits.delete(op);
+    this.#waitables.delete(op);
+    if (op.condition !== null) {
+      op.condition.done = true;
+    }
+    turnAway(op.promise, reason);
+    watch(op.promise, () => this.#startLoser(op));
   }
 
   #cancelCombinator(combinator: CombinatorState, reason: CancelledError): void {

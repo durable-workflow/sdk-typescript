@@ -54,6 +54,7 @@ const FULFILLED = 1;
 const REJECTED = 2;
 
 let settleInternal: (promise: DurablePromise<unknown>, fulfilled: boolean, value: unknown) => boolean;
+let turnAwayInternal: (promise: DurablePromise<unknown>, reason: unknown) => void;
 let listenInternal: (promise: DurablePromise<unknown>, listener: Listener) => void;
 let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
@@ -186,6 +187,13 @@ export class DurablePromise<T> implements PromiseLike<T> {
 
   static {
     settleInternal = (promise, fulfilled, value) => promise.#settle(fulfilled, value);
+    turnAwayInternal = (promise, reason) => {
+      if (promise.#settle(false, reason)) {
+        promise.#state = PENDING;
+        promise.#value = undefined;
+        promise.#consumed = false;
+      }
+    };
     listenInternal = (promise, listener) => {
       promise.#onObserved?.();
       if (promise.#state !== PENDING) {
@@ -237,6 +245,11 @@ export class DurablePromise<T> implements PromiseLike<T> {
 /** Settles a durable promise. Returns false when it was already settled. */
 export function settle(promise: DurablePromise<unknown>, fulfilled: boolean, value: unknown): boolean {
   return settleInternal(promise, fulfilled, value);
+}
+
+/** Rejects each await there is now, and leaves the promise open for a later one. */
+export function turnAway(promise: DurablePromise<unknown>, reason: unknown): void {
+  turnAwayInternal(promise, reason);
 }
 
 /**
