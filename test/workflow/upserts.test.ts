@@ -47,34 +47,18 @@ describe('memo and search-attribute upserts', () => {
     assert.equal(replayed.outcome, 'nondeterminism');
   });
 
-  test('spaces and empty texts that the Server refuses go out as Server 3.76 recorded them', async () => {
-    const long = 'é'.repeat(127);
-    const cases: Array<[value: unknown, type: SearchAttributeType | null, sent: unknown]> = [
-      // A date.
-      ['  2026-12-24T10:00:00Z ', 'datetime', '2026-12-24T10:00:00Z'],
-      ['\t2026-12-24T10:00:00.5+01:00\n', null, '2026-12-24T10:00:00.5+01:00'],
-      ['  2026-12-24T10:00:00Z ', 'keyword', '  2026-12-24T10:00:00Z '],
-      // Over the limit because of the spaces. The limits count bytes.
-      [`${long}  `, 'keyword', long],
-      [`${long}  `, 'string', `${long}  `],
-      [`${long} `, 'keyword', `${long} `],
-      [`${long}xy  `, 'keyword', `${long}xy  `],
-      [`${'y'.repeat(2048)}  `, 'string', 'y'.repeat(2048)],
-      [`${'y'.repeat(2048)}  `, null, 'y'.repeat(2048)],
-      [[`${long}  `, ' a ', ''], 'keyword_list', [long, ' a ', '']],
-      // An empty text clears an attribute whose type has none.
-      ...(['int', 'float', 'bool', 'datetime', 'keyword_list'] as const).flatMap((type): typeof cases => [['', type, null], ['  ', type, null]]),
-      // Everything else goes out as written.
-      ...(['keyword', 'string', null] as const).flatMap((type): typeof cases => [['', type, ''], ['  ', type, '  '], ['  x  ', type, '  x  ']]),
-      [2, 'int', 2],
-      [false, 'bool', false],
+  test('a search attribute goes out as written', async () => {
+    const cases: Array<[value: unknown, type: SearchAttributeType | null]> = [
+      ['  x  ', 'keyword'], ['', 'string'], ['  2026-12-24T10:00:00Z ', null], [['  a ', ''], 'keyword_list'], [2, 'int'], [false, 'bool'], [null, null],
+      // Too long, or of another type: the Server says so, and the run waits for corrected code.
+      ['é'.repeat(1025), 'string'], [`${'y'.repeat(255)} `, 'keyword'], [['é'.repeat(128)], null], ['', 'int'],
     ];
-    for (const [value, type, sent] of cases) {
+    for (const [value, type] of cases) {
       const definition = defineWorkflow('test.attribute', async (ctx) => {
         ctx.upsertSearchAttributes({ A: value }, type === null ? undefined : { A: type });
       });
       const { results } = await drive(definition, []);
-      assert.deepEqual(commands(results[0])[0]?.['attributes'], { A: sent }, `${JSON.stringify(value).slice(0, 40)} as ${type}`);
+      assert.deepEqual(commands(results[0])[0]?.['attributes'], { A: value }, `${JSON.stringify(value).slice(0, 40)} as ${type}`);
     }
   });
 

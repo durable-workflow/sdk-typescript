@@ -38,6 +38,13 @@ doesn't start with an older one, and says why. Its runs wait until a worker can 
 - **`replay()` of a run with a large result rejected,** because the Server stores such a result outside the
   history. It now names the result in `notCompared`, and goes on.
 
+### Changed
+
+- **A search attribute is sent as written.** The SDK no longer takes the space around a date, or around a
+  text that is too long with it, out of the value, and no longer clears an attribute for an empty text. If
+  the Server refuses a value, the run waits, and its description names the attribute and the reason. An open run
+  that recorded a value otherwise than its workflow writes it can't go on: write it as recorded.
+
 ## 0.12.0 - 2026-12-31
 
 This version needs Durable Workflow Server 3.83.0 or later, like 0.11.0.

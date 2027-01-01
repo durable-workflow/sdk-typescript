@@ -31,7 +31,7 @@ import {
 import { SDK_VERSION } from '../version.ts';
 import { CodecError } from '../codec/errors.ts';
 import { promiseHints } from '../codec/hints.ts';
-import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf, utf8Length } from '../failure.ts';
+import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf } from '../failure.ts';
 import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
@@ -662,49 +662,26 @@ export type UpdateValidation =
 /** A search attribute type Native indexes. */
 export type SearchAttributeType = 'string' | 'keyword' | 'keyword_list' | 'int' | 'float' | 'bool' | 'datetime';
 
-const SEARCH_ATTRIBUTE_TYPES: ReadonlySet<string> = new Set(['string', 'keyword', 'keyword_list', 'int', 'float', 'bool', 'datetime']);
-
-const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/i;
-
-/**
- * A search attribute as Server 3.77 takes it, where Server 3.76 dropped the
- * spaces itself: a date without spaces around it, a text without those that
- * put it over its limit, and null, which clears the attribute, for an empty
- * text that the declared type doesn't allow. Everything else stays as written.
- */
-function sendableAttribute(value: unknown, type: string | undefined): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => sendableAttribute(item, 'keyword'));
-  }
-  if (typeof value !== 'string') {
-    return value;
-  }
-  const trimmed = phpTrim(value);
-  if (trimmed === '' && type !== undefined && type !== 'string' && type !== 'keyword') {
-    return null;
-  }
-  const limits = type === 'string' ? [2048] : type === 'keyword' ? [255] : [255, 2048];
-  const date = type === 'datetime' || (type === undefined && RFC3339.test(trimmed));
-  return date || limits.some((limit) => utf8Length(value) > limit && utf8Length(trimmed) <= limit) ? trimmed : value;
-}
-
 const MEMO_KEY = /^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$/;
+
+/** A copy of the entries as they are now. An undefined value is sent as null. */
+function named(values: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value === undefined ? null : snapshot(value)]));
+}
 
 function namedValues(label: string, values: Record<string, unknown>): Record<string, unknown> {
   if (values === null || typeof values !== 'object' || Array.isArray(values)) {
     throw new TypeError(`${label}() takes an object of named values`);
   }
-  const copy: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(values)) {
+  for (const key of Object.keys(values)) {
     if (!MEMO_KEY.test(key)) {
       throw new TypeError(`${label}() key ${JSON.stringify(key)} must be 1 to 64 letters, digits or _.:- and not a number`);
     }
-    copy[key] = value === undefined ? null : snapshot(value);
   }
-  if (Object.keys(copy).length === 0) {
+  if (Object.keys(values).length === 0) {
     throw new TypeError(`${label}() needs at least one entry`);
   }
-  return copy;
+  return named(values);
 }
 
 /** Options for `ctx.setUpdateHandler()`. */
@@ -7816,24 +7793,20 @@ export class WorkflowContext {
    * listing can filter on. Each name must be a search attribute registered in
    * the namespace. `types` optionally declares each attribute's type.
    *
+   * A value goes out as written. The Server takes 2,048 bytes for a text, 255
+   * for a keyword or a list item, and names of 1 to 64 letters, digits and
+   * underscores with a letter first. If it refuses an attribute, the run waits,
+   * its description says why under `task_attention`, and it goes on with
+   * corrected code.
+   *
    * ```ts
    * ctx.upsertSearchAttributes({ OrderTotal: 42.5 }, { OrderTotal: 'float' });
    * ```
    */
   upsertSearchAttributes(attributes: Record<string, unknown>, types?: Record<string, SearchAttributeType>): void {
-    const checked = namedValues('upsertSearchAttributes', attributes);
-    const command: Command = { type: 'upsert_search_attributes', attributes: checked };
+    const command: Command = { type: 'upsert_search_attributes', attributes: named(attributes) };
     if (types !== undefined) {
-      const declared = namedValues('upsertSearchAttributes types', types as Record<string, unknown>);
-      for (const [name, type] of Object.entries(declared)) {
-        if (!SEARCH_ATTRIBUTE_TYPES.has(String(type)) || !(name in checked)) {
-          throw new TypeError(`upsertSearchAttributes() types names ${name} as ${String(type)}; types must name upserted attributes and one of ${[...SEARCH_ATTRIBUTE_TYPES].join(', ')}`);
-        }
-      }
-      command['attribute_types'] = declared;
-    }
-    for (const [name, value] of Object.entries(checked)) {
-      checked[name] = sendableAttribute(value, types?.[name]);
+      command['attribute_types'] = { ...types };
     }
     const run = core(this);
     guarded(run, () => run.upsert('search attributes', command), () => undefined);
