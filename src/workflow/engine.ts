@@ -7752,9 +7752,10 @@ export class WorkflowContext {
    * caught one as its `cause` counts as the same.
    *
    * `body` can await a step that was started outside. If the scope is cancelled,
-   * that `await` gives its cancellation and the step goes on. So does an `await`
-   * of the same step beside the scope, unless it began first. Await the step
-   * after the scope, or call `step.then((value) => value)` before you open it.
+   * that `await` gives its cancellation and the step goes on. An `await` of the
+   * same step beside the scope gets the cancellation too, if it began after the
+   * scope opened. So await the step after the scope has ended. If both have to
+   * run side by side, call `step.then(...)` before you open the scope.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,

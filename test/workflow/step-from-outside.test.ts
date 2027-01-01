@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { defineActivity, defineSignal, defineWorkflow, type WorkflowContext } from '../../src/index.ts';
+import { defineActivity, defineSignal, defineWorkflow, type DurablePromise, type WorkflowContext } from '../../src/index.ts';
 import { drive, type History } from './support.ts';
 
 const slow = defineActivity<[], string>('test.slow');
@@ -26,6 +26,9 @@ const forms: Record<string, Form> = {
   'a condition with a time limit': { start: (ctx) => ctx.condition('never', () => false, { timeout: 600 }), steps: [1, 1], end: (h) => h.conditionTimeout(1), value: false },
   'a group': { start: (ctx) => ctx.all([ctx.activity(slow)]), steps: [1, 1], end: (h) => h.complete(1, 'done'), value: ['done'] },
 };
+
+const nameOf = (error: unknown): string => (error as Error).name;
+const endOf = (end: PromiseSettledResult<unknown>): unknown => (end.status === 'fulfilled' ? end.value : nameOf(end.reason));
 
 const definition = (start: Form['start'], inside: (ctx: WorkflowContext, wait: () => Promise<void>) => Promise<unknown>) =>
   defineWorkflow(
@@ -100,25 +103,39 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.equal(last?.outcome === 'refused' ? last.refusal?.kind : last, 'ungrouped_concurrent_await');
     });
 
-    test('code beside the scope keeps an await that it began first', async () => {
-      const beside = defineWorkflow(
-        'test.beside',
-        async (ctx) => {
-          const step = ctx.activity(slow);
-          const own = step.then((value) => value);
-          const scope = ctx.cancellationScope(async (inner) => {
-            ctx.setSignalHandler(stop, () => inner.cancel('stop'));
-            await step;
-          });
-          const ends = await Promise.allSettled([own, scope]);
-          return ends.map((end) => (end.status === 'fulfilled' ? end.value : (end.reason as Error).name));
+    for (const [name, beside, expected] of [
+      ['an await after the scope gives the end of the step', async (step, scope) => [await scope().then(String, nameOf), await step.then(String, nameOf)], ['CancelledError', 'done']],
+      [
+        'an await that began before the scope gives it too',
+        (step, scope) => {
+          const own = step.then(String, nameOf);
+          return Promise.all([scope().then(String, nameOf), own]);
         },
-        { signals: [stop] },
-      );
-      const { results } = await drive(beside, [(h) => h.signal('test.stop', []), () => undefined, (h) => h.complete(1, 'done')], undefined, mode);
-      const last = results.at(-1);
-      assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['done', 'CancelledError']);
-    });
+        ['CancelledError', 'done'],
+      ],
+      // `Promise.all` begins its awaits after the scope has opened, in either order.
+      ['Promise.allSettled([step, scope]) gives the cancellation for both', async (step, scope) => (await Promise.allSettled([step, scope()])).map(endOf), ['CancelledError', 'CancelledError']],
+      ['Promise.all([step, scope]) gives the cancellation', (step, scope) => Promise.all([step, scope()]).then(String, nameOf), 'CancelledError'],
+    ] as ReadonlyArray<[string, (step: DurablePromise<string>, scope: () => DurablePromise<void>) => Promise<unknown>, unknown]>) {
+      test(`beside the scope: ${name}`, async () => {
+        const workflow = defineWorkflow(
+          'test.beside',
+          async (ctx) => {
+            const step = ctx.activity(slow);
+            const scope = () =>
+              ctx.cancellationScope(async (inner) => {
+                ctx.setSignalHandler(stop, () => inner.cancel('stop'));
+                await step;
+              });
+            return await beside(step, scope);
+          },
+          { signals: [stop] },
+        );
+        const { results } = await drive(workflow, [(h) => h.signal('test.stop', []), () => undefined, (h) => h.complete(1, 'done')], undefined, mode);
+        const last = results.findLast(({ outcome }) => outcome === 'completed');
+        assert.deepEqual(last?.outcome === 'completed' ? last.result : results, expected);
+      });
+    }
 
     test('code beside the scope keeps its own await', async () => {
       const inside = async (ctx: WorkflowContext, wait: () => Promise<void>) => Promise.all([wait(), inCancelledScope(ctx, wait)]);
