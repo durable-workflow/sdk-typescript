@@ -11,6 +11,8 @@
   code caught the error. **Code that catches such a `TypeError` on purpose has to check the value before the call.**
 - **`defineActivity()`, `withActivityOptions()` and `defineServiceOperation()` no longer throw for a wrong name or option.**
   The call that uses the reference is refused, and `implementActivity()` throws.
+- **`ctx.condition()` and `ctx.waitForSignal()` take 0 as `timeout`,** as the PHP, Python and Rust SDKs do. The wait then
+  ends at once, unless the condition already holds or the signal has already arrived.
 
 ### Fixed
 

@@ -114,6 +114,29 @@ describe('timed signal waits', () => {
 
 });
 
+describe('waits without any time', () => {
+  const paid = (ctx: WorkflowContext, paidAlready: boolean) => ctx.condition('paid', () => paidAlready, { timeout: 0 });
+
+  test('a condition and a signal wait end at once', async () => {
+    const definition = workflow(async (ctx) => [await paid(ctx, false), await ctx.waitForSignal(first, { timeout: 0 })]);
+    await both(definition, [(h) => h.conditionTimeout(1), (h) => h.signalTimeout(2)], (results) => {
+      assert.equal(commands(results[0])[0]?.['timeout_seconds'], 0);
+      assert.deepEqual(value(results[2]), [false, null]);
+    });
+  });
+
+  test('a condition decides its race when it begins, and nothing else starts', async () => {
+    const definition = workflow(async (ctx) => {
+      const race = await ctx.race({ slept: ctx.sleep(60), paid: paid(ctx, false) });
+      return [race.key, race.value];
+    });
+    await both(definition, [(h) => h.conditionTimeout(1)], (results) => {
+      assert.deepEqual(commands(results[0]).map(({ type, parallel_group_path: path }) => [type, path]), [['open_condition_wait', undefined]]);
+      assert.deepEqual(value(results[1]), ['paid', false]);
+    });
+  });
+});
+
 describe('waits as selection members', () => {
   test('two signals race; the loser keeps its wait and hands its next signal to the next waitForSignal', async () => {
     const definition = workflow(async (ctx) => {
