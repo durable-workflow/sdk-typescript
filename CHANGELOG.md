@@ -11,6 +11,9 @@
 - **A cancelled scope no longer waits for a step from outside.** If a workflow started a step, opened a scope and awaited
   the step in it, it got the scope's cancellation only when the step had ended. Now it arrives at once, at that `await`.
   The step goes on, and a later `await` outside the scope, or in a shield in its cleanup, gives the step's own end.
+- **A scope with `shieldParent` holds the cancellation back also while it awaits a step from outside.** If the run, or the
+  scope around it, was cancelled then, the cancellation came inside the shielded scope and stopped the step, so a cleanup
+  there broke off. Now the `await` gives the step's own end, and the cancellation arrives after the shielded scope.
 
 ## 0.14.2 - 2027-01-01
 

@@ -37,7 +37,7 @@ import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, awaitedSince, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onReceived, onText, onTurn, passedSince, settle, turnAway, turnAwaySince, watch } from './durable-promise.ts';
+import { abandon, awaitedSince, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onlyAwaitedSince, onReceived, onText, onTurn, passedSince, settle, turnAway, turnAwaySince, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   type CancellationRequest,
@@ -5869,6 +5869,7 @@ class RunCore {
   #boundary(scope: ScopeState, descend: boolean, awaited = true): Boundary | null {
     let best: Boundary | null = null;
     let order = Number.POSITIVE_INFINITY;
+    const shielded = awaited ? this.#shieldedSince(scope) : Number.POSITIVE_INFINITY;
     const consider = (at: number, boundary: Boundary): void => {
       if (at < order) {
         order = at;
@@ -5877,14 +5878,14 @@ class RunCore {
     };
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        const boundary = op.condition?.done === true || op.passedOn === true ? null : opBoundary(op, awaited);
+        const boundary = op.condition?.done === true || op.passedOn === true || onlyAwaitedSince(op.promise, shielded) ? null : opBoundary(op, awaited);
         if (boundary !== null) {
           consider(op.seq as number, boundary);
         }
       }
       for (const combinator of current.combinators) {
         // A race that began with a true condition has ended with it.
-        const boundary = combinator.alone?.condition?.done === true ? null : combinatorBoundary(combinator, awaited);
+        const boundary = combinator.alone?.condition?.done === true || onlyAwaitedSince(combinator.handle, shielded) ? null : combinatorBoundary(combinator, awaited);
         if (boundary !== null) {
           consider(combinator.base as number, boundary);
         }
@@ -5899,6 +5900,15 @@ class RunCore {
     };
     visit(scope);
     return best;
+  }
+
+  /**
+   * Since when a scope in `scope` runs that is shielded from it: a later await
+   * is one of that scope's body, and the cancellation of `scope` doesn't
+   * interrupt it. Infinity if there is none.
+   */
+  #shieldedSince(scope: ScopeState): number {
+    return Math.min(...this.#scopes.filter((inner) => inner.shieldParent && inner !== scope && isInside(inner, scope) && isRunning(inner)).map(({ begunAt }) => begunAt));
   }
 
   #boundaryFields(boundary: Boundary, sequence: number): Pick<DeliverScopeStep, 'sequence' | 'call_kind' | 'sequence_span' | 'operation_sequence' | 'operation_sequence_span'> {
@@ -5986,11 +5996,10 @@ class RunCore {
    * cancellation goes first if it's due at the same wait.
    */
   #waitForOutside(scope: ScopeState): Boundary | null {
-    const open = ({ handle: body }: ScopeState): boolean => body !== null && !inspect(body).settled;
-    if (!open(scope) || this.#scopes.some((inner) => inner.shieldParent && inner !== scope && isInside(inner, scope) && open(inner))) {
+    if (!isRunning(scope) || this.#shieldedSince(scope) < Number.POSITIVE_INFINITY) {
       return null;
     }
-    if (this.#runCancellationWaits() && !this.#scopes.some((around) => around.shieldParent && isInside(scope, around) && open(around))) {
+    if (this.#runCancellationWaits() && !this.#scopes.some((around) => around.shieldParent && isInside(scope, around) && isRunning(around))) {
       return null;
     }
     for (const other of [this.rootScope, ...this.#scopes]) {
@@ -6030,13 +6039,19 @@ class RunCore {
       return null; // it ends with the next task
     }
     for (const scope of this.#scopes) {
-      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#waitIn(scope) === null;
+      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#waitIn(scope) === null && !this.#heldBack(scope);
       const boundary = due && openOps(scope).some(ends ? outlivesRun : isStoppable) ? this.#boundary(scope, true, false) : null;
       if (boundary !== null) {
         return { scope, boundary };
       }
     }
     return null;
+  }
+
+  /** Whether a scope in `scope` that is shielded from it awaits a step of `scope`. The step may end by itself. */
+  #heldBack(scope: ScopeState): boolean {
+    const since = this.#shieldedSince(scope);
+    return this.#withInner(scope).some(({ ops, combinators }) => [...ops].some(({ promise }) => onlyAwaitedSince(promise, since)) || [...combinators].some(({ handle }) => onlyAwaitedSince(handle, since)));
   }
 
   /** Delivers the cancellation of a scope whose steps run on, behind every step of this task. */
@@ -7112,6 +7127,11 @@ function recordedBoundary(payload: Record<string, unknown>): Boundary {
 /** Whether `scope` is `outer`, or a scope in it that is cancelled with it. */
 function isWithin(scope: ScopeState, outer: ScopeState): boolean {
   return scope === outer || (!scope.shieldParent && scope.parent !== null && isWithin(scope.parent, outer));
+}
+
+/** Whether the body of `scope` still runs. */
+function isRunning({ handle }: ScopeState): boolean {
+  return handle !== null && !inspect(handle).settled;
 }
 
 /** Whether `scope` is `outer` or in it, shielded or not. */

@@ -58,7 +58,7 @@ const REJECTED = 2;
 let settleInternal: (promise: DurablePromise<unknown>, fulfilled: boolean, value: unknown) => boolean;
 let turnAwayInternal: (promise: DurablePromise<unknown>, reason: unknown) => void;
 let turnAwaySinceInternal: (promise: DurablePromise<unknown>, reason: unknown, since: number) => void;
-let awaitedSinceInternal: (promise: DurablePromise<unknown>, since: number) => boolean;
+let awaitsInternal: (promise: DurablePromise<unknown>) => readonly number[];
 let listenInternal: (promise: DurablePromise<unknown>, listener: Listener) => void;
 let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
@@ -209,7 +209,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
         reject(reason);
       }
     };
-    awaitedSinceInternal = (promise, since) => promise.#reactions?.some(({ at }) => at > since) ?? false;
+    awaitsInternal = (promise) => (promise.#reactions ?? []).map(({ at }) => at);
     listenInternal = (promise, listener) => {
       promise.#onObserved?.();
       if (promise.#state !== PENDING) {
@@ -281,7 +281,13 @@ export function turnAwaySince(promise: DurablePromise<unknown>, reason: unknown,
 
 /** Whether workflow code awaits the open promise, and began to after `since`. */
 export function awaitedSince(promise: DurablePromise<unknown>, since: number): boolean {
-  return awaitedSinceInternal(promise, since);
+  return awaitsInternal(promise).some((at) => at > since);
+}
+
+/** Whether workflow code awaits the open promise, and only began to after `since`. */
+export function onlyAwaitedSince(promise: DurablePromise<unknown>, since: number): boolean {
+  const awaits = awaitsInternal(promise);
+  return awaits.length > 0 && awaits.every((at) => at > since);
 }
 
 /**
