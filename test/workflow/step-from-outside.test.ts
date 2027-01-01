@@ -83,6 +83,23 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['done', 'done']);
     });
 
+    test('each of two awaits in the scope gets the cancellation', async () => {
+      const inside = (ctx: WorkflowContext, wait: () => Promise<void>) => inCancelledScope(ctx, async () => void (await Promise.all([wait(), wait()])));
+      const { results } = await drive(definition((ctx) => ctx.activity(slow), inside), [(h) => h.signal('test.stop', []), () => undefined, (h) => h.complete(1, 'done')], undefined, mode);
+      const last = results.at(-1);
+      assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['CancelledError', 'CancelledError', 'done']);
+    });
+
+    test('a scope never waits for two steps from outside: the task is refused', async () => {
+      const two = defineWorkflow('test.two-from-outside', async (ctx) => {
+        const [first, second] = [ctx.activity(slow), ctx.activity(slow)];
+        await ctx.cancellationScope(async () => void (await Promise.allSettled([first, second])));
+      });
+      const { results } = await drive(two, [], undefined, mode);
+      const last = results.at(-1);
+      assert.equal(last?.outcome === 'refused' ? last.refusal?.kind : last, 'ungrouped_concurrent_await');
+    });
+
     test('code beside the scope keeps its own await', async () => {
       const inside = async (ctx: WorkflowContext, wait: () => Promise<void>) => Promise.all([wait(), inCancelledScope(ctx, wait)]);
       const { results } = await drive(definition((ctx) => ctx.activity(slow), inside), [(h) => h.signal('test.stop', []), () => undefined, (h) => h.complete(1, 'done')], undefined, mode);
