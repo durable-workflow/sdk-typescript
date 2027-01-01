@@ -16,6 +16,10 @@
   as the Server, which refused every workflow task of the run: the reason of `scope.cancel()`, a search attribute, the
   target of `ctx.signalExternalWorkflow()`, `retryPolicy.nonRetryableErrorTypes`, the error reason of a workflow stream, and
   the labels, memo and search attributes of a service operation. In an update handler, only that update fails.
+- **A worker that stood still no longer leaves its activity lying.** A worker has to confirm an activity before it runs it.
+  If the process stood still right after it had asked for that, for longer than the Server reserves the activity, it gave
+  the activity up, although the Server had started the attempt. Nobody ran it until its lease of 5 minutes ended. Now the
+  worker asks again until the Server answers.
 
 ## 0.14.1 - 2027-01-01
 

@@ -8,7 +8,7 @@ import { sleep } from './sleep.ts';
 import { tokenRefused } from './token-refusals.ts';
 
 /** How long a report is sent again when the claim names no lease expiry, and for a query or a validation, whose caller is waiting. */
-export const UNKNOWN_LEASE_MS = 60_000;
+const UNKNOWN_LEASE_MS = 60_000;
 /** The least time a stopping worker keeps trying to deliver a report. */
 const MIN_REPORT_DRAIN_MS = 5_000;
 /** How long one request about a claimed task may take while the worker stops. */
