@@ -7750,6 +7750,11 @@ export class WorkflowContext {
    * If code in the scope catches the error and doesn't throw it again, the next
    * step outside the scope gets the run's cancellation. An error that names the
    * caught one as its `cause` counts as the same.
+   *
+   * `body` can await a step that was started outside. If the scope is cancelled,
+   * that `await` gives its cancellation and the step goes on. So does an `await`
+   * of the same step beside the scope, unless it began first. Await the step
+   * after the scope, or call `step.then((value) => value)` before you open it.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,

@@ -100,6 +100,26 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.equal(last?.outcome === 'refused' ? last.refusal?.kind : last, 'ungrouped_concurrent_await');
     });
 
+    test('code beside the scope keeps an await that it began first', async () => {
+      const beside = defineWorkflow(
+        'test.beside',
+        async (ctx) => {
+          const step = ctx.activity(slow);
+          const own = step.then((value) => value);
+          const scope = ctx.cancellationScope(async (inner) => {
+            ctx.setSignalHandler(stop, () => inner.cancel('stop'));
+            await step;
+          });
+          const ends = await Promise.allSettled([own, scope]);
+          return ends.map((end) => (end.status === 'fulfilled' ? end.value : (end.reason as Error).name));
+        },
+        { signals: [stop] },
+      );
+      const { results } = await drive(beside, [(h) => h.signal('test.stop', []), () => undefined, (h) => h.complete(1, 'done')], undefined, mode);
+      const last = results.at(-1);
+      assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['done', 'CancelledError']);
+    });
+
     test('code beside the scope keeps its own await', async () => {
       const inside = async (ctx: WorkflowContext, wait: () => Promise<void>) => Promise.all([wait(), inCancelledScope(ctx, wait)]);
       const { results } = await drive(definition((ctx) => ctx.activity(slow), inside), [(h) => h.signal('test.stop', []), () => undefined, (h) => h.complete(1, 'done')], undefined, mode);
