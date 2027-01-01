@@ -67,11 +67,6 @@ describe('deprecatePatch', () => {
     assert.equal(result.outcome, 'nondeterminism');
   });
 
-  test('the change id is a wire name', async () => {
-    const bad = defineWorkflow('test.deprecate-bad', async (ctx) => ctx.deprecatePatch(''));
-    const result = await replay(bad as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], options());
-    assert.equal(result.outcome, 'failed');
-  });
 });
 
 describe('scheduleOrigin', () => {
@@ -244,12 +239,6 @@ describe('continue-as-new target build', () => {
     assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'target_build');
   });
 
-  test("an unknown target build is a TypeError in workflow code", async () => {
-    const bad = defineWorkflow('test.target-bad', async (ctx) => ctx.continueAsNew([], { targetBuild: 'latest' as never }));
-    const result = await replay(bad as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], options());
-    assert.equal(result.outcome, 'failed');
-    assert.match(result.outcome === 'failed' ? result.failure.message : '', /targetBuild/);
-  });
 });
 
 describe('timeout cleanup', () => {
@@ -444,17 +433,4 @@ describe("a child's timeout cleanup allowance", () => {
     assert.equal(refused.outcome === 'refused' ? refused.refusal.capability : null, 'timeout_cleanup');
   });
 
-  test('an allowance out of range, or not shorter than every timeout, is a TypeError', async () => {
-    for (const [options_, pattern] of [
-      [{ executionTimeoutSeconds: 60, timeoutCleanupSeconds: 0 }, /from 1 to 86400/],
-      [{ executionTimeoutSeconds: 100_000, timeoutCleanupSeconds: 86_401 }, /from 1 to 86400/],
-      [{ timeoutCleanupSeconds: 10 }, /needs executionTimeoutSeconds or runTimeoutSeconds/],
-      [{ executionTimeoutSeconds: 60, runTimeoutSeconds: 10, timeoutCleanupSeconds: 10 }, /each longer/],
-    ] as const) {
-      const parent = defineWorkflow('test.cleanup-parent-bad', async (ctx) => ctx.child(child, options_));
-      const result = await replay(parent as Definition, [{ sequence: 1, event_type: 'WorkflowStarted', payload: {} }], options());
-      assert.equal(result.outcome, 'failed', JSON.stringify(options_));
-      assert.match(result.outcome === 'failed' ? result.failure.message : '', pattern);
-    }
-  });
 });

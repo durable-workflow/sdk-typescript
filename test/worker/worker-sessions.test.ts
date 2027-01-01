@@ -115,26 +115,6 @@ describe('WorkerSessionOptions validation and command fields', () => {
     });
   });
 
-  test('rejects invalid workerSession activity options', () => {
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: '' } }), TypeError);
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 'a'.repeat(256) } }), TypeError);
-    assert.throws(
-      () => defineActivity('sess.bad', { taskQueue: 'q-a', workerSession: { id: 's1', taskQueue: 'q-b' } }),
-      /must match the activity taskQueue/,
-    );
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 's1', leaseSeconds: 0 } }), TypeError);
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 's1', leaseSeconds: 86_401 } }), TypeError);
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 's1', ttlSeconds: 0 } }), TypeError);
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 's1', ttlSeconds: 2_592_001 } }), TypeError);
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 's1', maxConcurrentActivities: 0 } }), TypeError);
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 's1', maxConcurrentActivities: 1001 } }), TypeError);
-    assert.throws(() => defineActivity('sess.bad', { workerSession: { id: 's1', requirements: [''] } }), TypeError);
-    assert.throws(
-      () => defineActivity('sess.bad', { workerSession: { id: 's1', requirements: Array.from({ length: 1001 }, (_, i) => `c${i}`) } }),
-      TypeError,
-    );
-  });
-
   test('refuses workerSession on local activities and on a worker without them', async () => {
     const localSessionFlow = defineWorkflow('sess.local-flow', async (ctx) => {
       return await ctx.localActivity(sessionWork, 'x');

@@ -6,25 +6,28 @@
 // minification, bundling and refactoring, and a changed identity would break
 // replay and cross-language calls.
 
+import { shown, WrongCallError, wrongCall } from '../wrong-call.ts';
 import type { WorkflowContext } from './engine.ts';
 
 const MAX_NAME_LENGTH = 255;
 
+function article(noun: string): string {
+  return `${/^[aeiou]/.test(noun) ? 'an' : 'a'} ${noun}`;
+}
+
 /** Checks a wire name and returns it. */
 export function wireName(kind: string, name: unknown): string {
   if (typeof name !== 'string') {
-    throw new TypeError(
-      `a ${kind} needs an explicit string wire name; the SDK never uses Function.name or source text as an identity`,
-    );
+    throw wrongCall(`the name of ${article(kind)} is an explicit string, because the SDK never uses Function.name or source text as an identity`, name);
   }
   if (name.length === 0 || name.length > MAX_NAME_LENGTH) {
-    throw new TypeError(`a ${kind} wire name must be 1 to ${MAX_NAME_LENGTH} characters`);
+    throw wrongCall(`the name of ${article(kind)} is 1 to ${MAX_NAME_LENGTH} characters`, name);
   }
   if (name.trim() !== name || /[\u0000-\u001f\u007f]/.test(name)) {
-    throw new TypeError(`a ${kind} wire name must not start or end with whitespace or contain control characters`);
+    throw wrongCall(`the name of ${article(kind)} has no whitespace at its ends and no control characters`, name);
   }
   if (!name.isWellFormed()) {
-    throw new TypeError(`a ${kind} wire name must be well-formed Unicode`);
+    throw wrongCall(`the name of ${article(kind)} is well-formed Unicode`, name);
   }
   return name;
 }
@@ -252,19 +255,19 @@ const POLICIES: ReadonlySet<string> = new Set(['try_cancel', 'wait_cancellation_
 
 function checkSeconds(field: string, value: unknown): void {
   if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) < 1)) {
-    throw new TypeError(`activity option ${field} is a whole, positive number of seconds`);
+    throw wrongCall(`${field} is a whole number of seconds, 1 or more`, value);
   }
 }
 
 function checkBoundedSessionInt(field: string, value: unknown, max: number): void {
   if (value !== undefined && (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > max)) {
-    throw new TypeError(`workerSession.${field} must be a whole number from 1 to ${max}`);
+    throw wrongCall(`workerSession.${field} is a whole number from 1 to ${max}`, value);
   }
 }
 
 function checkOptionalBoolean(field: string, value: unknown): void {
   if (value !== undefined && typeof value !== 'boolean') {
-    throw new TypeError(`workerSession.${field} must be a boolean`);
+    throw wrongCall(`workerSession.${field} is true or false`, value);
   }
 }
 
@@ -280,10 +283,10 @@ function checkSessionRequirements(raw: readonly string[] | undefined): readonly 
     return undefined;
   }
   if (!Array.isArray(raw)) {
-    throw new TypeError('workerSession.requirements must be an array of strings');
+    throw wrongCall('workerSession.requirements is an array of strings', raw);
   }
   if (raw.length > MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES) {
-    throw new TypeError(`workerSession.requirements is limited to ${MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES} entries`);
+    throw wrongCall(`workerSession.requirements has at most ${MAX_WORKER_SESSION_CONCURRENT_ACTIVITIES} entries`, raw);
   }
   const unique = [...new Set(raw.map((item) => wireName('worker session requirement', item)))].sort(compareCodeUnits);
   return Object.freeze(unique);
@@ -294,12 +297,12 @@ function checkWorkerSessionOptions(
   activityTaskQueue: string | undefined,
 ): Readonly<WorkerSessionOptions> {
   if (session === null || typeof session !== 'object') {
-    throw new TypeError('activity option workerSession is an object');
+    throw wrongCall('workerSession is an object', session);
   }
   const id = wireName('worker session id', session.id);
   const taskQueue = session.taskQueue === undefined ? undefined : wireName('worker session task queue', session.taskQueue);
   if (taskQueue !== undefined && activityTaskQueue !== undefined && taskQueue !== activityTaskQueue) {
-    throw new TypeError('workerSession.taskQueue must match the activity taskQueue when both are set');
+    throw wrongCall(`workerSession.taskQueue is the activity's own task queue ${shown(activityTaskQueue)}`, taskQueue);
   }
   const requirements = checkSessionRequirements(session.requirements);
   checkBoundedSessionInt('leaseSeconds', session.leaseSeconds, MAX_WORKER_SESSION_LEASE_SECONDS);
@@ -321,7 +324,7 @@ function checkWorkerSessionOptions(
 
 function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOptions> {
   if (options === null || typeof options !== 'object') {
-    throw new TypeError('activity options is an object');
+    throw wrongCall('the options are an object', options);
   }
   if (options.taskQueue !== undefined) {
     wireName('task queue', options.taskQueue);
@@ -331,13 +334,13 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   }
   const retry = options.retryPolicy;
   if (retry !== undefined) {
-    checkRetryPolicy(retry, 'activity option retryPolicy');
+    checkRetryPolicy(retry);
   }
   if (options.cancellationPolicy !== undefined && !POLICIES.has(options.cancellationPolicy)) {
-    throw new TypeError("activity option cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
+    throw wrongCall("cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'", options.cancellationPolicy);
   }
   if (options.cancellationPolicy === 'abandon' && options.scheduleToCloseTimeout === undefined) {
-    throw new TypeError("an activity with cancellationPolicy 'abandon' needs a scheduleToCloseTimeout, so it cannot run forever");
+    throw new WrongCallError("with the cancellationPolicy 'abandon' it needs a scheduleToCloseTimeout, so it cannot run forever");
   }
   const workerSession = options.workerSession === undefined ? undefined : checkWorkerSessionOptions(options.workerSession, options.taskQueue);
   return Object.freeze({
@@ -347,19 +350,24 @@ function checkActivityOptions(options: ActivityOptions): Readonly<ActivityOption
   });
 }
 
-/** Checks an activity's or a child workflow's retry policy; `label` names the option in messages. */
-export function checkRetryPolicy(retry: ActivityRetryPolicy, label: string): void {
+/** For a message, the first item of a list that `allowed` doesn't take, or what came in place of the list. */
+function wrongItem(list: unknown, allowed: (item: unknown) => boolean): unknown {
+  return Array.isArray(list) ? list.find((item) => !allowed(item)) : list;
+}
+
+/** Checks an activity's or a child workflow's retry policy. */
+export function checkRetryPolicy(retry: ActivityRetryPolicy): void {
   if (retry === null || typeof retry !== 'object') {
-    throw new TypeError(`${label} is an object`);
+    throw wrongCall('retryPolicy is an object', retry);
   }
   if (retry.maxAttempts !== undefined && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
-    throw new TypeError('retryPolicy.maxAttempts is a whole, positive number');
+    throw wrongCall('retryPolicy.maxAttempts is a whole number, 1 or more', retry.maxAttempts);
   }
   if (retry.backoffSeconds !== undefined && (!Array.isArray(retry.backoffSeconds) || !retry.backoffSeconds.every((value) => Number.isSafeInteger(value) && value >= 0))) {
-    throw new TypeError('retryPolicy.backoffSeconds is an array of whole, non-negative seconds');
+    throw wrongCall('retryPolicy.backoffSeconds is an array of whole numbers, 0 or more', wrongItem(retry.backoffSeconds, (value) => Number.isSafeInteger(value) && (value as number) >= 0));
   }
   if (retry.nonRetryableErrorTypes !== undefined && (!Array.isArray(retry.nonRetryableErrorTypes) || !retry.nonRetryableErrorTypes.every((value) => typeof value === 'string' && value !== ''))) {
-    throw new TypeError('retryPolicy.nonRetryableErrorTypes is an array of failure type names');
+    throw wrongCall('retryPolicy.nonRetryableErrorTypes is an array of failure type names', wrongItem(retry.nonRetryableErrorTypes, (value) => typeof value === 'string' && value !== ''));
   }
 }
 
@@ -393,10 +401,40 @@ export function defineActivity<Args extends readonly unknown[] = readonly unknow
   name: string,
   options?: ActivityOptions,
 ): ActivityReference<Args, Result> {
-  const checked = wireName('activity', name);
-  return options === undefined
-    ? Object.freeze({ kind: 'activity', name: checked })
-    : Object.freeze({ kind: 'activity', name: checked, options: checkActivityOptions(options) });
+  return activityReference(name, options);
+}
+
+/**
+ * Workflow code can make a reference from data, just before it calls the
+ * activity. A wrong name or option counts there as a wrong call, even if the code
+ * catches the error. So the reference is made, and {@link calledActivity} throws.
+ */
+function activityReference<Args extends readonly unknown[], Result>(name: string, options: ActivityOptions | undefined): ActivityReference<Args, Result> {
+  let about = '';
+  try {
+    wireName('activity', name);
+    about = `activity ${name}: `;
+    return Object.freeze({ kind: 'activity', name, ...(options === undefined ? {} : { options: checkActivityOptions(options) }) });
+  } catch (error) {
+    if (!(error instanceof WrongCallError)) {
+      throw error;
+    }
+    return Object.freeze({ kind: 'activity', name, wrong: new WrongCallError(about + error.message) });
+  }
+}
+
+/** What is wrong with a reference, if something is. */
+function wrongReference(reference: object): WrongCallError | undefined {
+  return (reference as { readonly wrong?: WrongCallError }).wrong;
+}
+
+/** The name of the activity that a reference stands for, once the reference is found to be right. */
+export function calledActivity(reference: ActivityReference<readonly unknown[], unknown>): string {
+  const error = wrongReference(reference);
+  if (error !== undefined) {
+    throw error;
+  }
+  return wireName('activity', reference.name);
 }
 
 /** The arguments of a call, in its options. */
@@ -444,11 +482,11 @@ export function defineServiceOperation<Args extends readonly unknown[] = readonl
   } = {},
 ): ServiceOperationReference<Args, Result> {
   return Object.freeze({
-    ...(options.namespace === undefined ? {} : { namespace: wireName('namespace', options.namespace) }),
+    ...(options.namespace === undefined ? {} : { namespace: options.namespace }),
     kind: 'service-operation',
-    endpoint: wireName('service endpoint', endpoint),
-    service: wireName('service', service),
-    operation: wireName('service operation', operation),
+    endpoint,
+    service,
+    operation,
   });
 }
 
@@ -458,9 +496,9 @@ export function withActivityOptions<Args extends readonly unknown[], Result>(
   options: ActivityOptions,
 ): ActivityReference<Args, Result> {
   if (reference === null || typeof reference !== 'object' || reference.kind !== 'activity') {
-    throw new TypeError('withActivityOptions() takes a reference from defineActivity(name)');
+    throw wrongCall('withActivityOptions() takes a reference from defineActivity(name)', reference);
   }
-  return Object.freeze({ kind: 'activity', name: reference.name, options: checkActivityOptions({ ...reference.options, ...options }) });
+  return wrongReference(reference) !== undefined ? reference : activityReference(reference.name, { ...reference.options, ...options });
 }
 
 /** The `schedule_activity` fields an activity's options set. */

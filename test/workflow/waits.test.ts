@@ -111,20 +111,58 @@ describe('timed signal waits', () => {
       assert.equal(value(results[1]), 'in time');
     });
   });
+});
 
-  test('a timeout that is not a whole positive number is a usage error', async () => {
-    const { results } = await drive(
-      workflow(async (ctx) => {
-        try {
-          await ctx.waitForSignal(first, { timeout: 1.5 });
-        } catch (error) {
-          return (error as Error).message;
-        }
-        return null;
-      }),
-      [],
-    );
-    assert.match(String(value(results[0])), /whole, positive/);
+test('a time has whole seconds on the Server: a fraction is rounded up, and a number below 0 is 0', async () => {
+  for (const [seconds, sent] of [[0, 0], [-0.5, 0], [-90, 0], [0.001, 1], [1.5, 2], [3, 3]] as const) {
+    const definition = workflow(async (ctx) => {
+      await ctx.sleep(seconds);
+      await ctx.all([(branch) => branch.sleep(seconds)]);
+      await ctx.condition('paid', () => false, { timeout: seconds });
+      await ctx.waitForSignal(first, { timeout: seconds });
+    });
+    await both(definition, [(h) => h.fire(1), (h) => h.fire(2), (h) => h.conditionTimeout(3)], (results) => {
+      assert.deepEqual(results.map((result) => commands(result)[0]).map((command) => command?.['delay_seconds'] ?? command?.['timeout_seconds']), [sent, sent, sent, sent]);
+    });
+  }
+});
+
+describe('waits without any time', () => {
+  const paid = (ctx: WorkflowContext, paidAlready: boolean) => ctx.condition('paid', () => paidAlready, { timeout: 0 });
+
+  test('a condition and a signal wait end at once', async () => {
+    const definition = workflow(async (ctx) => [await paid(ctx, false), await ctx.waitForSignal(first, { timeout: 0 })]);
+    await both(definition, [(h) => h.conditionTimeout(1), (h) => h.signalTimeout(2)], (results) => {
+      assert.equal(commands(results[0])[0]?.['timeout_seconds'], 0);
+      assert.deepEqual(value(results[2]), [false, null]);
+    });
+  });
+
+  test('a condition decides its race when it begins, and nothing else starts', async () => {
+    const definition = workflow(async (ctx) => {
+      const race = await ctx.race({ slept: ctx.sleep(60), paid: paid(ctx, false) });
+      return [race.key, race.value];
+    });
+    await both(definition, [(h) => h.conditionTimeout(1)], (results) => {
+      assert.deepEqual(commands(results[0]).map(({ type, parallel_group_path: path }) => [type, path]), [['open_condition_wait', undefined]]);
+      assert.deepEqual(value(results[1]), ['paid', false]);
+    });
+  });
+
+  test('a race gives the cancellation of its scope, at the same place in each replay', async () => {
+    const definition = workflow(async (ctx) => {
+      const cancelled = await ctx
+        .cancellationScope(async (scope) => {
+          scope.cancel('no longer needed');
+          await ctx.cancellationShield(() => scope.sleep(1));
+          await scope.race({ slept: scope.sleep(60), paid: scope.condition('paid', () => false, { timeout: 0 }) });
+        })
+        .catch((error: unknown) => (error as Error).name);
+      return [cancelled, await ctx.activity(a)];
+    });
+    await both(definition, [(h) => h.fire(3), (h) => h.complete(5, 'did it')], (results) => {
+      assert.deepEqual(value(results[2]), ['CancelledError', 'did it']);
+    });
   });
 });
 
@@ -292,37 +330,41 @@ describe('refused wait shapes', () => {
       if (ended && !what.includes('child')) {
         continue;
       }
-      test(`cancelLosers() refuses a losing ${what}${ended ? ' that has ended since' : ''}, and the workflow can catch that`, async () => {
+      test(`cancelLosers() refuses a losing ${what}${ended ? ' that has ended since' : ''}`, async () => {
         const definition = workflow(async (ctx) => {
           await ctx.sleep(1);
           const won = await ctx.race(members(ctx));
           await ctx.sleep(1);
           try {
             won.cancelLosers();
-          } catch (error) {
-            return `${(error as Error).name}: ${(error as Error).message}`;
+          } catch {
+            return 'caught';
           }
           return 'no error';
         });
         const timer = (h: History): unknown => h.fire(h.events.findLast(({ event_type: type }) => type === 'TimerScheduled')?.payload['sequence'] as number);
-        await both(
-          definition,
-          [
-            timer,
-            (h) => (what === 'child that never started' ? undefined : h.signal('test.first', ['now'])),
-            (h) => {
-              if (ended && what !== 'child that never started') {
-                for (const { payload } of h.events.filter(({ event_type: type }) => type === 'ChildWorkflowScheduled')) {
-                  h.childCompleted(payload['sequence'] as number, 'done');
+        for (const mode of ['warm', 'cold'] as const) {
+          const { results } = await drive(
+            definition,
+            [
+              timer,
+              (h) => (what === 'child that never started' ? undefined : h.signal('test.first', ['now'])),
+              (h) => {
+                if (ended && what !== 'child that never started') {
+                  for (const { payload } of h.events.filter(({ event_type: type }) => type === 'ChildWorkflowScheduled')) {
+                    h.childCompleted(payload['sequence'] as number, 'done');
+                  }
                 }
-              }
-              timer(h);
-            },
-          ],
-          (results) => {
-            assert.match(String(value(results.at(-1))), /^TypeError: .*activities and timers.*scope\.cancel\(\)/);
-          },
-        );
+                timer(h);
+              },
+            ],
+            undefined,
+            mode,
+          );
+          const last = results.at(-1);
+          assert.equal(last?.outcome, 'refused');
+          assert.match(last?.outcome === 'refused' ? last.refusal.message : '', /^ctx\.race\(\)\.cancelLosers\(\): .*activities and timers.*scope\.cancel\(\)/);
+        }
       });
     }
   }

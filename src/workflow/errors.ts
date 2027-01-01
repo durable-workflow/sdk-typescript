@@ -10,6 +10,8 @@ import type { HostFeature } from './protocol.ts';
  * step is sent, and fails the workflow task rather than the workflow run.
  */
 export type RefusalKind =
+  /** A call got an argument or an option that it doesn't take. */
+  | 'wrong_call'
   /** A selection whose member pair Native does not admit (`selection_member_pairs`). */
   | 'unsupported_selection_shape'
   /** A combinator member that is not a durable promise or a member branch. */

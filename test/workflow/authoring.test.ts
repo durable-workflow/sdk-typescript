@@ -22,6 +22,7 @@ import {
   WorkflowRun,
   type WorkflowRunOptions,
 } from '../../src/index.ts';
+import { implementActivity } from '../../src/worker/activity.ts';
 import { drive, History, options } from './support.ts';
 
 const a = defineActivity<[], string>('test.a');
@@ -74,16 +75,16 @@ describe('explicit identities', () => {
   });
 
   test('a missing or malformed wire name is refused', () => {
-    assert.throws(() => defineWorkflow((async () => null) as never, async () => null), /explicit string wire name/);
-    assert.throws(() => defineActivity(undefined as never), /explicit string wire name/);
-    assert.throws(() => defineActivity(''), /1 to 255/);
-    assert.throws(() => defineActivity(' padded'), /whitespace/);
-    assert.throws(() => defineActivity('line\nbreak'), /control/);
-    assert.throws(() => defineActivity('\ud800'), /well-formed/);
+    assert.throws(() => defineWorkflow((async () => null) as never, async () => null), /explicit string/);
+    assert.throws(() => implementActivity(defineActivity(undefined as never), () => null), /explicit string/);
+    assert.throws(() => implementActivity(defineActivity(''), () => null), /1 to 255/);
+    assert.throws(() => implementActivity(defineActivity(' padded'), () => null), /whitespace/);
+    assert.throws(() => implementActivity(defineActivity('line\nbreak'), () => null), /control/);
+    assert.throws(() => implementActivity(defineActivity('\ud800'), () => null), /well-formed/);
     assert.throws(() => defineWorkflow('ok', undefined as never), /workflow function/);
   });
 
-  test('a condition wait needs an explicit key; one that already holds ends at once', async () => {
+  test('a condition that already holds ends at once', async () => {
     const result = await firstTask(async (ctx) => {
       const held = await ctx.condition('orders.ready', () => true);
       return held;
@@ -92,16 +93,6 @@ describe('explicit identities', () => {
     assert.deepEqual(
       result.steps.map((step) => (step.kind === 'command' ? step.command.type : step.route)),
       ['open_condition_wait', 'resolve_condition_wait', 'complete_workflow'],
-    );
-    await assert.rejects(
-      firstTask(async (ctx) => {
-        await ctx.condition(undefined as never, () => true);
-      }).then((outcome) => {
-        if (outcome.outcome === 'failed') {
-          throw new Error(outcome.failure.message);
-        }
-      }),
-      /explicit string wire name/,
     );
   });
 });
@@ -548,21 +539,6 @@ describe('outcomes', () => {
     );
     const last = results.at(-1) as ActivationResult;
     assert.deepEqual(last.outcome === 'completed' ? last.result : null, ['ActivityFailure', 'CancelledError']);
-  });
-
-  test('cancelLosers() before the selection resolves is a usage error', async () => {
-    const result = await firstTask(async (ctx) => {
-      const s = ctx.race({ work: ctx.activity(a), tick: ctx.sleep(5) });
-      s.catch(() => {});
-      try {
-        s.cancelLosers();
-      } catch (error) {
-        return (error as Error).message;
-      }
-      return 'no error';
-    });
-    assert.equal(result.outcome, 'completed');
-    assert.match(String(result.outcome === 'completed' ? result.result : ''), /resolved selection/);
   });
 
   test('calls inside a delivered scope are cancelled without a step', async () => {

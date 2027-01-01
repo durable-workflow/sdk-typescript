@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Changed
+
+- **A wrong call no longer ends a run or sends it another way.** If a call of the workflow context gets an argument or an
+  option that it doesn't take, such as a time that isn't a number, the workflow task fails, and the run waits for
+  corrected code. The reason names the call and the value: `ctx.sleep(): it takes a number of seconds, not NaN`. Until
+  now, the call threw a `TypeError`. The run then failed for good, or went on without the step if the code caught the
+  error. **Code that catches such a `TypeError` on purpose has to check the value before the call.**
+- **`defineActivity()`, `withActivityOptions()` and `defineServiceOperation()` no longer throw for a wrong name or option.**
+  The call that uses the reference is refused, and `implementActivity()` throws.
+- **`ctx.sleep()` and the `timeout` of `ctx.condition()` and `ctx.waitForSignal()` take any number of seconds,** also the
+  time left until a deadline that has passed. A fraction is rounded up. A number below 0 counts as 0: the timer fires at
+  once, and the wait ends at once, unless the condition already holds or the signal has already arrived. Until now, each
+  of these had to be a whole number, and a `timeout` at least 1.
+
 ### Fixed
 
 - **A side effect runs once, also if the workflow then waits for something that is already open.** After a side effect,
