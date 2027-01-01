@@ -7,6 +7,8 @@ import { ApplicationFailure, avroDouble, defineActivity, defineWorkflow, encodeA
 import { heartbeatReport } from '../../src/worker/attempts.ts';
 import { activityTask, FakeServer, workflowTask } from './fake-server.ts';
 
+/** What `slice()` can leave of a text, and what a report makes of it. */
+const [half, whole] = ['said: 👍'.slice(0, 7), 'said: \ufffd'];
 const itself: unknown[] = [];
 itself.push(itself);
 
@@ -17,6 +19,7 @@ test('a report is a copy of what was given', () => {
   details.rows.push('later');
   assert.equal((report['details'] as typeof details).rows.length, 5);
   assert.deepEqual(heartbeatReport({}, 1000), {});
+  assert.deepEqual(heartbeatReport({ message: half, details: { rows: [half] } }, 1000), { message: whole, details: { rows: [whole] } });
 });
 
 for (const [name, value] of Object.entries({
@@ -29,7 +32,6 @@ for (const [name, value] of Object.entries({
   Uint8Array: new Uint8Array([1]),
   Buffer: Buffer.from('a'),
   avroDouble: avroDouble(1),
-  'lone surrogate': '\ud800',
   'array with a hole': new Array<number>(2),
   'array that contains itself': itself,
 })) {

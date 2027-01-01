@@ -3,7 +3,7 @@
 // contract, version 1, for both writers.
 
 import { toEnvelope } from './transport/payload.ts';
-import { wrongCall } from './wrong-call.ts';
+import { checkTexts, wrongCall } from './wrong-call.ts';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/;
 const MAX_PENDING_ITEMS = 10_000;
@@ -40,6 +40,7 @@ function limited(what: string, value: unknown, bytes: number): string {
   if (typeof value !== 'string' || value === '' || new TextEncoder().encode(value).length > bytes) {
     throw wrongCall(`${what} is a text of 1 to ${bytes} bytes`, value);
   }
+  checkTexts(what, value);
   return value;
 }
 

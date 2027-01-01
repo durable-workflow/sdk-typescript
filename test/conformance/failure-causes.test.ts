@@ -76,7 +76,7 @@ describe('the causes of an activity failure', () => {
   test('end at the first that the Server would refuse, and are never cut', () => {
     const [busy, reset] = causes as [ActivityFailureCause, ActivityFailureCause];
     const listed = (chain: readonly ActivityFailureCause[], last?: unknown, limits = CAUSE_LIMITS): number => failureCauses(failure(chain, last), limits).length;
-    for (const refused of [{ type: '', message: 'm' }, { type: 't', message: ' \u00a0\n' }, { type: 't', message: 'a\0b' }, { type: 't', message: 'a\ud800b' }, { type: 'ä'.repeat(65), message: 'm' }, { type: 't', message: 'x'.repeat(2049) }]) {
+    for (const refused of [{ type: '', message: 'm' }, { type: 't', message: ' \u00a0\n' }, { type: 't', message: 'a\0b' }, { type: 'ä'.repeat(65), message: 'm' }, { type: 't', message: 'x'.repeat(2049) }]) {
       assert.equal(listed([busy, refused, reset]), 1);
     }
     assert.equal(listed([{ type: 'ä'.repeat(64), message: 'x'.repeat(2048) }]), 1);

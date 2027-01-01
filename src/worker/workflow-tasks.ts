@@ -5,6 +5,7 @@ import { CodecError } from '../codec/errors.ts';
 import { ExternalPayloadError } from '../transport/external-payload.ts';
 import { segment, ServerError } from '../transport/http.ts';
 import { decodeArguments, fromEnvelope } from '../transport/payload.ts';
+import { wellFormed } from '../workflow/snapshot.ts';
 import { type ChangedArguments, changedPaths, changedStep } from '../workflow/argument-comparison.ts';
 import { provedStart } from '../workflow/clock.ts';
 import { type ActivationResult, OutdatedRunError, WorkflowRun } from '../workflow/engine.ts';
@@ -495,7 +496,7 @@ export class WorkflowTasks {
     // Routine: the run goes on when the event arrives.
     const level = failure.type === WAITING_FOR_HISTORY ? 'debug' : 'warn';
     this.#worker.logger[level]?.('workflow task failed', { runId: task.run_id, workflowType: task.workflow_type, ...failure });
-    const report: Record<string, unknown> = { type: failure.type, message: failure.message === '' ? failure.type : failure.message };
+    const report: Record<string, unknown> = wellFormed({ type: failure.type, message: failure.message === '' ? failure.type : failure.message });
     if (failure.reason !== null) {
       report['reason'] = failure.reason;
     }

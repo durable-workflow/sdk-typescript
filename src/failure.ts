@@ -16,6 +16,7 @@
 
 import { CodecError } from './codec/errors.ts';
 import { type PayloadEnvelope, toEnvelope } from './transport/payload.ts';
+import { wellFormed } from './workflow/snapshot.ts';
 
 /** Options for the {@link ApplicationFailure} constructor. */
 export interface ApplicationFailureOptions {
@@ -181,7 +182,7 @@ export function failureCauses(error: unknown, limits: CauseLimits): ActivityFail
   const causes: ActivityFailureCause[] = [];
   let cause = classifyFailure(error)?.failure.cause;
   while (cause instanceof FailureCause && causes.length < limits.max_causes) {
-    const { type, message } = cause;
+    const { type, message } = wellFormed({ type: cause.type, message: cause.message });
     if (!sendable(type, limits.max_type_bytes) || !sendable(message, limits.max_message_bytes) || utf8Length(JSON.stringify([...causes, { type, message }])) > limits.max_encoded_bytes) {
       break;
     }
@@ -205,13 +206,12 @@ function boundedMessage(message: string, type: string): string {
 function applicationReport(classified: NonNullable<ReturnType<typeof classifyFailure>>, leftOut?: (reason: Error) => void): FailureReport {
   const { failure } = classified;
   const report: FailureReport = {
-    type: failure.type === '' ? 'ApplicationFailure' : failure.type,
-    message: boundedMessage(failure.message, failure.type),
+    ...wellFormed({ type: failure.type === '' ? 'ApplicationFailure' : failure.type, message: boundedMessage(failure.message, failure.type) }),
     non_retryable: classified.nonRetryable,
   };
   if (failure.details !== undefined) {
     try {
-      report.details = toEnvelope(failure.details);
+      report.details = toEnvelope(wellFormed(failure.details));
     } catch (codecError) {
       if (!(codecError instanceof CodecError)) {
         throw codecError;
@@ -231,7 +231,7 @@ export function failureReport(error: unknown, fallbackType = 'TypeScriptFailure'
   }
   if (error instanceof Error) {
     const type = typeof error.name === 'string' && error.name !== '' ? error.name : fallbackType;
-    return { type, message: boundedMessage(error.message, type), non_retryable: false };
+    return wellFormed({ type, message: boundedMessage(error.message, type), non_retryable: false });
   }
-  return { type: fallbackType, message: boundedMessage(String(error), fallbackType), non_retryable: false };
+  return wellFormed({ type: fallbackType, message: boundedMessage(String(error), fallbackType), non_retryable: false });
 }

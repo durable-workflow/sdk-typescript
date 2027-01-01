@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Half an emoji in an error's text no longer stops a run.** `text.slice(0, 100)` can cut a character in two, and JSON
+  can't hold the half that stays. So the Server refused the whole report: an activity's failure never arrived, and the
+  activity waited for its time limit. After such an error in a local activity, in the workflow itself or in an update
+  handler, every workflow task failed. Now every report has "�" in its place: in the type and message of an error, in
+  its details and causes, and in the message and details of a heartbeat.
+- **An update whose result can't be sent fails alone.** With half an emoji in the result, for example, or a function,
+  every workflow task of the run failed. So did a value that the handler gave to a step. Now only that update fails, with
+  the reason.
+- **A text that the Server can't take is refused in the call.** With a NUL character or half an emoji, some texts got as far
+  as the Server, which refused every workflow task of the run: the reason of `scope.cancel()`, a search attribute, the
+  target of `ctx.signalExternalWorkflow()`, `retryPolicy.nonRetryableErrorTypes`, the error reason of a workflow stream, and
+  the labels, memo and search attributes of a service operation. In an update handler, only that update fails.
+
 ## 0.14.1 - 2027-01-01
 
 This version needs Durable Workflow Server 3.84.0 or later, like 0.14.0.

@@ -4,6 +4,7 @@
 import { classifyFailure } from '../failure.ts';
 import { segment, ServerError } from '../transport/http.ts';
 import { decodeArguments, fromEnvelope, type LongDecoding, type PayloadEnvelope, toEnvelope } from '../transport/payload.ts';
+import { wellFormed } from '../workflow/snapshot.ts';
 import { provedStart } from '../workflow/clock.ts';
 import { WorkflowRun } from '../workflow/engine.ts';
 import type { HistoryEvent } from '../workflow/protocol.ts';
@@ -161,7 +162,7 @@ export class QueryTasks {
   /** Replays the run's history into a fresh run and asks its query handler. */
   async query(task: QueryTask): Promise<void> {
     const fail = async (reason: string, message: string): Promise<void> => {
-      await this.#reportQuery(task, 'fail', { failure: { type: 'QueryFailed', reason, message: message.slice(0, 4096) } });
+      await this.#reportQuery(task, 'fail', { failure: wellFormed({ type: 'QueryFailed', reason, message: message.slice(0, 4096) }) });
     };
     const definition = this.#worker.workflows.get(task.workflow_type);
     if (definition === undefined || !definition.queries.includes(task.query_name)) {
@@ -292,7 +293,7 @@ export class QueryTasks {
       lease_owner: task.lease_owner ?? this.#worker.workerId,
       update_validation_attempt: task.update_validation_attempt,
       registration_token: this.#worker.token(),
-      ...(failure === null ? {} : { failure }),
+      ...(failure === null ? {} : { failure: wellFormed(failure) }),
     };
     const fields = { taskId: task.update_validation_task_id };
     try {
