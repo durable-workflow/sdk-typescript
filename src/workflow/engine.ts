@@ -6029,9 +6029,10 @@ class RunCore {
    * A cancelled scope with steps that still run, while the workflow waits
    * somewhere else or for nothing in it. Its cancellation is delivered at the
    * first of these steps, so that the Server stops them. One whose steps all
-   * have the policy `abandon` has nothing to stop. Once the workflow has ended,
-   * only the steps count that outlive the run, but then also for a request that
-   * this task still has to send.
+   * have the policy `abandon` has nothing to stop. While a scope in it runs that
+   * is shielded from it, its steps go on: that one may still await them. Once
+   * the workflow has ended, only the steps count that outlive the run, but then
+   * also for a request that this task still has to send.
    */
   #leftRunning(): { scope: ScopeState; boundary: Boundary } | null {
     const ends = this.#completion !== null;
@@ -6039,19 +6040,13 @@ class RunCore {
       return null; // it ends with the next task
     }
     for (const scope of this.#scopes) {
-      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#waitIn(scope) === null && !this.#heldBack(scope);
+      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#waitIn(scope) === null && this.#shieldedSince(scope) === Number.POSITIVE_INFINITY;
       const boundary = due && openOps(scope).some(ends ? outlivesRun : isStoppable) ? this.#boundary(scope, true, false) : null;
       if (boundary !== null) {
         return { scope, boundary };
       }
     }
     return null;
-  }
-
-  /** Whether a scope in `scope` that is shielded from it awaits a step of `scope`. The step may end by itself. */
-  #heldBack(scope: ScopeState): boolean {
-    const since = this.#shieldedSince(scope);
-    return this.#withInner(scope).some(({ ops, combinators }) => [...ops].some(({ promise }) => onlyAwaitedSince(promise, since)) || [...combinators].some(({ handle }) => onlyAwaitedSince(handle, since)));
   }
 
   /** Delivers the cancellation of a scope whose steps run on, behind every step of this task. */

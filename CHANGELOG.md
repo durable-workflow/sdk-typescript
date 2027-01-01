@@ -19,7 +19,8 @@
   step after the scope has ended or, if both have to run side by side, call `step.then(...)` before you open the scope.
 - **A scope with `shieldParent` holds the cancellation back also while it awaits a step from outside.** If the run, or the
   scope around it, was cancelled then, the cancellation came inside the shielded scope and stopped the step, so a cleanup
-  there broke off. Now the `await` gives the step's own end, and the cancellation arrives after the shielded scope.
+  there broke off. Now the cancellation arrives after the shielded scope. Until then the steps around it go on, and the
+  `await` gives the step's own end.
 
 ## 0.14.2 - 2027-01-01
 

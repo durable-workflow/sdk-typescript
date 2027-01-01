@@ -26,9 +26,12 @@ const forms: Record<string, (ctx: WorkflowContext | ScopeContext) => Promise<{ s
 };
 
 /** A shielded scope that awaits the step, and another step after it. */
-const awaits = async (ctx: WorkflowContext | ScopeContext, { step }: { step: PromiseLike<unknown> }, said: string[]): Promise<void> => {
+const awaits = async (ctx: WorkflowContext | ScopeContext, { step }: { step: PromiseLike<unknown> }, said: string[], waits: boolean): Promise<void> => {
   await ctx.cancellationScope(
     async (shielded) => {
+      if (waits) {
+        await shielded.sleep(3); // nothing awaits the step yet, and still it isn't stopped
+      }
       said.push(`step ${String(await step)}`);
       said.push(`cleanup ${await shielded.activity(quick)}`);
     },
@@ -45,21 +48,23 @@ const delivered = ({ events }: History, kind: string): number => events.findInde
 
 for (const mode of ['warm', 'cold'] as const) {
   describe(`a shielded scope awaits a step from outside (${mode})`, () => {
-    for (const [name, begin] of Object.entries(forms)) {
-      const first = name === 'a step' ? [] : [(h: History) => h.fire(sequenceOf(h, 'TimerScheduled')).resolve(sequenceOf(h, 'TimerScheduled'))];
+    for (const [form, begin] of Object.entries(forms)) for (const waits of [false, true]) {
+      const name = waits ? `${form}, after a wait` : form;
+      const then = waits ? [(h: History) => h.fire(h.events.findLast(({ event_type: type }) => type === 'TimerScheduled')?.payload['sequence'] as number)] : [];
+      const first = form === 'a step' ? [] : [(h: History) => h.fire(sequenceOf(h, 'TimerScheduled')).resolve(sequenceOf(h, 'TimerScheduled'))];
 
       test(`${name}: the cancellation of the run comes after it`, async () => {
         const definition = defineWorkflow('test.held-from-run', async (ctx) => {
           const said: string[] = [];
           try {
-            await awaits(ctx, await begin(ctx), said);
+            await awaits(ctx, await begin(ctx), said, waits);
           } catch (error) {
             assert.ok(error instanceof CancelledError);
             said.push('cancelled');
           }
           return said;
         });
-        const { results, history } = await drive(definition, [...first, (h) => h.requestRunCancellation(), complete('test.slow'), complete('test.quick')], undefined, mode);
+        const { results, history } = await drive(definition, [...first, (h) => h.requestRunCancellation(), ...then, complete('test.slow'), complete('test.quick')], undefined, mode);
         const last = results.at(-1);
         assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['step done', 'cleanup done', 'cancelled']);
         assert.ok(delivered(history, 'CooperativeCancellationDelivered') > history.events.findLastIndex(({ event_type: type }) => type === 'ActivityCompleted'));
@@ -73,14 +78,14 @@ for (const mode of ['warm', 'cold'] as const) {
             await ctx
               .cancellationScope(async (outer) => {
                 ctx.setSignalHandler(stop, () => outer.cancel('stop'));
-                await awaits(outer, await begin(outer), said);
+                await awaits(outer, await begin(outer), said, waits);
               })
               .catch(() => said.push('cancelled'));
             return said;
           },
           { signals: [stop] },
         );
-        const { results, history } = await drive(definition, [...first, (h) => h.signal('test.stop', []), complete('test.slow'), complete('test.quick')], undefined, mode);
+        const { results, history } = await drive(definition, [...first, (h) => h.signal('test.stop', []), ...then, complete('test.slow'), complete('test.quick')], undefined, mode);
         const last = results.at(-1);
         assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['step done', 'cleanup done', 'cancelled']);
         assert.ok(delivered(history, 'CancellationScopeDelivered') > history.events.findLastIndex(({ event_type: type }) => type === 'ActivityCompleted'));
