@@ -115,9 +115,10 @@ for (const mode of ['warm', 'cold'] as const) {
         await ctx.activity(work, 'first');
         const started = ctx.activity(work, 'started');
         const group = await ctx.all([ctx.condition('a', () => true), ctx.condition('b', () => true)]).catch((error: unknown) => error instanceof CancelledError);
-        return [group, await started, await ctx.activity(work, 'cleanup')];
+        const caught = await started.catch((error: unknown) => error instanceof CancelledError);
+        return [group, caught, await ctx.activity(work, 'cleanup')];
       }, mode);
-      assert.deepEqual(result, [true, 'done', 'done']);
+      assert.deepEqual(result, [true, true, 'done']);
       assert.deepEqual(boundaries(history), ['parallel 3']);
     });
 
@@ -194,10 +195,11 @@ for (const mode of ['warm', 'cold'] as const) {
         await ctx.activity(work, 'first');
         const caught = await ctx.sleep(600).catch((error: unknown) => error instanceof CancelledError);
         const at = ctx.now().toISOString();
-        await later;
-        return [caught, at, await ctx.activity(work, 'cleanup')];
+        const open = await later.catch((error: unknown) => error instanceof CancelledError);
+        await ctx.condition('asked again', () => asked > 0);
+        return [caught, open, at, await ctx.activity(work, 'cleanup')];
       }, mode, (history) => history.update('test.ask', ['hello']));
-      assert.equal((result as unknown[])[0], true, JSON.stringify(result));
+      assert.deepEqual((result as unknown[]).slice(0, 2), [true, true], JSON.stringify(result));
     });
   });
 }
