@@ -441,7 +441,7 @@ describe('a step in front of a local activity', () => {
     ['an activity', (ctx) => ctx.activity(work, 'x').ignore(), ['schedule_activity']],
     ['a child workflow', (ctx) => ctx.child(kid).ignore(), ['start_child_workflow']],
     ['a service call', (ctx) => ctx.serviceOperation(service).ignore(), ['start_service_operation']],
-    ['a new condition that already holds', (ctx) => ctx.condition('ready', () => true), ['open_condition_wait']],
+    ['a new condition that already holds', (ctx) => ctx.condition('ready', () => true), ['open_condition_wait', 'resolve_condition_wait']],
     ['a local activity', (ctx) => ctx.localActivity(near), []],
     ['a side effect', (ctx) => ctx.sideEffect(() => 1), []],
     ['a patch', (ctx) => ctx.patched('fix'), []],
