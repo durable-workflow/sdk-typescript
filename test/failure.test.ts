@@ -33,6 +33,20 @@ test('half an emoji in the type, message, details or cause becomes a replacement
   assert.equal(failureReport(new Error(`${'x'.repeat(4094)}👍 and more`)).message, `${'x'.repeat(4094)}\ufffd…`);
 });
 
+test('details that throw when they are copied are left out, and the failure is reported', () => {
+  const throws = () => {
+    throw new Error('not for you');
+  };
+  for (const handler of [{ ownKeys: throws }, { getPrototypeOf: throws }]) {
+    for (const details of [new Proxy({}, handler), { rows: [new Proxy({}, handler)] }]) {
+      const reasons: Error[] = [];
+      const report = failureReport(new ApplicationFailure('said: \ud83d', { type: 'NoCredit', details }), 'Error', (reason) => reasons.push(reason));
+      assert.deepEqual(report, { type: 'NoCredit', message: 'said: \ufffd', non_retryable: false });
+      assert.match(String(reasons), /could not be inspected/);
+    }
+  }
+});
+
 test('any other message stays as it is', () => {
   assert.equal(failureReport(new Error('  no credit ')).message, '  no credit ');
   assert.equal(failureReport(undefined).message, 'undefined');

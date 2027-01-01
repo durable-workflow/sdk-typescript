@@ -22,10 +22,15 @@ export function snapshot<T>(value: T): T {
 /**
  * A copy of a report's fields, in which "\uFFFD" stands for half an emoji, as
  * `text.slice(0, 100)` can leave it. JSON can't hold that, so the Server would
- * refuse the whole report, and nobody would hear of the failure.
+ * refuse the whole report, and nobody would hear of the failure. A value that
+ * can't be copied stays as it is, as in `snapshot()`.
  */
 export function wellFormed<T>(report: T): T {
-  return copy(report, new Map(), 0, (text) => text.toWellFormed()) as T;
+  try {
+    return copy(report, new Map(), 0, (text) => text.toWellFormed()) as T;
+  } catch {
+    return report;
+  }
 }
 
 /** Deeper than the codec goes. */

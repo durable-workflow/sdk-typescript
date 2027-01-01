@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { defineActivity, defineServiceOperation, defineSignal, defineUpdate, defineWorkflow, withActivityOptions, type WorkflowContext } from '../../src/index.ts';
+import { ApplicationFailure, defineActivity, defineServiceOperation, defineSignal, defineUpdate, defineWorkflow, withActivityOptions, type WorkflowContext } from '../../src/index.ts';
 import { toWireCommands } from '../../src/worker/wire.ts';
 import { drive, type History } from './support.ts';
 
@@ -276,6 +276,22 @@ describe('A call that gets something it does not take', () => {
       assert.ok(sent.includes('said: \ufffd') && !sent.includes('\\ud83d'), sent);
     });
   }
+
+  test("details of the workflow's error that throw when they are copied don't hide the error", async () => {
+    const details = new Proxy({}, {
+      ownKeys: () => {
+        throw new Error('not for you');
+      },
+    });
+    const flow = defineWorkflow('test.strange-details', () => {
+      throw new ApplicationFailure(half, { type: 'NoCredit', details });
+    });
+    const { results } = await drive(flow, []);
+    const [step] = results.at(-1)?.steps ?? [];
+    assert.ok(step?.kind === 'command');
+    assert.deepEqual([step.command['exception_type'], step.command['message']], ['NoCredit', 'said: \ufffd']);
+    assert.throws(() => toWireCommands({ task_id: 't' } as never, [step.command]), /details.*could not be inspected/);
+  });
 
   for (const order of [['wrong', 'right'], ['right', 'wrong']]) {
     test(`two updates arrive together, the ${order[0]} one first: each gets its own answer`, async () => {
