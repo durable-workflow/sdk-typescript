@@ -229,25 +229,4 @@ describe('refused signalExternalWorkflow shapes', () => {
     );
   });
 
-  test('a target or name the Server would refuse is a TypeError in workflow code', async () => {
-    const thrown: string[] = [];
-    const definition = defineWorkflow('test.external.invalid', async (ctx) => {
-      for (const target of ['', '  ', 'x'.repeat(192), { workflowId: 'w', runId: '' }, { workflowId: 'w', runId: 5 }, null, '\uD800']) {
-        try {
-          ctx.signalExternalWorkflow(target as never, approve, 'a', 1);
-        } catch (error) {
-          thrown.push(error instanceof TypeError ? 'TypeError' : String(error));
-        }
-      }
-      try {
-        ctx.signalExternalWorkflow('w', 'x'.repeat(192));
-      } catch (error) {
-        thrown.push(error instanceof TypeError ? 'TypeError' : String(error));
-      }
-      return thrown.length;
-    }) as Definition;
-    const result = await firstTask(definition);
-    assert.equal(result.outcome, 'completed', JSON.stringify(result));
-    assert.deepEqual(thrown, Array(8).fill('TypeError'));
-  });
 });

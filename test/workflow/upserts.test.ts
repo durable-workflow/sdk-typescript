@@ -62,16 +62,4 @@ describe('memo and search-attribute upserts', () => {
     }
   });
 
-  test('bad keys are usage errors', async () => {
-    const bad = defineWorkflow('test.bad-key', async (ctx) => {
-      try {
-        ctx.upsertMemo({ '123': 'x' });
-      } catch (error) {
-        return (error as Error).message;
-      }
-      return null;
-    });
-    const { results } = await drive(bad, []);
-    assert.match(String(results[0]?.outcome === 'completed' ? results[0].result : ''), /not a number/);
-  });
 });

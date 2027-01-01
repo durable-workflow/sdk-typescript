@@ -142,7 +142,7 @@ is explicit, as in Go.
 | `ctx.allSettled(members)` | All-group, `settle`. Resolves to `PromiseSettledResult`s in member order. |
 | `ctx.race({ a, b })` | Two-member selection (`select-calls:<base>:<size>`, `parallel_group_mode: select`). The winner is the member `SelectionResolved` names, and its failure rejects the race. Returns a `SelectionHandle` whose result is `{ key, index, value }`. Members may be activities, timers, children, signal waits, conditions, or a `ctx.all()` of children; the pair must be one the Server admits (activity+timer, child+signal, child+condition, group+signal, group+condition, signal+signal, child+timer, group+timer, timer+condition), and any other pair is refused with `unsupported_selection_shape` before anything is sent. See [Waits as combinator members](#waits-as-combinator-members). |
 | `ctx.any({ a, b })` | Selection that settles on the first success. When every member fails it rejects with an `AggregateError` in member order. |
-| `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition needs no cancellation. A losing child, child group or signal throws a `TypeError`, also if it has ended or never started, because Native cancels only activity and timer losers. To cancel a child, run the race in a cancellation scope and cancel the scope. |
+| `handle.cancelLosers()` | `cancel_selection_operation` for each open activity or timer loser. Valid only after the selection resolves. A losing condition needs no cancellation. A losing child, child group or signal is refused with `wrong_call`, also if it has ended or never started, because Native cancels only activity and timer losers. To cancel a child, run the race in a cancellation scope and cancel the scope. |
 | `ctx.cancellationScope(body, { shieldParent })` | `cancellation-scopes/open`. `scope.cancel(reason, { cleanupTimeoutSeconds })` sends `request_scope_cancellation`. Delivery uses `cancellation-scopes/prepare` and `cancellation-scopes/deliver`; see [Cancellation](#cancellation). |
 | `ctx.cancellationShield(body)` | Nothing. It holds back `deliver-cancellation`; see [Sagas](#sagas). |
 | `defineActivity(name, options)`, `withActivityOptions(ref, options)` | `schedule_activity` fields: `queue`, `start_to_close_timeout`, `schedule_to_start_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout`, `retry_policy` and `cancellation_policy` (`try_cancel`, `wait_cancellation_completed` or `abandon`; `abandon` needs a schedule-to-close timeout). A retry policy sends only what it names, and the Server fills in the rest: no limit on attempts, and waits of 1, 2, 4 and so on up to 100 seconds. |
@@ -204,6 +204,8 @@ task fails with `outcome: 'refused'`, a typed `Refusal` (`kind`, `message`,
 `before_steps`, optional `capability`) and no steps. The run is not closed.
 The refusal kinds are:
 
+- `wrong_call`: a call got an argument or an option that it doesn't take. The
+  message names the call and the value.
 - `unsupported_selection_shape`
 - `unsupported_group_member`
 - `group_member_not_ready`
@@ -228,6 +230,14 @@ refusal can never become an unhandled rejection. When history already holds a
 record event past the refused point, the result is reported as
 `nondeterminism` instead, so a code change that introduces a refused shape
 also shows up as a replay failure.
+
+All checks of a call's arguments and options run inside `guarded()`, which
+turns a `WrongCallError` into the refusal `wrong_call`. A new check throws one
+with `wrongCall(rule, value)` and needs nothing else. A reference from
+`defineActivity` or `withActivityOptions` can be made from data just before the
+call, so it keeps what is wrong with it until it's called or implemented.
+Outside workflow code, for example in the client, the same error is an ordinary
+`TypeError`.
 
 `step_never_awaited` covers activities, timers and groups of them. It is raised
 when the workflow returns or continues as new while a step that it called in
@@ -919,8 +929,7 @@ through the prepared routes. History like that is refused with
 `start_child_workflow`, with the activity retry policy's shape and checks:
 `max_attempts` (`maxAttempts`), `backoff_seconds` and
 `non_retryable_error_types`. Unlike an activity, a child has one attempt unless
-the policy names more. A bad policy throws a `TypeError` before
-anything is sent.
+the policy names more. A bad policy is refused with `wrong_call`.
 
 Native retries the child itself: after a failed child run it starts the
 next run after the backoff, without a parent workflow task. History records
@@ -955,8 +964,8 @@ const result = await ctx.saga().run(async (saga) => {
 - `addCompensation(activity, ...args)` registers an activity call, with the
   reference's options; `addCompensation(name, fn)` registers a function that
   receives the root workflow context and makes its own durable calls.
-  Registration order starts at 1. Registering after compensation started
-  throws a `TypeError`.
+  Registration order starts at 1. Registering after compensation started is
+  refused with `wrong_call`.
 - `compensate(initiatingFailure)` runs the compensations in reverse
   registration order, one at a time, and resolves when all succeed. The
   first that throws stops the rest: the promise rejects with

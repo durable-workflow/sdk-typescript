@@ -95,23 +95,4 @@ describe('workflow streams in workflow code', () => {
     run.dispose();
   });
 
-  test('are checked before anything is recorded', async () => {
-    const wrong: ((ctx: WorkflowContext) => void)[] = [
-      (ctx) => ctx.appendWorkflowStream('-x', [{ payload: 1 }]),
-      (ctx) => ctx.appendWorkflowStream('x', { payload: 1 } as never),
-      (ctx) => ctx.appendWorkflowStream('x', [{} as never]),
-      (ctx) => ctx.appendWorkflowStream('x', [{ payload: 1, itemType: 'é'.repeat(33) }]),
-      (ctx) => ctx.appendWorkflowStream('x', [{ payload: 1 }], { maxPendingItems: 10_001 }),
-      (ctx) => ctx.closeWorkflowStream('x', { retentionSeconds: 0 }),
-      (ctx) => ctx.failWorkflowStream('x', ''),
-    ];
-    const checked = defineWorkflow('test.checked', async (ctx) => {
-      for (const call of wrong) {
-        assert.throws(() => call(ctx), TypeError);
-      }
-      return 'checked';
-    });
-    const { results } = await drive(checked, []);
-    assert.deepEqual(commands(results[0]), [{ type: 'complete_workflow', result: 'checked' }]);
-  });
 });

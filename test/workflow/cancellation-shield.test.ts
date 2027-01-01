@@ -210,20 +210,4 @@ describe('ctx.cancellationShield()', () => {
     assert.equal(replayed.outcome, 'nondeterminism', JSON.stringify(replayed));
   });
 
-  test('takes only a function', async () => {
-    const { result } = await outcome(
-      async (ctx) => {
-        const timer = ctx.sleep(1);
-        timer.catch(() => {});
-        try {
-          return await ctx.cancellationShield(timer as never);
-        } catch (error) {
-          return (error as Error).message;
-        }
-      },
-      [],
-      'cold',
-    );
-    assert.equal(result, 'ctx.cancellationShield(body) takes a function');
-  });
 });

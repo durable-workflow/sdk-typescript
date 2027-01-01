@@ -5,7 +5,8 @@
 
 import type { WorkflowContext } from './engine.ts';
 import { SagaCompensationFailed, WorkflowShapeError } from './errors.ts';
-import { type ActivityReference, wireName } from './references.ts';
+import { shown, WrongCallError, wrongCall } from '../wrong-call.ts';
+import { type ActivityReference, calledActivity, wireName } from './references.ts';
 
 interface Compensation {
   readonly name: string;
@@ -15,6 +16,9 @@ interface Compensation {
 
 /** Runs `body` with the run's cancellation held back from the calls it makes. */
 type Shield = (body: () => Promise<void>) => Promise<void>;
+
+/** Runs `body`, which checks the call `call`. If it's wrong, the workflow task fails, and the call gives what `otherwise` returns. */
+type Guard = <T>(call: string, body: () => T, otherwise: () => T) => T;
 
 const sagaToken = Symbol('saga');
 
@@ -40,18 +44,20 @@ const sagaToken = Symbol('saga');
 export class Saga {
   readonly #context: WorkflowContext;
   readonly #shield: Shield;
+  readonly #guard: Guard;
   readonly #compensations: Compensation[] = [];
   #compensating = false;
   #compensated = false;
   #failure: SagaCompensationFailed | null = null;
 
   /** @internal Create a saga with {@link WorkflowContext.saga}. */
-  constructor(token: symbol, context: WorkflowContext, shield: Shield) {
+  constructor(token: symbol, context: WorkflowContext, shield: Shield, guard: Guard) {
     if (token !== sagaToken) {
       throw new TypeError('create a saga with ctx.saga()');
     }
     this.#context = context;
     this.#shield = shield;
+    this.#guard = guard;
   }
 
   /**
@@ -59,29 +65,38 @@ export class Saga {
    * reference's options (see `withActivityOptions`), or a named function
    * that receives the root workflow context and makes its own durable
    * calls, such as a child workflow. Registration order starts at 1.
-   * Throws once compensation has started.
+   * Once compensation has started, it fails the workflow task.
    */
   addCompensation<Args extends readonly unknown[]>(activity: ActivityReference<Args, unknown>, ...args: Args): this;
   addCompensation(name: string, compensation: (ctx: WorkflowContext) => PromiseLike<unknown> | unknown): this;
   addCompensation(target: ActivityReference<readonly unknown[], unknown> | string, ...rest: unknown[]): this {
+    this.#guard(
+      'saga.addCompensation()',
+      () => {
+        this.#compensations.push(this.#compensation(target, rest));
+      },
+      () => undefined,
+    );
+    return this;
+  }
+
+  #compensation(target: ActivityReference<readonly unknown[], unknown> | string, rest: unknown[]): Compensation {
     if (this.#compensating || this.#compensated || this.#failure !== null) {
-      throw new TypeError('a saga cannot register a compensation after compensation has started');
+      throw new WrongCallError(`the saga has begun to compensate, so it can't register ${shown(typeof target === 'string' ? target : target?.name)} any more`);
     }
     if (typeof target === 'string') {
       const name = wireName('saga compensation', target);
       const compensation = rest[0];
       if (typeof compensation !== 'function' || rest.length !== 1) {
-        throw new TypeError('saga.addCompensation(name, compensation) takes a function as the compensation');
+        throw wrongCall(`the compensation ${name} is a function`, compensation);
       }
-      this.#compensations.push({ name, activityType: null, run: compensation as (ctx: WorkflowContext) => unknown });
-      return this;
+      return { name, activityType: null, run: compensation as (ctx: WorkflowContext) => unknown };
     }
     if (target === null || typeof target !== 'object' || target.kind !== 'activity') {
-      throw new TypeError('saga.addCompensation() takes a reference from defineActivity(name) and its arguments, or a name and a function');
+      throw wrongCall('it takes a reference from defineActivity(name) and its arguments, or a name and a function', target);
     }
-    const args = [...rest];
-    this.#compensations.push({ name: target.name, activityType: target.name, run: (ctx) => ctx.activity(target, ...args) });
-    return this;
+    const name = calledActivity(target);
+    return { name, activityType: name, run: (ctx) => ctx.activity(target, ...rest) };
   }
 
   /**
@@ -94,7 +109,7 @@ export class Saga {
    *
    * Compensations run once: a later call resolves again after a success,
    * and rejects with the same error after a failure. Calling it from a
-   * compensation throws.
+   * compensation fails the workflow task.
    */
   async compensate(initiatingFailure: unknown): Promise<void> {
     if (this.#failure !== null) {
@@ -103,9 +118,15 @@ export class Saga {
     if (this.#compensated) {
       return;
     }
-    if (this.#compensating) {
-      throw new TypeError('a saga cannot start compensating again from one of its compensations');
-    }
+    await this.#guard<PromiseLike<void> | void>(
+      'saga.compensate()',
+      () => {
+        if (this.#compensating) {
+          throw new WrongCallError("a compensation can't start its saga's compensations again");
+        }
+      },
+      () => new Promise<void>(() => undefined),
+    );
     this.#compensating = true;
     try {
       await this.#shield(async () => {
@@ -152,6 +173,6 @@ export class Saga {
 }
 
 /** @internal Creates a saga for {@link WorkflowContext.saga}. */
-export function newSaga(context: WorkflowContext, shield: Shield): Saga {
-  return new Saga(sagaToken, context, shield);
+export function newSaga(context: WorkflowContext, shield: Shield, guard: Guard): Saga {
+  return new Saga(sagaToken, context, shield, guard);
 }
