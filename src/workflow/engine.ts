@@ -345,6 +345,8 @@ interface CombinatorState {
    * another member ends doesn't count, and it refuses to cancel a loser.
    */
   decidedUnsent: boolean;
+  /** It was decided, but the workflow gets a cancellation there instead. */
+  overtaken: boolean;
   /** The run's counters before the members were numbered. */
   before: number | null;
   /** A signal took one of its waits, and `SelectionResolved` follows. */
@@ -1762,7 +1764,11 @@ class RunCore {
       }
       if (step === 'apply') {
         const event = this.#history[this.#cursor++] as HistoryEvent;
-        if (this.#appliedAhead.has(event.sequence) || this.#endedUnseen(event)) {
+        if (this.#appliedAhead.has(event.sequence)) {
+          continue;
+        }
+        if (this.#endedUnseen(event)) {
+          this.#leaveUndecided(event);
           continue;
         }
         await this.#chaosHops();
@@ -2753,6 +2759,7 @@ class RunCore {
       handle,
       label: policy === 'settle' ? 'ctx.allSettled()' : 'ctx.all()',
       decidedUnsent: false,
+      overtaken: false,
       resolving: false,
       alone: null,
       before: null,
@@ -2808,6 +2815,7 @@ class RunCore {
       handle: undefined as unknown as DurablePromise<unknown>,
       label,
       decidedUnsent: false,
+      overtaken: false,
       resolving: false,
       alone: null,
       before: null,
@@ -6091,6 +6099,24 @@ class RunCore {
     return isOutsideOutcome(event) && this.#deliveries.some((delivery) => delivery.sequence > event.sequence && this.#endsNamed(delivery, event));
   }
 
+  /**
+   * Keeps a race open that `event` decided before the workflow gets the
+   * cancellation there. A wait that lost it can still end before the delivery,
+   * and mustn't win then.
+   */
+  #leaveUndecided({ event_type: type, payload }: HistoryEvent): void {
+    const race = type === 'SelectionResolved' ? this.#selections.get(String(payload['selection_group_id'])) : undefined;
+    if (race === undefined) {
+      return;
+    }
+    race.overtaken = true;
+    for (const { op } of race.members) {
+      if (op?.condition) {
+        op.condition.done = true;
+      }
+    }
+  }
+
   /** Whether `event` ends the step or the group that `delivery` names. */
   #endsNamed({ payload }: HistoryEvent, event: HistoryEvent): boolean {
     const [first, span] = typeof payload['operation_sequence'] === 'number' ? [payload['operation_sequence'], payload['operation_sequence_span']] : [payload['sequence'], payload['sequence_span']];
@@ -6482,7 +6508,7 @@ class RunCore {
 
   #cancelOp(op: OpState, reason: CancelledError): void {
     if (op.condition !== null) {
-      if (op.condition.done) {
+      if (op.condition.done && op.combinator?.overtaken !== true) {
         return;
       }
       op.condition.done = true;

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A run no longer stands still if a race is over before the cancellation arrives there.** The scope or the run was
+  cancelled, and then both members of `ctx.race()` or `ctx.any()` ended before a worker came back. If the one that lost
+  was a condition, each workflow task failed with `history delivers the cancellation of … where this workflow has no
+  pending cancellation waiting there`. A run that stands still like that goes on once a worker of this version takes it.
+
 ## 0.13.0 - 2027-01-01
 
 This version needs Durable Workflow Server 3.84.0 or later. **Update the Server first:** a worker of this version
