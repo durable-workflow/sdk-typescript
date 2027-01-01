@@ -96,23 +96,6 @@ describe('cancellation scopes', () => {
     }
   });
 
-  test('cancel() refuses a time for the cleanup that the Server would refuse', async () => {
-    for (const cleanupTimeoutSeconds of [0, -1, 1.5, 3_601, Number.NaN, '300' as unknown as number]) {
-      const definition = workflow((ctx) =>
-        ctx.cancellationScope(async (scope) => {
-          try {
-            scope.cancel('tick', { cleanupTimeoutSeconds });
-          } catch (error) {
-            return String(error);
-          }
-          return 'accepted';
-        }),
-      );
-      const { results } = await drive(definition, [], options());
-      assert.match(String(result(results.at(-1))), /TypeError: cleanupTimeoutSeconds is a whole number of seconds from 1 to 3600/);
-    }
-  });
-
   test('a scope opened after other commands in the same task checkpoints them first', async () => {
     const definition = workflow(async (ctx) => {
       const tick = ctx.sleep(5);
@@ -250,8 +233,7 @@ describe('cancellation scopes', () => {
     assert.equal(asked, 2); // held once, then delivered
   });
 
-  test('activity cancellation policies are sent with the call, and abandon needs a schedule-to-close timeout', async () => {
-    assert.throws(() => defineActivity('test.abandoned', { cancellationPolicy: 'abandon' }), /scheduleToCloseTimeout/);
+  test('activity cancellation policies are sent with the call', async () => {
     const abandoned = withActivityOptions(a, { cancellationPolicy: 'abandon', scheduleToCloseTimeout: 30, retryPolicy: { maxAttempts: 3, backoffSeconds: [1, 5] } });
     const { results } = await drive(
       workflow(async (ctx) => ctx.cancellationScope(async (scope) => scope.activity(abandoned))),

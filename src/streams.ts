@@ -3,6 +3,7 @@
 // contract, version 1, for both writers.
 
 import { toEnvelope } from './transport/payload.ts';
+import { wrongCall } from './wrong-call.ts';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/;
 const MAX_PENDING_ITEMS = 10_000;
@@ -37,7 +38,7 @@ export interface WorkflowStreamCloseOptions {
 
 function limited(what: string, value: unknown, bytes: number): string {
   if (typeof value !== 'string' || value === '' || new TextEncoder().encode(value).length > bytes) {
-    throw new TypeError(`${what} is a text of 1 to ${bytes} bytes`);
+    throw wrongCall(`${what} is a text of 1 to ${bytes} bytes`, value);
   }
   return value;
 }
@@ -45,7 +46,7 @@ function limited(what: string, value: unknown, bytes: number): string {
 /** Checks a stream name as the Server does. */
 export function streamName(name: unknown): string {
   if (typeof name !== 'string' || !NAME.test(name)) {
-    throw new TypeError(`a workflow stream name has 1 to 191 letters, digits or . _ : - and starts with a letter or digit, not ${JSON.stringify(name)}`);
+    throw wrongCall('the name of a workflow stream has 1 to 191 letters, digits or . _ : - and starts with a letter or digit', name);
   }
   return name;
 }
@@ -53,11 +54,11 @@ export function streamName(name: unknown): string {
 /** The items of one append, checked, with their values as they were given. */
 export function streamItems(items: unknown): Record<string, unknown>[] {
   if (!Array.isArray(items)) {
-    throw new TypeError('an append to a workflow stream takes a list of items');
+    throw wrongCall('an append to a workflow stream takes a list of items', items);
   }
   return items.map((item: WorkflowStreamItemInput | null, index) => {
     if (item === null || typeof item !== 'object' || !('payload' in item)) {
-      throw new TypeError(`workflow stream item ${index} is an object with a payload`);
+      throw wrongCall(`workflow stream item ${index} is an object with a payload`, item);
     }
     const checked: Record<string, unknown> = { payload: item.payload ?? null };
     if (item.itemType !== undefined) {
@@ -82,7 +83,7 @@ export function streamAppendFields(options: WorkflowStreamAppendOptions): Record
     return {};
   }
   if (!Number.isSafeInteger(most) || most < 1 || most > MAX_PENDING_ITEMS) {
-    throw new TypeError(`maxPendingItems is a whole number from 1 to ${MAX_PENDING_ITEMS}`);
+    throw wrongCall(`maxPendingItems is a whole number from 1 to ${MAX_PENDING_ITEMS}`, most);
   }
   return { max_pending_items: most };
 }
@@ -91,7 +92,7 @@ export function streamAppendFields(options: WorkflowStreamAppendOptions): Record
 export function streamCloseFields(options: WorkflowStreamCloseOptions, reason?: string): Record<string, unknown> {
   const retention = options.retentionSeconds;
   if (retention !== undefined && (!Number.isSafeInteger(retention) || retention < 1 || retention > MAX_RETENTION_SECONDS)) {
-    throw new TypeError(`retentionSeconds is a whole number from 1 to ${MAX_RETENTION_SECONDS}`);
+    throw wrongCall(`retentionSeconds is a whole number from 1 to ${MAX_RETENTION_SECONDS}`, retention);
   }
   return {
     ...(retention === undefined ? {} : { retention_seconds: retention }),

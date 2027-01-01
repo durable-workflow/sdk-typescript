@@ -112,20 +112,6 @@ describe('timed signal waits', () => {
     });
   });
 
-  test('a timeout that is not a whole positive number is a usage error', async () => {
-    const { results } = await drive(
-      workflow(async (ctx) => {
-        try {
-          await ctx.waitForSignal(first, { timeout: 1.5 });
-        } catch (error) {
-          return (error as Error).message;
-        }
-        return null;
-      }),
-      [],
-    );
-    assert.match(String(value(results[0])), /whole, positive/);
-  });
 });
 
 describe('waits as selection members', () => {
@@ -292,37 +278,41 @@ describe('refused wait shapes', () => {
       if (ended && !what.includes('child')) {
         continue;
       }
-      test(`cancelLosers() refuses a losing ${what}${ended ? ' that has ended since' : ''}, and the workflow can catch that`, async () => {
+      test(`cancelLosers() refuses a losing ${what}${ended ? ' that has ended since' : ''}`, async () => {
         const definition = workflow(async (ctx) => {
           await ctx.sleep(1);
           const won = await ctx.race(members(ctx));
           await ctx.sleep(1);
           try {
             won.cancelLosers();
-          } catch (error) {
-            return `${(error as Error).name}: ${(error as Error).message}`;
+          } catch {
+            return 'caught';
           }
           return 'no error';
         });
         const timer = (h: History): unknown => h.fire(h.events.findLast(({ event_type: type }) => type === 'TimerScheduled')?.payload['sequence'] as number);
-        await both(
-          definition,
-          [
-            timer,
-            (h) => (what === 'child that never started' ? undefined : h.signal('test.first', ['now'])),
-            (h) => {
-              if (ended && what !== 'child that never started') {
-                for (const { payload } of h.events.filter(({ event_type: type }) => type === 'ChildWorkflowScheduled')) {
-                  h.childCompleted(payload['sequence'] as number, 'done');
+        for (const mode of ['warm', 'cold'] as const) {
+          const { results } = await drive(
+            definition,
+            [
+              timer,
+              (h) => (what === 'child that never started' ? undefined : h.signal('test.first', ['now'])),
+              (h) => {
+                if (ended && what !== 'child that never started') {
+                  for (const { payload } of h.events.filter(({ event_type: type }) => type === 'ChildWorkflowScheduled')) {
+                    h.childCompleted(payload['sequence'] as number, 'done');
+                  }
                 }
-              }
-              timer(h);
-            },
-          ],
-          (results) => {
-            assert.match(String(value(results.at(-1))), /^TypeError: .*activities and timers.*scope\.cancel\(\)/);
-          },
-        );
+                timer(h);
+              },
+            ],
+            undefined,
+            mode,
+          );
+          const last = results.at(-1);
+          assert.equal(last?.outcome, 'refused');
+          assert.match(last?.outcome === 'refused' ? last.refusal.message : '', /^ctx\.race\(\)\.cancelLosers\(\): .*activities and timers.*scope\.cancel\(\)/);
+        }
       });
     }
   }

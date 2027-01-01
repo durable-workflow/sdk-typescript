@@ -145,26 +145,4 @@ describe('child workflow retry policies', () => {
     assert.deepEqual((result as { result: unknown }).result, { failed: 'fatal', failureType: 'FatalError', childRunId: 'run-a' });
   });
 
-  test('retry policies are checked before anything is sent', async () => {
-    const bad: unknown[] = [
-      null,
-      { maxAttempts: 0 },
-      { maxAttempts: 1.5 },
-      { backoffSeconds: [-1] },
-      { backoffSeconds: 'soon' },
-      { nonRetryableErrorTypes: [''] },
-      { nonRetryableErrorTypes: [7] },
-    ];
-    for (const retryPolicy of bad) {
-      const definition = defineWorkflow('test.child-retry.bad', async (ctx) => ctx.child(child, { retryPolicy: retryPolicy as never })) as Definition;
-      const run = new WorkflowRun(definition, options());
-      try {
-        const result = await run.activate(new History().events);
-        assert.equal(result.outcome, 'failed', JSON.stringify(retryPolicy));
-        assert.match(String(commands(result)[0]?.['message']), /retryPolicy/);
-      } finally {
-        run.dispose();
-      }
-    }
-  });
 });

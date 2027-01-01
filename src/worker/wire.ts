@@ -99,10 +99,39 @@ export class UnsendableStep extends Error {}
 
 /** Translates the steps of a workflow task. */
 export function toWireCommands(task: WorkflowTask, commands: readonly Command[]): Record<string, unknown>[] {
-  try {
-    return commands.map((command) => toWireCommand(command, task.workflow_command_id ?? task.task_id));
-  } catch (error) {
-    throw error instanceof CodecError ? new UnsendableStep(error.message) : error;
+  return commands.map((command) => {
+    try {
+      return toWireCommand(command, task.workflow_command_id ?? task.task_id);
+    } catch (error) {
+      throw error instanceof CodecError ? new UnsendableStep(`${payloadOf(command)}: ${error.message}`) : error;
+    }
+  });
+}
+
+/** What the payload of a step is, for a message. */
+function payloadOf(command: Command): string {
+  switch (command.type) {
+    case 'schedule_activity':
+    case 'record_local_activity':
+      return `the arguments of activity ${String(command['activity_type'])}`;
+    case 'start_child_workflow':
+      return `the arguments of child workflow ${String(command['workflow_type'])}`;
+    case 'signal_external_workflow':
+      return `the arguments of signal ${String(command['signal_name'])}`;
+    case 'start_service_operation':
+      return `the arguments of service operation ${String(command['operation_name'])}`;
+    case 'continue_as_new':
+      return 'the arguments of ctx.continueAsNew()';
+    case 'complete_workflow':
+      return 'the result of the workflow';
+    case 'complete_update':
+      return 'the result of an update';
+    case 'upsert_memo':
+      return 'the entries of ctx.upsertMemo()';
+    case 'fail_workflow':
+      return 'the details of the failure';
+    default:
+      return 'the value of a side effect or a workflow stream';
   }
 }
 

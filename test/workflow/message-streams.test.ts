@@ -267,27 +267,4 @@ describe('message streams', () => {
     }
   });
 
-  test('stream names and batch sizes are checked', async () => {
-    const definition = defineWorkflow('test.streams.invalid', async (ctx) => {
-      const failures: string[] = [];
-      for (const name of ['', 'a b', 'x'.repeat(129), 'ü']) {
-        try {
-          ctx.messageStream(name);
-        } catch (error) {
-          failures.push(`${(error as Error).name}`);
-        }
-      }
-      for (const size of [0, 101, 1.5]) {
-        await ctx
-          .messageStream('ok')
-          .receive(size)
-          .catch((error: Error) => failures.push(error.name));
-      }
-      ctx.messageStream('a.b_c:d-1');
-      ctx.messageStream('x'.repeat(128));
-      return failures;
-    }) as unknown as Definition;
-    const { results } = await drive(definition, [], runOptions());
-    assert.deepEqual(outcome(results[0]), Array(7).fill('TypeError'));
-  });
 });

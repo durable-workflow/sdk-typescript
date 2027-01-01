@@ -29,6 +29,7 @@ import {
   type WorkflowStreamItemInput,
 } from '../streams.ts';
 import { SDK_VERSION } from '../version.ts';
+import { shown, WrongCallError, wrongCall } from '../wrong-call.ts';
 import { CodecError } from '../codec/errors.ts';
 import { promiseHints } from '../codec/hints.ts';
 import { type ActivityFailureCause, ApplicationFailure, classifyFailure, failureReport, messageOf } from '../failure.ts';
@@ -87,6 +88,7 @@ import {
   type SignalReference,
   type UpdateReference,
   activityOptionFields,
+  calledActivity,
   REVISION_PATTERN,
   type WorkflowDefinition,
   wireName,
@@ -633,7 +635,7 @@ export interface SelectionResult<T = unknown> {
   /**
    * Cancels a losing activity or timer. Resolves once that is decided. A losing
    * condition needs nothing. A child workflow, a group or a signal can't be
-   * cancelled like this, so the call throws a `TypeError` if one has lost, also
+   * cancelled like this, so the call is refused if one has lost, also
    * if it has ended. To cancel a child, run the race in `ctx.cancellationScope()`
    * with `scope.race()` and `scope.child()`, and call `scope.cancel()`. A signal
    * wait needs no cancellation.
@@ -672,17 +674,17 @@ function named(values: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value === undefined ? null : snapshot(value)]));
 }
 
-function namedValues(label: string, values: Record<string, unknown>): Record<string, unknown> {
+function namedValues(values: Record<string, unknown>): Record<string, unknown> {
   if (values === null || typeof values !== 'object' || Array.isArray(values)) {
-    throw new TypeError(`${label}() takes an object of named values`);
+    throw wrongCall('it takes an object of named values', values);
   }
   for (const key of Object.keys(values)) {
     if (!MEMO_KEY.test(key)) {
-      throw new TypeError(`${label}() key ${JSON.stringify(key)} must be 1 to 64 letters, digits or _.:- and not a number`);
+      throw wrongCall('a key is 1 to 64 letters, digits or _.:- and isn\'t a number', key);
     }
   }
   if (Object.keys(values).length === 0) {
-    throw new TypeError(`${label}() needs at least one entry`);
+    throw new WrongCallError('it takes at least one entry');
   }
   return named(values);
 }
@@ -1678,7 +1680,7 @@ class RunCore {
       this.#checkLocalOutcomes();
     } catch (error) {
       if (error instanceof WorkflowShapeError) {
-        this.#refuse(error);
+        this.refuse(error);
       } else {
         // An engine or payload-decoding error fails the task. The run may
         // have applied part of the history, so it is never reused: the next
@@ -2191,7 +2193,7 @@ class RunCore {
     }
     for (const [sequence, external] of this.#externalSignals) {
       if (external.acknowledged) {
-        this.#refuse(
+        this.refuse(
           new WorkflowShapeError(
             'unsupported_history_event',
             `history records ${external.label} at sequence ${sequence} without its outcome; Native records ExternalSignalDelivered or ExternalSignalFailed in the completion that sends the signal`,
@@ -2202,7 +2204,7 @@ class RunCore {
     }
     for (const [sequence, local] of this.#locals) {
       if (local.acknowledged && !inspect(local.promise).settled) {
-        this.#refuse(
+        this.refuse(
           new WorkflowShapeError(
             'unsupported_history_event',
             `history records ${local.label} at sequence ${sequence} without its outcome; this SDK records a local activity's attempts and outcome together and cannot continue an attempt started through the prepared local activity routes`,
@@ -2513,12 +2515,12 @@ class RunCore {
     if (this.#disposed || this.#poisoned() || this.#completion !== null) {
       return;
     }
-    if (completion.kind === 'failed' && completion.error instanceof WorkflowShapeError) {
-      this.#refuse(completion.error);
+    if (completion.kind === 'failed' && (completion.error instanceof WorkflowShapeError || completion.error instanceof WrongCallError)) {
+      this.refuse(completion.error instanceof WrongCallError ? wrongCallRefusal(completion.error) : completion.error);
       return;
     }
     if (!this.#active) {
-      this.#refuse(
+      this.refuse(
         new WorkflowShapeError(
           'operation_outside_activation',
           'the workflow function settled while no workflow task was running; workflow code awaited something outside history. Wait with ctx.sleep(), and use an activity for fetch and other I/O',
@@ -2739,7 +2741,7 @@ class RunCore {
     this.#assertCanSchedule();
     scope = this.#target(scope);
     if (!Array.isArray(members)) {
-      throw new TypeError('ctx.all() and ctx.allSettled() take an array of members');
+      throw wrongCall('it takes an array of members', members);
     }
     const handle = this.#track(new DurablePromise<unknown>());
     if (members.length === 0) {
@@ -2748,7 +2750,7 @@ class RunCore {
     }
     if (members.length > MAX_GROUP_SIZE) {
       throw this.#poison(
-        new WorkflowShapeError('unsupported_group_member', `a group has at most ${MAX_GROUP_SIZE} members`),
+        new WorkflowShapeError('unsupported_group_member', `a group has at most ${MAX_GROUP_SIZE} members, not ${members.length}`),
       );
     }
     const combinator: CombinatorState = {
@@ -2794,18 +2796,18 @@ class RunCore {
       throw this.#poison(
         new WorkflowShapeError(
           'unsupported_selection_shape',
-          `${label} takes exactly two members; Native selections have two`,
+          `${label} takes exactly two members, not ${entries.length}`,
         ),
       );
     }
     const [first, second] = entries as [readonly [string, unknown], readonly [string, unknown]];
     for (const [key] of entries) {
       if (typeof key !== 'string' || key.length === 0) {
-        throw new TypeError(`${label} member keys must be non-empty strings`);
+        throw wrongCall('the key of a member is a text of at least one character', key);
       }
     }
     if (first[0] === second[0]) {
-      throw new TypeError(`${label} member keys must differ`);
+      throw new WrongCallError(`its members have different keys, not ${shown(first[0])} twice`);
     }
     const combinator: CombinatorState = {
       type: 'selection',
@@ -2830,7 +2832,7 @@ class RunCore {
       done: false,
     };
     const handle = this.#track(
-      new SelectionHandle<unknown>(() => guarded(this, () => this.cancelLosers(combinator), () => this.inert<void>())),
+      new SelectionHandle<unknown>(() => guarded(this, `${combinator.label}.cancelLosers()`, () => this.cancelLosers(combinator), () => this.inert<void>())),
     );
     (combinator as { handle: DurablePromise<unknown> }).handle = handle;
     this.#slots.push({ type: 'combinator', combinator });
@@ -3086,13 +3088,13 @@ class RunCore {
   cancelLosers(combinator: CombinatorState): DurablePromise<void> {
     this.#assertCanSchedule();
     if (combinator.winner === null) {
-      throw new TypeError(`${combinator.label}.cancelLosers() needs a resolved selection`);
+      throw new WrongCallError(`the race is still open; await ${combinator.label} first`);
     }
     // Also if it has ended or wasn't started: the workflow must not go another way for that.
     const kinds = combinator.members.filter(({ index }) => index !== combinator.winner).map(({ held, heldKind, group, op }) => (held ? heldKind : group !== null ? 'group' : op?.kind));
     if (kinds.some((kind) => kind === 'child' || kind === 'group' || kind === 'signal')) {
-      throw new TypeError(
-        `${combinator.label}.cancelLosers() can cancel activities and timers, but not a losing child workflow, group or signal. To cancel a child, run the race in ctx.cancellationScope() with scope.${combinator.mode}() and scope.child(), and call scope.cancel(). A signal wait needs no cancellation`,
+      throw new WrongCallError(
+        `it can cancel activities and timers, but not a losing child workflow, group or signal. To cancel a child, run the race in ctx.cancellationScope() with scope.${combinator.mode}() and scope.child(), and call scope.cancel(). A signal wait needs no cancellation`,
       );
     }
     for (const member of combinator.decidedUnsent ? [] : combinator.members) {
@@ -3122,7 +3124,7 @@ class RunCore {
   ): DurablePromise<T> {
     this.#assertCanSchedule();
     if (typeof body !== 'function') {
-      throw new TypeError('ctx.cancellationScope() takes an async function');
+      throw wrongCall('it takes an async function', body);
     }
     const handle = this.#track(new DurablePromise<T>());
     parent = this.#target(parent);
@@ -3205,14 +3207,14 @@ class RunCore {
     }
     this.#assertCanSchedule();
     if (scope.root) {
-      throw new TypeError('the root scope is cancelled by cancelling the workflow run');
+      throw new WrongCallError('the root scope is cancelled by cancelling the workflow run');
     }
     if (reason !== undefined && (typeof reason !== 'string' || reason.length > MAX_SCOPE_REASON_LENGTH)) {
-      throw new TypeError(`a scope cancellation reason is a string of at most ${MAX_SCOPE_REASON_LENGTH} characters`);
+      throw wrongCall(`the reason is a text of at most ${MAX_SCOPE_REASON_LENGTH} characters`, reason);
     }
     const seconds = options.cleanupTimeoutSeconds;
     if (seconds !== undefined && (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_SCOPE_CLEANUP_SECONDS)) {
-      throw new TypeError(`cleanupTimeoutSeconds is a whole number of seconds from 1 to ${MAX_SCOPE_CLEANUP_SECONDS}`);
+      throw wrongCall(`cleanupTimeoutSeconds is a whole number of seconds from 1 to ${MAX_SCOPE_CLEANUP_SECONDS}`, seconds);
     }
     if (scope.cancelCalled) {
       return;
@@ -3762,7 +3764,7 @@ class RunCore {
   #commitUpdate(slot: Extract<Slot, { type: 'update' }>): boolean {
     const { outcome } = slot;
     if (!outcome.settled) {
-      this.#refuse(
+      this.refuse(
         new WorkflowShapeError(
           'update_handler_not_settled',
           `the handler for update ${slot.name} did not settle before the workflow went quiet; update handlers cannot await durable calls`,
@@ -3966,7 +3968,7 @@ class RunCore {
     return Object.freeze({
       key: member.key as string,
       value: member.value,
-      cancelLosers: () => guarded(this, () => this.cancelLosers(combinator), () => this.inert<void>()),
+      cancelLosers: () => guarded(this, `${combinator.label}.cancelLosers()`, () => this.cancelLosers(combinator), () => this.inert<void>()),
     });
   }
 
@@ -4501,7 +4503,7 @@ class RunCore {
     } catch (error) {
       this.#slots = [];
       if (error instanceof WorkflowShapeError) {
-        this.#refuse(error);
+        this.refuse(error);
         return false;
       }
       throw error;
@@ -4617,7 +4619,7 @@ class RunCore {
   /** Sends continue-as-new. */
   #commitContinue(command: Command): void {
     if (command['target_build'] !== undefined && this.#nextRecord() === undefined && this.#lacks('target_build')) {
-      this.#refuse(
+      this.refuse(
         new WorkflowShapeError(
           'unsupported_capability',
           'continue-as-new with a target build needs a Server that routes runs to builds',
@@ -4661,7 +4663,7 @@ class RunCore {
     if (this.#madeText?.activation !== this.#activation || !holdsText(sent, PROMISE_TEXT, new Set())) {
       return false;
     }
-    this.#refuse(new WorkflowShapeError('step_never_awaited', this.#madeText.say()));
+    this.refuse(new WorkflowShapeError('step_never_awaited', this.#madeText.say()));
     return true;
   }
 
@@ -4883,7 +4885,7 @@ class RunCore {
       }
       if (isThenable(value)) {
         Promise.resolve(value).catch(() => undefined);
-        this.#refuse(
+        this.refuse(
           new WorkflowShapeError(
             'side_effect_not_synchronous',
             'a side effect function returned a promise; ctx.sideEffect() records a value the function computes synchronously',
@@ -4937,7 +4939,7 @@ class RunCore {
       return false;
     }
     if (recorded === undefined && this.#lacks('workflow_streams')) {
-      this.#refuse(
+      this.refuse(
         new WorkflowShapeError('unsupported_capability', `${slot.label} needs a Server that stores workflow streams`, 'workflow_streams'),
       );
       return false;
@@ -5345,7 +5347,7 @@ class RunCore {
     if (!reserves || !this.#lacks('timeout_cleanup') || this.#nextRecord() !== undefined) {
       return false;
     }
-    this.#refuse(
+    this.refuse(
       new WorkflowShapeError('unsupported_capability', "a child's timeoutCleanupSeconds needs a Server that gives a run time to clean up", 'timeout_cleanup'),
     );
     return true;
@@ -5376,6 +5378,7 @@ class RunCore {
     this.#messageWaits.delete(op);
     guarded(
       this,
+      op.label,
       () => {
         if (op.condition !== null) {
           op.condition.done = true;
@@ -5394,6 +5397,7 @@ class RunCore {
     }
     guarded(
       this,
+      group.label,
       () => {
         this.#assertCanSchedule();
         if (this.#delivered(group.scope)) {
@@ -6542,11 +6546,11 @@ class RunCore {
   }
 
   #poison(error: WorkflowShapeError): WorkflowShapeError {
-    this.#refuse(error);
+    this.refuse(error);
     return this.#refusal ?? error;
   }
 
-  #refuse(error: WorkflowShapeError): void {
+  refuse(error: WorkflowShapeError): void {
     if (!this.#poisoned()) {
       this.#refusal = error;
     }
@@ -6653,39 +6657,47 @@ function core(context: object): RunCore {
   return found;
 }
 
-/**
- * Runs a durable call for workflow code. A refusal never throws into workflow
- * code: the call returns a durable promise that never settles, the run is
- * halted, and the task reports the refusal. Workflow code that would have
- * caught the error cannot carry on and send something else, and a refusal can
- * never become an unhandled rejection.
- */
 /** The checked workflow id and run id of a `signalExternalWorkflow` target. */
 function externalTarget(target: unknown): { workflowId: string; runId: string | null } {
   const record = target !== null && typeof target === 'object' ? (target as Record<string, unknown>) : null;
   const workflowId = typeof target === 'string' ? target : record?.['workflowId'];
   const runId = record?.['runId'] ?? null;
   if (typeof workflowId !== 'string' || workflowId.trim() === '' || !workflowId.isWellFormed() || [...workflowId].length > 191) {
-    throw new TypeError('ctx.signalExternalWorkflow() takes a target workflow id of 1 to 191 characters, or { workflowId, runId }');
+    throw wrongCall('the target is a workflow id of 1 to 191 characters, or { workflowId, runId } with one', workflowId);
   }
   if (runId !== null && (typeof runId !== 'string' || runId.trim() === '' || !runId.isWellFormed() || [...runId].length > 191)) {
-    throw new TypeError('a signalExternalWorkflow() target runId is a non-blank string of at most 191 characters');
+    throw wrongCall('the runId of the target is a text of 1 to 191 characters, and not blank', runId);
   }
   return { workflowId, runId };
 }
 
-function guarded<T>(run: RunCore, call: () => T, inert: () => T): T {
+/**
+ * Runs `body`, a call that workflow code made as `call`. Its checks belong in
+ * `body`. A refusal never throws into workflow code: the call returns a durable
+ * promise that never settles, the run is halted, and the task reports the
+ * refusal. Workflow code that would have caught the error cannot carry on and
+ * send something else, and a refusal can never become an unhandled rejection.
+ */
+function guarded<T>(run: RunCore, call: string, body: () => T, inert: () => T): T {
   if (run.halted) {
     return inert();
   }
   try {
-    return call();
+    return body();
   } catch (error) {
+    if (error instanceof WrongCallError) {
+      run.refuse(wrongCallRefusal(error, call));
+      return inert();
+    }
     if (error instanceof WorkflowShapeError) {
       return inert();
     }
     throw error;
   }
+}
+
+function wrongCallRefusal(error: WrongCallError, call?: string): WorkflowShapeError {
+  return new WorkflowShapeError('wrong_call', call === undefined ? error.message : `${call}: ${error.message}`);
 }
 
 function activityCall(
@@ -6696,9 +6708,9 @@ function activityCall(
   args: readonly unknown[],
 ): DurablePromise<unknown> {
   if (reference === null || typeof reference !== 'object' || reference.kind !== 'activity') {
-    throw new TypeError('ctx.activity() takes a reference from defineActivity(name)');
+    throw wrongCall('it takes a reference from defineActivity(name)', reference);
   }
-  const name = wireName('activity', reference.name);
+  const name = calledActivity(reference);
   return run.createOp(scope, member, 'activity', { activity_type: name, arguments: snapshot([...args]), ...activityOptionFields(reference.options) }, `activity ${name}`);
 }
 
@@ -6752,7 +6764,7 @@ function timerCall(
   seconds: number,
 ): DurablePromise<unknown> {
   if (!Number.isSafeInteger(seconds) || seconds < 0) {
-    throw new TypeError('ctx.sleep() takes a whole, non-negative number of seconds');
+    throw wrongCall('it takes a whole number of seconds, 0 or more', seconds);
   }
   return run.createOp(scope, member, 'timer', { delay_seconds: seconds }, `a ${seconds}-second timer`);
 }
@@ -6763,12 +6775,47 @@ const MAX_CONDITION_KEY_LENGTH = 191;
 const PARENT_CLOSE_POLICIES: ReadonlySet<string> = new Set(['abandon', 'request_cancellation', 'terminate']);
 const CHILD_CANCELLATION_POLICIES: ReadonlySet<string> = new Set(['try_cancel', 'wait_cancellation_completed', 'abandon']);
 
+function checkCondition(key: string, predicate: unknown, { timeout, revision }: ConditionOptions): void {
+  if (wireName('condition', key).length > MAX_CONDITION_KEY_LENGTH) {
+    throw wrongCall(`the key has at most ${MAX_CONDITION_KEY_LENGTH} characters`, key);
+  }
+  if (typeof predicate !== 'function') {
+    throw wrongCall(`the condition ${key} takes a predicate function`, predicate);
+  }
+  checkTimeout(`the condition ${key}`, timeout);
+  if (revision !== undefined && (typeof revision !== 'string' || !REVISION_PATTERN.test(revision))) {
+    throw wrongCall(`the revision of the condition ${key} is 1 to 128 letters, digits, dots, underscores or hyphens, and starts with a letter or digit`, revision);
+  }
+}
+
+/** The checked options of a continue-as-new. */
+function continuation(args: unknown, { workflowType, taskQueue, targetBuild }: ContinueAsNewOptions): ContinueAsNewOptions {
+  if (!Array.isArray(args)) {
+    throw wrongCall('the arguments of the new run are an array', args);
+  }
+  if (targetBuild !== undefined && targetBuild !== 'inherited' && targetBuild !== 'promoted') {
+    throw wrongCall("targetBuild is 'inherited' or 'promoted'", targetBuild);
+  }
+  return {
+    ...(workflowType === undefined ? {} : { workflowType: wireName('workflow', workflowType) }),
+    ...(taskQueue === undefined ? {} : { taskQueue: wireName('task queue', taskQueue) }),
+    ...(targetBuild === undefined ? {} : { targetBuild }),
+  };
+}
+
+/** Checks the time limit of a wait. */
+function checkTimeout(wait: string, timeout: number | undefined): void {
+  if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout < 1)) {
+    throw wrongCall(`the timeout of ${wait} is a whole number of seconds, 1 or more`, timeout);
+  }
+}
+
 function messageName(kind: 'signal' | 'query' | 'update', reference: { kind: string; name: string } | string): string {
   if (typeof reference === 'string') {
     return wireName(kind, reference);
   }
   if (reference === null || typeof reference !== 'object' || reference.kind !== kind) {
-    throw new TypeError(`expected a ${kind} reference from define${kind[0]?.toUpperCase()}${kind.slice(1)}(name), or its wire name`);
+    throw wrongCall(`it takes a ${kind} reference from define${kind[0]?.toUpperCase()}${kind.slice(1)}(name), or its wire name`, reference);
   }
   return wireName(kind, reference.name);
 }
@@ -6780,17 +6827,26 @@ function setMessageHandler(
   handler: HandlerFunction | undefined,
   validator?: HandlerFunction,
 ): void {
-  const name = messageName(kind, reference);
-  if (handler !== undefined && typeof handler !== 'function') {
-    throw new TypeError(`a ${kind} handler is a function, or undefined to remove it`);
-  }
   const run = core(context);
-  guarded(run, () => run.setHandler(kind, name, handler, validator), () => undefined);
+  guarded(
+    run,
+    `ctx.set${kind[0]?.toUpperCase()}${kind.slice(1)}Handler()`,
+    () => {
+      const name = messageName(kind, reference);
+      if (handler !== undefined && typeof handler !== 'function') {
+        throw wrongCall(`the handler for ${kind} ${name} is a function, or undefined to remove it`, handler);
+      }
+      if (validator !== undefined && typeof validator !== 'function') {
+        throw wrongCall(`the validator for ${kind} ${name} is a function`, validator);
+      }
+      run.setHandler(kind, name, handler, validator);
+    },
+    () => undefined,
+  );
 }
 
-function emitStream(context: WorkflowContext, directive: Record<string, unknown>, what: string): void {
-  const run = core(context);
-  guarded(run, () => run.emitStream(directive, `${what} of the workflow stream ${String(directive['stream_name'])}`), () => undefined);
+function emitStream(run: RunCore, directive: Record<string, unknown>, what: string): void {
+  run.emitStream(directive, `${what} of the workflow stream ${String(directive['stream_name'])}`);
 }
 
 /** The most items one command appends. */
@@ -7207,26 +7263,26 @@ function childWorkflowType(workflow: { kind: string; name: string } | string, op
 }
 
 /** Checks a service operation call, and returns the fields of its command. */
-function serviceOperationFields(call: string, operation: ServiceOperationReference, options: ServiceOperationOptions, waitFor: 'completed' | 'accepted'): Record<string, unknown> {
+function serviceOperationFields(operation: ServiceOperationReference, options: ServiceOperationOptions, waitFor: 'completed' | 'accepted'): Record<string, unknown> {
   if (operation === null || typeof operation !== 'object' || operation.kind !== 'service-operation') {
-    throw new TypeError(`${call} takes a reference from defineServiceOperation(endpoint, service, operation)`);
+    throw wrongCall('it takes a reference from defineServiceOperation(endpoint, service, operation)', operation);
   }
   if (options === null || typeof options !== 'object') {
-    throw new TypeError(`${call} options is an object`);
+    throw wrongCall('its options are an object', options);
   }
   if (options.args !== undefined && !Array.isArray(options.args)) {
-    throw new TypeError(`${call} args is an array`);
+    throw wrongCall('args is an array', options.args);
   }
   if (options.duplicatePolicy !== undefined && options.duplicatePolicy !== 'fail' && options.duplicatePolicy !== 'use-existing') {
-    throw new TypeError(`${call} duplicatePolicy is 'fail' or 'use-existing'`);
+    throw wrongCall("duplicatePolicy is 'fail' or 'use-existing'", options.duplicatePolicy);
   }
   if (options.namespace === undefined && operation.namespace !== undefined) {
     options = { ...options, namespace: operation.namespace };
   }
   const fields: Record<string, unknown> = {
-    endpoint_name: operation.endpoint,
-    service_name: operation.service,
-    operation_name: operation.operation,
+    endpoint_name: wireName('service endpoint', operation.endpoint),
+    service_name: wireName('service', operation.service),
+    operation_name: wireName('service operation', operation.operation),
     request_payload: snapshot([...(options.args ?? [])]),
     mode_override: waitFor === 'completed' ? 'sync' : 'async',
     wait_for: waitFor,
@@ -7252,7 +7308,7 @@ function serviceOperationFields(call: string, operation: ServiceOperationReferen
     const value = options[option];
     if (value !== undefined) {
       if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-        throw new TypeError(`${call} ${option} is an object`);
+        throw wrongCall(`${option} is an object`, value);
       }
       fields[field] = { ...value };
     }
@@ -7271,16 +7327,16 @@ function childWorkflowName(workflow: { kind: string; name: string } | string): s
   if (workflow !== null && typeof workflow === 'object' && workflow.kind === 'workflow') {
     return workflow.name;
   }
-  throw new TypeError('ctx.child() takes a workflow definition or its wire name');
+  throw wrongCall('it takes a workflow definition or its wire name', workflow);
 }
 
 /** Checks the options of a child workflow call. */
 function checkChildOptions(options: ChildWorkflowOptions): void {
   if (options === null || typeof options !== 'object') {
-    throw new TypeError('ctx.child() options is an object');
+    throw wrongCall('its options are an object', options);
   }
   if (options.args !== undefined && !Array.isArray(options.args)) {
-    throw new TypeError('ctx.child() args is an array');
+    throw wrongCall('args is an array', options.args);
   }
   if (options.workflowId !== undefined) {
     wireName('workflow id', options.workflowId);
@@ -7289,28 +7345,28 @@ function checkChildOptions(options: ChildWorkflowOptions): void {
     wireName('task queue', options.taskQueue);
   }
   if (options.parentClosePolicy !== undefined && !PARENT_CLOSE_POLICIES.has(options.parentClosePolicy)) {
-    throw new TypeError("ctx.child() parentClosePolicy is 'abandon', 'request_cancellation' or 'terminate'");
+    throw wrongCall("parentClosePolicy is 'abandon', 'request_cancellation' or 'terminate'", options.parentClosePolicy);
   }
   if (options.cancellationPolicy !== undefined && !CHILD_CANCELLATION_POLICIES.has(options.cancellationPolicy)) {
-    throw new TypeError("ctx.child() cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'");
+    throw wrongCall("cancellationPolicy is 'try_cancel', 'wait_cancellation_completed' or 'abandon'", options.cancellationPolicy);
   }
   for (const field of ['executionTimeoutSeconds', 'runTimeoutSeconds'] as const) {
     const value = options[field];
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
-      throw new TypeError(`ctx.child() ${field} is a whole, positive number of seconds`);
+      throw wrongCall(`${field} is a whole number of seconds, 1 or more`, value);
     }
   }
   if (options.retryPolicy !== undefined) {
-    checkRetryPolicy(options.retryPolicy, 'ctx.child() retryPolicy');
+    checkRetryPolicy(options.retryPolicy);
   }
   const cleanup = options.timeoutCleanupSeconds;
   if (cleanup !== undefined) {
     if (!Number.isSafeInteger(cleanup) || cleanup < 1 || cleanup > MAX_TIMEOUT_CLEANUP_SECONDS) {
-      throw new TypeError(`ctx.child() timeoutCleanupSeconds is a whole number of seconds from 1 to ${MAX_TIMEOUT_CLEANUP_SECONDS}`);
+      throw wrongCall(`timeoutCleanupSeconds is a whole number of seconds from 1 to ${MAX_TIMEOUT_CLEANUP_SECONDS}`, cleanup);
     }
     const timeouts = [options.executionTimeoutSeconds, options.runTimeoutSeconds].filter((value): value is number => value !== undefined);
     if (timeouts.length === 0 || timeouts.some((timeout) => cleanup >= timeout)) {
-      throw new TypeError('ctx.child() timeoutCleanupSeconds needs executionTimeoutSeconds or runTimeoutSeconds, each longer than the allowance');
+      throw new WrongCallError(`timeoutCleanupSeconds needs executionTimeoutSeconds or runTimeoutSeconds, each longer than these ${cleanup} seconds`);
     }
   }
 }
@@ -7333,6 +7389,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.activity()',
       () =>
         activityCall(
           run,
@@ -7378,11 +7435,12 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.localActivity()',
       () => {
         if (reference === null || typeof reference !== 'object' || reference.kind !== 'activity') {
-          throw new TypeError('ctx.localActivity() takes a reference from defineActivity(name)');
+          throw wrongCall('it takes a reference from defineActivity(name)', reference);
         }
-        return run.createLocalActivity(scopeOf.get(this) as ScopeState, wireName('activity', reference.name), args, reference.options);
+        return run.createLocalActivity(scopeOf.get(this) as ScopeState, calledActivity(reference), args, reference.options);
       },
       () => run.inert(),
     ) as DurablePromise<Result>;
@@ -7393,6 +7451,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.sleep()',
       () => timerCall(run, scopeOf.get(this) as ScopeState, null, seconds),
       () => run.inert(),
     ) as DurablePromise<void>;
@@ -7412,14 +7471,17 @@ export class WorkflowContext {
     members: M,
     options: AllOptions = {},
   ): DurablePromise<{ -readonly [K in keyof M]: MemberValue<M[K]> }> {
-    const policy = options.onFailure === 'cancel_remaining' ? 'cancel_remaining' : 'propagate';
-    if (options.onFailure !== undefined && options.onFailure !== 'propagate' && options.onFailure !== 'cancel_remaining') {
-      throw new TypeError("ctx.all() onFailure is 'propagate' or 'cancel_remaining'");
-    }
     const run = core(this);
     return guarded(
       run,
-      () => run.createGroup(scopeOf.get(this) as ScopeState, members, policy),
+      'ctx.all()',
+      () => {
+        const { onFailure = 'propagate' } = options;
+        if (onFailure !== 'propagate' && onFailure !== 'cancel_remaining') {
+          throw wrongCall("onFailure is 'propagate' or 'cancel_remaining'", onFailure);
+        }
+        return run.createGroup(scopeOf.get(this) as ScopeState, members, onFailure);
+      },
       () => run.inert(),
     ) as DurablePromise<{
       -readonly [K in keyof M]: MemberValue<M[K]>;
@@ -7433,6 +7495,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.allSettled()',
       () => run.createGroup(scopeOf.get(this) as ScopeState, members, 'settle'),
       () => run.inert(),
     ) as DurablePromise<{
@@ -7465,6 +7528,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.race()',
       () => run.createSelection(scopeOf.get(this) as ScopeState, members, 'race'),
       () => run.inertSelection(),
     ) as SelectionHandle<
@@ -7484,6 +7548,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.any()',
       () => run.createSelection(scopeOf.get(this) as ScopeState, members, 'any'),
       () => run.inertSelection(),
     ) as SelectionHandle<
@@ -7525,6 +7590,7 @@ export class WorkflowContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.cancellationScope()',
       () => run.createScope(scopeOf.get(this) as ScopeState, body, options),
       () => run.inert<T>(),
     );
@@ -7542,23 +7608,14 @@ export class WorkflowContext {
    * ```
    */
   condition(key: string, predicate: () => boolean, options: ConditionOptions = {}): DurablePromise<boolean> {
-    wireName('condition', key);
-    if (key.length > MAX_CONDITION_KEY_LENGTH) {
-      throw new TypeError(`a condition key is at most ${MAX_CONDITION_KEY_LENGTH} characters`);
-    }
-    if (typeof predicate !== 'function') {
-      throw new TypeError('ctx.condition(key, predicate) takes a predicate function');
-    }
-    if (options.timeout !== undefined && (!Number.isSafeInteger(options.timeout) || options.timeout < 1)) {
-      throw new TypeError('a condition timeout is a whole, positive number of seconds');
-    }
-    if (options.revision !== undefined && (typeof options.revision !== 'string' || !REVISION_PATTERN.test(options.revision))) {
-      throw new TypeError('a condition revision is 1 to 128 letters, digits, dots, underscores or hyphens, starting with a letter or digit');
-    }
     const run = core(this);
     return guarded(
       run,
-      () => run.createCondition(scopeOf.get(this) as ScopeState, key, predicate, options),
+      'ctx.condition()',
+      () => {
+        checkCondition(key, predicate, options);
+        return run.createCondition(scopeOf.get(this) as ScopeState, key, predicate, options);
+      },
       () => run.inert(),
     ) as DurablePromise<boolean>;
   }
@@ -7596,15 +7653,18 @@ export class WorkflowContext {
     signal: SignalReference<Args> | string,
     ...args: Args
   ): DurablePromise<ExternalSignalResult> {
-    const { workflowId, runId } = externalTarget(target);
-    const name = messageName('signal', signal);
-    if ([...name].length > 191) {
-      throw new TypeError('a signal sent to another workflow has a name of at most 191 characters');
-    }
     const run = core(this);
     return guarded(
       run,
-      () => run.createExternalSignal(scopeOf.get(this) as ScopeState, workflowId, runId, name, args),
+      'ctx.signalExternalWorkflow()',
+      () => {
+        const { workflowId, runId } = externalTarget(target);
+        const name = messageName('signal', signal);
+        if ([...name].length > 191) {
+          throw wrongCall('a signal to another workflow has a name of at most 191 characters', name);
+        }
+        return run.createExternalSignal(scopeOf.get(this) as ScopeState, workflowId, runId, name, args);
+      },
       () => run.inert(),
     ) as DurablePromise<ExternalSignalResult>;
   }
@@ -7636,14 +7696,15 @@ export class WorkflowContext {
     signal: SignalReference<Payload> | string,
     options: SignalWaitOptions = {},
   ): DurablePromise<Payload | null> {
-    const name = messageName('signal', signal);
-    if (options.timeout !== undefined && (!Number.isSafeInteger(options.timeout) || options.timeout < 1)) {
-      throw new TypeError('a signal wait timeout is a whole, positive number of seconds');
-    }
     const run = core(this);
     return guarded(
       run,
-      () => run.createSignalWait(scopeOf.get(this) as ScopeState, name, options.timeout ?? null),
+      'ctx.waitForSignal()',
+      () => {
+        const name = messageName('signal', signal);
+        checkTimeout(`the signal ${name}`, options.timeout);
+        return run.createSignalWait(scopeOf.get(this) as ScopeState, name, options.timeout ?? null);
+      },
       () => run.inert(),
     ) as DurablePromise<Payload | null>;
   }
@@ -7732,9 +7793,6 @@ export class WorkflowContext {
     handler: ((...args: Args) => Result | PromiseLike<Result>) | undefined,
     options: UpdateHandlerOptions<Args> = {},
   ): void {
-    if (options === null || typeof options !== 'object' || (options.validator !== undefined && typeof options.validator !== 'function')) {
-      throw new TypeError('ctx.setUpdateHandler() options.validator is a function');
-    }
     setMessageHandler(this, 'update', update, handler as HandlerFunction | undefined, options.validator as HandlerFunction | undefined);
   }
 
@@ -7754,11 +7812,11 @@ export class WorkflowContext {
     workflow: WorkflowDefinition<Args, Result> | string,
     ...[options = {}]: CallOptions<ChildWorkflowOptions, Args>
   ): DurablePromise<Result> {
-    const workflowType = childWorkflowType(workflow, options);
     const run = core(this);
     return guarded(
       run,
-      () => run.createChild(scopeOf.get(this) as ScopeState, null, workflowType, options),
+      'ctx.child()',
+      () => run.createChild(scopeOf.get(this) as ScopeState, null, childWorkflowType(workflow, options), options),
       () => run.inert(),
     ) as DurablePromise<Result>;
   }
@@ -7782,9 +7840,8 @@ export class WorkflowContext {
     operation: ServiceOperationReference<Args, Result>,
     ...[options = {}]: CallOptions<ServiceOperationOptions, Args>
   ): DurablePromise<Result> {
-    const fields = serviceOperationFields('ctx.serviceOperation()', operation, options, 'completed');
     const run = core(this);
-    return guarded(run, () => run.createServiceOperation(scopeOf.get(this) as ScopeState, fields), () => run.inert()) as DurablePromise<Result>;
+    return guarded(run, 'ctx.serviceOperation()', () => run.createServiceOperation(scopeOf.get(this) as ScopeState, serviceOperationFields(operation, options, 'completed')), () => run.inert()) as DurablePromise<Result>;
   }
 
   /**
@@ -7797,9 +7854,8 @@ export class WorkflowContext {
     operation: ServiceOperationReference<Args, Result>,
     ...[options = {}]: CallOptions<ServiceOperationOptions, Args>
   ): DurablePromise<ServiceCall> {
-    const fields = serviceOperationFields('ctx.startServiceOperation()', operation, options, 'accepted');
     const run = core(this);
-    return guarded(run, () => run.createServiceOperation(scopeOf.get(this) as ScopeState, fields), () => run.inert()) as DurablePromise<ServiceCall>;
+    return guarded(run, 'ctx.startServiceOperation()', () => run.createServiceOperation(scopeOf.get(this) as ScopeState, serviceOperationFields(operation, options, 'accepted')), () => run.inert()) as DurablePromise<ServiceCall>;
   }
 
   /**
@@ -7809,9 +7865,8 @@ export class WorkflowContext {
    * workflow's other commands; replay sends nothing again.
    */
   upsertMemo(entries: Record<string, unknown>): void {
-    const checked = namedValues('upsertMemo', entries);
     const run = core(this);
-    guarded(run, () => run.upsert('memo', { type: 'upsert_memo', entries: checked }), () => undefined);
+    guarded(run, 'ctx.upsertMemo()', () => run.upsert('memo', { type: 'upsert_memo', entries: namedValues(entries) }), () => undefined);
   }
 
   /**
@@ -7830,12 +7885,24 @@ export class WorkflowContext {
    * ```
    */
   upsertSearchAttributes(attributes: Record<string, unknown>, types?: Record<string, SearchAttributeType>): void {
-    const command: Command = { type: 'upsert_search_attributes', attributes: named(attributes) };
-    if (types !== undefined) {
-      command['attribute_types'] = { ...types };
-    }
     const run = core(this);
-    guarded(run, () => run.upsert('search attributes', command), () => undefined);
+    guarded(
+      run,
+      'ctx.upsertSearchAttributes()',
+      () => {
+        if (attributes === null || typeof attributes !== 'object') {
+          throw wrongCall('it takes an object of named values', attributes);
+        }
+        for (const [name, value] of Object.entries(attributes)) {
+          const item = [value].flat().find((one) => ['function', 'symbol', 'bigint'].includes(typeof one) || (typeof one === 'number' && !Number.isFinite(one)));
+          if (item !== undefined) {
+            throw wrongCall(`the search attribute ${shown(name)} is a text, a finite number, a boolean, a date, a list of texts or null`, item);
+          }
+        }
+        run.upsert('search attributes', { type: 'upsert_search_attributes', attributes: named(attributes), ...(types === undefined ? {} : { attribute_types: { ...types } }) });
+      },
+      () => undefined,
+    );
   }
 
   /**
@@ -7851,21 +7918,41 @@ export class WorkflowContext {
    * client that reads it to its end lets it go on.
    */
   appendWorkflowStream(name: string, items: readonly WorkflowStreamItemInput[], options: WorkflowStreamAppendOptions = {}): void {
-    const [stream_name, fields] = [streamName(name), streamAppendFields(options)];
-    const checked = snapshot(streamItems(items));
-    for (let first = 0; first < checked.length; first += MAX_STREAM_ITEMS) {
-      emitStream(this, { operation: 'append', stream_name, items: checked.slice(first, first + MAX_STREAM_ITEMS), ...fields }, 'an append');
-    }
+    const run = core(this);
+    guarded(
+      run,
+      'ctx.appendWorkflowStream()',
+      () => {
+        const [stream_name, fields] = [streamName(name), streamAppendFields(options)];
+        const checked = snapshot(streamItems(items));
+        for (let first = 0; first < checked.length; first += MAX_STREAM_ITEMS) {
+          emitStream(run, { operation: 'append', stream_name, items: checked.slice(first, first + MAX_STREAM_ITEMS), ...fields }, 'an append');
+        }
+      },
+      () => undefined,
+    );
   }
 
   /** Ends one of the run's output streams normally. Its items can be read until the retention is over. */
   closeWorkflowStream(name: string, options: WorkflowStreamCloseOptions = {}): void {
-    emitStream(this, { operation: 'close', stream_name: streamName(name), ...streamCloseFields(options) }, 'a close');
+    const run = core(this);
+    guarded(
+      run,
+      'ctx.closeWorkflowStream()',
+      () => emitStream(run, { operation: 'close', stream_name: streamName(name), ...streamCloseFields(options) }, 'a close'),
+      () => undefined,
+    );
   }
 
   /** Ends one of the run's output streams with an error reason that readers see, at most 191 bytes. */
   failWorkflowStream(name: string, reason: string, options: WorkflowStreamCloseOptions = {}): void {
-    emitStream(this, { operation: 'error', stream_name: streamName(name), ...streamCloseFields(options, reason) }, 'a failure');
+    const run = core(this);
+    guarded(
+      run,
+      'ctx.failWorkflowStream()',
+      () => emitStream(run, { operation: 'error', stream_name: streamName(name), ...streamCloseFields(options, reason) }, 'a failure'),
+      () => undefined,
+    );
   }
 
   /**
@@ -7881,11 +7968,13 @@ export class WorkflowContext {
    * ```
    */
   sideEffect<T>(fn: () => T): DurablePromise<T> {
-    if (typeof fn !== 'function') {
-      throw new TypeError('ctx.sideEffect(fn) takes a function');
-    }
     const run = core(this);
-    return guarded(run, () => run.createSideEffect(fn), () => run.inert()) as DurablePromise<T>;
+    return guarded(run, 'ctx.sideEffect()', () => {
+      if (typeof fn !== 'function') {
+        throw wrongCall('it takes a function', fn);
+      }
+      return run.createSideEffect(fn);
+    }, () => run.inert()) as DurablePromise<T>;
   }
 
   /**
@@ -7894,12 +7983,13 @@ export class WorkflowContext {
    * fixed for the run once known.
    */
   getVersion(changeId: string, minSupported: number, maxSupported: number): DurablePromise<number> {
-    wireName('change', changeId);
-    if (!Number.isSafeInteger(minSupported) || !Number.isSafeInteger(maxSupported) || minSupported < DEFAULT_VERSION || maxSupported < minSupported) {
-      throw new TypeError('ctx.getVersion() takes whole numbers with DEFAULT_VERSION <= minSupported <= maxSupported');
-    }
     const run = core(this);
-    return guarded(run, () => run.getVersion(changeId, minSupported, maxSupported), () => run.inert()) as DurablePromise<number>;
+    return guarded(run, 'ctx.getVersion()', () => {
+      if (!Number.isSafeInteger(minSupported) || !Number.isSafeInteger(maxSupported) || minSupported < DEFAULT_VERSION || maxSupported < minSupported) {
+        throw new WrongCallError(`the versions of ${shown(changeId)} are whole numbers with DEFAULT_VERSION <= minSupported <= maxSupported, not ${shown(minSupported)} and ${shown(maxSupported)}`);
+      }
+      return run.getVersion(wireName('change', changeId), minSupported, maxSupported);
+    }, () => run.inert()) as DurablePromise<number>;
   }
 
   /**
@@ -7911,11 +8001,11 @@ export class WorkflowContext {
    * ```
    */
   patched(changeId: string): DurablePromise<boolean> {
-    wireName('change', changeId);
     const run = core(this);
     return guarded(
       run,
-      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1), (version) => version === 1),
+      'ctx.patched()',
+      () => run.derive(run.getVersion(wireName('change', changeId), DEFAULT_VERSION, 1), (version) => version === 1),
       () => run.inert(),
     ) as DurablePromise<boolean>;
   }
@@ -7929,11 +8019,11 @@ export class WorkflowContext {
    * 1, as `patched()` would. It returns no decision.
    */
   deprecatePatch(changeId: string): DurablePromise<void> {
-    wireName('change', changeId);
     const run = core(this);
     return guarded(
       run,
-      () => run.derive(run.getVersion(changeId, DEFAULT_VERSION, 1), () => undefined),
+      'ctx.deprecatePatch()',
+      () => run.derive(run.getVersion(wireName('change', changeId), DEFAULT_VERSION, 1), () => undefined),
       () => run.inert(),
     ) as DurablePromise<void>;
   }
@@ -7980,11 +8070,18 @@ export class WorkflowContext {
    * ```
    */
   messageStream(name: string): MessageStream {
-    if (typeof name !== 'string' || !MESSAGE_STREAM_NAME.test(name)) {
-      throw new TypeError('a message stream name is 1 to 128 letters, digits, dots, underscores, colons or hyphens');
-    }
-    core(this);
-    return new MessageStream(this, name);
+    const stream = new MessageStream(this, name);
+    return guarded(
+      core(this),
+      'ctx.messageStream()',
+      () => {
+        if (typeof name !== 'string' || !MESSAGE_STREAM_NAME.test(name)) {
+          throw wrongCall('the name is 1 to 128 letters, digits, dots, underscores, colons or hyphens', name);
+        }
+        return stream;
+      },
+      () => stream,
+    );
   }
 
   /**
@@ -8009,7 +8106,7 @@ export class WorkflowContext {
    */
   historyBudget(): DurablePromise<HistoryBudget> {
     const run = core(this);
-    return guarded(run, () => run.createHistoryBudget(), () => run.inert()) as DurablePromise<HistoryBudget>;
+    return guarded(run, 'ctx.historyBudget()', () => run.createHistoryBudget(), () => run.inert()) as DurablePromise<HistoryBudget>;
   }
 
   /**
@@ -8027,24 +8124,8 @@ export class WorkflowContext {
    * before, and pass on what they said in `args`.
    */
   continueAsNew(args: readonly unknown[] = [], options: ContinueAsNewOptions = {}): DurablePromise<never> {
-    if (!Array.isArray(args)) {
-      throw new TypeError('ctx.continueAsNew(args, options) takes the new run\'s arguments as an array');
-    }
-    const checked: ContinueAsNewOptions = {};
-    if (options.workflowType !== undefined) {
-      checked.workflowType = wireName('workflow', options.workflowType);
-    }
-    if (options.taskQueue !== undefined) {
-      checked.taskQueue = wireName('task queue', options.taskQueue);
-    }
-    if (options.targetBuild !== undefined) {
-      if (options.targetBuild !== 'inherited' && options.targetBuild !== 'promoted') {
-        throw new TypeError("ctx.continueAsNew() targetBuild is 'inherited' or 'promoted'");
-      }
-      checked.targetBuild = options.targetBuild;
-    }
     const run = core(this);
-    return guarded(run, () => run.continueAsNew(args, checked), () => run.inert()) as DurablePromise<never>;
+    return guarded(run, 'ctx.continueAsNew()', () => run.continueAsNew(args, continuation(args, options)), () => run.inert()) as DurablePromise<never>;
   }
 
   /**
@@ -8097,7 +8178,7 @@ export class WorkflowContext {
    */
   saga(): Saga {
     const run = core(this);
-    return newSaga(new WorkflowContext(run, run.rootScope), (body) => run.shielded(body));
+    return newSaga(new WorkflowContext(run, run.rootScope), (body) => run.shielded(body), (call, body, otherwise) => guarded(run, call, body, otherwise));
   }
 
   /**
@@ -8136,10 +8217,13 @@ export class WorkflowContext {
    * Shields can be nested, and `ctx.saga()` compensates under one.
    */
   cancellationShield<T>(body: () => PromiseLike<T> | T): Promise<T> {
-    if (typeof body !== 'function') {
-      throw new TypeError('ctx.cancellationShield(body) takes a function');
-    }
-    return core(this).shielded(body);
+    const run = core(this);
+    return guarded<PromiseLike<T>>(run, 'ctx.cancellationShield()', () => {
+      if (typeof body !== 'function') {
+        throw wrongCall('it takes a function', body);
+      }
+      return run.shielded(body);
+    }, () => run.inert<T>()) as Promise<T>;
   }
 
   /** Aborts when a cancellation of this context's scope is delivered. */
@@ -8178,11 +8262,21 @@ export class MessageStream {
    * any other ungrouped wait.
    */
   async receive(maxItems = 1): Promise<MessageStreamMessage[]> {
-    if (!Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > MESSAGE_STREAM_MAX_BATCH) {
-      throw new TypeError(`a message stream receive takes 1 to ${MESSAGE_STREAM_MAX_BATCH} messages`);
-    }
     const run = core(this.#context);
     const name = this.name;
+    guarded(
+      run,
+      'stream.receive()',
+      () => {
+        if (!Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > MESSAGE_STREAM_MAX_BATCH) {
+          throw wrongCall(`it takes 1 to ${MESSAGE_STREAM_MAX_BATCH} messages of the stream ${name}`, maxItems);
+        }
+      },
+      () => undefined,
+    );
+    if (run.halted) {
+      return run.inert<MessageStreamMessage[]>();
+    }
     const cursor = run.streamCursor(name);
     const key = `message-stream:${name}:${cursor}`;
     while (!run.streamPending(name)) {
@@ -8223,6 +8317,7 @@ export class ScopeContext extends WorkflowContext {
     const run = core(this);
     guarded(
       run,
+      'scope.cancel()',
       () => run.requestCancellation(scopeOf.get(this) as ScopeState, reason, options),
       () => undefined,
     );
@@ -8267,6 +8362,7 @@ export class MemberContext {
     const run = core(this);
     return guarded(
       run,
+      'ctx.activity()',
       () => activityCall(run, slot.scope, slot, reference as ActivityReference<readonly unknown[], unknown>, args),
       () => run.inert(),
     ) as DurablePromise<Result>;
@@ -8276,7 +8372,7 @@ export class MemberContext {
   sleep(seconds: number): DurablePromise<void> {
     const slot = memberOf.get(this) as { combinator: CombinatorState; member: MemberState; scope: ScopeState };
     const run = core(this);
-    return guarded(run, () => timerCall(run, slot.scope, slot, seconds), () => run.inert()) as DurablePromise<void>;
+    return guarded(run, 'ctx.sleep()', () => timerCall(run, slot.scope, slot, seconds), () => run.inert()) as DurablePromise<void>;
   }
 
   /** Starts a child workflow as this branch's member, which makes the group a child all-group. */
@@ -8284,10 +8380,9 @@ export class MemberContext {
     workflow: WorkflowDefinition<Args, Result> | string,
     ...[options = {}]: CallOptions<ChildWorkflowOptions, Args>
   ): DurablePromise<Result> {
-    const workflowType = childWorkflowType(workflow, options);
     const slot = memberOf.get(this) as { combinator: CombinatorState; member: MemberState; scope: ScopeState };
     const run = core(this);
-    return guarded(run, () => run.createChild(slot.scope, slot, workflowType, options), () => run.inert()) as DurablePromise<Result>;
+    return guarded(run, 'ctx.child()', () => run.createChild(slot.scope, slot, childWorkflowType(workflow, options), options), () => run.inert()) as DurablePromise<Result>;
   }
 }
 

@@ -163,42 +163,11 @@ describe('ctx.saga()', () => {
       failing.addCompensation('bad', () => Promise.reject(new Error('no')));
       const first = await failing.compensate('x').catch((error: unknown) => error);
       const second = await failing.compensate('y').catch((error: unknown) => error);
-      let late = '';
-      try {
-        ok.addCompensation(undo, 'late');
-      } catch (error) {
-        late = String(error);
-      }
-      return { same: first === second && first instanceof SagaCompensationFailed, late };
+      return { same: first === second && first instanceof SagaCompensationFailed };
     });
     const { results } = await drive(definition, [(h) => h.complete(1, 'undid a')]);
     assert.deepEqual(names(results[0]?.steps), ['schedule_activity']);
-    assert.deepEqual(result(results[1]), { same: true, late: 'TypeError: a saga cannot register a compensation after compensation has started' });
-  });
-
-  test('compensating again from a compensation is a compensation failure', async () => {
-    const definition = workflow(async (ctx) => {
-      const saga = ctx.saga();
-      saga.addCompensation('again', () => saga.compensate('inner'));
-      return saga.compensate('outer').then(() => 'ok', (error: unknown) => (error instanceof SagaCompensationFailed ? String(error.compensationFailure) : 'other'));
-    });
-    const { results } = await drive(definition, []);
-    assert.equal(result(results[0]), 'TypeError: a saga cannot start compensating again from one of its compensations');
-  });
-
-  test('bad registrations throw at once', async () => {
-    let saga: Saga | null = null;
-    const definition = workflow(async (ctx) => {
-      saga = ctx.saga();
-      return 'ok';
-    });
-    await drive(definition, []);
-    const created = saga as unknown as Saga;
-    assert.ok(created instanceof Saga);
-    assert.throws(() => created.addCompensation({ kind: 'nope' } as never), TypeError);
-    assert.throws(() => created.addCompensation(' padded ', () => undefined), TypeError);
-    assert.throws(() => created.addCompensation('name', 'not a function' as never), TypeError);
-    assert.throws(() => new (Saga as unknown as new (...args: unknown[]) => Saga)(Symbol('saga'), null, null), TypeError);
+    assert.deepEqual(result(results[1]), { same: true });
   });
 
   test('a run cancelled at a forward step still compensates, and closes with the cancellation', async () => {

@@ -1,6 +1,6 @@
 // Activity implementations and the context an activity runs with.
 
-import { type ActivityReference, wireName } from '../workflow/references.ts';
+import { type ActivityReference, calledActivity, wireName } from '../workflow/references.ts';
 
 /** What the activity worker knows about the attempt it is running. */
 export interface ActivityInfo {
@@ -303,7 +303,7 @@ export function implementActivity<Args extends readonly unknown[], Result>(
     typeof reference === 'string'
       ? wireName('activity', reference)
       : reference !== null && typeof reference === 'object' && reference.kind === 'activity'
-        ? wireName('activity', reference.name)
+        ? calledActivity(reference as ActivityReference)
         : wireName('activity', reference);
   if (typeof run !== 'function') {
     throw new TypeError('implementActivity(reference, run) needs the activity function as its second argument');

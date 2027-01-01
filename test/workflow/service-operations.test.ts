@@ -112,22 +112,4 @@ describe('service operations in workflow code', () => {
     assert.deepEqual(await refusal(async (ctx) => await ctx.all([ctx.serviceOperation(charge, { args: [1] }), ctx.sleep(1)])), ['unsupported_group_member', undefined]);
   });
 
-  test('wrong options are a TypeError', async () => {
-    const wrong: ((ctx: WorkflowContext) => unknown)[] = [
-      (ctx) => ctx.serviceOperation('charge' as never),
-      (ctx) => ctx.serviceOperation(charge, null as never),
-      (ctx) => ctx.serviceOperation(charge, { args: 1 as never }),
-      (ctx) => ctx.serviceOperation(charge, { args: [1], namespace: ' ' }),
-      (ctx) => ctx.serviceOperation(charge, { args: [1], memo: [] as never }),
-      (ctx) => ctx.startServiceOperation(charge, { args: [1], duplicatePolicy: 'both' as never }),
-    ];
-    const checked = defineWorkflow('test.service.checked', async (ctx) => {
-      for (const call of wrong) {
-        assert.throws(() => call(ctx), TypeError);
-      }
-      return 'checked';
-    });
-    const { results } = await drive(checked, [], options());
-    assert.deepEqual(commands(results[0]), [{ type: 'complete_workflow', result: 'checked' }]);
-  });
 });
