@@ -8,6 +8,9 @@
   then raced a step against a condition with `timeout: 0` that isn't true, it got the result of the race and went on.
   Waiting for that condition alone gave it the cancellation. Now both do. If the condition is already true, the workflow
   goes on, as before.
+- **A cancelled scope no longer waits for a step from outside.** If a workflow started a step, opened a scope and awaited
+  the step in it, it got the scope's cancellation only when the step had ended. Now it arrives at once, at that `await`.
+  The step goes on, and a later `await` outside the scope, or in a shield in its cleanup, gives the step's own end.
 
 ## 0.14.2 - 2027-01-01
 

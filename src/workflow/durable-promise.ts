@@ -14,6 +14,8 @@
 type Reaction = {
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
+  /** When workflow code began to await it, on the clock of the promises. */
+  at: number;
 };
 
 /** A place in the code, as a stack that is only formatted when it is read. */
@@ -55,6 +57,8 @@ const REJECTED = 2;
 
 let settleInternal: (promise: DurablePromise<unknown>, fulfilled: boolean, value: unknown) => boolean;
 let turnAwayInternal: (promise: DurablePromise<unknown>, reason: unknown) => void;
+let turnAwaySinceInternal: (promise: DurablePromise<unknown>, reason: unknown, since: number) => void;
+let awaitedSinceInternal: (promise: DurablePromise<unknown>, since: number) => boolean;
 let listenInternal: (promise: DurablePromise<unknown>, listener: Listener) => void;
 let consumedInternal: (promise: DurablePromise<unknown>) => boolean;
 let stateInternal: (promise: DurablePromise<unknown>) => { settled: boolean; fulfilled: boolean; value: unknown };
@@ -129,7 +133,7 @@ export class DurablePromise<T> implements PromiseLike<T> {
       } else if (this.#state === REJECTED) {
         this.#onLateRead(this.#value, () => reject(this.#value));
       } else if (this.#reactions !== null) {
-        this.#reactions.push({ resolve: resolve as (value: unknown) => void, reject });
+        this.#reactions.push({ resolve: resolve as (value: unknown) => void, reject, at: ++clock });
       }
       // An abandoned promise (its run was disposed) never settles.
     });
@@ -194,6 +198,18 @@ export class DurablePromise<T> implements PromiseLike<T> {
         promise.#consumed = false;
       }
     };
+    turnAwaySinceInternal = (promise, reason, since) => {
+      const reactions = promise.#reactions ?? [];
+      const later = reactions.filter(({ at }) => at > since);
+      if (later.length > 0) {
+        promise.#reactions = reactions.filter((reaction) => !later.includes(reaction));
+        promise.#consumed = promise.#reactions.length > 0;
+      }
+      for (const { reject } of later) {
+        reject(reason);
+      }
+    };
+    awaitedSinceInternal = (promise, since) => promise.#reactions?.some(({ at }) => at > since) ?? false;
     listenInternal = (promise, listener) => {
       promise.#onObserved?.();
       if (promise.#state !== PENDING) {
@@ -250,6 +266,22 @@ export function settle(promise: DurablePromise<unknown>, fulfilled: boolean, val
 /** Rejects each await there is now, and leaves the promise open for a later one. */
 export function turnAway(promise: DurablePromise<unknown>, reason: unknown): void {
   turnAwayInternal(promise, reason);
+}
+
+/** Calls `listener` with a time on the clock of the promises: after each await that began before this call, and before each that follows. */
+export function onTurn(listener: (at: number) => void): void {
+  // An await calls `then` in a microtask of its own.
+  queueMicrotask(() => listener(++clock));
+}
+
+/** Rejects each await that began after `since`. The step goes on, and so do its other awaits. */
+export function turnAwaySince(promise: DurablePromise<unknown>, reason: unknown, since: number): void {
+  turnAwaySinceInternal(promise, reason, since);
+}
+
+/** Whether workflow code awaits the open promise, and began to after `since`. */
+export function awaitedSince(promise: DurablePromise<unknown>, since: number): boolean {
+  return awaitedSinceInternal(promise, since);
 }
 
 /**
