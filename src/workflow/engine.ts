@@ -6096,11 +6096,12 @@ class RunCore {
    * Whether a later delivery names the step or the group that `event` ends.
    * The Server delivers there if the step was still open when the cancellation
    * was requested. The task that delivered didn't know of the end, so the step
-   * stays open until the delivery. Any other outcome keeps its place in
-   * history: the workflow may have read one member of a group that was open.
+   * stays open until the delivery. So do the members that the Server cancelled
+   * because one of them failed. Any other outcome keeps its place in history:
+   * the workflow may have read one member of a group that was open.
    */
   #endedUnseen(event: HistoryEvent): boolean {
-    return isOutsideOutcome(event) && this.#deliveries.some((delivery) => delivery.sequence > event.sequence && this.#endsNamed(delivery, event));
+    return (isOutsideOutcome(event) || 'parallel_group_cancellation' in event.payload) && this.#deliveries.some((delivery) => delivery.sequence > event.sequence && this.#endsNamed(delivery, event));
   }
 
   /**

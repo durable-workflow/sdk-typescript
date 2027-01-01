@@ -8,6 +8,10 @@
   cancelled, and then both members of `ctx.race()` or `ctx.any()` ended before a worker came back. If the one that lost
   was a condition, each workflow task failed with `history delivers the cancellation of … where this workflow has no
   pending cancellation waiting there`. A run that stands still like that goes on once a worker of this version takes it.
+- **Nothing interrupts the cleanup any more if a group had failed just before the cancellation.** In a cancelled scope or
+  run, the workflow waited at `ctx.all()` with `onFailure: 'cancel_remaining'`, and a member failed before the
+  cancellation arrived there. The workflow then got the cancellation twice: first at the group, as the cancellation of
+  one member, and again at the first step of its cleanup. So the other steps of the cleanup were lost, even in a shield.
 - **The cleanup of a cancelled run can wait again for a condition or a signal that lost its race.** The workflow awaits
   the handle of the member that lost, which begins a new wait, and the run is cancelled there. Until now, the handle
   then gave the cancellation forever. Now the next await, in a shield, begins a new wait with a new time limit, as in
