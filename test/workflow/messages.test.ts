@@ -339,7 +339,7 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.equal(calls, 1);
     });
 
-    test('a side effect with no blocking command goes with the next task', async () => {
+    test('a side effect is recorded at once, also when the workflow goes on waiting for an earlier step', async () => {
       const note = defineSignal<[]>('note');
       const definition = defineWorkflow(
         'test.side-effect-alone',
@@ -353,9 +353,9 @@ for (const mode of ['warm', 'cold'] as const) {
         { signals: [note] },
       );
       const { results, history } = await drive(definition as Definition, [(h) => h.signal('note'), (h) => h.fire(1)], options(), mode);
-      assert.deepEqual(types(results[1]), []);
-      assert.deepEqual(types(results[2]), ['record_side_effect', 'complete_workflow']);
-      assert.deepEqual(sequencesOf(results[2]), [2, null]);
+      assert.deepEqual(types(results[1]), ['record_side_effect']);
+      assert.deepEqual(sequencesOf(results[1]), [2]);
+      assert.deepEqual(types(results[2]), ['complete_workflow']);
       await replayed(definition as Definition, history);
     });
 

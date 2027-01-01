@@ -424,14 +424,6 @@ export function timeoutCleanupOutcome(event: HistoryEvent): 'completed' | 'faile
   return outcome === 'completed' || outcome === 'failed' ? outcome : null;
 }
 
-/** Commands that create no workflow task. A completion must carry a blocking or terminal command with them. */
-export const NON_BLOCKING_COMMANDS: ReadonlySet<string> = new Set([
-  'record_side_effect',
-  'record_version_marker',
-  'upsert_memo',
-  'upsert_search_attributes',
-]);
-
 /** Events that settle a durable operation. */
 export const WAKE_EVENTS: ReadonlySet<string> = new Set([
   'ActivityCompleted',
