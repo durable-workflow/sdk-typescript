@@ -406,17 +406,15 @@ describe('parallel-group refusal vectors', () => {
 
   for (const id of ['unknown-policy', 'null-policy']) {
     test(`${id}: an unknown or null policy is refused before anything is sent`, async () => {
-      let refused: unknown;
       const result = await firstTask(async (ctx) => {
-        try {
-          await ctx.all([(m: MemberContext) => m.activity(a), (m: MemberContext) => m.activity(b)], { onFailure: vector(id)['policy'] as 'propagate' });
-        } catch (error) {
-          refused = error;
-        }
+        await ctx
+          .all([(m: MemberContext) => m.activity(a), (m: MemberContext) => m.activity(b)], { onFailure: vector(id)['policy'] as 'propagate' })
+          .catch(() => undefined);
         return null;
       });
-      assert.ok(refused instanceof TypeError);
-      assert.deepEqual(commands(result.steps), [{ type: 'complete_workflow' }]);
+      assert.equal(result.outcome, 'refused');
+      assert.equal(result.outcome === 'refused' && result.refusal.kind, 'wrong_call');
+      assert.deepEqual(result.steps, []);
     });
   }
 
