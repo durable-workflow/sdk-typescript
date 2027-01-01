@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+This version needs Durable Workflow Server 3.84.0 or later, like 0.14.0.
+
+### Fixed
+
+- **A wrong call in an update handler no longer stops the run. 0.14.0 has this fault, so use this version instead.** If the
+  handler of an update gave a call an argument or an option that it doesn't take, every workflow task of the run failed
+  until the code was corrected, and other updates got no answer. Such a value can come from the caller of the update. Now
+  the call throws a `TypeError` in the handler, also behind an `await`: only this update fails, with the reason, and the
+  run goes on. A handler that catches the error answers the update itself. In the workflow's own code and in the handler
+  of a signal, a wrong call still fails the workflow task, and the run waits.
+
 ## 0.14.0 - 2027-01-01
 
 This version needs Durable Workflow Server 3.84.0 or later, like 0.13.0.

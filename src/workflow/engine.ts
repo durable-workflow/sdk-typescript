@@ -97,6 +97,7 @@ import {
 import { HistoryIndex, type IndexedEvent } from './history-index.ts';
 import { newSaga, type Saga } from './saga.ts';
 import { snapshot } from './snapshot.ts';
+import { handleUpdate, inUpdateHandler } from './update-context.ts';
 
 /** The outcomes that move `ctx.now()`. */
 const CLOCK_EVENTS: ReadonlySet<string> = new Set([
@@ -3736,7 +3737,7 @@ class RunCore {
     }
     let result: unknown;
     try {
-      result = this.#callHandler(handler, args);
+      result = handleUpdate(outcome, () => this.#callHandler(handler, args));
     } catch (error) {
       outcome.settled = true;
       outcome.value = error;
@@ -6688,6 +6689,8 @@ function externalTarget(target: unknown): { workflowId: string; runId: string | 
  * promise that never settles, the run is halted, and the task reports the
  * refusal. Workflow code that would have caught the error cannot carry on and
  * send something else, and a refusal can never become an unhandled rejection.
+ * In the handler of an update, a wrong call throws: the update fails with it,
+ * and the run goes on.
  */
 function guarded<T>(run: RunCore, call: string, body: () => T, inert: () => T): T {
   if (run.halted) {
@@ -6697,6 +6700,9 @@ function guarded<T>(run: RunCore, call: string, body: () => T, inert: () => T): 
     return body();
   } catch (error) {
     if (error instanceof WrongCallError) {
+      if (inUpdateHandler()) {
+        throw new TypeError(`${call}: ${error.message}`);
+      }
       run.refuse(wrongCallRefusal(error, call));
       return inert();
     }
@@ -7784,6 +7790,9 @@ export class WorkflowContext {
    * result, or throws to fail it. It may be async, but it cannot await a
    * durable call: it must settle before the workflow goes quiet. An optional
    * `validator` can reject the update before Native accepts it.
+   *
+   * If the handler makes a call with a wrong argument or option, the call
+   * throws a `TypeError`. Only the update fails with it, not the workflow task.
    *
    * A handler that waits for a durable call is refused with
    * `update_handler_not_settled`. Change state in it, and let the workflow
