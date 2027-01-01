@@ -5195,7 +5195,12 @@ class RunCore {
     }
     const before = local === null ? this.#outbox.length : this.#outbox.findIndex(({ sequence }) => sequence === local);
     const last = Math.max(...refusable.map((entry) => this.#outbox.indexOf(entry)).filter((index) => index < before), -1);
-    return last < 0 ? null : this.#outbox.slice(0, last + 1);
+    if (last < 0) {
+      return null;
+    }
+    // The end of a condition goes with its opening. Without it, the next task wouldn't know that the condition has decided its race.
+    const next = this.#outbox.findIndex(({ step }, index) => index > last && !(step.kind === 'command' && step.command.type === 'resolve_condition_wait'));
+    return this.#outbox.slice(0, next < 0 ? undefined : next);
   }
 
   /**

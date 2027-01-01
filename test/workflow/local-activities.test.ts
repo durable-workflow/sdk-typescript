@@ -264,6 +264,25 @@ for (const mode of ['warm', 'cold'] as const) {
       });
     }
 
+    test('a race that a true condition decides stays decided if the worker stops in the local activity behind it', async () => {
+      const definition = defineWorkflow('test.local.decided', async (ctx) => {
+        const first = await ctx.race({ late: ctx.sleep(60), ready: ctx.condition('ready', () => true) });
+        return [first.key, await ctx.localActivity(charge, 1)];
+      });
+      let stops = true;
+      const routes = localRoutes((request) => {
+        const report = stops ? null : completed(request.arguments[0]);
+        stops = false;
+        return report;
+      });
+      const { results, history } = await drive(definition as Definition, [() => undefined], runOptions(routes), mode);
+      const [sent] = (results[0]?.steps ?? []).flatMap((step) => (step.kind === 'route' && step.route === 'cancellation-scopes/checkpoint' ? [step.commands.map(({ command }) => command.type)] : []));
+      assert.deepEqual(sent, ['open_condition_wait', 'resolve_condition_wait']);
+      const last = results.at(-1);
+      assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['ready', 1]);
+      assert.deepEqual((await replayed(definition as Definition, history)).outcome, 'completed');
+    });
+
     test('a local activity has run before the checkpoint of a scope that opens behind it, also with a signal on hand', async () => {
       const definition = defineWorkflow('test.local.checkpoint', async (ctx) => {
         const order: string[] = [];

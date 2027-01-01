@@ -21,6 +21,10 @@
   scope around it, was cancelled then, the cancellation came inside the shielded scope and stopped the step, so a cleanup
   there broke off. Now the cancellation arrives after the shielded scope. Until then the steps around it go on, and the
   `await` gives the step's own end.
+- **A run no longer stands still if its worker stops in a local activity behind a race that was decided at once.** If a
+  race's condition is already true, the race starts nothing else. In front of a local activity, the worker had only the
+  opening of that wait recorded, and its end later. If the worker stopped in between, the next one started the other steps
+  of the race, and the task failed with a `NondeterminismError` at each try. Now both are recorded together.
 
 ## 0.14.2 - 2027-01-01
 
