@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.1 - 2027-01-01
 
 This version needs Durable Workflow Server 3.84.0 or later, like 0.14.0.
 
