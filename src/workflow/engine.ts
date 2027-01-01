@@ -704,13 +704,13 @@ export interface UpdateHandlerOptions<Args extends readonly unknown[]> {
 
 /** Options for `ctx.waitForSignal()`. */
 export interface SignalWaitOptions {
-  /** Whole seconds to wait before resolving with `null`. */
+  /** Whole seconds to wait before resolving with `null`, 0 or more. */
   timeout?: number;
 }
 
 /** Options for `ctx.condition()`. */
 export interface ConditionOptions {
-  /** Whole seconds to wait. The condition then resolves `false` if the predicate still does not hold. */
+  /** Whole seconds to wait, 0 or more. The condition then resolves `false` if the predicate still does not hold. */
   timeout?: number;
   /**
    * The predicate's revision, recorded as its definition fingerprint. Change
@@ -5511,28 +5511,36 @@ class RunCore {
   }
 
   /**
-   * Commits a race with a condition that is true when the race begins: it wins,
-   * and only its wait is opened, outside the race. Returns false for any other race.
+   * Commits a race with a condition that is true when the race begins, or has no
+   * time to wait: it wins, and only its wait is opened, outside the race. Returns
+   * false for any other race.
    */
   #commitDecided(race: CombinatorState): boolean {
     const conditions = race.members.flatMap(({ op }) => (op?.condition ? [op] : []));
     const recorded = this.#nextRecord();
+    const noTime = ({ options }: ConditionState): boolean => options.timeout === 0;
+    const holds = (condition: ConditionState): boolean => condition.held || predicateHolds(condition);
     let op: OpState | undefined;
     if (recorded === undefined) {
-      op = conditions.find((candidate) => (candidate.condition as ConditionState).held || predicateHolds(candidate.condition as ConditionState));
+      op = conditions.find(({ condition }) => holds(condition as ConditionState) || noTime(condition as ConditionState));
     } else {
-      if (recorded.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && this.#openedAndNamed(recorded)) {
+      if (recorded.event_type === 'ConditionWaitOpened' && recorded.payload['parallel_group_path'] === undefined && (recorded.payload['timeout_seconds'] === 0 || this.#openedAndNamed(recorded))) {
         op = conditions.find((candidate) => conditionWaitMismatch(candidate, recorded.payload) === null);
       }
     }
     if (op === undefined) {
       return false;
     }
-    (op.condition as ConditionState).held = true;
+    const condition = op.condition as ConditionState;
+    condition.held = !noTime(condition) || holds(condition);
     race.alone = op;
     race.base = this.#allocate();
     race.span = 1;
-    this.#commitHeld(op, race.base);
+    if (condition.held) {
+      this.#commitHeld(op, race.base);
+    } else {
+      this.#commitOp(op, race.base);
+    }
     return true;
   }
 
@@ -6825,8 +6833,8 @@ function continuation(args: unknown, { workflowType, taskQueue, targetBuild }: C
 
 /** Checks the time limit of a wait. */
 function checkTimeout(wait: string, timeout: number | undefined): void {
-  if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout < 1)) {
-    throw wrongCall(`the timeout of ${wait} is a whole number of seconds, 1 or more`, timeout);
+  if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout < 0)) {
+    throw wrongCall(`the timeout of ${wait} is a whole number of seconds, 0 or more`, timeout);
   }
 }
 
