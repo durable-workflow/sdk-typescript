@@ -6528,8 +6528,9 @@ class RunCore {
     if (root) {
       (this.#runRequest as RunRequest).delivered = true;
       const reason = this.#runCancelled();
-      // Native fences only the boundary; other calls keep running.
       this.#cancelAtBoundary(boundary, reason);
+      // The Server stops only what the boundary names. The other open steps run on, and each await of one gives the cancellation.
+      this.#cancelOpen(scope, reason, before);
       scope.controller.abort(reason);
       this.#passSignalsOn();
       return;
@@ -6550,17 +6551,8 @@ class RunCore {
           this.#apply(event);
         }
       }
-      for (const { combinators, ops } of cancelled) {
-        for (const combinator of combinators) {
-          if (!combinator.done) {
-            combinator.done = true;
-            this.#keepUnread(combinator);
-            settle(combinator.handle, false, reason);
-          }
-        }
-        for (const op of ops) {
-          this.#cancelOp(op, reason);
-        }
+      for (const each of cancelled) {
+        this.#cancelOpen(each, reason);
       }
       // Listeners on scope signals run last, after every promise has settled.
       for (const { controller } of cancelled) {
@@ -6628,7 +6620,32 @@ class RunCore {
     }
   }
 
-  /** Cancels what the run's cancellation is delivered at: Native fences only the boundary; other calls keep running. */
+  /**
+   * Gives the cancellation to every wait for a step of `scope` that is still
+   * open. A step keeps its end if that is in `before`, the events in front of
+   * the delivery that the workflow hasn't seen yet. In the run, a cleanup can
+   * wait again for a condition that has lost its race.
+   */
+  #cancelOpen({ root, combinators, ops }: ScopeState, reason: CancelledError, before: readonly HistoryEvent[] = []): void {
+    const ended = (op: OpState | null): boolean => op !== null && before.some((event) => isOutsideOutcome(event) && event.payload['sequence'] === op.seq);
+    const decided = (combinator: CombinatorState): boolean =>
+      before.some((event) => this.#outcomeOf(combinator, event) !== null) ||
+      (combinator.type !== 'selection' && before.length > 0 && combinator.members.every(({ settled, group, op }) => settled || (group === null ? ended(op) : decided(group))));
+    for (const combinator of combinators) {
+      if (!combinator.done && !decided(combinator)) {
+        combinator.done = true;
+        this.#keepUnread(combinator);
+        settle(combinator.handle, false, reason);
+      }
+    }
+    for (const op of ops) {
+      if (!ended(op) && (!root || op.condition === null || op.combinator?.type !== 'selection')) {
+        this.#cancelOp(op, reason);
+      }
+    }
+  }
+
+  /** Cancels what the run's cancellation is delivered at. */
   #cancelAtBoundary({ combinator, op }: Boundary, reason: CancelledError): void {
     if (combinator !== null) {
       this.#cancelCombinator(combinator, reason);
