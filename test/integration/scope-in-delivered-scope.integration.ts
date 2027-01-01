@@ -2,6 +2,8 @@
 // of the cancelled scope ends before the next task. That task delivers the
 // cancellation. The Server opens no scope in one whose cancellation was
 // delivered, so the run stood still when the worker asked for it all the same.
+// With `shieldParent`, the inner scope opens and holds the cancellation back,
+// so the step gives its own end there.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -14,7 +16,7 @@ const quick = defineActivity<[what: string], string>('it.delivered.quick');
 describe('a scope opens in a cancelled scope whose step ends before the next task', { skip }, () => {
   for (const [shieldParent, expected] of [
     [false, 'step CancelledError, inner CancelledError, after done'],
-    [true, 'step CancelledError, inner done, after done'],
+    [true, 'step done, inner done, after done'],
   ] as const) {
     for (const stickyCacheSize of [100, 0]) {
       test(`${shieldParent ? 'with' : 'without'} shieldParent, sticky cache ${stickyCacheSize}`, { timeout: 60_000 }, async () => {
@@ -72,7 +74,9 @@ describe('a scope opens in a cancelled scope whose step ends before the next tas
           const result = await handle.result({ timeoutMs: 40_000 }).catch(async (error: unknown) => assert.fail(`${String(error)}: ${eventTypes(await history(taskQueue, runId)).join(' ')}`));
           const types = eventTypes(await history(taskQueue, runId));
           assert.equal(result, expected, types.join(' '));
-          assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('CancellationScopeDelivered'), types.join(' '));
+          if (!shieldParent) {
+            assert.ok(types.indexOf('ActivityCompleted') < types.indexOf('CancellationScopeDelivered'), types.join(' '));
+          }
         });
       });
     }
