@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **A side effect runs once, also if the workflow then waits for something that is already open.** After a side effect,
+  a memo, a search attribute or a version, the workflow waited for an activity, a timer, a child, a condition or a
+  signal that it had begun before. The worker then kept the step back until something else went to the Server. So the
+  function of `ctx.sideEffect()` ran again in each workflow task, and the workflow could get another value each time.
+  A memo and a search attribute became visible only after the wait. Now each of them is recorded at once.
 - **A run no longer stands still if a race is over before the cancellation arrives there.** The scope or the run was
   cancelled, and then both members of `ctx.race()` or `ctx.any()` ended before a worker came back. If the one that lost
   was a condition, each workflow task failed with `history delivers the cancellation of … where this workflow has no

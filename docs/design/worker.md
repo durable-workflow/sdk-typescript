@@ -459,10 +459,11 @@ precedes their records and replay runs the handler first. Update handlers
 must settle before the workflow goes quiet; one that awaits a durable call
 is refused with `update_handler_not_settled`.
 
-Native creates no task for a completion that holds only `record_side_effect`,
-`record_version_marker`, `upsert_memo` and `upsert_search_attributes`. When a task produces only those, the engine
-keeps them for the next task's blocking or terminal command, and the worker
-fails the task with `WorkflowTaskWaitingForHistory`.
+A completion can hold only side effects, version markers, memos and search
+attributes, if the workflow goes on waiting for something that is already open.
+Native creates the next task when that ends, also if it ended while this task ran.
+A workflow that waits for a promise of its own instead, which a signal handler
+resolves, gets its next task with the next signal or update.
 
 `fail_workflow` carries `message`, `exception_type`, `non_retryable` and an
 `exception` object (`type`, `message`, `non_retryable`, `details`), the shape

@@ -63,7 +63,6 @@ import {
   CLOSE_EVENTS,
   isRecordEvent,
   type LocalActivityReport,
-  NON_BLOCKING_COMMANDS,
   observableEvents,
   passesOver,
   resumesAtAdmission,
@@ -399,7 +398,7 @@ type Slot =
 
 interface OutboxEntry {
   readonly step: Step;
-  /** The task that sends the step. Non-blocking steps a task cannot send alone move to the next task. */
+  /** The task that sends the step. */
   activation: number;
   /** A reply (update outcome, condition resolution) history confirms by other events; never matched. */
   readonly auto?: boolean;
@@ -6633,31 +6632,12 @@ class RunCore {
 
   /**
    * The steps this task sends, the answers to updates first. A replay that
-   * ends before the end of history leaves out what history has. Native creates no task for a completion of
-   * only side effects and version markers, which would strand the run, so
-   * those wait for the next task's blocking or terminal command. Items of a
-   * workflow stream go out at once, because someone is reading along.
+   * ends before the end of history leaves out what history has.
    */
   #taskSteps(): Step[] {
-    const entries = answersFirst(this.#outbox).filter(
-      (entry) => entry.activation === this.#activation && entry.checkpointed !== true && (entry.sequence === null || this.#recordAt(entry.sequence) === undefined),
-    );
-    if (
-      this.#completion === null &&
-      // The Server has another task for a cancelled run.
-      !this.#cut &&
-      entries.length > 0 &&
-      // Native offers another task for a delivery that waits.
-      !this.#deliveryHeld &&
-      !entries.some((entry) => entry.step.kind === 'command' && entry.step.command['workflow_stream'] !== undefined) &&
-      entries.every((entry) => entry.step.kind === 'command' && NON_BLOCKING_COMMANDS.has(entry.step.command.type))
-    ) {
-      for (const entry of entries) {
-        entry.activation++;
-      }
-      return [];
-    }
-    return entries.map((entry) => entry.step);
+    return answersFirst(this.#outbox)
+      .filter((entry) => entry.activation === this.#activation && entry.checkpointed !== true && (entry.sequence === null || this.#recordAt(entry.sequence) === undefined))
+      .map((entry) => entry.step);
   }
 }
 

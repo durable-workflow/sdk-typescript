@@ -134,9 +134,9 @@ for (const mode of ['warm', 'cold'] as const) {
       assert.equal((results[0]?.steps[1] as { sequence: number }).sequence, 2);
     });
 
-    test('a side effect held from an earlier task does not hold back a delivery at an open wait', async () => {
+    test('a side effect from an earlier task does not hold back a delivery at an open wait', async () => {
       const definition = defineWorkflow(
-        'test.held-side-effect',
+        'test.side-effect-before-delivery',
         async (ctx) => {
           ctx.setSignalHandler(poke, async () => {
             await ctx.sideEffect(() => 'noted');
@@ -152,8 +152,9 @@ for (const mode of ['warm', 'cold'] as const) {
         undefined,
         mode,
       );
-      assert.deepEqual(names(results[2]?.steps ?? []), ['cancellation-scopes/checkpoint', 'deliver-cancellation', 'schedule_activity']);
-      assert.equal((results[2]?.steps[1] as { sequence: number }).sequence, 1);
+      assert.deepEqual(names(results[1]?.steps ?? []), ['record_side_effect']);
+      assert.deepEqual(names(results[2]?.steps ?? []), ['deliver-cancellation', 'schedule_activity']);
+      assert.equal((results[2]?.steps[0] as { sequence: number }).sequence, 1);
       assert.equal(results[3]?.outcome === 'completed' ? results[3].result : JSON.stringify(results[3]), 'cleaned up');
     });
   });
