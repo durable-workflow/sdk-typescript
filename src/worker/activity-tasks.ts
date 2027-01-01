@@ -19,7 +19,7 @@ import {
 } from './activity.ts';
 import { backoff, REGISTRATION_LOST, repeatDelay, unanswered, undelivered } from './answers.ts';
 import { heartbeatReport, heartbeatTooLarge, logLeftOutDetails, resultTooLarge, runAttempt } from './attempts.ts';
-import { leaseEnd, UNKNOWN_LEASE_MS } from './claims.ts';
+import { leaseEnd } from './claims.ts';
 import { HEARTBEAT_TIMEOUT_MS, PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
 import type { SessionLeases } from './session-leases.ts';
 import { type HeldWorkerSession, parseClaimedWorkerSession, SESSION_LOST_REASONS } from './sessions.ts';
@@ -265,10 +265,9 @@ export class ActivityTasks {
   /**
    * Confirms an activity that the Server only reserved for the registration
    * that polled. That starts its attempt. Null if it must not run here: another
-   * worker gets it then, and no attempt is used up. A worker that stood still
-   * after its poll was answered finds the reservation gone.
+   * worker gets it then.
    */
-  async #confirm({ task, token, receivedAt, answer }: ActivityDelivery): Promise<ActivityTask | null> {
+  async #confirm({ task, token }: ActivityDelivery): Promise<ActivityTask | null> {
     const fields = { taskId: task.task_id, activityType: task.activity_type };
     const fence = { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: token };
     const send = (operation: string, route: string, signal?: AbortSignal): Promise<Record<string, unknown>> =>
@@ -287,9 +286,9 @@ export class ActivityTasks {
     }
     let grant: Record<string, unknown>;
     try {
-      // An answer that got lost may have started the attempt. The same request again gets that attempt.
-      const ends = leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']) ?? receivedAt + UNKNOWN_LEASE_MS;
-      grant = await this.#worker.claims.deliver('confirm an activity', ends, fields, (signal) => send('confirm an activity', 'admit', signal), unanswered);
+      // Without an answer, the attempt may have started, and nobody else runs it until its lease ends. So only the
+      // Server says that it's lost: the same request again gets that attempt, or a refusal.
+      grant = await this.#worker.claims.deliver('confirm an activity', Number.POSITIVE_INFINITY, fields, (signal) => send('confirm an activity', 'admit', signal), unanswered);
     } catch (error) {
       this.#worker.logger.info?.('an activity was not confirmed, so this worker does not run it', { ...fields, error: String(error) });
       return null;

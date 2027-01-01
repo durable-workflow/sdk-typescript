@@ -124,16 +124,26 @@ describe('An activity that the Server only reserved', () => {
     assert.equal(starts, 0);
   });
 
-  test("isn't asked for again once the reservation has ended", async (t) => {
-    // The pauses are random: 125, 250 and 500 ms now, so the third request would come after the end.
-    t.mock.method(Math, 'random', () => 0.5);
-    const server = new FakeServer();
-    server.activityTasks.push(reserved({ lease_expires_at: inMs(300) }));
-    server.handlers.set('/admit', () => refused('unavailable', 503));
-    const { starts } = await during(server, () => settle(1500));
-    assert.equal(starts, 0);
-    assert.ok([1, 2].includes(server.calls('/admit').length), `${server.calls('/admit').length}`);
-  });
+  for (const [what, starts] of [['the attempt that had started', 1], ['a refusal', 0]] as const) {
+    test(`is asked for again by a worker that stood still until the reservation had ended, and gets ${what}`, async () => {
+      const server = new FakeServer();
+      server.activityTasks.push(reserved({ lease_expires_at: inMs(200) }));
+      let asked = 0;
+      server.handlers.set('/admit', (body) => {
+        asked++;
+        if (asked > 1) {
+          return starts === 1 ? granted(body) : refused('stale_activity_delivery');
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+        throw new TypeError('fetch failed');
+      });
+      const result = await during(server, async () => {
+        await server.until('/admit', 2);
+        await settle();
+      });
+      assert.deepEqual([asked, result.starts, server.calls('/complete').length], [2, starts, starts]);
+    });
+  }
 
   test("doesn't run when the answer confirms something else", async () => {
     const server = new FakeServer();
