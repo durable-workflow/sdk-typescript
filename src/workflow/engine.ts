@@ -6272,6 +6272,9 @@ class RunCore {
       const won = event.payload['selection_group_id'] === combinator.id && typeof index === 'number' ? members[index] : undefined;
       return won?.settled === true ? selectionOutcome(combinator, won, won.fulfilled) : null;
     }
+    if (combinator.alone !== null) {
+      return event.payload['sequence'] === combinator.alone.seq ? true : null; // no SelectionResolved follows the end of its only wait
+    }
     for (const member of members) {
       const fulfilled =
         member.group !== null ? this.#outcomeOf(member.group, event) : member.op !== null && member.op.seq === event.payload['sequence'] ? FULFILLING_OUTCOMES.has(event.event_type) : null;

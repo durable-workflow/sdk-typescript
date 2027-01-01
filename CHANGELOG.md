@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A race with a wait that has no time left gives the cancellation of its scope.** If a workflow cancelled its scope and
+  then raced a step against a condition with `timeout: 0` that isn't true, it got the result of the race and went on.
+  Waiting for that condition alone gave it the cancellation. Now both do. If the condition is already true, the workflow
+  goes on, as before.
+
 ## 0.14.2 - 2027-01-01
 
 This version needs Durable Workflow Server 3.84.0 or later, like 0.14.1.

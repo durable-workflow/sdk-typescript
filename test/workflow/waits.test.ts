@@ -164,6 +164,29 @@ describe('waits without any time', () => {
       assert.deepEqual(value(results[2]), ['CancelledError', 'did it']);
     });
   });
+
+  const races: Record<string, (scope: WorkflowContext, wait: ReturnType<WorkflowContext['condition']>) => PromiseLike<unknown>> = {
+    'the first member of a race': (scope, wait) => scope.race({ wait, timer: scope.sleep(600) }),
+    'the second member of a race': (scope, wait) => scope.race({ timer: scope.sleep(600), wait }),
+    'a wait of its own': (_, wait) => wait,
+  };
+  for (const [place, race] of Object.entries(races)) {
+    test(`${place} gives the cancellation that its scope asked for right before, and goes on if it is true`, async () => {
+      const definition = (holds: boolean) => workflow((ctx) => ctx
+        .cancellationScope(async (scope) => {
+          scope.cancel('stop');
+          await race(scope, scope.condition('ready', () => holds, { timeout: 0 }));
+          return 'went on';
+        })
+        .catch((error: unknown) => (error as Error).name));
+      await both(definition(false), [(h) => h.conditionTimeout(3)], (results) => {
+        assert.equal(value(results[1]), 'CancelledError');
+      });
+      await both(definition(true), [], (results) => {
+        assert.equal(value(results[0]), 'went on');
+      });
+    });
+  }
 });
 
 describe('waits as selection members', () => {
