@@ -19,7 +19,6 @@ import {
 } from './activity.ts';
 import { backoff, REGISTRATION_LOST, repeatDelay, unanswered, undelivered } from './answers.ts';
 import { heartbeatReport, heartbeatTooLarge, logLeftOutDetails, resultTooLarge, runAttempt } from './attempts.ts';
-import { leaseEnd } from './claims.ts';
 import { HEARTBEAT_TIMEOUT_MS, PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
 import type { SessionLeases } from './session-leases.ts';
 import { type HeldWorkerSession, parseClaimedWorkerSession, SESSION_LOST_REASONS } from './sessions.ts';
@@ -72,10 +71,10 @@ const ADMISSION_TIMEOUT_MS = 3_000;
 const LEASE_RENEWAL_MS = 30_000;
 /** The least time a lease renewal waits for its answer, however little of the lease is left. */
 const MIN_RENEWAL_TIMEOUT_MS = 1_000;
-/** The least time an activity's stop is asked about again, and reported when the run's cleanup time is unknown. The Server takes it after the claim's end too. */
+/** The least time an activity's stop is asked about again. */
 const STOP_RETRY_MS = 60_000;
-/** How long it is repeated at least when the run's cleanup time is known. The other SDKs share it. */
-const STOP_CONFIRM_MS = 5_000;
+/** How long the stop is reported again. The Server takes it after the claim's end too, and refuses it once the run no longer waits for it. */
+const STOP_CONFIRM_MS = 600_000;
 /** The Server took no causes with a failure: a worker of the workflow's type doesn't read them, or it finds the list invalid. */
 const CAUSES_REFUSED: ReadonlySet<string> = new Set(['activity_failure_causes_reader_unavailable', 'invalid_activity_failure_causes']);
 
@@ -167,24 +166,14 @@ interface LeaseRenewal {
   failures: number;
 }
 
-/** What a run waits for when it cancelled an activity: the request to confirm, and until when, on this process's monotonic clock. */
-interface StopRequest {
-  readonly id: string;
-  readonly ends: number;
-}
-
 /** The stop that the status of an attempt asks to confirm, or null when the run waits for none. */
-function stopRequest(answer: Record<string, unknown>): StopRequest | null {
+function stopRequest(answer: Record<string, unknown>): string | null {
   const receipt = answer['cancellation_acknowledgement'];
   if (receipt === null || typeof receipt !== 'object') {
     return null;
   }
-  const { request_id: id, callback_state: state, cleanup_deadline_at: deadline } = receipt as Record<string, unknown>;
-  if (typeof id !== 'string' || state !== 'unknown') {
-    return null;
-  }
-  const left = typeof deadline === 'string' ? Date.parse(deadline) - Date.now() : Number.NaN;
-  return { id, ends: performance.now() + (Number.isFinite(left) ? Math.max(left, STOP_CONFIRM_MS) : STOP_RETRY_MS) };
+  const { request_id: id, callback_state: state } = receipt as Record<string, unknown>;
+  return typeof id === 'string' && state === 'unknown' ? id : null;
 }
 
 /** Whether a refusal answers the repeat of a report the Server had already recorded for this attempt. */
@@ -542,7 +531,6 @@ export class ActivityTasks {
     if (bytes > requestBytes) {
       throw heartbeatTooLarge(bytes, requestBytes);
     }
-    const startedAt = Date.now();
     const sentAt = performance.now();
     let answer: Record<string, unknown>;
     try {
@@ -562,11 +550,11 @@ export class ActivityTasks {
       this.#missedHeartbeat(task, controller, 'heartbeat', error);
       return;
     }
-    this.#heldAttempt(task, controller, heldSession, answer, sentAt, startedAt);
+    this.#heldAttempt(task, controller, heldSession, answer, sentAt);
   }
 
   /** Takes the Server's answer to a heartbeat or a lease renewal: the attempt goes on with a new lease, or stops. */
-  #heldAttempt(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null, answer: Record<string, unknown>, sentAt: number, startedAt: number): void {
+  #heldAttempt(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null, answer: Record<string, unknown>, sentAt: number): void {
     if (this.#missedHeartbeats.delete(task)) {
       this.#worker.logger.info?.('activity heartbeats reach the Server again', { taskId: task.task_id, activityType: task.activity_type });
     }
@@ -579,10 +567,10 @@ export class ActivityTasks {
       this.#stopForReason(controller, heldSession, reason, `the attempt can no longer continue (${reason})`);
       return;
     }
-    this.#worker.claims.hold(task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time'] ?? answer['last_heartbeat_at']));
+    this.#worker.claims.hold(task, sentAt, answer['lease_expires_at'], answer['server_time'] ?? answer['last_heartbeat_at']);
     if (heldSession !== null) {
       // Both also renew the session lease on the Server.
-      heldSession.renewedAtMs = startedAt;
+      heldSession.renewedAtMs = sentAt;
     }
     this.#renewLater(task);
   }
@@ -615,7 +603,6 @@ export class ActivityTasks {
   async #renewLease(task: ActivityTask, renewal: LeaseRenewal): Promise<void> {
     const { controller, heldSession } = renewal;
     const lease = this.#worker.claims.lease(task);
-    const startedAt = Date.now();
     const sentAt = performance.now();
     const left = this.#worker.claims.ends(task) - sentAt;
     let answer: Record<string, unknown>;
@@ -647,7 +634,7 @@ export class ActivityTasks {
     renewal.failures = 0;
     // A heartbeat was answered in the meantime: its lease may be the later one, and it planned the next renewal.
     if (this.#renewals.get(task) === renewal && this.#worker.claims.lease(task) === lease) {
-      this.#heldAttempt(task, controller, heldSession, answer, sentAt, startedAt);
+      this.#heldAttempt(task, controller, heldSession, answer, sentAt);
     }
   }
 
@@ -678,7 +665,7 @@ export class ActivityTasks {
     try {
       const request = stopRequest(await send('read activity status', 'status', Math.max(this.#worker.claims.ends(task), performance.now() + STOP_RETRY_MS)));
       if (request !== null) {
-        await send('acknowledge activity cancellation', 'acknowledge-cancellation', request.ends, { request_id: request.id });
+        await send('acknowledge activity cancellation', 'acknowledge-cancellation', performance.now() + STOP_CONFIRM_MS, { request_id: request });
       }
     } catch (error) {
       this.#worker.logger.warn?.('could not acknowledge the activity stop', { ...named, error: error instanceof Error ? error.message : String(error) });

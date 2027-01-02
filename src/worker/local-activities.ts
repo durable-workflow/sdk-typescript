@@ -150,7 +150,7 @@ function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: He
     return;
   }
   const details = heartbeatReport(progress, limit);
-  const now = Date.now();
+  const now = performance.now();
   beats.last = now;
   const full = budget.reports === 0;
   if (full && beats.reports.length === 0) {
@@ -168,7 +168,7 @@ function recordLocalHeartbeat(beats: LocalBeats, signal: AbortSignal, budget: He
   }
   budget.bytes = free - bytes;
   beats.lastBytes = bytes;
-  beats.elapsed = Math.max(beats.elapsed, now - started);
+  beats.elapsed = Math.max(beats.elapsed, Math.round(now - started));
   beats.reports.push(Object.keys(details).length === 0 ? { elapsed_ms: beats.elapsed } : { elapsed_ms: beats.elapsed, details });
 }
 
@@ -192,7 +192,7 @@ function nearestLocalDeadline(
       kind = candidate;
     }
   }
-  const wait = next === null ? LOCAL_LEASE_RENEWAL_MS : Math.min(next - Date.now(), LOCAL_LEASE_RENEWAL_MS);
+  const wait = next === null ? LOCAL_LEASE_RENEWAL_MS : Math.min(next - performance.now(), LOCAL_LEASE_RENEWAL_MS);
   return { next, kind, wait };
 }
 
@@ -202,10 +202,10 @@ function nearestLocalDeadline(
  * (`extended`).
  */
 function localDeadlineState(request: LocalActivityRequest, next: number | null, kind: string, lastBeat: number): 'running' | 'passed' | 'extended' {
-  if (next === null || Date.now() < next) {
+  if (next === null || performance.now() < next) {
     return 'running';
   }
-  if (kind === 'heartbeat' && request.heartbeat_timeout !== undefined && lastBeat + request.heartbeat_timeout * 1000 > Date.now()) {
+  if (kind === 'heartbeat' && request.heartbeat_timeout !== undefined && lastBeat + request.heartbeat_timeout * 1000 > performance.now()) {
     return 'extended';
   }
   return 'passed';
@@ -337,7 +337,7 @@ export class LocalActivities {
     }
     const policy = request.retry_policy;
     const maxAttempts = Math.max(1, policy?.max_attempts ?? 1);
-    const total = request.schedule_to_close_timeout === undefined ? null : Date.now() + request.schedule_to_close_timeout * 1000;
+    const total = request.schedule_to_close_timeout === undefined ? null : performance.now() + request.schedule_to_close_timeout * 1000;
     const attempts: LocalActivityAttemptReport[] = [];
     const { limits } = this.#worker.payloads;
     const budget: HeartbeatBudget = { reports: MAX_LOCAL_HEARTBEATS, bytes: limits.completionBytes / 2 };
@@ -354,7 +354,7 @@ export class LocalActivities {
       if (this.#worker.graceOver().aborted) {
         throw new LocalClaimLost('the worker is shutting down');
       }
-      const startedAt = Date.now();
+      const startedAt = performance.now();
       const attempt: LocalAttempt | null =
         total !== null && startedAt >= total
           ? { kind: 'timed_out', timeoutKind: 'schedule_to_close', heartbeats: [] }
@@ -366,7 +366,7 @@ export class LocalActivities {
         attempt_id: attemptId,
         attempt_number: number,
         outcome: 'completed',
-        duration_ms: Math.max(0, Date.now() - startedAt),
+        duration_ms: Math.round(performance.now() - startedAt),
         heartbeats: attempt.heartbeats,
       };
       if (attempt.kind === 'completed') {
@@ -410,7 +410,7 @@ export class LocalActivities {
     const over = this.#worker.graceOver();
     const shutDown = (): void => controller.abort(over.reason);
     over.addEventListener('abort', shutDown, { once: true });
-    const started = Date.now();
+    const started = performance.now();
     const beats: LocalBeats = { active: true, last: started, elapsed: 0, reports: [], lastBytes: 0 };
     const info: ActivityInfo = Object.freeze({
       activityType: request.activity_type,
@@ -491,10 +491,10 @@ export class LocalActivities {
 
   /** Waits out a retry's backoff, renewing the lease, until the schedule-to-close deadline or the run's cancellation at the latest. */
   async #waitToRetry(ms: number, total: number | null, claim: LocalClaim): Promise<void> {
-    const wake = Math.min(Date.now() + ms, total ?? Number.POSITIVE_INFINITY);
+    const wake = Math.min(performance.now() + ms, total ?? Number.POSITIVE_INFINITY);
     const over = this.#worker.graceOver();
-    while (Date.now() < wake && !claim.stops()) {
-      await sleep(Math.min(wake - Date.now(), LOCAL_LEASE_RENEWAL_MS), over);
+    while (performance.now() < wake && !claim.stops()) {
+      await sleep(Math.min(wake - performance.now(), LOCAL_LEASE_RENEWAL_MS), over);
       if (over.aborted) {
         throw new LocalClaimLost('the worker shut down during a local activity retry backoff');
       }

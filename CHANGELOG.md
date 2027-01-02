@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **A wrong clock on the worker's machine no longer ends a worker session.** If the clock was ahead by more than the
+  session's `ttlSeconds`, the worker stopped renewing the session's lease while no activity ran in it. The next activity
+  then started in a new session, or with `noReacquire` never. Now the Server alone says when a session is over. The worker
+  also measures each lease only against the Server's time in the same answer, and counts it, and the time limits of local
+  activities, on its own monotonic clock.
 - **A race with a wait that has no time left gives the cancellation of its scope.** If a workflow cancelled its scope and
   then raced a step against a condition with `timeout: 0` that isn't true, it got the result of the race and went on.
   Waiting for that condition alone gave it the cancellation. Now both do. If the condition is already true, the workflow

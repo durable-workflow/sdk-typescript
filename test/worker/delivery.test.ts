@@ -506,6 +506,7 @@ describe('A local activity', () => {
       // Only a renewal brings the lease past the outage.
       (fake) => {
         const over = Date.now() + 5_000;
+        fake.handlers.set('/heartbeat', () => ({ status: 200, body: { renewed: true, lease_expires_at: inMs(60_000), server_time: inMs(0) } }));
         fake.handlers.set('/complete', () => (Date.now() < over ? outage(503, { reason: 'local_activity_codec_unavailable' }) : undefined));
       },
       5,
@@ -889,21 +890,20 @@ describe('An activity while the Server gives no answer', () => {
     });
   });
 
-  for (const [title, left, confirmations] of [
-    ['is repeated for as long as the cleanup time lasts', 60_000, 4],
-    // A JavaScript timer that long fires at once.
-    ['is repeated if the cleanup time ends in a year', 31_536_000_000, 4],
-    ['is given up when the cleanup time is over', -60_000, 2],
+  // The cleanup time is over by this machine's clock, which doesn't matter: the Server refuses a stop that nobody waits for.
+  for (const [title, later, confirmations] of [
+    ['is repeated while the Server gives no answer', 10_000, 4],
+    ['is given up after 10 minutes', 600_000, 2],
   ] as const) {
     test(`the confirmation that it stopped ${title}`, async (t) => {
       const real = performance.now.bind(performance);
       let ahead = 0;
       const server = new FakeServer();
-      const receipt = { request_id: 'req-1', callback_state: 'unknown', cleanup_deadline_at: new Date(Date.now() + left).toISOString() };
+      const receipt = { request_id: 'req-1', callback_state: 'unknown', cleanup_deadline_at: new Date(Date.now() - 60_000).toISOString() };
       script(server, '/at-x/heartbeat', () => ({ status: 200, body: { can_continue: false, cancel_requested: true } }));
       script(server, '/at-x/status', () => outage(503, { reason: 'some_reason' }), () => ({ status: 200, body: { cancel_requested: true, cancellation_acknowledgement: receipt } }));
       const refuse = (): Answer => {
-        ahead += 10_000;
+        ahead += later;
         return outage(503, { reason: 'some_reason' });
       };
       script(server, '/at-x/acknowledge-cancellation', () => outage(), refuse, refuse, () => ({ status: 200, body: { acknowledged: true } }));
@@ -916,7 +916,7 @@ describe('An activity while the Server gives no answer', () => {
       });
       assert.equal(server.calls('/at-x/acknowledge-cancellation').length, confirmations);
       assert.equal(server.calls('/at-x/status').length, 2);
-      assert.equal(lines.some((line) => line.message === 'could not acknowledge the activity stop'), left < 0);
+      assert.equal(lines.some((line) => line.message === 'could not acknowledge the activity stop'), confirmations === 2);
     });
   }
 });
