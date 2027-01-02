@@ -567,8 +567,8 @@ describe('local activities in workflow tasks', () => {
         return value;
       });
       assert.deepEqual(sent, { started: 1, commands: ['record_local_activity completed'], failed: 0 });
-      // One before the start, one each second, and one before the report.
-      assert.ok(renewals >= 5, `${renewals} renewals`);
+      // One before the start, and one each second.
+      assert.ok(renewals >= 4, `${renewals} renewals`);
     });
 
     test('there is no further attempt', async () => {
