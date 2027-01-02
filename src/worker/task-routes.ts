@@ -5,6 +5,7 @@ import { randomUUID } from '../random.ts';
 import { segment, ServerError, TransportError } from '../transport/http.ts';
 import type { Command, DeliveryAnswer, HistoryBudgetFigures, HistoryEvent, LocalActivityReport, LocalActivityRequest, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import { unanswered } from './answers.ts';
+import { longer } from './claims.ts';
 import type { WorkerContext } from './context.ts';
 import { LOCAL_LEASE_MARGIN_MS, LOCAL_LEASE_RENEWAL_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
 import type { WarmRuns } from './warm-runs.ts';
@@ -213,7 +214,9 @@ export class TaskRoutes implements WorkflowTaskRoutes {
    */
   #deliver(operation: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const { claims } = this.#worker;
-    return claims.deliver(operation, claims.ends(this.#task), { runId: this.#task.run_id }, (signal) => this.#send(operation, path, body, TIMEOUT_MS, signal));
+    return claims.deliver(operation, claims.ends(this.#task), { runId: this.#task.run_id }, (signal, repeats) =>
+      this.#send(operation, path, body, longer(TIMEOUT_MS, repeats), signal),
+    );
   }
 
   #send(operation: string, path: string, body: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<Record<string, unknown>> {

@@ -16,6 +16,14 @@ const STOPPING_REQUEST_TIMEOUT_MS = 10_000;
 /** The longest pause between two of those requests while the worker stops. */
 const STOPPING_PAUSE_MS = 1_000;
 
+/**
+ * How long a request may take that got no answer `repeats` times: twice as
+ * long each time. With the same time, a slow Server would never get to answer.
+ */
+export function longer(timeoutMs: number, repeats: number): number {
+  return timeoutMs * 2 ** Math.min(repeats, 4);
+}
+
 /** Settles as `request` does, but rejects when `signal` aborts, also if the request takes no notice of it. */
 async function unlessAborted<T>(operation: string, request: Promise<T>, signal: AbortSignal): Promise<T> {
   const ended = Promise.withResolvers<never>();
@@ -96,14 +104,14 @@ export class Claims {
    * transient failure until `ends`. A worker that is stopping gives up when
    * the shutdown grace period is over, but tries for 5 seconds at least, and
    * gives one request at most 10 seconds.
-   * `send` gets the signal to pass on and whether this is a repeat. Throws
+   * `send` gets the signal to pass on and how often it was sent before. Throws
    * the last failure.
    */
   async deliver<T>(
     operation: string,
     ends: number,
     fields: Record<string, unknown>,
-    send: (signal: AbortSignal, repeated: boolean) => Promise<T>,
+    send: (signal: AbortSignal, repeats: number) => Promise<T>,
     repeatable: (error: unknown) => boolean = undecided,
   ): Promise<T> {
     const over = new AbortController();
@@ -135,7 +143,7 @@ export class Claims {
       for (let failures = 0; ; ) {
         try {
           const signal = AbortSignal.any([over.signal, attempt.signal]);
-          return await unlessAborted(operation, send(signal, failures > 0), signal);
+          return await unlessAborted(operation, send(signal, failures), signal);
         } catch (failure) {
           if (over.signal.aborted) {
             throw last ?? failure;
