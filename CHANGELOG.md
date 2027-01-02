@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A worker that takes longer than 30 seconds to stop keeps its tasks.** Once its `signal` had aborted, it no longer told
+  the Server that it's alive. After 30 seconds the Server took it for dead and gave its tasks to another worker: a local
+  activity ran twice, and an activity in a worker session failed while it was still running. Now the worker reports until
+  its last task has ended, and says that it takes no new ones. Only then it signs off.
 - **A wrong clock on the worker's machine no longer ends a worker session.** If the clock was ahead by more than the
   session's `ttlSeconds`, the worker stopped renewing the session's lease while no activity ran in it. The next activity
   then started in a new session, or with `noReacquire` never. Now the Server alone says when a session is over. The worker
