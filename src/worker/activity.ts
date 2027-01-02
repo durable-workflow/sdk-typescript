@@ -207,10 +207,10 @@ export interface ActivityContext {
   /**
    * Records a heartbeat, which an activity with a `heartbeatTimeout` must send
    * in time. The Server's answer tells the worker whether the
-   * attempt was cancelled, which aborts `signal`. When the Server doesn't
-   * answer within 10 seconds or is unavailable, this heartbeat is lost and the
-   * worker logs a warning: the activity goes on until its lease ends, which
-   * aborts `signal`. It rejects when the Server refuses what you report. A
+   * attempt was cancelled, which aborts `signal`. When the Server is unavailable or
+   * doesn't answer within 10 seconds, or within half of the time that is left, it resolves, and the worker logs a
+   * warning. It then sends this heartbeat again until the Server answers or the activity sends a newer one. The
+   * activity goes on until its lease ends, which aborts `signal`. It rejects when the Server refuses what you report. A
    * local activity's heartbeat is kept with its attempt and
    * recorded with its outcome; it resolves at once, and rejects once the
    * activity has recorded 1,000 heartbeats.

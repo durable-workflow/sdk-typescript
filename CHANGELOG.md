@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A short outage of the Server no longer ends an activity that sends few heartbeats.** If a heartbeat got no answer,
+  it was lost, and only the next one could count. An activity with a heartbeat every 6 seconds and a `heartbeatTimeout` of
+  10 lost its attempt when the Server was away just as one was due. Now the worker sends the newest heartbeat again until the
+  Server answers it or the activity sends a newer one. `ctx.heartbeat()` itself doesn't wait for that.
 - **A wrong clock on the worker's machine no longer ends a worker session.** If the clock was ahead by more than the
   session's `ttlSeconds`, the worker stopped renewing the session's lease while no activity ran in it. The next activity
   then started in a new session, or with `noReacquire` never. Now the Server alone says when a session is over. The worker
