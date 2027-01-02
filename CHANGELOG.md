@@ -17,6 +17,11 @@
   `await` of that member in `ctx.cancellationShield()` started it all the same, or waited for the condition anew. The
   shield then held back the run's cancellation, so a run whose condition never came true didn't end. Now the `await`
   gives the scope's cancellation, as it does outside a shield. A new step in the shield still starts (#382).
+- **A cancelled scope gives its cancellation once its steps have stopped, also if the workflow waits elsewhere.** A step
+  with `cancellationPolicy: 'wait_cancellation_completed'` can take time to stop. If the workflow waited outside the scope
+  when it was cancelled, each later `await` of something in the scope gave the cancellation at once, while the step was
+  still at work, and the run could end before it. Now such an `await` gives the cancellation when the step has stopped,
+  and the run ends after that too. Steps outside the scope go on meanwhile (#381).
 
 ## 0.15.0 - 2027-01-02
 

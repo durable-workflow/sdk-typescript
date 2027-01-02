@@ -240,8 +240,12 @@ interface ScopeState {
   requestId: string | null;
   accepted: boolean;
   delivered: boolean;
-  /** Where its cancellation was delivered while a step of it still had to stop, and the workflow waited elsewhere. */
-  owed: Boundary | null;
+  /**
+   * Set while a step of the cancelled scope still has to stop and the workflow
+   * waited elsewhere: where the cancellation is delivered, and what the
+   * workflow hears once the Server has recorded that the steps have stopped.
+   */
+  stopping: { readonly at: Boundary; readonly hears: (() => void)[] } | null;
 }
 
 interface OpState {
@@ -1558,6 +1562,8 @@ class RunCore {
   #groupsByHandle = new WeakMap<DurablePromise<unknown>, CombinatorState>();
   /** Whether this task leaves the run's cancellation to the next one, after the steps that come before it. */
   #deliveryHeld = false;
+  /** Whether the end of the workflow waits for the steps of a cancelled scope to stop. */
+  #endHeld = false;
   #versions = new Map<string, DurablePromise<unknown>>();
   /** The signals, by event, that a wait of the workflow took. */
   readonly #givenToWait = new Set<number>();
@@ -1710,6 +1716,7 @@ class RunCore {
     this.#fresh = false;
     this.#ownEnds = this.#ownEnds.filter(({ event }) => event !== null);
     this.#deliveryHeld = false;
+    this.#endHeld = false;
     this.#routes = routes ?? this.#options.routes;
     this.#halt = null;
     // Replies an earlier task sent are confirmed by events that are not matched.
@@ -1765,6 +1772,33 @@ class RunCore {
         await this.#settleTurn();
       }
     }
+    do {
+      await this.#followHistory();
+    } while (await this.#haveStopped());
+    if (this.#routes !== undefined && this.#halt === 'waiting') {
+      await this.#answerMeanwhile();
+    }
+  }
+
+  /** Asks for the deliveries that still waited for a step to stop. Returns whether one is recorded now, so that the workflow goes on from it. */
+  async #haveStopped(): Promise<boolean> {
+    const stopping = this.#scopes.filter((scope) => scope.stopping !== null).length;
+    if (stopping === 0 || this.#routes === undefined || this.#halt !== null || this.#poisoned() || this.#disposed) {
+      return false;
+    }
+    if ((await this.#deliverStopping()) < stopping) {
+      await this.#readRecorded();
+      return true;
+    }
+    if (this.#completion !== null) {
+      this.#endHeld = true;
+      this.#holdSteps(this.#outbox.filter((entry) => !isSent(entry)));
+    }
+    return false;
+  }
+
+  /** Replays history and settles until nothing is left to do. */
+  async #followHistory(): Promise<void> {
     for (;;) {
       let step: 'stop' | 'settle' | 'next' | 'again' | 'apply' = this.#leavesScope() ? this.#deliveryStep(await this.#leaveScope()) : 'next';
       if (step === 'again') {
@@ -1827,12 +1861,6 @@ class RunCore {
         this.#apply(event);
       }
       await this.#settleTurn();
-    }
-    if (this.#routes !== undefined && this.#halt === null && !this.#poisoned() && !this.#disposed) {
-      await this.#deliverOwed();
-    }
-    if (this.#routes !== undefined && this.#halt === 'waiting') {
-      await this.#answerMeanwhile();
     }
   }
 
@@ -2053,7 +2081,7 @@ class RunCore {
     if (this.#readOnly || this.#completion !== null || this.#closed || this.#deliveryHeld) {
       return false;
     }
-    const open = [...this.#messageWaits].filter((op) => op.condition !== null && op.seq !== null && !op.condition.done).sort((left, right) => (left.seq as number) - (right.seq as number));
+    const open = [...this.#messageWaits].filter((op) => op.condition !== null && op.seq !== null && !op.condition.done && this.#stopping(op.scope) === null).sort((left, right) => (left.seq as number) - (right.seq as number));
     const decided = new Set<CombinatorState>();
     const thrown: Array<{ op: OpState; error: unknown }> = [];
     for (const op of open) {
@@ -2122,7 +2150,7 @@ class RunCore {
   #throwingConditions(): Array<{ op: OpState; error: unknown }> {
     const thrown: Array<{ op: OpState; error: unknown }> = [];
     for (const op of this.#messageWaits) {
-      if (op.condition === null || op.condition.done || op.condition.held || op.seq === null) {
+      if (op.condition === null || op.condition.done || op.condition.held || op.seq === null || this.#stopping(op.scope) !== null) {
         continue;
       }
       try {
@@ -2712,6 +2740,32 @@ class RunCore {
     return false;
   }
 
+  /** The cancelled scope, `scope` or one around it, in which a step still has to stop. The workflow hears of the cancellation after that. */
+  #stopping(scope: ScopeState): ScopeState | null {
+    for (let current: ScopeState | null = scope; current !== null; current = current.shieldParent ? null : current.parent) {
+      if (current.stopping !== null) {
+        return current;
+      }
+    }
+    return null;
+  }
+
+  /** Lets the workflow hear of the cancellation of `scope`: now, or once its steps have stopped. */
+  #hear(scope: ScopeState, end: () => void): void {
+    const stopping = this.#stopping(scope)?.stopping;
+    if (stopping) {
+      stopping.hears.push(end);
+    } else {
+      end();
+    }
+  }
+
+  /** Gives the cancellation for a step that the cancelled `scope` doesn't start. */
+  #settleNotStarted(promise: DurablePromise<unknown>, label: string, scope: ScopeState): void {
+    const error = this.#notStartedError(label, scope);
+    this.#hear(scope, () => settle(promise, false, error));
+  }
+
   /**
    * Refuses a loop that goes on in a cancelled scope: each step there ends at
    * once, so the task would never end. A run that got past it replays as recorded.
@@ -2740,7 +2794,7 @@ class RunCore {
     scope = member === null ? this.#target(scope) : scope;
     if (this.#delivered(scope)) {
       this.#countNotStarted(scope);
-      settle(promise, false, this.#notStartedError(label, scope));
+      this.#settleNotStarted(promise, label, scope);
       this.#notStarted.add(promise);
       if (member !== null) {
         this.#memberNotStarted(member.combinator, member.member, promise);
@@ -3014,7 +3068,7 @@ class RunCore {
   #memberNotStarted(combinator: CombinatorState, state: MemberState, member: DurablePromise<unknown>): void {
     state.held = true;
     state.notStarted = true;
-    this.#memberSettled(combinator, state, false, inspect(member).value);
+    this.#hear(combinator.scope, () => this.#memberSettled(combinator, state, false, inspect(member).value));
   }
 
   /** Refuses an operation that cannot be a member of the combinator. */
@@ -3199,7 +3253,8 @@ class RunCore {
     }
     if (this.#delivered(parent)) {
       this.#countNotStarted(parent);
-      settle(handle as DurablePromise<unknown>, false, this.#cancelled('the parent cancellation scope was cancelled', parent.id, parent.reason, this.#cancelledByRun(parent)));
+      const error = this.#cancelled('the parent cancellation scope was cancelled', parent.id, parent.reason, this.#cancelledByRun(parent));
+      this.#hear(parent, () => settle(handle as DurablePromise<unknown>, false, error));
       return handle;
     }
     // Only a shield that began in the parent scope is between the two. A scope
@@ -3262,7 +3317,7 @@ class RunCore {
       requestId: null,
       accepted: false,
       delivered: false,
-      owed: null,
+      stopping: null,
     };
     if (parent !== null) {
       parent.children.add(scope);
@@ -3502,7 +3557,7 @@ class RunCore {
   /** Whether the workflow went on without the signal wait `op`: it lost a race, or got an earlier signal. */
   #passesSignalOn(op: OpState): boolean {
     const race = op.role === 'member' && op.combinator?.type === 'selection' ? op.combinator : null;
-    return inspect(op.promise).settled || (race !== null && (race.winner === null || waitsForOther(race) ? inspect(race.handle).settled : race.members[race.winner]?.op !== op));
+    return inspect(op.promise).settled || this.#stopping(op.scope) !== null || (race !== null && (race.winner === null || waitsForOther(race) ? inspect(race.handle).settled : race.members[race.winner]?.op !== op));
   }
 
   createCondition(scope: ScopeState, key: string, predicate: () => boolean, options: ConditionOptions, existing?: DurablePromise<unknown>): DurablePromise<unknown> {
@@ -3674,7 +3729,7 @@ class RunCore {
     this.#refuseAsValue(promise, label, call);
     if (this.#delivered(scope)) {
       this.#countNotStarted(scope);
-      settle(promise, false, this.#notStartedError(label, scope));
+      this.#settleNotStarted(promise, label, scope);
       return promise;
     }
     this.#slots.push({ type: 'local', promise, activityType, args: given([...args]), fields: checked.fields, label });
@@ -4157,6 +4212,9 @@ class RunCore {
       return true;
     }
     if (INFORMATION_EVENTS.has(type)) {
+      if (type === 'CancellationScopeDelivered') {
+        this.#stopped(String(event.payload['scope_id']));
+      }
       return true;
     }
     // Native records the run delivery's fence before the delivery itself;
@@ -4317,7 +4375,9 @@ class RunCore {
       this.#nondeterministic(`${type} settles sequence ${String(sequence)}, which this workflow did not schedule as a ${kind}`, typeof sequence === 'number' ? sequence : null, type);
       return;
     }
-    this.#settleRecordedOp(event, op);
+    if (this.#stopping(op.scope) === null) {
+      this.#settleRecordedOp(event, op);
+    }
   }
 
   /** Settles a local activity with its end, which `event` records if it's a replay. */
@@ -4465,7 +4525,7 @@ class RunCore {
 
   /** Whether a cancellation has ended a step that was held, so it's never sent. */
   #endedUnsent(scope: ScopeState, promise: DurablePromise<unknown>): boolean {
-    return inspect(promise).settled && this.#delivered(scope);
+    return (inspect(promise).settled || this.#stopping(scope) !== null) && this.#delivered(scope);
   }
 
   /** Whether history has a new step next, and not a delivery at one that the workflow made before. */
@@ -5459,7 +5519,7 @@ class RunCore {
     op.scope.ops.delete(op);
     this.#messageWaits.delete(op);
     if (this.#delivered(op.scope)) {
-      settle(op.promise, false, this.#notStartedError(op.label, op.scope));
+      this.#settleNotStarted(op.promise, op.label, op.scope);
       return;
     }
     guarded(
@@ -5488,7 +5548,7 @@ class RunCore {
         this.#assertCanSchedule();
         if (this.#delivered(group.scope)) {
           group.done = true;
-          settle(group.handle, false, this.#notStartedError(group.label, group.scope));
+          this.#settleNotStarted(group.handle, group.label, group.scope);
           return;
         }
         this.#slots.push({ type: 'combinator', combinator: group });
@@ -6099,7 +6159,7 @@ class RunCore {
       return 'recorded';
     }
     const { scope, boundary } = left;
-    if (!this.#scopePending(scope) || (await this.#deliverOwed((inner) => inner !== scope && isWithin(inner, scope)))) {
+    if (!this.#scopePending(scope) || (await this.#deliverStopping((inner) => inner !== scope && isWithin(inner, scope))) > 0) {
       return 'none';
     }
     // The workflow goes on also if a step takes its time to stop.
@@ -6108,26 +6168,32 @@ class RunCore {
     return 'recorded';
   }
 
+  /** The steps of the scope `id` have stopped, so the workflow hears of its cancellation. */
+  #stopped(id: string): void {
+    const scope = this.#scopes.find((each) => each.id === id);
+    if (scope?.stopping) {
+      const { hears } = scope.stopping;
+      scope.stopping = null;
+      for (const end of hears) {
+        end();
+      }
+    }
+  }
+
   #deliveryRecorded({ id, requestId }: ScopeState): boolean {
     return this.#index.all('CancellationScopeDelivered', id as string).some(({ payload }) => payload['request_id'] === requestId);
   }
 
-  /**
-   * Asks again for the deliveries that waited for a step to stop, and returns
-   * whether one still does. The answer changes nothing for the workflow.
-   */
-  async #deliverOwed(only: (scope: ScopeState) => boolean = () => true): Promise<boolean> {
+  /** Asks again for the deliveries that waited for a step to stop, and returns how many still do. */
+  async #deliverStopping(only: (scope: ScopeState) => boolean = () => true): Promise<number> {
+    let waiting = 0;
     // The scopes in a scope come behind it, and go first.
     for (const scope of this.#scopes.toReversed().filter(only)) {
-      const { owed } = scope;
-      if (owed !== null) {
-        scope.owed = null;
-        if (!this.#deliveryRecorded(scope) && !(await this.#askForDelivery(scope, owed)).delivered) {
-          scope.owed = owed;
-        }
+      if (scope.stopping !== null && !this.#deliveryRecorded(scope) && !(await this.#askForDelivery(scope, scope.stopping.at)).delivered) {
+        waiting++;
       }
     }
-    return this.#scopes.some((scope) => scope.owed !== null && only(scope));
+    return waiting;
   }
 
   /**
@@ -6436,7 +6502,7 @@ class RunCore {
     const recorded = (sequence as number) <= this.#authored && !this.#outbox.some((entry) => entry.sequence === sequence);
     if (scope !== null && !scope.root && recorded) {
       const boundary = recordedBoundary(event.payload);
-      scope.owed = held ? boundary : null; // a later task delivers again, until the Server records that all have stopped
+      scope.stopping = { at: boundary, hears: [] }; // a later task delivers again, until the Server records that all have stopped
       this.#cancel(scope, boundary, event);
       return 'delivered';
     }
@@ -6478,7 +6544,7 @@ class RunCore {
           return 'recorded';
         }
         // The Server refuses this delivery while one to a scope still waits for a step to stop.
-        return (await this.#deliverOwed()) ? 'released' : await this.#deliver(this.rootScope, AT_EXIT);
+        return (await this.#deliverStopping()) > 0 ? 'released' : await this.#deliver(this.rootScope, AT_EXIT);
       }
       const { sequence, call_kind: kind } = recorded.payload;
       if (recorded.event_type !== 'CooperativeCancellationDelivered' || kind !== AT_EXIT.call_kind) {
@@ -6531,17 +6597,20 @@ class RunCore {
     if (scope.root) {
       return await deliverRunCancellation.call(this.#routes, { request_id: (this.#runRequest as RunRequest).requestId, ...at });
     }
-    if (await this.#deliverOwed((inner) => inner !== scope && isWithin(inner, scope))) {
+    if ((await this.#deliverStopping((inner) => inner !== scope && isWithin(inner, scope))) > 0) {
       return { delivered: false };
     }
     return await deliverScope.call(this.#routes, { scope_id: scope.id as string, request_id: scope.requestId as string, ...at });
   }
 
-  /** Lets the workflow see the cancellation of `scope`, or of the run for the root scope, that `delivery` records at `boundary`. */
+  /**
+   * Lets the workflow see the cancellation of `scope`, or of the run for the
+   * root scope, that `delivery` records at `boundary`. If it waits elsewhere,
+   * the steps of the scope may still have to stop, and it hears of it later.
+   */
   #cancel(scope: ScopeState, boundary: Boundary, delivery: HistoryEvent, unsent = false): void {
     const { root } = scope;
     const id = scope.id as string;
-    const awaited = !root && this.#boundary(scope, true) !== null;
     const sequence = boundary.sequence ?? this.#allocate();
     if (unsent) {
       // Native counts every member of a group that a scope's delivery replaces, and the run's delivery as one step.
@@ -6598,7 +6667,7 @@ class RunCore {
       this.#passSignalsOn();
     };
     // If the workflow waits for the step outside of every scope, the scope's error comes out there.
-    this.#leaveWith(reason, goOn, awaited && this.#outside());
+    this.#hear(scope, () => this.#leaveWith(reason, goOn, this.#boundary(scope, true) !== null && this.#outside()));
   }
 
   /** `scope` and the scopes in it that its cancellation reaches. */
@@ -6772,7 +6841,7 @@ class RunCore {
       return { outcome: 'released', steps: [] };
     }
     const steps = this.#taskSteps();
-    if (this.#heldScope() !== null) {
+    if (this.#heldScope() !== null || this.#endHeld) {
       return { outcome: 'open', steps }; // the end of the workflow is one of the steps for the next task
     }
     if (this.#completion?.kind === 'continued') {
