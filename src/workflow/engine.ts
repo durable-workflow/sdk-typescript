@@ -6170,13 +6170,14 @@ class RunCore {
   /**
    * Sends `entries`, the steps before a delivery. A service call among the
    * steps that this task sent can end with its admission, and nothing can be
-   * delivered at it then. If the workflow has ended, its last request to cancel
-   * a scope can be among them, and a delivery needs the request's ID. Only
-   * history has these, so the task reads it, and returns whether it found any.
+   * delivered at it then. A request to cancel a scope can be among them too,
+   * and if that scope is around the cancelled one, its cancellation goes first.
+   * Only history has the outcome and the request's ID, so the task reads it,
+   * and returns whether it found any.
    */
   async #sendBefore(next: number, entries?: readonly OutboxEntry[]): Promise<boolean> {
     await this.#checkpoint(this.#routes as WorkflowTaskRoutes, next, entries);
-    const told = (type: string): boolean => type === 'start_service_operation' || (type === 'request_scope_cancellation' && this.#completion !== null);
+    const told = (type: string): boolean => type === 'start_service_operation' || type === 'request_scope_cancellation';
     return this.#outbox.some(({ step, checkpointed }) => checkpointed === true && step.kind === 'command' && told(step.command.type)) && (await this.#readRecorded(false));
   }
 
