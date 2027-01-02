@@ -851,7 +851,77 @@ describe('An activity while the Server gives no answer', () => {
       return 'charged';
     });
 
-  test('goes on through lost heartbeats, and says so once per outage', async () => {
+  /** Sends the details 1 and then, `later` ms afterwards, 2. Returns when the Server has got the result. */
+  const twice = async (server: FakeServer, later: number, limit?: number, options: Partial<WorkerOptions> = {}): Promise<unknown[]> => {
+    server.activityTasks.push({ ...task(), ...(limit === undefined ? {} : { retry_policy: { heartbeat_timeout: limit } }) });
+    const implementation = implementActivity(charge, async (ctx) => {
+      await ctx.heartbeat({ details: { at: 1 } });
+      await new Promise((resolve) => setTimeout(resolve, later));
+      await ctx.heartbeat({ details: { at: 2 } });
+      return 'charged';
+    });
+    await running(worker(server, { activities: [implementation], ...options }).subject, async () => {
+      await server.until('/at-x/complete');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    return server.calls('/at-x/heartbeat').map(({ body }) => (body['details'] as { at: number }).at);
+  };
+
+  test('sends the newest heartbeat again until it has an answer', async (t) => {
+    t.mock.method(Math, 'random', () => 0.1);
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', lost, () => outage(), () => fine, () => fine);
+    assert.deepEqual(await twice(server, 300), [1, 1, 1, 2]);
+  });
+
+  test('sends no old heartbeat after a newer one, and none after the result', async (t) => {
+    t.mock.method(Math, 'random', () => 0.1);
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', lost, () => fine, lost, lost, lost);
+    assert.deepEqual(await twice(server, 0), [1, 2]);
+    const late = new FakeServer();
+    script(late, '/at-x/heartbeat', () => fine, lost, () => fine);
+    assert.deepEqual(await twice(late, 0), [1, 2]);
+  });
+
+  test('a repeated heartbeat still tells the activity that it was cancelled', async (t) => {
+    t.mock.method(Math, 'random', () => 0.1);
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', lost, () => ({ status: 200, body: { can_continue: false, cancel_requested: true } }));
+    server.activityTasks.push(task());
+    const seen: { reason?: unknown } = {};
+    const waiting = implementActivity(charge, async (ctx) => {
+      await ctx.heartbeat();
+      await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+      seen.reason = ctx.signal.reason;
+      return 'charged';
+    });
+    await running(worker(server, { activities: [waiting] }).subject, async () => {
+      while (seen.reason === undefined) {
+        await settle();
+      }
+    });
+    assert.ok(seen.reason instanceof ActivityStopped && seen.reason.reason === 'cancelled', String(seen.reason));
+  });
+
+  test('a heartbeat without an answer waits no longer than half of its time limit', async () => {
+    const server = new FakeServer();
+    script(server, '/at-x/heartbeat', () => fine, () => fine);
+    const sent: number[] = [];
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      if (url.endsWith('/heartbeat') && url.includes('at-x') && sent.push(performance.now()) === 1) {
+        return await new Promise<never>((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))));
+      }
+      return await server.fetch(url, init);
+    };
+    assert.deepEqual(await twice(server, 400, 2, { fetch }), [1, 2]);
+    const waited = (sent[1] ?? 0) - (sent[0] ?? 0);
+    assert.ok(waited > 990 && waited < 1_350, `${waited} ms`);
+  });
+
+  test('goes on through lost heartbeats, and says so once per outage', async (t) => {
+    // Nothing is sent again within the 5 ms before the next heartbeat.
+    t.mock.method(Math, 'random', () => 1);
     const server = new FakeServer();
     const named = outage(503, { reason: 'some_reason' });
     script(server, '/at-x/heartbeat', () => fine, lost, () => outage(), () => named, () => outage(429), () => outage(401), () => fine, lost, () => fine);

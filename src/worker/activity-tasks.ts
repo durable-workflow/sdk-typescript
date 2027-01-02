@@ -50,7 +50,7 @@ export interface ActivityTask {
   /** The activity is only reserved: its attempt starts when the worker confirms it. */
   admission_required?: boolean;
   /** How the Server retries the activity. */
-  retry_policy?: { max_attempts?: number | null; backoff_seconds?: number[] | null; non_retryable_error_types?: string[] | null } | null;
+  retry_policy?: { max_attempts?: number | null; backoff_seconds?: number[] | null; non_retryable_error_types?: string[] | null; heartbeat_timeout?: number | null } | null;
 }
 
 /** An activity from a poll, as the registration `token` got it. */
@@ -62,6 +62,11 @@ export interface ActivityDelivery {
   answer: Record<string, unknown>;
 }
 
+/** How long a heartbeat or a lease renewal waits for its answer: half of the time that is left, so that there is time for another attempt. */
+function patience(leftMs: number): number {
+  return Math.round(Math.max(Math.min(leftMs / 2, HEARTBEAT_TIMEOUT_MS), MIN_RENEWAL_TIMEOUT_MS));
+}
+
 /** How long one request to confirm a reserved activity, or to give it back, may take. */
 const ADMISSION_TIMEOUT_MS = 3_000;
 /**
@@ -69,8 +74,10 @@ const ADMISSION_TIMEOUT_MS = 3_000;
  * renewed when a third of it is over. The Python SDK has the same times.
  */
 const LEASE_RENEWAL_MS = 30_000;
-/** The least time a lease renewal waits for its answer, however little of the lease is left. */
+/** The least time a heartbeat or a lease renewal waits for its answer, however little of the lease is left. */
 const MIN_RENEWAL_TIMEOUT_MS = 1_000;
+/** The longest pause before a heartbeat without an answer is sent again. Its time limit can be short, and a Server that is back has to hear it soon. */
+const HEARTBEAT_PAUSE_MS = 1_000;
 /** The least time an activity's stop is asked about again. */
 const STOP_RETRY_MS = 60_000;
 /** How long the stop is reported again. The Server takes it after the claim's end too, and refuses it once the run no longer waits for it. */
@@ -164,6 +171,10 @@ interface LeaseRenewal {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** How many renewals in a row got no answer. */
   failures: number;
+  /** The newest heartbeat. Aborted once a newer one replaces it or the attempt is over. */
+  newest: AbortController | null;
+  /** When the last heartbeat was sent that the Server answered, or when the activity began. */
+  heardAt: number;
 }
 
 /** The stop that the status of an attempt asks to confirm, or null when the run waits for none. */
@@ -526,31 +537,78 @@ export class ActivityTasks {
       return;
     }
     const { requestBytes } = this.#worker.payloads.limits;
-    const body = { ...this.#fence(task), ...heartbeatReport(progress, requestBytes) };
-    const bytes = utf8Length(JSON.stringify(body));
+    const report = heartbeatReport(progress, requestBytes);
+    const bytes = utf8Length(JSON.stringify({ ...this.#fence(task), ...report }));
     if (bytes > requestBytes) {
       throw heartbeatTooLarge(bytes, requestBytes);
     }
+    const renewal = this.#renewals.get(task);
+    const newest = new AbortController();
+    if (renewal !== undefined) {
+      renewal.newest?.abort();
+      renewal.newest = newest;
+    }
+    const failure = await this.#sendHeartbeat(task, controller, heldSession, report);
+    if (failure !== undefined) {
+      this.#missedHeartbeat(task, controller, 'heartbeat', failure);
+      if (renewal !== undefined) {
+        void this.#repeatHeartbeat(task, controller, heldSession, report, failure, newest.signal);
+      }
+    }
+  }
+
+  /**
+   * Sends a heartbeat again until the Server answers it, a newer one replaces it or the attempt is over.
+   * The next heartbeat can be too late for the activity's `heartbeatTimeout`, and a lease renewal doesn't count as one.
+   */
+  async #repeatHeartbeat(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null, report: Record<string, unknown>, failure: unknown, replaced: AbortSignal): Promise<void> {
+    const over = AbortSignal.any([controller.signal, replaced]);
+    try {
+      for (let failures = 1; failure !== undefined; failures++) {
+        const wanted = tokenRefused(failure) ? backoff(failures) : repeatDelay(failures, failure);
+        const asked = failure instanceof ServerError && failure.retryAfterSeconds !== undefined;
+        await sleep(asked ? wanted : Math.min(wanted, HEARTBEAT_PAUSE_MS), over);
+        if (over.aborted) {
+          return;
+        }
+        failure = await this.#sendHeartbeat(task, controller, heldSession, report, over);
+      }
+    } catch (error) {
+      if (!over.aborted) {
+        this.#worker.logger.warn?.('the Server refused an activity heartbeat that was sent again', { taskId: task.task_id, activityType: task.activity_type, error: String(error) });
+      }
+    }
+  }
+
+  /** Sends one heartbeat. Returns the error if it got no answer, and throws if the Server refuses what it reports. */
+  async #sendHeartbeat(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null, report: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    const renewal = this.#renewals.get(task);
+    const limit = task.retry_policy?.heartbeat_timeout;
+    const due = renewal === undefined || typeof limit !== 'number' ? Number.POSITIVE_INFINITY : renewal.heardAt + limit * 1_000;
     const sentAt = performance.now();
     let answer: Record<string, unknown>;
     try {
       answer = await this.#worker.transport.request<Record<string, unknown>>('record activity heartbeat', `/worker/activity-tasks/${segment(task.task_id)}/heartbeat`, {
         plane: 'worker',
-        body,
-        timeoutMs: HEARTBEAT_TIMEOUT_MS,
+        body: { ...this.#fence(task), ...report },
+        ...(signal === undefined ? {} : { signal }),
+        timeoutMs: patience(Math.min(this.#worker.claims.ends(task), due) - sentAt),
       });
     } catch (error) {
       if (error instanceof ServerError && error.status === 409) {
         this.#stopForReason(controller, heldSession, error.reason, `the Server refused the heartbeat (${error.reason})`);
-        return;
+        return undefined;
       }
       if (!unanswered(error)) {
         throw error;
       }
-      this.#missedHeartbeat(task, controller, 'heartbeat', error);
-      return;
+      return error;
+    }
+    if (renewal !== undefined) {
+      renewal.heardAt = Math.max(renewal.heardAt, sentAt);
     }
     this.#heldAttempt(task, controller, heldSession, answer, sentAt);
+    return undefined;
   }
 
   /** Takes the Server's answer to a heartbeat or a lease renewal: the attempt goes on with a new lease, or stops. */
@@ -581,13 +639,15 @@ export class ActivityTasks {
    * records nothing, and the activity's timeouts go on.
    */
   #keepLease(task: ActivityTask, controller: AbortController, heldSession: HeldWorkerSession | null): void {
-    this.#renewals.set(task, { controller, heldSession, timer: undefined, failures: 0 });
+    this.#renewals.set(task, { controller, heldSession, timer: undefined, failures: 0, newest: null, heardAt: performance.now() });
     controller.signal.addEventListener('abort', () => this.#endRenewal(task), { once: true });
     this.#renewLater(task);
   }
 
   #endRenewal(task: ActivityTask): void {
-    clearTimeout(this.#renewals.get(task)?.timer);
+    const renewal = this.#renewals.get(task);
+    clearTimeout(renewal?.timer);
+    renewal?.newest?.abort();
     this.#renewals.delete(task);
   }
 
@@ -604,14 +664,12 @@ export class ActivityTasks {
     const { controller, heldSession } = renewal;
     const lease = this.#worker.claims.lease(task);
     const sentAt = performance.now();
-    const left = this.#worker.claims.ends(task) - sentAt;
     let answer: Record<string, unknown>;
     try {
       answer = await this.#worker.transport.request<Record<string, unknown>>('renew activity lease', `/worker/activity-tasks/${segment(task.task_id)}/renew-lease`, {
         plane: 'worker',
         body: this.#fence(task),
-        // Half of what is left, so that there is time for another attempt.
-        timeoutMs: Math.round(Math.max(Math.min(left / 2, HEARTBEAT_TIMEOUT_MS), MIN_RENEWAL_TIMEOUT_MS)),
+        timeoutMs: patience(this.#worker.claims.ends(task) - sentAt),
       });
     } catch (error) {
       if (this.#renewals.get(task) !== renewal) {
