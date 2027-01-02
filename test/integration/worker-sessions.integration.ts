@@ -34,8 +34,9 @@ const twoStepSession = defineWorkflow('it.session.two-step', async (ctx, session
   });
   const first = await ctx.activity(pinned, 'one');
   const second = await ctx.activity(pinned, 'two');
+  await ctx.waitForSignal(release);
   return { first, second };
-});
+}, { signals: [release] });
 
 const takeoverWorkflow = defineWorkflow(
   'it.session.takeover',
@@ -159,6 +160,7 @@ describe('worker sessions against a real Native Server', { skip }, () => {
   test('two activities in one session run on the session holder while a non-session worker is never offered them', async () => {
     const taskQueue = unique('ts-it-sess-affinity');
     const sessionId = unique('sess-aff');
+    const workflowId = unique('wf-sess-aff');
     const c = client();
     const nonSessionCalls: string[] = [];
     const holderCalls: string[] = [];
@@ -186,17 +188,16 @@ describe('worker sessions against a real Native Server', { skip }, () => {
             workerSessions: { capabilities: ['gpu:l4'], maxConcurrentSessions: 5 },
           },
           async () => {
-            const handle = await c.start(twoStepSession, {
-              workflowId: unique('wf-sess-aff'),
+            await c.start(twoStepSession, {
+              workflowId,
               taskQueue,
               args: [sessionId],
             });
-            const result = await handle.result({ signal: AbortSignal.timeout(15_000) });
-            assert.deepEqual(result, { first: 'holder:one', second: 'holder:two' });
+            await eventually(async () => (holderCalls.length === 2 ? true : undefined));
             assert.deepEqual(nonSessionCalls, [], 'a worker without the label must never be offered these activities');
             assert.deepEqual(holderCalls, [`${sessionId}:one`, `${sessionId}:two`]);
 
-            // Diagnostics via client.workerSession() and client.workerSessions().
+            // Diagnostics via client.workerSession() and client.workerSessions(), while the workflow that uses the session still runs.
             const described = await c.workerSession(sessionId);
             assert.equal(described.sessionId, sessionId);
             assert.equal(described.status, 'active');
@@ -211,6 +212,11 @@ describe('worker sessions against a real Native Server', { skip }, () => {
         // The holder has stopped, so the next worker can take the session over.
         const afterShutdown = await c.workerSession(sessionId);
         assert.equal(afterShutdown.status, 'orphaned');
+
+        await withWorker({ taskQueue, workerId: `${taskQueue}-next`, workflows: [twoStepSession] }, async () => {
+          await c.handle(workflowId).signal(release);
+          assert.deepEqual(await c.handle(workflowId).result({ signal: AbortSignal.timeout(15_000) }), { first: 'holder:one', second: 'holder:two' });
+        });
       },
     );
   });
