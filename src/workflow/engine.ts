@@ -3892,7 +3892,8 @@ class RunCore {
       return;
     }
     if (event.event_type === 'TimerFired' && !condition.done) {
-      this.#endCondition(op, false, outcomeInstant(event));
+      // What history has before the limit may have made the condition true, in a task that no worker had yet.
+      this.#endCondition(op, condition.held || predicateHolds(condition), outcomeInstant(event));
     }
   }
 

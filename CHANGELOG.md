@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A condition that a step makes true in time no longer ends as "time is over".** In `ctx.all([step, condition])`, the
+  step's `.then()` can set what the condition checks. If the step ended and the condition's `timeout` ran out before the
+  worker had the next workflow task, `ctx.condition()` gave `false`. Now history decides: if the step's end comes first,
+  the workflow gets `true`. A signal that came in time already gave `true`.
 - **An activity starts also when the Server's answers take 3 seconds or longer.** The worker asks the Server before it
   starts an activity. It gave that request 3 seconds, and each repeat the same. So the activity never started, and the run
   stood still until the Server was faster. Now each repeat gets twice the time of the one before. The same goes for the
