@@ -12,12 +12,6 @@
 - **A local activity that blocks the event loop past its time limit has timed out.** It holds up the timer of its own
   limit, so the worker saw first that it had returned, and recorded its result or its error. Now the time at which it
   returned decides, and a timeout gets its next attempt as always.
-- **A child workflow whose error is non-retryable isn't run again, also if the error comes from a step.** If a workflow
-  doesn't handle the error of an activity, a local activity or a child workflow, it fails with that error. The worker
-  didn't tell the Server that such an error was recorded as non-retryable, so a parent's `retryPolicy` ran the child
-  again. An error that the workflow throws itself decides for itself, as before.
-- **In `WorkflowTestEnvironment`, a workflow that runs again can call a child again.** After `ctx.continueAsNew()` or a
-  retry, the child got the same workflow ID as in the run before, and the test failed.
 
 ## 0.15.0 - 2027-01-02
 
