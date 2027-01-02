@@ -19,7 +19,7 @@ const definition = defineWorkflow('test.loser-ended', async (ctx) => {
     .cancellationScope(async (scope) => {
       const race = ctx.race({ slow: ctx.activity(slow), limit: ctx.sleep(1) });
       scope.cancel('enough');
-      seen.push(String((await race).key));
+      seen.push(String((await ctx.cancellationShield(() => race)).key));
       race.cancelLosers().ignore();
       seen.push(await ctx.localActivity(meanwhile));
       await scope.sleep(600);

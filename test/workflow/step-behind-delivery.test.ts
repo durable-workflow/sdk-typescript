@@ -22,22 +22,21 @@ describe('a step starts in a scope whose cancellation was delivered just before'
           const note = async (name: string, step: PromiseLike<unknown>): Promise<void> => {
             seen.push(`${name} ${String(await Promise.resolve(step).catch((error: Error) => error.name))}`);
           };
-          await ctx
-            .cancellationScope(async (outer) => {
-              outer.activity(work, 'left').ignore();
-              await outer.sleep(1);
-              outer.cancel('enough');
-              await outer.cancellationScope(async (inner) => note('kept', inner.activity(work, 'kept')), { shieldParent: true });
-              await note(
-                'behind',
-                what === 'a step'
-                  ? outer.activity(work, 'behind')
-                  : what === 'a group'
-                    ? outer.all([outer.activity(work, 'behind'), outer.activity(work, 'behind')])
-                    : outer.cancellationScope(async (inner) => inner.activity(work, 'behind')),
-              );
-            })
-            .catch(() => undefined);
+          const outer = await ctx.cancellationScope(async (scope) => {
+            scope.activity(work, 'left').ignore();
+            return scope;
+          });
+          await ctx.sleep(1);
+          outer.cancel('enough');
+          await note('kept', ctx.activity(work, 'kept'));
+          await note(
+            'behind',
+            what === 'a step'
+              ? outer.activity(work, 'behind')
+              : what === 'a group'
+                ? outer.all([outer.activity(work, 'behind'), outer.activity(work, 'behind')])
+                : outer.cancellationScope(async (inner) => inner.activity(work, 'behind')),
+          );
           await note('after', ctx.activity(work, 'after'));
           return seen.join(', ');
         });

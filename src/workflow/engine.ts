@@ -37,7 +37,7 @@ import { phpTrim } from '../php-trim.ts';
 import { decodeArguments, fromEnvelope, toEnvelope } from '../transport/payload.ts';
 import { type ChangedArguments, changedStep, changedValues, compareArguments } from './argument-comparison.ts';
 import { instant, later, outcomeInstant } from './clock.ts';
-import { abandon, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onReceived, onText, passedSince, settle, turnAway, watch } from './durable-promise.ts';
+import { abandon, awaitedSince, type CallSite, callSite, consumed, DurablePromise, inspect, lineOf, listen, misuse, onLateRead, onlyAwaitedSince, onReceived, onText, onTurn, passedSince, settle, turnAway, turnAwaySince, watch } from './durable-promise.ts';
 import {
   ActivityFailure,
   type CancellationRequest,
@@ -199,6 +199,8 @@ interface Boundary {
   readonly operation_sequence_span: number;
   readonly op: OpState | null;
   readonly combinator: CombinatorState | null;
+  /** Whether the step belongs to no scope that the cancellation reaches: only the wait for it ends. */
+  readonly outside?: boolean;
 }
 
 /** The place of the run's delivery where a scope's error leaves the outermost scope. */
@@ -220,6 +222,8 @@ interface ScopeState {
   shieldParent: boolean;
   /** Its place in the order in which this run opened scopes and began shields. */
   openedAt: number;
+  /** When its body began, on the clock of the promises: a later await of a step from outside is one of the body. */
+  begunAt: number;
   /** Whether workflow code has called `cancel()` on it. */
   cancelCalled: boolean;
   readonly controller: AbortController;
@@ -1557,6 +1561,8 @@ class RunCore {
   readonly #givenToWait = new Set<number>();
   /** The messages applied before the history cursor reached them. */
   readonly #appliedAhead = new Set<number>();
+  /** Outcomes that history has before a delivery at the same wait, and that only a later await gets. */
+  readonly #afterDelivery: HistoryEvent[] = [];
   /** Local activities by sequence, until history's terminal event for them is applied. */
   #locals = new Map<number, { promise: DurablePromise<unknown>; activityType: string; label: string; acknowledged: boolean }>();
   /** What to say if text that was made from a step's promise is sent. */
@@ -1804,7 +1810,11 @@ class RunCore {
           continue;
         }
         if (this.#endedUnseen(event)) {
-          this.#leaveUndecided(event);
+          if (this.#endsOutside(event)) {
+            this.#afterDelivery.push(event);
+          } else {
+            this.#leaveUndecided(event);
+          }
           continue;
         }
         await this.#chaosHops();
@@ -3176,6 +3186,9 @@ class RunCore {
     scope.handle = handle as DurablePromise<unknown>;
     this.#slots.push({ type: 'scope', scope });
     const context = new ScopeContext(this, scope);
+    onTurn((at) => {
+      scope.begunAt = at;
+    });
     let result: unknown;
     try {
       result = body(context);
@@ -3211,6 +3224,7 @@ class RunCore {
       parent,
       shieldParent,
       openedAt: ++this.#opened,
+      begunAt: Number.POSITIVE_INFINITY,
       controller: new AbortController(),
       handle: null,
       ops: new Set(),
@@ -5860,6 +5874,7 @@ class RunCore {
   #boundary(scope: ScopeState, descend: boolean, awaited = true): Boundary | null {
     let best: Boundary | null = null;
     let order = Number.POSITIVE_INFINITY;
+    const shielded = awaited ? this.#shieldedSince(scope) : Number.POSITIVE_INFINITY;
     const consider = (at: number, boundary: Boundary): void => {
       if (at < order) {
         order = at;
@@ -5868,14 +5883,14 @@ class RunCore {
     };
     const visit = (current: ScopeState): void => {
       for (const op of current.ops) {
-        const boundary = op.condition?.done === true || op.passedOn === true ? null : opBoundary(op, awaited);
+        const boundary = op.condition?.done === true || op.passedOn === true || onlyAwaitedSince(op.promise, shielded) ? null : opBoundary(op, awaited);
         if (boundary !== null) {
           consider(op.seq as number, boundary);
         }
       }
       for (const combinator of current.combinators) {
         // A race that began with a true condition has ended with it.
-        const boundary = combinator.alone?.condition?.done === true ? null : combinatorBoundary(combinator, awaited);
+        const boundary = combinator.alone?.condition?.done === true || onlyAwaitedSince(combinator.handle, shielded) ? null : combinatorBoundary(combinator, awaited);
         if (boundary !== null) {
           consider(combinator.base as number, boundary);
         }
@@ -5890,6 +5905,15 @@ class RunCore {
     };
     visit(scope);
     return best;
+  }
+
+  /**
+   * Since when a scope in `scope` runs that is shielded from it: a later await
+   * is one of that scope's body, and the cancellation of `scope` doesn't
+   * interrupt it. Infinity if there is none.
+   */
+  #shieldedSince(scope: ScopeState): number {
+    return Math.min(...this.#scopes.filter((inner) => inner.shieldParent && inner !== scope && isInside(inner, scope) && isRunning(inner)).map(({ begunAt }) => begunAt));
   }
 
   #boundaryFields(boundary: Boundary, sequence: number): Pick<DeliverScopeStep, 'sequence' | 'call_kind' | 'sequence_span' | 'operation_sequence' | 'operation_sequence_span'> {
@@ -5963,16 +5987,57 @@ class RunCore {
   /** Where the cancellation of `scope`, or of the run for the root scope, interrupts the workflow. Null if it isn't due or the workflow waits somewhere else. */
   #interrupted(scope: ScopeState): Boundary | null {
     const waits = scope.root ? this.#runCancellationWaits() : this.#scopeCancellationWaits(scope);
-    return waits ? this.#boundary(scope, !scope.root) : null;
+    return waits ? this.#waitIn(scope) : null;
+  }
+
+  /** Where the workflow waits in `scope`: for a step of it or, in its body, for one from outside. */
+  #waitIn(scope: ScopeState): Boundary | null {
+    return this.#boundary(scope, !scope.root) ?? this.#waitForOutside(scope);
+  }
+
+  /**
+   * The step from outside that the body of `scope` waits for. A scope in it
+   * that is shielded from it holds its cancellation back, and the run's own
+   * cancellation goes first if it's due at the same wait.
+   */
+  #waitForOutside(scope: ScopeState): Boundary | null {
+    if (!isRunning(scope) || this.#shieldedSince(scope) < Number.POSITIVE_INFINITY) {
+      return null;
+    }
+    if (this.#runCancellationWaits() && !this.#scopes.some((around) => around.shieldParent && isInside(scope, around) && isRunning(around))) {
+      return null;
+    }
+    for (const other of [this.rootScope, ...this.#scopes]) {
+      if (isInside(other, scope)) {
+        continue;
+      }
+      const own = [...other.ops].filter(({ promise }) => awaitedSince(promise, scope.begunAt)).map((op) => (op.condition?.done === true || op.passedOn === true ? null : opBoundary(op)));
+      const combined = [...other.combinators].filter((each) => awaitedSince(each.handle, scope.begunAt)).map((each) => (each.alone?.condition?.done === true ? null : combinatorBoundary(each)));
+      const found = [...own, ...combined].find((boundary) => boundary !== null);
+      if (found) {
+        return {
+          call_kind: 'selection_handle',
+          sequence: null,
+          sequence_span: 1,
+          operation_sequence: found.sequence ?? found.operation_sequence,
+          operation_sequence_span: found.sequence === null ? found.operation_sequence_span : found.sequence_span,
+          op: found.op,
+          combinator: found.combinator,
+          outside: true,
+        };
+      }
+    }
+    return null;
   }
 
   /**
    * A cancelled scope with steps that still run, while the workflow waits
    * somewhere else or for nothing in it. Its cancellation is delivered at the
    * first of these steps, so that the Server stops them. One whose steps all
-   * have the policy `abandon` has nothing to stop. Once the workflow has ended,
-   * only the steps count that outlive the run, but then also for a request that
-   * this task still has to send.
+   * have the policy `abandon` has nothing to stop. While a scope in it runs that
+   * is shielded from it, its steps go on: that one may still await them. Once
+   * the workflow has ended, only the steps count that outlive the run, but then
+   * also for a request that this task still has to send.
    */
   #leftRunning(): { scope: ScopeState; boundary: Boundary } | null {
     const ends = this.#completion !== null;
@@ -5980,7 +6045,7 @@ class RunCore {
       return null; // it ends with the next task
     }
     for (const scope of this.#scopes) {
-      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#boundary(scope, true) === null;
+      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#waitIn(scope) === null && this.#shieldedSince(scope) === Number.POSITIVE_INFINITY;
       const boundary = due && openOps(scope).some(ends ? outlivesRun : isStoppable) ? this.#boundary(scope, true, false) : null;
       if (boundary !== null) {
         return { scope, boundary };
@@ -6038,6 +6103,9 @@ class RunCore {
   #unsentBoundary(boundary: Boundary | null): UnsentBoundary | null {
     if (boundary === null) {
       return null;
+    }
+    if (boundary.outside) {
+      return { boundary, at: -1, before: 0 }; // the step is sent, also if the delivery comes first
     }
     const first = boundary.sequence ?? boundary.operation_sequence;
     const at = this.#outbox.findIndex((entry) => entry.sequence === first && entry.step.kind === 'command' && entry.auto !== true && entry.checkpointed !== true);
@@ -6159,6 +6227,14 @@ class RunCore {
     return (isOutsideOutcome(event) || 'parallel_group_cancellation' in event.payload) && this.#deliveries.some((delivery) => delivery.sequence > event.sequence && this.#endsNamed(delivery, event));
   }
 
+  /** Whether `event` ends a step from outside the scope whose cancellation arrives where the workflow waits for it. So a later await gets it. */
+  #endsOutside(event: HistoryEvent): boolean {
+    return this.#scopes.some((scope) => {
+      const boundary = this.#interrupted(scope);
+      return boundary?.outside === true && this.#ends(boundary, event);
+    });
+  }
+
   /**
    * Keeps a race open that `event` decided before the workflow gets the
    * cancellation there. A wait that lost it can still end before the delivery,
@@ -6259,7 +6335,7 @@ class RunCore {
   /** The wait that the recorded `delivery` names, if the workflow waits there now with that cancellation pending. */
   #recordedWait(delivery: HistoryEvent): UnsentBoundary | null {
     const scope = this.#deliveryAhead(delivery);
-    const waiting = scope === null || (scope.root && !this.#runCancellationWaits()) ? null : this.#unsentBoundary(this.#boundary(scope, !scope.root));
+    const waiting = scope === null || (scope.root && !this.#runCancellationWaits()) ? null : this.#unsentBoundary(this.#waitIn(scope));
     return waiting !== null && waiting.before === 0 && this.#boundaryMatches(delivery.payload, waiting.boundary, waiting.boundary.sequence ?? (delivery.payload['sequence'] as number)) ? waiting : null;
   }
 
@@ -6470,6 +6546,13 @@ class RunCore {
     }
     const goOn = (): void => {
       const cancelled = this.#withInner(scope);
+      const awaitedOutside = boundary.outside ? (boundary.combinator?.handle ?? boundary.op?.promise) : undefined;
+      if (awaitedOutside !== undefined) {
+        turnAwaySince(awaitedOutside, reason, scope.begunAt);
+        for (const event of this.#afterDelivery.splice(0)) {
+          this.#apply(event);
+        }
+      }
       for (const each of cancelled) {
         this.#cancelOpen(each, reason);
       }
@@ -7063,6 +7146,16 @@ function recordedBoundary(payload: Record<string, unknown>): Boundary {
 /** Whether `scope` is `outer`, or a scope in it that is cancelled with it. */
 function isWithin(scope: ScopeState, outer: ScopeState): boolean {
   return scope === outer || (!scope.shieldParent && scope.parent !== null && isWithin(scope.parent, outer));
+}
+
+/** Whether the body of `scope` still runs. */
+function isRunning({ handle }: ScopeState): boolean {
+  return handle !== null && !inspect(handle).settled;
+}
+
+/** Whether `scope` is `outer` or in it, shielded or not. */
+function isInside(scope: ScopeState, outer: ScopeState): boolean {
+  return scope === outer || (scope.parent !== null && isInside(scope.parent, outer));
 }
 
 /** The open steps of a scope and of the scopes in it that are cancelled with it. */
@@ -7659,6 +7752,12 @@ export class WorkflowContext {
    * If code in the scope catches the error and doesn't throw it again, the next
    * step outside the scope gets the run's cancellation. An error that names the
    * caught one as its `cause` counts as the same.
+   *
+   * `body` can await a step that was started outside. If the scope is cancelled,
+   * that `await` gives its cancellation and the step goes on. An `await` of the
+   * same step beside the scope gets the cancellation too, if it began after the
+   * scope opened. So await the step after the scope has ended. If both have to
+   * run side by side, call `step.then(...)` before you open the scope.
    */
   cancellationScope<T>(
     body: (scope: ScopeContext) => PromiseLike<T> | T,
