@@ -14,6 +14,9 @@ export const GOODBYE_TIMEOUT_MS = 5_000;
 /** The same after an outcome got lost: the Server doesn't answer, and the platform soon kills the process. */
 export const GOODBYE_AFTER_LOSS_MS = 2_000;
 
+/** The session has ended, which is no reason for a warning: it was closed, or its time is over. */
+const SESSION_OVER: ReadonlySet<string> = new Set(['session_not_active', 'session_not_found']);
+
 /** The worker sessions that this worker holds, and their leases. */
 export class SessionLeases {
   readonly #worker: WorkerContext;
@@ -36,7 +39,7 @@ export class SessionLeases {
       if (signal.aborted || this.#registration() === null) {
         return;
       }
-      for (const held of this.held.due(Date.now())) {
+      for (const held of this.held.due(performance.now())) {
         if (signal.aborted || this.#registration() === null) {
           return;
         }
@@ -50,7 +53,7 @@ export class SessionLeases {
     if (registration === null) {
       return;
     }
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const timeout = new AbortController();
     const budgetMs = Math.max(1_000, Math.floor((held.leaseSeconds * 1_000) / 4));
     const onStop = (): void => {
@@ -93,7 +96,9 @@ export class SessionLeases {
       }
       if (error instanceof ServerError && error.status >= 400 && error.status < 500 && error.status !== 429 && !tokenRefused(error)) {
         this.held.drop(held);
-        this.#worker.logger.warn?.('worker no longer holds worker session', { workerId: this.#worker.workerId, sessionId: held.id, status: error.status, reason: error.reason });
+        if (!SESSION_OVER.has(error.reason ?? '')) {
+          this.#worker.logger.warn?.('worker no longer holds worker session', { workerId: this.#worker.workerId, sessionId: held.id, status: error.status, reason: error.reason });
+        }
         return;
       }
       this.#worker.logger.warn?.('worker session renewal failed', { workerId: this.#worker.workerId, sessionId: held.id, error: String(error) });

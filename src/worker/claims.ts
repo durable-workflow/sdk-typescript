@@ -16,18 +16,6 @@ const STOPPING_REQUEST_TIMEOUT_MS = 10_000;
 /** The longest pause between two of those requests while the worker stops. */
 const STOPPING_PAUSE_MS = 1_000;
 
-/**
- * When a lease ends, on this process's monotonic clock: the time left between
- * two times of the Server's clock, counted from when the request was sent.
- * Null when the answer names no usable expiry.
- */
-export function leaseEnd(sentAt: number, expires: unknown, serverTime: unknown): number | null {
-  const parse = (value: unknown): number => (typeof value === 'string' ? Date.parse(value) : Number.NaN);
-  const now = parse(serverTime);
-  const left = parse(expires) - (Number.isFinite(now) ? now : Date.now());
-  return Number.isFinite(left) && left > 0 ? sentAt + left : null;
-}
-
 /** Settles as `request` does, but rejects when `signal` aborts, also if the request takes no notice of it. */
 async function unlessAborted<T>(operation: string, request: Promise<T>, signal: AbortSignal): Promise<T> {
   const ended = Promise.withResolvers<never>();
@@ -56,16 +44,28 @@ interface ClaimHost {
 /** The leases of the worker's tasks. */
 export class Claims {
   readonly #host: ClaimHost;
-  /** When each claimed task's lease ends, on the monotonic clock; heartbeats move it. */
-  readonly #leases = new WeakMap<object, number>();
+  /** Each claimed task's lease, on the monotonic clock: from when it counts and how long it lasts. Heartbeats renew it. */
+  readonly #leases = new WeakMap<object, { readonly from: number; readonly length: number }>();
 
   constructor(host: ClaimHost) {
     this.#host = host;
   }
 
-  hold(task: object, ends: number | null): void {
-    if (ends !== null) {
-      this.#leases.set(task, ends);
+  /**
+   * Takes the lease in the answer to a request that was sent at `sentAt`. Its
+   * length is the difference to the Server's time in the same answer: Servers
+   * behind one address have clocks of their own, and so has this machine. If
+   * the answer doesn't name that time, the lease is as long as the last one.
+   * An answer that a later request has overtaken changes nothing.
+   */
+  hold(task: object, sentAt: number, expires: unknown, serverTime: unknown): void {
+    const held = this.#leases.get(task);
+    if (typeof expires !== 'string' || sentAt < (held?.from ?? sentAt)) {
+      return;
+    }
+    const length = typeof serverTime === 'string' ? Date.parse(expires) - Date.parse(serverTime) : held?.length;
+    if (length !== undefined && length > 0) {
+      this.#leases.set(task, { from: sentAt, length });
     }
   }
 
@@ -76,18 +76,19 @@ export class Claims {
    * because the Server refuses it.
    */
   leased<T extends { lease_expires_at?: string | null }>(task: T, receivedAt: number, answer: Record<string, unknown>): T {
-    this.hold(task, leaseEnd(receivedAt, task.lease_expires_at, answer['server_time']));
+    this.hold(task, receivedAt, task.lease_expires_at, answer['server_time']);
     return task;
   }
 
   /** When the lease of `task` ends, or undefined if the Server named no time. */
   lease(task: object): number | undefined {
-    return this.#leases.get(task);
+    const held = this.#leases.get(task);
+    return held === undefined ? undefined : held.from + held.length;
   }
 
   /** Until when requests about a claimed task are repeated. */
   ends(task: object): number {
-    return this.#leases.get(task) ?? performance.now() + UNKNOWN_LEASE_MS;
+    return this.lease(task) ?? performance.now() + UNKNOWN_LEASE_MS;
   }
 
   /**
