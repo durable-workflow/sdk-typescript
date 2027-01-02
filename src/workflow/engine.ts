@@ -297,6 +297,8 @@ interface ConditionState {
   /** Whether it was true when the workflow reached it or its race began. It is not evaluated again. */
   held: boolean;
   done: boolean;
+  /** Whether it was true when history reached its time limit. Null before that. */
+  atLimit: boolean | null;
 }
 
 type HandlerFunction = (...args: unknown[]) => unknown;
@@ -1788,6 +1790,9 @@ class RunCore {
         await this.#settleTurn();
         continue;
       }
+      if (step === 'next' && next !== undefined) {
+        this.#judgeAtLimit(next);
+      }
       if (step === 'next' && next !== undefined && (isArrival(next) || this.#goesOnAfter(next)) && (await this.#applyArrivals())) {
         continue;
       }
@@ -1921,11 +1926,29 @@ class RunCore {
         if (!this.#appliedAhead.has(event.sequence) && !this.#takenByWait(event)) {
           return event;
         }
-      } else if (this.#recordedByTask(event)) {
+      } else if (this.#recordedByTask(event) || this.#limitOf(event)?.atLimit === null) {
         return undefined;
       }
     }
     return undefined;
+  }
+
+  /** The open condition whose time limit `event` is. */
+  #limitOf(event: HistoryEvent): ConditionState | null {
+    const { sequence } = event.payload;
+    const condition = event.event_type === 'TimerFired' && typeof sequence === 'number' ? this.#ops.get(sequence)?.condition : null;
+    return condition?.done === false ? condition : null;
+  }
+
+  /**
+   * At its time limit, a condition is true if what history has before that made it true: a step or a message. The
+   * messages after it don't count, but the workflow sees them before it goes on, as always.
+   */
+  #judgeAtLimit(event: HistoryEvent): void {
+    const condition = this.#limitOf(event);
+    if (condition !== null) {
+      condition.atLimit ??= condition.held || predicateHolds(condition);
+    }
   }
 
   /** Applies the messages of a task, before the workflow goes on. Returns whether there were any. */
@@ -3501,7 +3524,7 @@ class RunCore {
     const promise = this.createOp(scope, null, 'condition', fields, label, existing);
     const op = this.#opsByPromise.get(promise);
     if (op !== undefined) {
-      op.condition = { key, predicate, options, held, done: false };
+      op.condition = { key, predicate, options, held, done: false, atLimit: null };
       this.#messageWaits.add(op);
     }
     return promise;
@@ -3892,7 +3915,8 @@ class RunCore {
       return;
     }
     if (event.event_type === 'TimerFired' && !condition.done) {
-      this.#endCondition(op, false, outcomeInstant(event));
+      this.#judgeAtLimit(event);
+      this.#endCondition(op, condition.atLimit === true, outcomeInstant(event));
     }
   }
 
