@@ -437,11 +437,11 @@ export class Worker {
    */
   async #work(stop: AbortController): Promise<unknown> {
     const failures: unknown[] = [];
-    const loops = [this.#registrar.heartbeatLoop(stop.signal), ...this.#queues().map((queue) => this.#pollLoop(queue, stop.signal))];
-    // Activities still run while the worker drains, so their sessions'
-    // leases are renewed until the last one has finished.
+    const loops = this.#queues().map((queue) => this.#pollLoop(queue, stop.signal));
+    // Tasks still run while the worker drains. So it reports to the Server
+    // and renews its sessions' leases until the last one has finished.
     const drained = new AbortController();
-    const renewals = this.#sessionLeases.renewUntil(drained.signal);
+    const upkeep = [this.#registrar.heartbeatLoop(stop.signal, drained.signal), this.#sessionLeases.renewUntil(drained.signal)];
     await Promise.all(
       loops.map((loop) =>
         loop.catch((error: unknown) => {
@@ -451,7 +451,7 @@ export class Worker {
       ),
     );
     drained.abort();
-    await renewals;
+    await Promise.all(upkeep);
     return failures[0];
   }
 

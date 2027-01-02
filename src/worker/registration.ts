@@ -356,7 +356,7 @@ export class Registrar {
   async #confirm(signal: AbortSignal, token: string): Promise<void> {
     if (++this.#confirmedStalePolls <= MAX_CONFIRMED_STALE_POLLS) {
       try {
-        await this.#sendHeartbeat(signal, token);
+        await this.#sendHeartbeat(signal, token, false);
         return;
       } catch (error) {
         if (signal.aborted || retryable(error) || tokenRefused(error)) {
@@ -473,21 +473,29 @@ export class Registrar {
     }
   }
 
-  async heartbeatLoop(signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
-      await sleep((this.current?.heartbeatIntervalSeconds ?? 10) * 1000, signal);
-      if (signal.aborted || this.current === null) {
+  /**
+   * Reports that the worker is alive until `drained` aborts. Without it, the
+   * Server takes a stopping worker for dead after 30 seconds and gives its
+   * tasks to others while it still runs them.
+   */
+  async heartbeatLoop(stop: AbortSignal, drained: AbortSignal): Promise<void> {
+    while (!drained.aborted) {
+      await sleep((this.current?.heartbeatIntervalSeconds ?? 10) * 1000, drained);
+      if (drained.aborted || this.current === null) {
         return;
       }
       const token = this.current.registrationToken;
       try {
-        await this.#sendHeartbeat(signal, token);
+        await this.#sendHeartbeat(drained, token, stop.aborted);
       } catch (error) {
-        if (signal.aborted) {
+        if (drained.aborted) {
           return;
         }
         if (registrationLost(error)) {
-          await this.reregister(signal, token).catch((cause: unknown) => {
+          if (stop.aborted) {
+            return;
+          }
+          await this.reregister(stop, token).catch((cause: unknown) => {
             this.#worker.logger.error?.('worker registration failed', { error: String(cause) });
           });
         } else {
@@ -497,7 +505,7 @@ export class Registrar {
     }
   }
 
-  async #sendHeartbeat(signal: AbortSignal, token: string): Promise<void> {
+  async #sendHeartbeat(signal: AbortSignal, token: string, stopping: boolean): Promise<void> {
     const body: Record<string, unknown> = {
       worker_id: this.#worker.workerId,
       registration_token: token,
@@ -505,7 +513,10 @@ export class Registrar {
       task_queues: [this.#worker.taskQueue],
       active_slots: this.#parts.workflowTasks.active + this.#parts.activityTasks.active,
     };
-    body['available_worker_session_slots'] = this.#parts.sessionLeases.held.availableSlots();
+    body['available_worker_session_slots'] = stopping ? 0 : this.#parts.sessionLeases.held.availableSlots();
+    if (stopping) {
+      body['task_slots'] = { workflow_available: 0, activity_available: 0, session_available: 0 };
+    }
     try {
       await this.#worker.transport.request('worker heartbeat', '/worker/heartbeat', { plane: 'worker', body, signal, timeoutMs: HEARTBEAT_TIMEOUT_MS });
     } catch (error) {

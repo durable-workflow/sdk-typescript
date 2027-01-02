@@ -78,6 +78,35 @@ const polls = (server: FakeServer): number => POLLS.reduce((sum, poll) => sum + 
 const signedOff = (server: FakeServer): boolean => server.calls('/deregister').length > 0;
 
 describe('A worker that stops while it runs an activity', () => {
+  test('reports that it is alive and takes no new work until the activity has ended, and then signs off', async () => {
+    const { server, stop, finish, done } = await working();
+    stop();
+    const before = server.calls('/worker/heartbeat').length;
+    const after = (await server.until('/worker/heartbeat', before + 2, 5_000)).slice(before);
+    for (const { body } of after) {
+      assert.deepEqual(body['task_slots'], { workflow_available: 0, activity_available: 0, session_available: 0 });
+      assert.equal(body['available_worker_session_slots'], 0);
+    }
+    assert.equal(signedOff(server), false);
+    finish();
+    await done;
+    const sent = server.calls('/worker/heartbeat').length;
+    assert.equal(signedOff(server), true);
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    assert.equal(server.calls('/worker/heartbeat').length, sent, 'and nothing after it');
+  });
+
+  test('does not register again when the Server no longer knows it', async () => {
+    const { server, stop, finish, done } = await working();
+    stop();
+    server.handlers.set('/worker/heartbeat', () => ({ status: 404, body: { reason: 'worker_not_registered' } }));
+    await server.until('/worker/heartbeat', server.calls('/worker/heartbeat').length + 1, 5_000);
+    finish();
+    await done;
+    assert.equal(server.calls('/worker/register').length, 1);
+    assert.equal(server.calls('/at-long/complete').length, 1);
+  });
+
   const tasks: Array<[name: string, give: (server: FakeServer) => void, answer: string]> = [
     ['a workflow task', (server) => server.workflowTasks.push(workflowTask({ run: 'one', type: 'test.flow', events: [['WorkflowStarted', {}]] })), '/wt-one-1/complete'],
     ['a query', (server) => server.queryTasks.push({ ...run, query_task_id: 'qt-1', query_task_attempt: 1, query_name: 'state', query_arguments: encodeArguments([]) }), '/qt-1/complete'],
