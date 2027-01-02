@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A slow Server no longer holds up the end of a local activity.** While the worker waited for the answer to a lease
+  renewal, it noticed neither that a local activity had ended nor that its time limit was over. It also renewed the lease
+  once more before it reported the end. If the worker stopped meanwhile, the result was lost and the activity ran again.
+  Now the worker reports the end at once.
 - **A short outage of the Server no longer ends an activity that sends few heartbeats.** If a heartbeat got no answer,
   it was lost, and only the next one could count. An activity with a heartbeat every 6 seconds and a `heartbeatTimeout` of
   10 lost its attempt when the Server was away just as one was due. Now the worker sends the newest heartbeat again until the
