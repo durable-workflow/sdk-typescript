@@ -530,11 +530,11 @@ cases.push(
         scope = inner;
         void inner.activity(slow).ignore();
         void inner.child(waitingChild).ignore();
-        await ctx.sleep(3);
-        if (by === 'the workflow') {
-          inner.cancel('enough');
-        }
       });
+      await ctx.sleep(3);
+      if (by === 'the workflow') {
+        scope?.cancel('enough');
+      }
       await ctx.sleep(3);
       return await ctx.activity(greet, 'after');
     }, { signals: [go] }),

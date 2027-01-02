@@ -45,7 +45,7 @@ export class ExternalStorage {
 
   info(): Record<string, unknown> {
     return {
-      version: '3.84.0',
+      version: '3.85.0',
       limits: { max_payload_bytes: this.maxPayloadBytes, max_workflow_task_completion_bytes: 32 * 1024 * 1024 },
       namespace: {
         name: this.namespace,

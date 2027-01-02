@@ -1,7 +1,8 @@
 // A workflow opens a scope in a cancelled scope, and a step of the cancelled
 // scope ends before the next task. That task delivers the cancellation at the
 // step first. The Server opens no scope in one whose cancellation was
-// delivered, so the new scope and what is in it are never sent.
+// delivered, so the new scope and what is in it are never sent. One with
+// `shieldParent` holds the cancellation back and gets the step's own end.
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
@@ -16,7 +17,7 @@ describe('a scope opens in a cancelled scope whose step has just ended', () => {
   for (const mode of ['warm', 'cold'] as const) {
     for (const [name, shieldParent, expected] of [
       ['a plain scope is cancelled too', false, 'step CancelledError, inner CancelledError, behind CancelledError'],
-      ['one with shieldParent opens outside', true, 'step CancelledError, inner done, behind CancelledError'],
+      ['one with shieldParent opens outside', true, 'step done, inner done, behind CancelledError'],
     ] as const) {
       test(`${name} (${mode})`, async () => {
         const definition = defineWorkflow('test.scope-in-delivered', async (ctx) => {

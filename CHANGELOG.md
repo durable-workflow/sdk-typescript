@@ -21,6 +21,15 @@
   workflow waited for did that. If the cleanup awaited another one that was still running, it got that step's result, or
   waited for it as long as it took. Now it gets the cancellation at once, as in a cancelled scope. The step itself goes
   on, and a step that had already ended keeps its end.
+- **A cancelled scope no longer waits for a step from outside.** If a workflow started a step, opened a scope and awaited
+  the step in it, it got the scope's cancellation only when the step had ended. Now it arrives at once, at that `await`.
+  The step goes on, and a later `await` outside the scope, or in a shield in its cleanup, gives the step's own end. An
+  `await` of the same step beside the scope gets the cancellation too, if it began after the scope opened. So await the
+  step after the scope has ended or, if both have to run side by side, call `step.then(...)` before you open the scope.
+- **A scope with `shieldParent` holds the cancellation back also while it awaits a step from outside.** If the run, or the
+  scope around it, was cancelled then, the cancellation came inside the shielded scope and stopped the step, so a cleanup
+  there broke off. Now the cancellation arrives after the shielded scope. Until then the steps around it go on, and the
+  `await` gives the step's own end.
 - **A run no longer stands still if its worker stops in a local activity behind a race that was decided at once.** If a
   race's condition is already true, the race starts nothing else. In front of a local activity, the worker had only the
   opening of that wait recorded, and its end later. If the worker stopped in between, the next one started the other steps
