@@ -5444,7 +5444,12 @@ class RunCore {
     return null;
   }
 
-  /** Workflow code awaits a member that lost its race and never started, or a wait that lost: it starts now, as a call of its own. */
+  /**
+   * Workflow code awaits a member that lost its race and never started, or a
+   * wait that lost: it starts now, as a call of its own. A step belongs to the
+   * scope it was written in, so once that is cancelled, it gets the
+   * cancellation instead, also where the code awaits it in a shield.
+   */
   #startLoser(op: OpState): void {
     watch(op.promise, null);
     if (inspect(op.promise).settled || this.halted) {
@@ -5453,6 +5458,10 @@ class RunCore {
     op.replaced = true;
     op.scope.ops.delete(op);
     this.#messageWaits.delete(op);
+    if (this.#delivered(op.scope)) {
+      settle(op.promise, false, this.#notStartedError(op.label, op.scope));
+      return;
+    }
     guarded(
       this,
       op.label,

@@ -12,6 +12,11 @@
 - **A local activity that blocks the event loop past its time limit has timed out.** It holds up the timer of its own
   limit, so the worker saw first that it had returned, and recorded its result or its error. Now the time at which it
   returned decides, and a timeout gets its next attempt as always.
+- **A cancelled run no longer waits for the loser of a race from a cancelled scope.** If a race is decided at once, its
+  other member never starts, and a condition that loses is no longer waited for. After the scope's cancellation, an
+  `await` of that member in `ctx.cancellationShield()` started it all the same, or waited for the condition anew. The
+  shield then held back the run's cancellation, so a run whose condition never came true didn't end. Now the `await`
+  gives the scope's cancellation, as it does outside a shield. A new step in the shield still starts (#382).
 
 ## 0.15.0 - 2027-01-02
 
