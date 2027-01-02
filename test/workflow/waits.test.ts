@@ -408,6 +408,45 @@ describe('refused wait shapes', () => {
       assert.ok(history.events.some(({ event_type: type, payload }) => type === 'CancellationScopeDelivered' && payload['call_kind'] === 'child' && payload['sequence'] === 2), JSON.stringify(history.events));
     });
   });
+
+  for (const [what, members] of [
+    ['a child that never started', (ctx: WorkflowContext) => ({ work: ctx.child(child), go: ctx.condition('ready', () => true) })],
+    ['a group that never started', (ctx: WorkflowContext) => ({ work: ctx.all([(m) => m.child(child), (m) => m.child(child)]), go: ctx.condition('ready', () => true) })],
+    ['a timer that never started', (ctx: WorkflowContext) => ({ work: ctx.sleep(5), go: ctx.condition('ready', () => true) })],
+    ['a condition', (ctx: WorkflowContext) => ({ work: ctx.condition('never', () => false), go: ctx.sleep(1) })],
+    ['a condition that came true later', (ctx: WorkflowContext) => {
+      let asked = 0;
+      return { work: ctx.condition('later', () => ++asked > 1_000), go: ctx.sleep(1) };
+    }],
+    ['a signal', (ctx: WorkflowContext) => ({ work: ctx.waitForSignal(second), go: ctx.waitForSignal(first) })],
+  ] as [string, (ctx: WorkflowContext) => { work: PromiseLike<unknown>; go: PromiseLike<unknown> }][]) {
+    for (const place of ['', ' in a shield'] as const) {
+      test(`the loser of a race in a cancelled scope, ${what}, gives the cancellation at each await${place}`, async () => {
+        const definition = workflow(async (ctx) => {
+          let lost: PromiseLike<unknown> | undefined;
+          const ends: string[] = [];
+          const ask = async (run: () => PromiseLike<unknown>): Promise<unknown> => ends.push(await Promise.resolve(run()).then(String, (error: Error) => error.name));
+          await ask(() => ctx.cancellationScope(async (scope) => {
+            const pair = members(scope);
+            lost = pair.work;
+            await scope.race(pair as never);
+            scope.cancel('not needed');
+            await scope.activity(a);
+          }));
+          const again = async (): Promise<void> => {
+            await ask(() => lost as PromiseLike<unknown>);
+            await ask(() => lost as PromiseLike<unknown>);
+          };
+          await (place === '' ? again() : ctx.cancellationShield(again));
+          return ends;
+        });
+        const decide = (h: History): unknown => (what === 'a signal' ? h.signal('test.first', ['now']) : what.startsWith('a condition') ? h.fire(3).resolve(3) : undefined);
+        await both(definition, [decide, () => undefined], (results) => {
+          assert.deepEqual(value(results.at(-1)), ['CancelledError', 'CancelledError', 'CancelledError'], JSON.stringify(results.at(-1)));
+        });
+      });
+    }
+  }
 });
 
 describe('a child group as a selection member', () => {
