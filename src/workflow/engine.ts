@@ -240,10 +240,12 @@ interface ScopeState {
   requestId: string | null;
   accepted: boolean;
   delivered: boolean;
-  /** Where its cancellation was delivered while a step of it still had to stop, and the workflow waited elsewhere. */
-  owed: Boundary | null;
-  /** What the workflow hears once the Server has recorded that those steps have stopped; null if it doesn't wait for that. */
-  hears: (() => void)[] | null;
+  /**
+   * Set while a step of the cancelled scope still has to stop and the workflow
+   * waited elsewhere: where the cancellation is delivered, and what the
+   * workflow hears once the Server has recorded that the steps have stopped.
+   */
+  stopping: { readonly at: Boundary; readonly hears: (() => void)[] } | null;
 }
 
 interface OpState {
@@ -1780,12 +1782,11 @@ class RunCore {
 
   /** Asks for the deliveries that still waited for a step to stop. Returns whether one is recorded now, so that the workflow goes on from it. */
   async #haveStopped(): Promise<boolean> {
-    const owed = this.#scopes.filter((scope) => scope.owed !== null);
-    if (owed.length === 0 || this.#routes === undefined || this.#halt !== null || this.#poisoned() || this.#disposed) {
+    const stopping = this.#scopes.filter((scope) => scope.stopping !== null).length;
+    if (stopping === 0 || this.#routes === undefined || this.#halt !== null || this.#poisoned() || this.#disposed) {
       return false;
     }
-    await this.#deliverOwed();
-    if (owed.some((scope) => scope.owed === null)) {
+    if ((await this.#deliverStopping()) < stopping) {
       await this.#readRecorded();
       return true;
     }
@@ -2742,7 +2743,7 @@ class RunCore {
   /** The cancelled scope, `scope` or one around it, in which a step still has to stop. The workflow hears of the cancellation after that. */
   #stopping(scope: ScopeState): ScopeState | null {
     for (let current: ScopeState | null = scope; current !== null; current = current.shieldParent ? null : current.parent) {
-      if (current.hears !== null) {
+      if (current.stopping !== null) {
         return current;
       }
     }
@@ -2751,8 +2752,8 @@ class RunCore {
 
   /** Lets the workflow hear of the cancellation of `scope`: now, or once its steps have stopped. */
   #hear(scope: ScopeState, end: () => void): void {
-    const stopping = this.#stopping(scope);
-    if (stopping?.hears) {
+    const stopping = this.#stopping(scope)?.stopping;
+    if (stopping) {
       stopping.hears.push(end);
     } else {
       end();
@@ -3316,8 +3317,7 @@ class RunCore {
       requestId: null,
       accepted: false,
       delivered: false,
-      owed: null,
-      hears: null,
+      stopping: null,
     };
     if (parent !== null) {
       parent.children.add(scope);
@@ -6159,7 +6159,7 @@ class RunCore {
       return 'recorded';
     }
     const { scope, boundary } = left;
-    if (!this.#scopePending(scope) || (await this.#deliverOwed((inner) => inner !== scope && isWithin(inner, scope)))) {
+    if (!this.#scopePending(scope) || (await this.#deliverStopping((inner) => inner !== scope && isWithin(inner, scope))) > 0) {
       return 'none';
     }
     // The workflow goes on also if a step takes its time to stop.
@@ -6171,13 +6171,12 @@ class RunCore {
   /** The steps of the scope `id` have stopped, so the workflow hears of its cancellation. */
   #stopped(id: string): void {
     const scope = this.#scopes.find((each) => each.id === id);
-    const ends = scope?.hears ?? [];
-    if (scope !== undefined) {
-      scope.hears = null;
-      scope.owed = null;
-    }
-    for (const end of ends) {
-      end();
+    if (scope?.stopping) {
+      const { hears } = scope.stopping;
+      scope.stopping = null;
+      for (const end of hears) {
+        end();
+      }
     }
   }
 
@@ -6185,22 +6184,16 @@ class RunCore {
     return this.#index.all('CancellationScopeDelivered', id as string).some(({ payload }) => payload['request_id'] === requestId);
   }
 
-  /**
-   * Asks again for the deliveries that waited for a step to stop, and returns
-   * whether one still does.
-   */
-  async #deliverOwed(only: (scope: ScopeState) => boolean = () => true): Promise<boolean> {
+  /** Asks again for the deliveries that waited for a step to stop, and returns how many still do. */
+  async #deliverStopping(only: (scope: ScopeState) => boolean = () => true): Promise<number> {
+    let waiting = 0;
     // The scopes in a scope come behind it, and go first.
     for (const scope of this.#scopes.toReversed().filter(only)) {
-      const { owed } = scope;
-      if (owed !== null) {
-        scope.owed = null;
-        if (!this.#deliveryRecorded(scope) && !(await this.#askForDelivery(scope, owed)).delivered) {
-          scope.owed = owed;
-        }
+      if (scope.stopping !== null && !this.#deliveryRecorded(scope) && !(await this.#askForDelivery(scope, scope.stopping.at)).delivered) {
+        waiting++;
       }
     }
-    return this.#scopes.some((scope) => scope.owed !== null && only(scope));
+    return waiting;
   }
 
   /**
@@ -6509,8 +6502,7 @@ class RunCore {
     const recorded = (sequence as number) <= this.#authored && !this.#outbox.some((entry) => entry.sequence === sequence);
     if (scope !== null && !scope.root && recorded) {
       const boundary = recordedBoundary(event.payload);
-      scope.owed = held ? boundary : null; // a later task delivers again, until the Server records that all have stopped
-      scope.hears = [];
+      scope.stopping = { at: boundary, hears: [] }; // a later task delivers again, until the Server records that all have stopped
       this.#cancel(scope, boundary, event);
       return 'delivered';
     }
@@ -6552,7 +6544,7 @@ class RunCore {
           return 'recorded';
         }
         // The Server refuses this delivery while one to a scope still waits for a step to stop.
-        return (await this.#deliverOwed()) ? 'released' : await this.#deliver(this.rootScope, AT_EXIT);
+        return (await this.#deliverStopping()) > 0 ? 'released' : await this.#deliver(this.rootScope, AT_EXIT);
       }
       const { sequence, call_kind: kind } = recorded.payload;
       if (recorded.event_type !== 'CooperativeCancellationDelivered' || kind !== AT_EXIT.call_kind) {
@@ -6605,7 +6597,7 @@ class RunCore {
     if (scope.root) {
       return await deliverRunCancellation.call(this.#routes, { request_id: (this.#runRequest as RunRequest).requestId, ...at });
     }
-    if (await this.#deliverOwed((inner) => inner !== scope && isWithin(inner, scope))) {
+    if ((await this.#deliverStopping((inner) => inner !== scope && isWithin(inner, scope))) > 0) {
       return { delivered: false };
     }
     return await deliverScope.call(this.#routes, { scope_id: scope.id as string, request_id: scope.requestId as string, ...at });
