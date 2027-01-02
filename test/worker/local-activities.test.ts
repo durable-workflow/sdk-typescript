@@ -229,6 +229,73 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
+  // It holds up the timer of its own time limit, so that fires only after it has returned.
+  const block = (ms: number): void => {
+    const until = performance.now() + ms;
+    while (performance.now() < until);
+  };
+  for (const [name, limits, body, expected] of [
+    ['returns after its limit', { startToCloseTimeout: 1 }, () => block(1100), 'start_to_close'],
+    ['throws after its limit', { startToCloseTimeout: 1 }, () => { block(1100); throw new Error('too late'); }, 'start_to_close'],
+    ['returns after the limit of all attempts', { scheduleToCloseTimeout: 1 }, () => block(1100), 'schedule_to_close'],
+    ['sends no heartbeat in time', { heartbeatTimeout: 1 }, () => block(1100), 'heartbeat'],
+    ['sends its heartbeats in time', { heartbeatTimeout: 1 }, (beat: () => void) => { block(700); beat(); block(700); }, null],
+    ['returns within its limit', { startToCloseTimeout: 1 }, () => block(300), null],
+  ] as const) {
+    test(`a local activity that blocks the event loop and ${name} ${expected === null ? 'completes' : 'has timed out'}`, async () => {
+      const server = new FakeServer();
+      const definition = defineWorkflow('test.local.blocks', async (ctx) => {
+        try {
+          return await ctx.localActivity(withActivityOptions(charge, { ...limits, retryPolicy: { maxAttempts: 1 } }), 'order-1');
+        } catch (error) {
+          return error instanceof ActivityFailure ? error.timeoutKind : null;
+        }
+      });
+      const blocking = implementActivity(charge, async (ctx) => {
+        body(() => void ctx.heartbeat());
+        return 'charged';
+      });
+      await running(worker(server, { workflows: [definition], activities: [blocking] }), async () => {
+        server.workflowTasks.push(startTask('run-1', 'test.local.blocks'));
+        const [complete] = await server.until('/complete');
+        const [record, last] = commandsOf(complete?.body);
+        assert.equal(record?.['outcome'], expected === null ? 'completed' : 'timed_out');
+        assert.equal(record?.['timeout_kind'] ?? null, expected);
+        assert.deepEqual(last?.['result'], toEnvelope(expected ?? 'charged'));
+      });
+    });
+  }
+
+  // The worker's loop sees that the first one has returned only after the second one has blocked.
+  test('a local activity that returns in time completes, although another one then blocks the event loop past its limit', async () => {
+    const server = new FakeServer();
+    const definition = defineWorkflow<[string], string>('test.local.beside', async (ctx, order) =>
+      ctx.localActivity(withActivityOptions(charge, { startToCloseTimeout: 1, retryPolicy: { maxAttempts: 1 } }), order));
+    let started = 0;
+    let open = (): void => undefined;
+    const both = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const beside = implementActivity(charge, async (_ctx, order) => {
+      if (++started === 2) {
+        open();
+      }
+      await both;
+      if (order === 'slow') {
+        await undefined;
+        block(1100);
+      }
+      return order;
+    });
+    await running(worker(server, { workflows: [definition], activities: [beside] }), async () => {
+      server.workflowTasks.push(startTask('run-1', 'test.local.beside', ['quick']), startTask('run-2', 'test.local.beside', ['slow']));
+      const completes = await server.until('/complete', 2);
+      assert.deepEqual(completes.map(({ body }) => commandsOf(body)[0]?.['outcome']).sort(), ['completed', 'timed_out']);
+      const quick = completes.find(({ body }) => commandsOf(body)[0]?.['outcome'] === 'completed');
+      assert.deepEqual(commandsOf(quick?.body).at(-1)?.['result'], toEnvelope('quick'));
+    });
+  });
+
   test('an attempt past its start-to-close timeout is stopped and reported timed out', async () => {
     const server = new FakeServer();
     let reason: unknown;

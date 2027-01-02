@@ -9,6 +9,9 @@
   worker had the next workflow task, `ctx.condition()` gave `false`. Now history decides: if the step's end comes first,
   the workflow gets `true`. A signal that came in time already gave `true`. What comes after the limit still doesn't
   count.
+- **A local activity that blocks the event loop past its time limit has timed out.** It holds up the timer of its own
+  limit, so the worker saw first that it had returned, and recorded its result or its error. Now the time at which it
+  returned decides, and a timeout gets its next attempt as always.
 
 ## 0.15.0 - 2027-01-02
 
