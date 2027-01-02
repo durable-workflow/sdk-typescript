@@ -39,7 +39,7 @@ predecessor_image_index=sha256:6f57029626360f48dca98889061546c93b708ffc876591e73
 image=ghcr.io/durable-workflow/server@$image_index
 predecessor_image=ghcr.io/durable-workflow/server@$predecessor_image_index
 # The durable-workflow/.github commit that holds the predecessor's retained set.
-corpus_revision=f76d4ce0a94c8e97bc8537f7fb6d04b9b467ed13
+corpus_revision=07e95fb1da02516f81281e2ab623516eddc63b4f
 corpus="https://raw.githubusercontent.com/durable-workflow/.github/$corpus_revision/conformance/cross-release-replay"
 families=(single-activity signal-wait condition-timeout update-wait version-marker saga-compensation)
 reorder=reordered-activity-results
