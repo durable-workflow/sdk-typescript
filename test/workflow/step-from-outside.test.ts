@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineWorkflow, type DurablePromise, type WorkflowContext } from '../../src/index.ts';
-import { drive, type History } from './support.ts';
+import { drive, History } from './support.ts';
 
 const slow = defineActivity<[], string>('test.slow');
 const stop = defineSignal<[]>('test.stop');
@@ -136,6 +136,14 @@ for (const mode of ['warm', 'cold'] as const) {
         assert.deepEqual(last?.outcome === 'completed' ? last.result : results, expected);
       });
     }
+
+    test('the run is cancelled just before the delivery, and history fits afterwards', async () => {
+      const history = new History();
+      history.onDelivery = (scope) => void (scope !== null && history.requestRunCancellation());
+      const { results } = await drive(definition((ctx) => ctx.activity(slow), inCancelledScope), [(h) => h.signal('test.stop', []), () => undefined], undefined, mode, undefined, history);
+      const last = results.at(-1);
+      assert.deepEqual(last?.outcome === 'completed' ? last.result : last, ['CancelledError', 'CancelledError']);
+    });
 
     test('code beside the scope keeps its own await', async () => {
       const inside = async (ctx: WorkflowContext, wait: () => Promise<void>) => Promise.all([wait(), inCancelledScope(ctx, wait)]);
