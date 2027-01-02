@@ -298,10 +298,12 @@ SDKs share these rules.
 | Query answer, update validation | 10 seconds, because a caller is waiting. |
 | External payload read or upload | 30 seconds. |
 
-An activity's `ctx.heartbeat()` isn't sent again, because the next one follows. When
-it gets no answer, it resolves, the worker warns once per outage, and the activity
-goes on until the lease ends that the Server last confirmed. An answer that the claim
-is gone stops it at once.
+When an activity's `ctx.heartbeat()` gets no answer, it resolves, the worker warns once per
+outage, and the activity goes on until the lease ends that the Server last confirmed. In the
+background, the worker sends the newest heartbeat again with its details, at least every second unless
+the Server asks for a longer pause, until it has an answer or the activity sends a newer one. Otherwise
+an activity that sends one every 15 seconds with a `heartbeatTimeout` of 20 would lose its attempt because of
+one lost request. An answer that the claim is gone stops it at once.
 
 - **An answer that was lost:** the Server may have recorded the first copy.
   It answers a repeated workflow task completion with `already_completed`. A
@@ -320,7 +322,8 @@ is gone stops it at once.
 - **Polls** send a `poll_request_id` and keep it while a poll is repeated. If
   the answer with a task was lost, the Server gives the same poll the same
   task again. Otherwise the task would wait until its lease ends.
-- **Time limits:** 10 seconds for a heartbeat, 30 for other requests, and the
+- **Time limits:** 10 seconds for a heartbeat or a lease renewal, or half of the time that is left if that's
+  shorter, but at least 1 second. 30 seconds for other requests, and the
   Server's longest wait plus 15 seconds for a poll, so a connection that went
   silent can't hold the worker. A worker without `pollTimeoutSeconds` can't
   learn the Server's `DW_WORKER_POLL_TIMEOUT`, so it allows 75 seconds and then
@@ -341,8 +344,6 @@ is gone stops it at once.
     signal aborts with `lease_lost`.
   - The renewals end when the signal aborts, so also at the end of the shutdown
     grace period. No timer is left that could keep the process alive.
-- **Activity heartbeats** aren't repeated. `context.heartbeat()` rejects, and
-  the activity decides what to do, as in the Go and Python SDKs.
 - **Local activities** go on while the Server gives no answer to a lease
   renewal, until 1 second before the end of the lease that was confirmed last.
   One that blocks the event loop can outlast its lease. Its outcome stays in

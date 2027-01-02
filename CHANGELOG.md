@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A short outage of the Server no longer ends an activity that sends few heartbeats.** If a heartbeat got no answer,
+  it was lost, and only the next one could count. An activity with a heartbeat every 6 seconds and a `heartbeatTimeout` of
+  10 lost its attempt when the Server was away just as one was due. Now the worker sends the newest heartbeat again until the
+  Server answers it or the activity sends a newer one. `ctx.heartbeat()` itself doesn't wait for that.
 - **A worker that takes longer than 30 seconds to stop keeps its tasks.** Once its `signal` had aborted, it no longer told
   the Server that it's alive. After 30 seconds the Server took it for dead and gave its tasks to another worker: a local
   activity ran twice, and an activity in a worker session failed while it was still running. Now the worker reports until
