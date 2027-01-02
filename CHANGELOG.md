@@ -12,9 +12,6 @@
 - **A local activity that blocks the event loop past its time limit has timed out.** It holds up the timer of its own
   limit, so the worker saw first that it had returned, and recorded its result or its error. Now the time at which it
   returned decides, and a timeout gets its next attempt as always.
-- **Of two cancelled scopes around a step, the outer one's cancellation arrives.** If the worker asked for the outer
-  scope's cancellation in the same task in which it delivered the inner one, the workflow got the inner cancellation
-  first and the outer one after it. Now it gets the outer one, as if both had been requested a little earlier (#374).
 
 ## 0.15.0 - 2027-01-02
 
