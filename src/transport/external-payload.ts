@@ -11,7 +11,7 @@
 // entry stays portable to browsers and edge runtimes.
 
 import { HttpTransport, ServerError, TransportError } from './http.ts';
-
+import { Remembered } from './remembered.ts';
 
 const REFERENCE_SCHEMA = 'durable-workflow.v2.runtime-external-payload-reference.v1';
 const UPLOAD_SCHEMA = 'durable-workflow.v2.runtime-external-payload-upload.v1';
@@ -28,8 +28,6 @@ const SHA256_HEX = /^[0-9a-fA-F]{64}$/;
 const DISCOVERY_TIMEOUT_MS = 10_000;
 /** How long the uploads of a request may take together if it fits inline. A storage that hangs mustn't use up the lease of a workflow task. */
 const OPTIONAL_STORE_MS = 5_000;
-/** The SDK reuses the Server's storage policy for this long, as the Go, PHP and Rust SDKs do. */
-const POLICY_TTL_MS = 60_000;
 /** Native's ordinary request body limit when discovery names none. */
 const DEFAULT_REQUEST_BYTES = 2 * 1024 * 1024;
 /** Native's workflow-task completion body limit when discovery names none. */
@@ -223,8 +221,6 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
 
 /** What one discovery read says about external payloads. */
 export interface PayloadPolicy {
-  /** When it was read (ms since the epoch). */
-  readonly read: number;
   /** The largest payload stored by reference. */
   readonly maxBytes: number;
   /** The per-request transfer timeout. */
@@ -269,7 +265,7 @@ function positive(value: unknown): number | null {
 }
 
 /** Reads the external payload policy out of a `GET /api/cluster/info` answer for `namespace`. */
-export function payloadPolicy(info: Record<string, unknown>, namespace: string, read: number): PayloadPolicy {
+export function payloadPolicy(info: Record<string, unknown>, namespace: string): PayloadPolicy {
   const limits = record(info['limits']);
   const requestBytes = positive(limits?.['max_payload_bytes']) ?? DEFAULT_REQUEST_BYTES;
   const completionBytes = positive(limits?.['max_workflow_task_completion_bytes']) ?? DEFAULT_COMPLETION_BYTES;
@@ -288,7 +284,6 @@ export function payloadPolicy(info: Record<string, unknown>, namespace: string, 
     storage['version'] === 1 &&
     storage['schema'] === REFERENCE_SCHEMA;
   return Object.freeze({
-    read,
     maxBytes: positive(transfer?.['max_payload_bytes']) ?? requestBytes,
     timeoutMs: (positive(transfer?.['request_timeout_seconds']) ?? 30) * 1000,
     threshold,
@@ -524,9 +519,7 @@ export class ExternalPayloads {
   readonly #threshold: number | undefined;
   readonly #cache: BlobCache;
   readonly #inflight = new Map<string, Promise<string>>();
-  readonly #now: () => number;
-  #policy: PayloadPolicy | null = null;
-  #discovering: Promise<PayloadPolicy> | null = null;
+  readonly #policy: Remembered<PayloadPolicy>;
 
   constructor(transport: HttpTransport, options: ExternalPayloadOptions = {}, now: () => number = Date.now) {
     if (options.thresholdBytes !== undefined && (!Number.isSafeInteger(options.thresholdBytes) || options.thresholdBytes < 0)) {
@@ -538,46 +531,44 @@ export class ExternalPayloads {
     this.#transport = transport;
     this.#threshold = options.thresholdBytes;
     this.#cache = new BlobCache(options.cacheBytes ?? DEFAULT_CACHE_BYTES);
-    this.#now = now;
+    this.#policy = new Remembered(now);
   }
 
   /** The limits of the policy that was read last, or the Server's defaults before that. */
   get limits(): PayloadLimits {
-    return this.#policy ?? DEFAULT_LIMITS;
+    return this.#policy.value ?? DEFAULT_LIMITS;
   }
 
   /** Takes the policy from an answer of `GET /api/cluster/info` that was read for something else. */
   learn(info: Record<string, unknown>): PayloadPolicy {
-    this.#policy = payloadPolicy(info, this.#transport.namespace, this.#now());
-    return this.#policy;
+    return this.#policy.learn(payloadPolicy(info, this.#transport.namespace));
   }
 
-  /** The Server's external payload policy, read at most once a minute. */
-  async policy(): Promise<PayloadPolicy> {
-    const now = this.#now();
-    const cached = this.#policy;
-    if (cached !== null && now >= cached.read && now - cached.read < POLICY_TTL_MS) {
-      return cached;
-    }
-    this.#discovering ??= (async () => {
-      try {
-        return this.learn(await this.#transport.request<Record<string, unknown>>('discover external payload storage', '/cluster/info', { plane: 'control', timeoutMs: DISCOVERY_TIMEOUT_MS }));
-      } finally {
-        this.#discovering = null;
-      }
-    })();
-    return this.#discovering;
+  readonly #discover = async (): Promise<PayloadPolicy> => {
+    const info = await this.#transport.request<Record<string, unknown>>('discover external payload storage', '/cluster/info', { plane: 'control', timeoutMs: DISCOVERY_TIMEOUT_MS });
+    return payloadPolicy(info, this.#transport.namespace);
+  };
+
+  /** The Server's external payload policy, as far as it is known. Once a minute, it is read again beside the request. */
+  policy(): Promise<PayloadPolicy> {
+    return this.#policy.known(this.#discover);
+  }
+
+  /** The policy for something that the known one may refuse. Before it does, the SDK asks for the latest one. */
+  async #policyUnless(refuses: (policy: PayloadPolicy) => boolean): Promise<PayloadPolicy> {
+    const known = await this.policy();
+    return refuses(known) ? this.#policy.latest(this.#discover) : known;
   }
 
   /** Why the Server takes `envelope` neither inline nor by reference, or null. It asks for the policy again only before it refuses. */
   async refusal(envelope: unknown): Promise<string | null> {
-    return payloadRefusal(envelope, this.limits) === null ? null : payloadRefusal(envelope, await this.policy());
+    return payloadRefusal(envelope, this.limits) === null ? null : payloadRefusal(envelope, await this.#policy.latest(this.#discover));
   }
 
   /** Throws if the Server doesn't take one of the payloads in `slots`. It asks for the policy again only before that. */
   async check(slots: readonly PayloadSlot[]): Promise<void> {
     if (slots.some(({ holder, key, inline }) => payloadRefusal(holder[key], this.limits, inline) !== null)) {
-      assertSendable(slots, await this.policy());
+      assertSendable(slots, await this.#policy.latest(this.#discover));
     }
   }
 
@@ -656,7 +647,7 @@ export class ExternalPayloads {
 
   async #fetch(reference: ExternalPayloadReference): Promise<string> {
     const operation = 'fetch external payload';
-    const policy = await this.policy();
+    const policy = await this.#policyUnless(({ maxBytes }) => reference.size_bytes > maxBytes);
     if (reference.size_bytes > policy.maxBytes) {
       throw new ExternalPayloadError(operation, 'external_payload_oversized', `the reference names ${reference.size_bytes} bytes; the Server's limit is ${policy.maxBytes}`);
     }
@@ -724,10 +715,10 @@ export class ExternalPayloads {
    *    request fails.
    *
    * Nothing is uploaded until the plan fits. On failure every slot keeps its
-   * inline envelope.
+   * inline envelope. What an older policy refuses is tried once more with the
+   * latest one.
    */
   async offload(body: unknown, slots: readonly PayloadSlot[], limit: 'request' | 'completion', owner: UploadOwner): Promise<void> {
-    const operation = 'store external payload';
     const payloads = slots
       .map((slot) => ({ slot, original: slot.holder[slot.key], blob: inlineBlob(slot.holder[slot.key]) }))
       .filter((candidate): candidate is OffloadCandidate => candidate.blob !== null)
@@ -744,6 +735,19 @@ export class ExternalPayloads {
       }
       throw error;
     }
+    try {
+      await this.#offload(policy, body, payloads, limit, owner);
+    } catch (error) {
+      const latest = error instanceof ExternalPayloadError ? await this.#policy.latest(this.#discover) : policy;
+      if (latest === policy) {
+        throw error;
+      }
+      await this.#offload(latest, body, payloads, limit, owner);
+    }
+  }
+
+  async #offload(policy: PayloadPolicy, body: unknown, payloads: readonly OffloadCandidate[], limit: 'request' | 'completion', owner: UploadOwner): Promise<void> {
+    const operation = 'store external payload';
     assertSendable(payloads.map(({ slot }) => slot), policy);
     const bodyLimit = limit === 'completion' ? policy.completionBytes : policy.requestBytes;
     const size = (): number => utf8Length(JSON.stringify(body));
@@ -797,7 +801,7 @@ export class ExternalPayloads {
    */
   async upload(blob: string, owner: UploadOwner, ends = Infinity): Promise<ExternalPayloadReference> {
     const operation = 'upload external payload';
-    const policy = await this.policy();
+    const policy = await this.#policyUnless(({ maxBytes }) => blob.length > maxBytes);
     if (blob === '' || blob.length > policy.maxBytes) {
       throw new ExternalPayloadError(operation, 'external_payload_oversized', `an encoded payload of ${blob.length} bytes cannot be stored`);
     }

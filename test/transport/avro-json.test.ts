@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import { avroJsonToPayload, CodecError, fromEnvelope, HttpTransport, payloadToAvroJson, toEnvelope, TransportError } from '../../src/index.ts';
 import {
@@ -194,7 +195,22 @@ describe('Avro JSON discovery', () => {
     assert.equal(loose.responses, false);
   });
 
-  test('the read is shared, cached for a minute, and a failed read advertises nothing', async () => {
+  test('a first read that fails counts as advertising nothing for a minute', async () => {
+    let now = 1_000;
+    const state = new AvroJsonState(() => now);
+    const failed = await state.discovery(async () => {
+      throw new Error('down');
+    });
+    assert.equal(failed.members.size, 0);
+    now += 59_000;
+    assert.equal((await state.discovery(async () => avroJsonInfo())).members.size, 0);
+    now += 1_000;
+    await state.discovery(async () => avroJsonInfo());
+    await setImmediate();
+    assert.notEqual((await state.discovery(async () => avroJsonInfo())).members.size, 0);
+  });
+
+  test('the read is shared, and once a minute it happens beside the request', async () => {
     let now = 1_000;
     let reads = 0;
     const state = new AvroJsonState(() => now);
@@ -211,10 +227,10 @@ describe('Avro JSON discovery', () => {
     await state.discovery(read);
     assert.equal(reads, 2);
     now += 61_000;
-    const failed = await state.discovery(async () => {
+    const kept = await state.discovery(async () => {
       throw new Error('down');
     });
-    assert.equal(failed.members.size, 0);
+    assert.notEqual(kept.members.size, 0);
   });
 
   test('a refused member stays binary until the next read', async () => {
@@ -225,6 +241,8 @@ describe('Avro JSON discovery', () => {
     assert.equal(state.available(first, AVRO_JSON_MEMBERS.update), false);
     assert.equal(state.available(first, AVRO_JSON_MEMBERS.signal), true);
     now = 60_000;
+    await state.discovery(async () => avroJsonInfo());
+    await setImmediate();
     const second = await state.discovery(async () => avroJsonInfo());
     assert.equal(state.available(second, AVRO_JSON_MEMBERS.update), true);
   });

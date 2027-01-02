@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import { encodePayload, ExternalPayloadError, fromEnvelope, HttpTransport, isExternalEnvelope, parseExternalPayloadReference, ServerError, toEnvelope } from '../../src/index.ts';
 import { ExternalPayloads, payloadPolicy } from '../../src/transport/external-payload.ts';
@@ -58,21 +59,21 @@ describe('external payload references', () => {
 
   test('the policy reads the namespace storage and the limits', () => {
     const storage = new ExternalStorage();
-    const policy = payloadPolicy(storage.info(), 'DEFAULT', 0);
+    const policy = payloadPolicy(storage.info(), 'DEFAULT');
     assert.equal(policy.available, true);
     assert.equal(policy.threshold, 1024);
     assert.equal(policy.requestBytes, 2 * 1024 * 1024);
     assert.equal(policy.maxBytes, 67108864);
     assert.equal(policy.timeoutMs, 30_000);
-    assert.equal(payloadPolicy(storage.info(), 'other', 0).available, false);
+    assert.equal(payloadPolicy(storage.info(), 'other').available, false);
     storage.configured = false;
     storage.status = 'unconfigured';
     storage.threshold = null;
-    const unconfigured = payloadPolicy(storage.info(), 'default', 0);
+    const unconfigured = payloadPolicy(storage.info(), 'default');
     assert.equal(unconfigured.available, false);
     assert.equal(unconfigured.configured, false);
     assert.equal(unconfigured.threshold, 2 * 1024 * 1024);
-    assert.equal(payloadPolicy({}, 'default', 0).available, false);
+    assert.equal(payloadPolicy({}, 'default').available, false);
   });
 });
 
@@ -149,17 +150,75 @@ describe('fetching external payloads', () => {
     assert.equal(storage.fetches.length, 1);
   });
 
-  test('the policy is read once a minute', async () => {
-    const storage = new ExternalStorage();
-    let now = 1_000_000;
-    const transport = new HttpTransport({ endpoint: 'http://server', fetch: storage.wrap(async () => json(404, {})) });
-    const payloads = new ExternalPayloads(transport, {}, () => now);
-    await Promise.all([payloads.policy(), payloads.policy()]);
-    await payloads.policy();
-    assert.equal(storage.discoveries, 1);
-    now += 60_000;
-    await payloads.policy();
-    assert.equal(storage.discoveries, 2);
+  describe('once a policy is known', () => {
+    const known = async () => {
+      const storage = new ExternalStorage();
+      const server = { now: 1_000_000, answer: async (): Promise<void> => {} };
+      const fetch = storage.wrap(async () => json(404, {}));
+      const transport = new HttpTransport({
+        endpoint: 'http://server',
+        fetch: async (url, init) => {
+          const answer = await fetch(url, init);
+          await server.answer();
+          return answer;
+        },
+      });
+      const payloads = new ExternalPayloads(transport, {}, () => server.now);
+      await Promise.all([payloads.policy(), payloads.policy()]);
+      await payloads.policy();
+      assert.equal(storage.discoveries, 1);
+      const offload = async (text = 'small') => {
+        const body: Record<string, unknown> = { input: toEnvelope([text]) };
+        await payloads.offload(body, [{ holder: body, key: 'input' }], 'request', { kind: 'client' });
+        return isExternalEnvelope(body['input']);
+      };
+      return { storage, server, payloads, offload };
+    };
+
+    test('no request waits while the SDK reads it again, once a minute', async () => {
+      const { storage, server, payloads, offload } = await known();
+      let answer = (): void => {};
+      server.answer = () => new Promise((resolve) => (answer = resolve));
+      server.now += 60_000;
+      storage.threshold = 1;
+      assert.deepEqual(await Promise.all([offload(), offload()]), [false, false]);
+      assert.equal(await offload(), false);
+      assert.equal(storage.discoveries, 2);
+      server.answer = async () => {};
+      answer();
+      await setImmediate();
+      assert.equal((await payloads.policy()).threshold, 1);
+      assert.equal(await offload(), true);
+      assert.equal(storage.discoveries, 2);
+    });
+
+    test('it stays if the read fails, and the next one comes after a pause', async () => {
+      const { storage, server, offload } = await known();
+      server.answer = async () => {
+        throw new TypeError('not reachable');
+      };
+      server.now += 60_000;
+      for (const [passed, discoveries] of [[0, 2], [4999, 2], [1, 3]] as const) {
+        server.now += passed;
+        assert.equal(await offload(), false);
+        await setImmediate();
+        assert.equal(storage.discoveries, discoveries);
+      }
+    });
+
+    test('before a value is refused as too large, the SDK asks again', async () => {
+      const { storage, server, payloads, offload } = await known();
+      Object.assign(storage, { configured: false, status: 'unconfigured', threshold: null, maxPayloadBytes: 1000 });
+      server.now += 60_000;
+      await payloads.policy();
+      await setImmediate();
+      await rejectsWith(offload(big), 'payload_too_large');
+      assert.equal(storage.discoveries, 2);
+      Object.assign(storage, { configured: true, status: 'available' });
+      server.now += 60_000;
+      assert.equal(await offload(big), true);
+      assert.equal(storage.discoveries, 3);
+    });
   });
 });
 
@@ -327,7 +386,7 @@ describe('storing external payloads', () => {
       });
       await started;
       t.mock.timers.tick(seconds * 1000 - 500);
-      await new Promise((resolve) => setImmediate(resolve));
+      await setImmediate();
       assert.equal(ended, false);
       t.mock.timers.tick(501);
       assert.equal(await stored, seconds === 5 ? 'inline' : 'external_payload_unavailable');
