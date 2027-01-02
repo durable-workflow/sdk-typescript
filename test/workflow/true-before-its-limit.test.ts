@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { defineActivity, defineSignal, defineUpdate, defineWorkflow, type WorkflowContext, type WorkflowDefinition } from '../../src/index.ts';
-import { drive, History, options } from './support.ts';
+import { decodeTestEnvelopes, drive, History, options } from './support.ts';
 
 const work = defineActivity<[], string>('test.work');
+const say = defineActivity<[string], string>('test.say');
 const limit = (h: History, at: number): unknown => h.add('TimerFired', { sequence: at, timer_kind: 'condition_timeout' });
 
 /** The workflow waits for a step that sets a flag, beside a condition on the flag at `at`. */
@@ -102,6 +103,48 @@ for (const mode of ['warm', 'cold'] as const) {
       test(`${kind}, then the limit in the next task: true`, async () => {
         assert.deepEqual(await give('message', send, (h) => { h.complete(1, 'done'); }), [true, 1, 'after']);
       });
+
+      // Two limits, `1` and `2`, and the message `m`, in the order of history. `|` ends a task. Each condition gives
+      // what it was at its own limit, beside the number of messages that the workflow had then.
+      for (const [order, expected] of Object.entries({
+        '1 2 m': '1:false:0 2:false:1',
+        '1 2 | m': '1:false:0 2:false:0',
+        '1 | 2 m': '1:false:0 2:false:1',
+        '1 | 2 | m': '1:false:0 2:false:0',
+        '1 m 2': '1:false:1 2:true:1',
+        '1 m | 2': '1:false:1 2:true:1',
+        '1 | m 2': '1:false:1 2:true:1',
+        '1 | m | 2': '1:false:1 2:true:1',
+        'm 1 2': '1:true:1 2:true:1',
+      })) {
+        test(`two limits and ${kind}: ${order}`, async () => {
+          const two = defineWorkflow('test.two-limits', async (ctx) => {
+            let messages = 0;
+            const seen: string[] = [];
+            ctx.setSignalHandler(go, () => { messages += 1; });
+            ctx.setUpdateHandler(note, () => { messages += 1; return 'noted'; });
+            const conditions = [1, 2].map((n) => ctx.condition(`condition ${n}`, () => messages > 0, { timeout: 5 }));
+            conditions.forEach((condition, index) => void condition.then((isTrue) => seen.push(`${index + 1}:${isTrue}:${messages}`)));
+            await ctx.all(conditions);
+            await ctx.activity(say, seen.join(' '));
+            return seen.join(' ');
+          }, { signals: [go], updates: [note] }) as unknown as WorkflowDefinition<readonly unknown[], unknown>;
+          const tasks = order.split(' | ').map((events) => (h: History) => {
+            for (const event of events.split(' ')) {
+              if (event === 'm') {
+                send(h);
+                h.handOut(); // The Server applies the message here, before what follows.
+              } else {
+                limit(h, Number(event));
+              }
+            }
+          });
+          const { results, history } = await drive(two, [...tasks, (h) => void h.complete(3, 'done')], options(), mode, undefined, new History({ whole: true }));
+          const [first, replayed] = [history.events.find((event) => event.event_type === 'ActivityScheduled'), results.at(-1)];
+          assert.ok(JSON.stringify(decodeTestEnvelopes(first?.payload)).includes(expected), 'what the run gave the step');
+          assert.equal(replayed?.outcome === 'completed' ? replayed.result : replayed, expected);
+        });
+      }
     }
 
     test('a race of two steps, and two steps that write the same variable, go by history', async () => {
