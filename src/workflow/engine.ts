@@ -5987,7 +5987,13 @@ class RunCore {
   /** Where the cancellation of `scope`, or of the run for the root scope, interrupts the workflow. Null if it isn't due or the workflow waits somewhere else. */
   #interrupted(scope: ScopeState): Boundary | null {
     const waits = scope.root ? this.#runCancellationWaits() : this.#scopeCancellationWaits(scope);
-    return waits ? this.#waitIn(scope) : null;
+    const boundary = waits ? this.#waitIn(scope) : null;
+    return boundary?.outside === true && this.#runGoesFirst(scope) ? null : boundary;
+  }
+
+  /** Whether the run's own cancellation is due at the same wait for a step from outside. If history records the one of `scope` there, that one came first. */
+  #runGoesFirst(scope: ScopeState): boolean {
+    return this.#runCancellationWaits() && !this.#scopes.some((around) => around.shieldParent && isInside(scope, around) && isRunning(around));
   }
 
   /** Where the workflow waits in `scope`: for a step of it or, in its body, for one from outside. */
@@ -5997,14 +6003,10 @@ class RunCore {
 
   /**
    * The step from outside that the body of `scope` waits for. A scope in it
-   * that is shielded from it holds its cancellation back, and the run's own
-   * cancellation goes first if it's due at the same wait.
+   * that is shielded from it holds its cancellation back.
    */
   #waitForOutside(scope: ScopeState): Boundary | null {
     if (!isRunning(scope) || this.#shieldedSince(scope) < Number.POSITIVE_INFINITY) {
-      return null;
-    }
-    if (this.#runCancellationWaits() && !this.#scopes.some((around) => around.shieldParent && isInside(scope, around) && isRunning(around))) {
       return null;
     }
     for (const other of [this.rootScope, ...this.#scopes]) {
@@ -6045,7 +6047,7 @@ class RunCore {
       return null; // it ends with the next task
     }
     for (const scope of this.#scopes) {
-      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#waitIn(scope) === null && this.#shieldedSince(scope) === Number.POSITIVE_INFINITY;
+      const due = ends ? this.#scopePending(scope) || this.#outbox.some(({ step }) => requestsScope(step, scope)) : this.#scopeCancellationWaits(scope) && this.#interrupted(scope) === null && this.#shieldedSince(scope) === Number.POSITIVE_INFINITY;
       const boundary = due && openOps(scope).some(ends ? outlivesRun : isStoppable) ? this.#boundary(scope, true, false) : null;
       if (boundary !== null) {
         return { scope, boundary };
