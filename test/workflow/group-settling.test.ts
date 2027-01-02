@@ -227,6 +227,8 @@ describe('a group or selection in a scope that was already cancelled', () => {
     ],
     'ctx.race()': [(scope) => scope.race({ work: scope.activity(step), timer: scope.sleep(5) }), cancelled],
     'ctx.race() of member branches': [(scope) => scope.race({ work: (m) => m.activity(step), timer: (m) => m.sleep(5) }), cancelled],
+    'ctx.race() with a condition that holds first': [(scope) => scope.race({ held: scope.condition('held', () => true), timer: scope.sleep(5) }), cancelled],
+    'ctx.race() with a condition that holds last': [(scope) => scope.race({ timer: scope.sleep(5), held: scope.condition('held', () => true) }), cancelled],
     'ctx.any()': [(scope) => scope.any({ work: scope.activity(step), timer: scope.sleep(5) }), { error: 'AggregateError', errors: ['CancelledError', 'CancelledError'] }],
     'ctx.any() with a condition that holds': [(scope) => scope.any({ timer: scope.sleep(5), held: scope.condition('held', () => true) }).then((won) => won.key), { value: 'held' }],
   };

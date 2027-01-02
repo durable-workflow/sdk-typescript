@@ -2966,6 +2966,13 @@ class RunCore {
       return;
     }
     const held = this.#heldWaits.get(member);
+    if (held?.kind === 'condition' && combinator.mode === 'race' && this.#delivered(combinator.scope)) {
+      // The cancelled scope starts no race. So the order of its members doesn't matter, nor that one is true already.
+      state.held = true;
+      state.notStarted = true;
+      this.#memberSettled(combinator, state, false, this.#notStartedError(combinator.label, combinator.scope));
+      return;
+    }
     if (held !== undefined) {
       // The wait already held: it settles at once and sends nothing.
       if (held.kind === 'signal') {

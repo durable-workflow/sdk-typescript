@@ -12,6 +12,10 @@
 - **A local activity that blocks the event loop past its time limit has timed out.** It holds up the timer of its own
   limit, so the worker saw first that it had returned, and recorded its result or its error. Now the time at which it
   returned decides, and a timeout gets its next attempt as always.
+- **A race in a cancelled scope gives the cancellation in any order of its members.** If its first member was a condition
+  that was already true, `scope.race()` gave that condition as the winner, and the workflow went on. With the condition
+  as the second member it gave the cancellation. Now it always does. `scope.any()` still takes a true condition as a
+  success.
 
 ## 0.15.0 - 2027-01-02
 
