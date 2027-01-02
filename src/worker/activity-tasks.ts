@@ -19,6 +19,7 @@ import {
 } from './activity.ts';
 import { backoff, REGISTRATION_LOST, repeatDelay, unanswered, undelivered } from './answers.ts';
 import { heartbeatReport, heartbeatTooLarge, logLeftOutDetails, resultTooLarge, runAttempt } from './attempts.ts';
+import { longer } from './claims.ts';
 import { HEARTBEAT_TIMEOUT_MS, PAYLOAD_RETRY_MS, REQUEST_TIMEOUT_MS, resolvePayloads, type WorkerContext } from './context.ts';
 import type { SessionLeases } from './session-leases.ts';
 import { type HeldWorkerSession, parseClaimedWorkerSession, SESSION_LOST_REASONS } from './sessions.ts';
@@ -67,7 +68,7 @@ function patience(leftMs: number): number {
   return Math.round(Math.max(Math.min(leftMs / 2, HEARTBEAT_TIMEOUT_MS), MIN_RENEWAL_TIMEOUT_MS));
 }
 
-/** How long one request to confirm a reserved activity, or to give it back, may take. */
+/** How long the first request to confirm a reserved activity, or one to give it back, may take. */
 const ADMISSION_TIMEOUT_MS = 3_000;
 /**
  * How often a running activity's lease is renewed at least. A shorter lease is
@@ -270,11 +271,11 @@ export class ActivityTasks {
   async #confirm({ task, token }: ActivityDelivery): Promise<ActivityTask | null> {
     const fields = { taskId: task.task_id, activityType: task.activity_type };
     const fence = { activity_attempt_id: task.activity_attempt_id, lease_owner: task.lease_owner, registration_token: token };
-    const send = (operation: string, route: string, signal?: AbortSignal): Promise<Record<string, unknown>> =>
+    const send = (operation: string, route: string, repeats = 0, signal?: AbortSignal): Promise<Record<string, unknown>> =>
       this.#worker.transport.request<Record<string, unknown>>(operation, `/worker/activity-tasks/${segment(task.task_id)}/${route}`, {
         plane: 'worker',
         body: fence,
-        timeoutMs: ADMISSION_TIMEOUT_MS,
+        timeoutMs: longer(ADMISSION_TIMEOUT_MS, repeats),
         ...(signal === undefined ? {} : { signal }),
       });
     if (this.#worker.stopping()?.aborted === true) {
@@ -288,7 +289,7 @@ export class ActivityTasks {
     try {
       // Without an answer, the attempt may have started, and nobody else runs it until its lease ends. So only the
       // Server says that it's lost: the same request again gets that attempt, or a refusal.
-      grant = await this.#worker.claims.deliver('confirm an activity', Number.POSITIVE_INFINITY, fields, (signal) => send('confirm an activity', 'admit', signal), unanswered);
+      grant = await this.#worker.claims.deliver('confirm an activity', Number.POSITIVE_INFINITY, fields, (signal, repeats) => send('confirm an activity', 'admit', repeats, signal), unanswered);
     } catch (error) {
       this.#worker.logger.info?.('an activity was not confirmed, so this worker does not run it', { ...fields, error: String(error) });
       return null;
@@ -827,7 +828,7 @@ export class ActivityTasks {
     let body = { ...this.#fence(task), ...fields };
     let refused = false;
     try {
-      await this.#worker.claims.deliver(operation, this.#worker.claims.ends(task), named, async (signal, repeated) => {
+      await this.#worker.claims.deliver(operation, this.#worker.claims.ends(task), named, async (signal, repeats) => {
         const send = () => this.#worker.transport.request(operation, `/worker/activity-tasks/${segment(task.task_id)}/${action}`, { plane: 'worker', body, signal, timeoutMs: REQUEST_TIMEOUT_MS });
         try {
           await send().catch((error: unknown) => {
@@ -839,7 +840,7 @@ export class ActivityTasks {
             return send();
           });
         } catch (error) {
-          if (!(repeated && error instanceof ServerError && error.status === 409)) {
+          if (!(repeats > 0 && error instanceof ServerError && error.status === 409)) {
             throw error;
           }
           // The Server recorded an earlier copy whose answer was lost.

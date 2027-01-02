@@ -4,6 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 
 import { defineActivity, defineWorkflow, encodeArguments, implementActivity, Worker, type WorkerOptions } from '../../src/index.ts';
 import { activityTask, FakeServer } from './fake-server.ts';
@@ -57,7 +58,7 @@ async function during(server: FakeServer, body: (stop: () => void) => Promise<vo
 }
 
 const offers = (server: FakeServer): boolean => (server.calls('/worker/register')[0]?.body['capabilities'] as string[]).includes('activity_delivery_release_v1');
-const settle = (ms = 100): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const settle = (ms = 100): Promise<void> => setTimeout(ms);
 
 describe('An activity that the Server only reserved', () => {
   test('is confirmed before it runs', async () => {
@@ -104,6 +105,22 @@ describe('An activity that the Server only reserved', () => {
     const requests = server.calls('/admit').map(({ body }) => JSON.stringify(body));
     assert.equal(requests.length, 3);
     assert.equal(new Set(requests).size, 1);
+  });
+
+  test('runs although each answer takes longer than the first request may', async () => {
+    const server = new FakeServer();
+    server.activityTasks.push(reserved());
+    server.handlers.set('/admit', (body) => granted(body));
+    let asked = 0;
+    const slow = async (url: string, init: RequestInit): Promise<Response> => {
+      if (url.endsWith('/admit')) {
+        asked++;
+        await setTimeout(3200, undefined, init.signal ? { signal: init.signal } : {});
+      }
+      return server.fetch(url, init);
+    };
+    const { starts } = await during(server, async () => void (await server.until('/complete', 1, 12_000)), { fetch: slow });
+    assert.deepEqual([starts, asked], [1, 2]);
   });
 
   test("doesn't run when the worker stood still until the confirmed lease had ended", async () => {

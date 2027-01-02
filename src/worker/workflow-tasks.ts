@@ -509,7 +509,7 @@ export class WorkflowTasks {
       registration_token: this.#worker.token(),
       failure: report,
     };
-    await this.#worker.claims.deliver('fail workflow task', this.#worker.claims.ends(task), { runId: task.run_id }, async (signal, repeated) => {
+    await this.#worker.claims.deliver('fail workflow task', this.#worker.claims.ends(task), { runId: task.run_id }, async (signal, repeats) => {
       try {
         await this.#worker.transport.request('fail workflow task', `/worker/workflow-tasks/${segment(task.task_id)}/fail`, {
           plane: 'worker',
@@ -520,7 +520,7 @@ export class WorkflowTasks {
         });
       } catch (error) {
         // The first report ended the claim, its lease did, or the Server took the task back when it refused a request of it.
-        if (!claimLost(error) && !(repeated && error instanceof ServerError && error.status === 409)) {
+        if (!claimLost(error) && !(repeats > 0 && error instanceof ServerError && error.status === 409)) {
           throw error;
         }
         this.#worker.logger.debug?.("the workflow task is no longer this worker's", { runId: task.run_id, error: String(error) });

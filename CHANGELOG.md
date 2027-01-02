@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **An activity starts also when the Server's answers take 3 seconds or longer.** The worker asks the Server before it
+  starts an activity. It gave that request 3 seconds, and each repeat the same. So the activity never started, and the run
+  stood still until the Server was faster. Now each repeat gets twice the time of the one before. The same goes for the
+  requests of a scope and of a local activity, which had 10 seconds.
 - **A slow Server no longer holds up the end of a local activity.** While the worker waited for the answer to a lease
   renewal, it noticed neither that a local activity had ended nor that its time limit was over. It also renewed the lease
   once more before it reported the end. If the worker stopped meanwhile, the result was lost and the activity ran again.
