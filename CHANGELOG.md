@@ -1,8 +1,6 @@
 # Changelog
 
-## 0.15.0 - 2027-01-02
-
-This version needs Durable Workflow Server 3.85.0 or later.
+## Unreleased
 
 ### Fixed
 
@@ -11,6 +9,13 @@ This version needs Durable Workflow Server 3.85.0 or later.
   worker had the next workflow task, `ctx.condition()` gave `false`. Now history decides: if the step's end comes first,
   the workflow gets `true`. A signal that came in time already gave `true`. What comes after the limit still doesn't
   count.
+
+## 0.15.0 - 2027-01-02
+
+This version needs Durable Workflow Server 3.85.0 or later.
+
+### Fixed
+
 - **An activity starts also when the Server's answers take 3 seconds or longer.** The worker asks the Server before it
   starts an activity. It gave that request 3 seconds, and each repeat the same. So the activity never started, and the run
   stood still until the Server was faster. Now each repeat gets twice the time of the one before. The same goes for the
