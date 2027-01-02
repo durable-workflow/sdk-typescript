@@ -141,5 +141,95 @@ describe('A cancelled scope with a step that is still stopping', () => {
       inForcedOrder(history);
       assert.equal((await replay(definition, history.events)).outcome, 'completed');
     });
+
+    const others: Record<string, (history: History) => unknown> = {
+      'the run': (h) => h.requestRunCancellation('stop'),
+      'the outer scope': (h) => h.update('test.cancel', []),
+    };
+    for (const [name, cancel] of Object.entries(others)) {
+      for (const early of [false, true]) {
+        test(`${name} is cancelled meanwhile, ${early ? 'before' : 'after'} the workflow awaits a step of the scope, ${mode}`, async () => {
+          const seen: string[] = [];
+          const definition = defineWorkflow('test.stopping', async (ctx) => {
+            seen.length = 0;
+            const scopes: ScopeContext[] = [];
+            const note = (error: unknown): void => {
+              const id = error instanceof CancelledError ? error.scopeId : String(error);
+              seen.push(id === 'root' ? 'run' : id === scopes[0]?.scopeId ? 'outer' : id === scopes[1]?.scopeId ? 'inner' : String(id));
+            };
+            ctx.setUpdateHandler('test.cancel', () => {
+              scopes[0]?.cancel('enough');
+              return null;
+            });
+            await ctx
+              .cancellationScope(async (outer) => {
+                scopes.push(outer);
+                const kept = await leave(outer, seen);
+                scopes.push(kept.scope);
+                await Promise.resolve(kept.timer).catch(note);
+                await outer.sleep(900);
+              })
+              .catch(note);
+            return [...seen];
+          });
+          const history = new History({ whole: true });
+          history.holds = true;
+          const script = early ? [cancel, fire] : [fire, cancel];
+          const { results } = await drive(
+            definition,
+            [(h) => h.fire(sequenceOf(h, 'TimerScheduled', 1)), prepared, ...script, prepared, stop, prepared, prepared],
+            options(),
+            mode,
+            undefined,
+            history,
+          ).catch((error: unknown) => {
+            throw new Error(`${String(error)}: ${seen.join(' ')}: ${history.events.map(({ event_type: type, payload }) => `${type}:${String(payload['sequence'])}`).join(' ')}`);
+          });
+          const last = results.find(({ outcome }) => outcome === 'completed' || outcome === 'failed');
+          // Before the timer outside fires, the workflow waits in the outer scope and leaves it. After that it awaits a step of the inner one.
+          assert.deepEqual(last?.outcome === 'completed' ? last.result : [seen, last ?? results.at(-1)], early ? ['outer'] : ['outside', 'inner', 'outer']);
+          const types = history.events.map(({ event_type: type }) => type);
+          assert.ok(types.indexOf('ChildRunCancelled') < types.findIndex((type) => /^Workflow(Completed|Cancelled)$/.test(type)), `the run ended before the child had stopped: ${types.join(' ')}`);
+          assert.equal((await replay(definition, history.events)).outcome, 'completed');
+        });
+      }
+    }
+
+    test(`the run is cancelled meanwhile, and no scope is around it, ${mode}`, async () => {
+      const seen: string[] = [];
+      const definition = defineWorkflow('test.stopping', async (ctx) => {
+        seen.length = 0;
+        try {
+          await leave(ctx, seen);
+        } catch (error) {
+          seen.push(error instanceof CancelledError && error.scopeId === 'root' ? 'run' : String(error));
+          await ctx.cancellationShield(() => ctx.activity(step, 'cleanup'));
+          throw error;
+        }
+      });
+      const history = new History({ whole: true });
+      history.holds = true;
+      const { results } = await drive(
+        definition,
+        [
+          (h) => h.fire(sequenceOf(h, 'TimerScheduled', 1)),
+          prepared,
+          (h) => h.requestRunCancellation('stop'),
+          (h) => h.complete(sequenceOf(h, 'ActivityScheduled', 0), 'done'),
+          prepared,
+          stop,
+          prepared,
+        ],
+        options(),
+        mode,
+        undefined,
+        history,
+      );
+      const types = history.events.map(({ event_type: type }) => type);
+      assert.deepEqual(seen, ['run']);
+      assert.ok(results.some(({ outcome }) => outcome === 'failed'), JSON.stringify(results.at(-1)));
+      assert.ok(types.indexOf('ChildRunCancelled') < types.findIndex((type) => /^Workflow(Completed|Cancelled|Failed)$/.test(type)), types.join(' '));
+      assert.equal(types.filter((type) => type === 'ActivityCompleted').length, 1);
+    });
   }
 });
