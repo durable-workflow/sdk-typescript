@@ -312,6 +312,25 @@ describe('Worker session registration, renewal, close and limits', () => {
     });
   });
 
+  for (const [reason, warned] of [['session_not_active', false], ['session_owner_mismatch', true]] as const) {
+    test(`lets a session go when the Server refuses its renewal with ${reason}`, async () => {
+      const server = new FakeServer();
+      withSessionsClusterInfo(server, true);
+      server.handlers.set('/worker/sessions/sess-over/heartbeat', () => ({ status: 409, body: { reason } }));
+      const warnings: string[] = [];
+      server.activityTasks.push(sessionTask('over', 'sess.work'));
+      const logger = { warn: (message: string) => void warnings.push(message) };
+      await running(createWorker(server, { logger }), async (stop) => {
+        await server.until('/worker/sessions/sess-over/heartbeat', 1, 4000);
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        await stop();
+      });
+      assert.equal(server.calls('/worker/sessions/sess-over/heartbeat').length, 1);
+      assert.equal(server.calls('/worker/sessions/sess-over').length, 0);
+      assert.equal(warnings.includes('worker no longer holds worker session'), warned);
+    });
+  }
+
   test('holds the session of an attempt that fails before its function runs', async () => {
     const server = new FakeServer();
     withSessionsClusterInfo(server, true);
@@ -417,27 +436,27 @@ describe('Worker session registration, renewal, close and limits', () => {
     });
   });
 
-  test('WorkerSessionManager enforces slot counting and TTL expiry', () => {
+  test('a worker holds its sessions until the Server says that they are over', () => {
     const manager = new WorkerSessionManager(2);
     assert.equal(manager.availableSlots(), 2);
     const heldA = manager.begin(
-      { sessionId: 'a', status: 'active', leaseOwner: 'w1', leaseSeconds: 10, ttlExpiresAtMs: 5_000 },
+      { sessionId: 'a', status: 'active', leaseOwner: 'w1', leaseSeconds: 10 },
       'w1',
       1_000,
     );
     const heldB = manager.begin(
-      { sessionId: 'b', status: 'active', leaseOwner: 'w1', leaseSeconds: 10, ttlExpiresAtMs: 100_000 },
+      { sessionId: 'b', status: 'active', leaseOwner: 'w1', leaseSeconds: 10 },
       'w1',
-      1_000,
+      4_000,
     );
     assert.ok(heldA && heldB);
     assert.equal(manager.availableSlots(), 0);
-    // At t=6000: a's TTL passed (dropped), b's lease (10s) is half spent (due).
-    const due = manager.due(6_000);
+    // At t=6000, half of a's lease (10s) is spent.
     assert.deepEqual(
-      due.map((h) => h.id),
-      ['b'],
+      manager.due(6_000).map((held) => held.id),
+      ['a'],
     );
+    manager.drop(heldA);
     assert.equal(manager.availableSlots(), 1);
   });
 });

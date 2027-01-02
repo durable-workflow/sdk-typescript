@@ -5,7 +5,6 @@ import { randomUUID } from '../random.ts';
 import { segment, ServerError, TransportError } from '../transport/http.ts';
 import type { Command, DeliveryAnswer, HistoryBudgetFigures, HistoryEvent, LocalActivityReport, LocalActivityRequest, WorkflowTaskRoutes } from '../workflow/protocol.ts';
 import { unanswered } from './answers.ts';
-import { leaseEnd } from './claims.ts';
 import type { WorkerContext } from './context.ts';
 import { LOCAL_LEASE_MARGIN_MS, LOCAL_LEASE_RENEWAL_MS, type LocalActivities, type LocalClaim, LocalClaimLost } from './local-activities.ts';
 import type { WarmRuns } from './warm-runs.ts';
@@ -203,7 +202,7 @@ export class TaskRoutes implements WorkflowTaskRoutes {
     if (answer['renewed'] !== true) {
       throw new LocalClaimLost('the Server did not renew the workflow task lease');
     }
-    claims.hold(this.#task, leaseEnd(sentAt, answer['lease_expires_at'], answer['server_time']));
+    claims.hold(this.#task, sentAt, answer['lease_expires_at'], answer['server_time']);
     return (answer['cancellation_request'] ?? null) !== null && (this.#task.cancellation_request ?? null) === null;
   }
 

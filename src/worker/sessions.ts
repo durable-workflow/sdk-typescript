@@ -126,7 +126,6 @@ export interface ClaimedWorkerSession {
   readonly status: string;
   readonly leaseOwner: string;
   readonly leaseSeconds: number;
-  readonly ttlExpiresAtMs: number | null;
 }
 
 /** Parses `task.worker_session` from an activity claim, returning `null` if absent or malformed. */
@@ -143,15 +142,7 @@ export function parseClaimedWorkerSession(raw: unknown): ClaimedWorkerSession | 
   }
   const rawLease = record['lease_seconds'];
   const leaseSeconds = typeof rawLease === 'number' && Number.isFinite(rawLease) && rawLease > 0 ? Math.floor(rawLease) : DEFAULT_LEASE_SECONDS;
-  const rawTtl = record['ttl_expires_at'];
-  let ttlExpiresAtMs: number | null = null;
-  if (typeof rawTtl === 'string' && rawTtl !== '') {
-    const parsed = Date.parse(rawTtl);
-    if (Number.isFinite(parsed)) {
-      ttlExpiresAtMs = parsed;
-    }
-  }
-  return { sessionId, status, leaseOwner, leaseSeconds, ttlExpiresAtMs };
+  return { sessionId, status, leaseOwner, leaseSeconds };
 }
 
 /** Mutable tracking state for one session held by this worker incarnation. */
@@ -159,7 +150,6 @@ export interface HeldWorkerSession {
   readonly id: string;
   leaseSeconds: number;
   renewedAtMs: number;
-  ttlExpiresAtMs: number | null;
   running: number;
   closing: boolean;
   closeReason: string | null;
@@ -179,7 +169,7 @@ export class WorkerSessionManager {
    * Records that an admitted activity runs in `claim`. Returns the held
    * session entry when this worker owns an active lease for it, else `null`.
    */
-  begin(claim: ClaimedWorkerSession | null, workerId: string, nowMs = Date.now()): HeldWorkerSession | null {
+  begin(claim: ClaimedWorkerSession | null, workerId: string, nowMs = performance.now()): HeldWorkerSession | null {
     if (claim?.status !== 'active' || claim.leaseOwner !== workerId) {
       return null;
     }
@@ -189,7 +179,6 @@ export class WorkerSessionManager {
         id: claim.sessionId,
         leaseSeconds: claim.leaseSeconds,
         renewedAtMs: nowMs,
-        ttlExpiresAtMs: claim.ttlExpiresAtMs,
         running: 0,
         closing: false,
         closeReason: null,
@@ -199,7 +188,6 @@ export class WorkerSessionManager {
     } else {
       held.leaseSeconds = claim.leaseSeconds;
       held.renewedAtMs = nowMs;
-      held.ttlExpiresAtMs = claim.ttlExpiresAtMs;
     }
     held.running++;
     return held;
@@ -240,23 +228,12 @@ export class WorkerSessionManager {
   }
 
   /**
-   * Lists held sessions whose leases are at least half spent, dropping any
-   * whose TTL has passed. Native cuts a lease's expiry to whole seconds, so a
+   * Lists held sessions whose leases are at least half spent. The Server says
+   * when a session is over. It cuts a lease's expiry to whole seconds, so a
    * lease may last up to one second less than its length.
    */
-  due(nowMs = Date.now()): HeldWorkerSession[] {
-    const renewals: HeldWorkerSession[] = [];
-    for (const [id, held] of this.#held) {
-      if (held.ttlExpiresAtMs !== null && nowMs >= held.ttlExpiresAtMs) {
-        held.ended = true;
-        this.#held.delete(id);
-        continue;
-      }
-      if (nowMs - held.renewedAtMs >= ((held.leaseSeconds - 1) * 1_000) / 2) {
-        renewals.push(held);
-      }
-    }
-    return renewals;
+  due(nowMs: number): HeldWorkerSession[] {
+    return this.all().filter((held) => nowMs - held.renewedAtMs >= ((held.leaseSeconds - 1) * 1_000) / 2);
   }
 
   /** Snapshot of all currently held sessions (for graceful shutdown close). */
