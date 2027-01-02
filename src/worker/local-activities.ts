@@ -459,7 +459,18 @@ export class LocalActivities {
       close();
       throw error;
     }
-    const settled = settleActivity(() => runAttempt(this.#worker, implementation, context, args, controller));
+    let returned = Number.NEGATIVE_INFINITY;
+    const timed: typeof implementation = {
+      ...implementation,
+      run: async (...call) => {
+        try {
+          return await implementation.run(...call);
+        } finally {
+          returned = performance.now();
+        }
+      },
+    };
+    const settled = settleActivity(() => runAttempt(this.#worker, timed, context, args, controller));
     const attemptDeadline = request.start_to_close_timeout === undefined ? null : started + request.start_to_close_timeout * 1000;
     // The renewal that is under way. The end of the attempt and its time limits don't wait for the answer.
     let renewal: Promise<null> | null = null;
@@ -472,8 +483,9 @@ export class LocalActivities {
             return null;
           }
           // A function that blocks the event loop holds up its time limits too, so the time at which it returned decides.
+          // Another activity may have blocked the loop since then, and that doesn't count.
           const limit = nearestLocalDeadline(request, total, attemptDeadline, beats.last);
-          if (limit.next !== null && performance.now() >= limit.next) {
+          if (limit.next !== null && returned >= limit.next) {
             return timedOut(limit.kind);
           }
           return settledLocalAttempt(outcome.value, close(), logLeftOutDetails(this.#worker, request.activity_type));

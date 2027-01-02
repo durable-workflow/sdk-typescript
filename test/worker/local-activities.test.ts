@@ -266,6 +266,36 @@ describe('local activities in workflow tasks', () => {
     });
   }
 
+  // The worker's loop sees that the first one has returned only after the second one has blocked.
+  test('a local activity that returns in time completes, although another one then blocks the event loop past its limit', async () => {
+    const server = new FakeServer();
+    const definition = defineWorkflow<[string], string>('test.local.beside', async (ctx, order) =>
+      ctx.localActivity(withActivityOptions(charge, { startToCloseTimeout: 1, retryPolicy: { maxAttempts: 1 } }), order));
+    let started = 0;
+    let open = (): void => undefined;
+    const both = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const beside = implementActivity(charge, async (_ctx, order) => {
+      if (++started === 2) {
+        open();
+      }
+      await both;
+      if (order === 'slow') {
+        await undefined;
+        block(1100);
+      }
+      return order;
+    });
+    await running(worker(server, { workflows: [definition], activities: [beside] }), async () => {
+      server.workflowTasks.push(startTask('run-1', 'test.local.beside', ['quick']), startTask('run-2', 'test.local.beside', ['slow']));
+      const completes = await server.until('/complete', 2);
+      assert.deepEqual(completes.map(({ body }) => commandsOf(body)[0]?.['outcome']).sort(), ['completed', 'timed_out']);
+      const quick = completes.find(({ body }) => commandsOf(body)[0]?.['outcome'] === 'completed');
+      assert.deepEqual(commandsOf(quick?.body).at(-1)?.['result'], toEnvelope('quick'));
+    });
+  });
+
   test('an attempt past its start-to-close timeout is stopped and reported timed out', async () => {
     const server = new FakeServer();
     let reason: unknown;
