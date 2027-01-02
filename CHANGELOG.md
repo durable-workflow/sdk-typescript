@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A local activity that blocks the event loop past its time limit has timed out.** It holds up the timer of its own
+  limit, so the worker saw first that it had returned, and recorded its result or its error. Now the time at which it
+  returned decides, and a timeout gets its next attempt as always.
+
 ## 0.15.0 - 2027-01-02
 
 This version needs Durable Workflow Server 3.85.0 or later.

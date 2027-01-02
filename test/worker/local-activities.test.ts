@@ -229,6 +229,43 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
+  // It holds up the timer of its own time limit, so that fires only after it has returned.
+  const block = (ms: number): void => {
+    const until = performance.now() + ms;
+    while (performance.now() < until);
+  };
+  for (const [name, limits, body, expected] of [
+    ['returns after its limit', { startToCloseTimeout: 1 }, () => block(1100), 'start_to_close'],
+    ['throws after its limit', { startToCloseTimeout: 1 }, () => { block(1100); throw new Error('too late'); }, 'start_to_close'],
+    ['returns after the limit of all attempts', { scheduleToCloseTimeout: 1 }, () => block(1100), 'schedule_to_close'],
+    ['sends no heartbeat in time', { heartbeatTimeout: 1 }, () => block(1100), 'heartbeat'],
+    ['sends its heartbeats in time', { heartbeatTimeout: 1 }, (beat: () => void) => { block(700); beat(); block(700); }, null],
+    ['returns within its limit', { startToCloseTimeout: 1 }, () => block(300), null],
+  ] as const) {
+    test(`a local activity that blocks the event loop and ${name} ${expected === null ? 'completes' : 'has timed out'}`, async () => {
+      const server = new FakeServer();
+      const definition = defineWorkflow('test.local.blocks', async (ctx) => {
+        try {
+          return await ctx.localActivity(withActivityOptions(charge, { ...limits, retryPolicy: { maxAttempts: 1 } }), 'order-1');
+        } catch (error) {
+          return error instanceof ActivityFailure ? error.timeoutKind : null;
+        }
+      });
+      const blocking = implementActivity(charge, async (ctx) => {
+        body(() => void ctx.heartbeat());
+        return 'charged';
+      });
+      await running(worker(server, { workflows: [definition], activities: [blocking] }), async () => {
+        server.workflowTasks.push(startTask('run-1', 'test.local.blocks'));
+        const [complete] = await server.until('/complete');
+        const [record, last] = commandsOf(complete?.body);
+        assert.equal(record?.['outcome'], expected === null ? 'completed' : 'timed_out');
+        assert.equal(record?.['timeout_kind'] ?? null, expected);
+        assert.deepEqual(last?.['result'], toEnvelope(expected ?? 'charged'));
+      });
+    });
+  }
+
   test('an attempt past its start-to-close timeout is stopped and reported timed out', async () => {
     const server = new FakeServer();
     let reason: unknown;

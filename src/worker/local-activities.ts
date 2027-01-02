@@ -445,6 +445,10 @@ export class LocalActivities {
       over.removeEventListener('abort', shutDown);
       return beats.reports;
     };
+    const timedOut = (kind: string): LocalAttempt => {
+      controller.abort(new ActivityStopped('timed_out', `the local activity exceeded its ${kind.replaceAll('_', '-')} timeout`));
+      return { kind: 'timed_out', timeoutKind: kind, heartbeats: close() };
+    };
     let args: unknown[];
     try {
       args = decodeArguments(encoded, { longs: this.#worker.longs });
@@ -467,6 +471,11 @@ export class LocalActivities {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
+          // A function that blocks the event loop holds up its time limits too, so the time at which it returned decides.
+          const limit = nearestLocalDeadline(request, total, attemptDeadline, beats.last);
+          if (limit.next !== null && performance.now() >= limit.next) {
+            return timedOut(limit.kind);
+          }
           return settledLocalAttempt(outcome.value, close(), logLeftOutDetails(this.#worker, request.activity_type));
         }
         if (over.aborted) {
@@ -477,8 +486,7 @@ export class LocalActivities {
           continue;
         }
         if (deadline === 'passed') {
-          controller.abort(new ActivityStopped('timed_out', `the local activity exceeded its ${kind.replaceAll('_', '-')} timeout`));
-          return { kind: 'timed_out', timeoutKind: kind, heartbeats: close() };
+          return timedOut(kind);
         }
         if (outcome === null) {
           renewal ??= renewOrStop(claim.renew, controller);
