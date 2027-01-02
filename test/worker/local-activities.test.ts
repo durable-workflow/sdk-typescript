@@ -310,6 +310,45 @@ describe('local activities in workflow tasks', () => {
     });
   });
 
+  for (const [what, limit, outcome] of [
+    ['the end', undefined, 'completed'],
+    ['the time limit', 2, 'timed_out'],
+  ] as const) {
+    test(`${what} of an activity doesn't wait for the answer to a renewal`, async () => {
+      const server = new FakeServer();
+      let renewals = 0;
+      let answer = (): void => undefined;
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      const fetch: typeof server.fetch = async (url, init) => {
+        const response = await server.fetch(url, init);
+        if (/workflow-tasks\/[^/]+\/heartbeat$/.test(url) && ++renewals === 2) {
+          await answered;
+        }
+        return response;
+      };
+      let stopped = false;
+      const implementation = implementActivity(charge, async ({ signal }, name) => {
+        signal.addEventListener('abort', () => {
+          stopped = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, limit === undefined ? 1_300 : 5_000).unref());
+        return name;
+      });
+      const limited = withActivityOptions(charge, { ...(limit === undefined ? {} : { startToCloseTimeout: limit }), retryPolicy: { maxAttempts: 1 } });
+      const definition = defineWorkflow('test.local.slow', async (ctx) => ctx.localActivity(limited, 'x').then(undefined, () => 'too late'));
+      server.workflowTasks.push(startTask('r7w', 'test.local.slow'));
+      await running(worker(server, { fetch, workflows: [definition], activities: [implementation] }), async () => {
+        const [completion] = await server.until('/complete');
+        assert.equal(renewals, 2);
+        assert.equal(commandsOf(completion?.body)[0]?.['outcome'], outcome);
+        assert.equal(stopped, limit !== undefined);
+        answer();
+      });
+    });
+  }
+
   test('many short activities share a renewal', async () => {
     const server = new FakeServer();
     const definition = defineWorkflow('test.local.short', async (ctx) => {

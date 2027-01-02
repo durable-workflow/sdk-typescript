@@ -59,7 +59,7 @@ export class LocalClaimLost extends Error {
 export interface LocalClaim {
   /** Renews the lease, and notes when the run was cancelled. Throws when the claim is over. */
   readonly renew: () => Promise<void>;
-  /** The same before and after a local activity, but at most once a second: many short ones don't cost two requests each. */
+  /** The same before an attempt, but at most once a second: many short ones don't cost a request each. */
   readonly renewIfDue: () => Promise<void>;
   /** The run was cancelled after this task was handed out. */
   cancelled: boolean;
@@ -212,9 +212,10 @@ function localDeadlineState(request: LocalActivityRequest, next: number | null, 
 }
 
 /** Renews the workflow task's lease; when that fails, stops the attempt and rethrows. */
-async function renewOrStop(renew: () => Promise<void>, controller: AbortController): Promise<void> {
+async function renewOrStop(renew: () => Promise<void>, controller: AbortController): Promise<null> {
   try {
     await renew();
+    return null;
   } catch (error) {
     controller.abort(new ActivityStopped('lease_lost', error instanceof Error ? error.message : String(error)));
     throw error;
@@ -269,12 +270,10 @@ export class LocalActivities {
     if (report === null) {
       return null;
     }
-    // Before the renewal: the next task of the run may already be here.
     if (kept === undefined) {
       this.#keep(task, request, call, report);
     }
     const sent = await this.#sendable(report);
-    await claim.renewIfDue();
     return stored === encoded ? sent : { ...sent, arguments: stored };
   }
 
@@ -458,11 +457,13 @@ export class LocalActivities {
     }
     const settled = settleActivity(() => runAttempt(this.#worker, implementation, context, args, controller));
     const attemptDeadline = request.start_to_close_timeout === undefined ? null : started + request.start_to_close_timeout * 1000;
+    // The renewal that is under way. The end of the attempt and its time limits don't wait for the answer.
+    let renewal: Promise<null> | null = null;
     try {
       for (;;) {
         const { next, kind, wait } = nearestLocalDeadline(request, total, attemptDeadline, beats.last);
-        const outcome = await within(settled, wait, over);
-        if (outcome !== null) {
+        const outcome = await within(renewal === null ? settled : Promise.race([settled, renewal]), wait, over);
+        if (outcome !== null && outcome.value !== null) {
           if (claim.stops() && !outcome.value.ok && stoppedBySignal(outcome.value.error, controller.signal)) {
             return null;
           }
@@ -479,7 +480,11 @@ export class LocalActivities {
           controller.abort(new ActivityStopped('timed_out', `the local activity exceeded its ${kind.replaceAll('_', '-')} timeout`));
           return { kind: 'timed_out', timeoutKind: kind, heartbeats: close() };
         }
-        await renewOrStop(claim.renew, controller);
+        if (outcome === null) {
+          renewal ??= renewOrStop(claim.renew, controller);
+          continue;
+        }
+        renewal = null;
         if (claim.stops() && !controller.signal.aborted) {
           controller.abort(new ActivityStopped('cancelled', 'the run was cancelled'));
         }

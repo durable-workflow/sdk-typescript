@@ -74,8 +74,8 @@ const ADMISSION_TIMEOUT_MS = 3_000;
  * renewed when a third of it is over. The Python SDK has the same times.
  */
 const LEASE_RENEWAL_MS = 30_000;
-/** The least time a heartbeat or a lease renewal waits for its answer, however little of the lease is left. */
-const MIN_RENEWAL_TIMEOUT_MS = 1_000;
+/** The least time a heartbeat or a lease renewal waits for its answer, however little of the lease is left. A slow Server needs it, and would never be heard otherwise. */
+const MIN_RENEWAL_TIMEOUT_MS = 3_000;
 /** The longest pause before a heartbeat without an answer is sent again. Its time limit can be short, and a Server that is back has to hear it soon. */
 const HEARTBEAT_PAUSE_MS = 1_000;
 /** The least time an activity's stop is asked about again. */
