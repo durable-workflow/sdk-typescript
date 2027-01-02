@@ -12,6 +12,7 @@
 
 import { avroJsonToPayload, payloadToAvroJson } from '../codec/avro-json.ts';
 import { randomUUID } from '../random.ts';
+import { Remembered } from './remembered.ts';
 
 /** The ingress discovery members, under the top-level `capabilities` of `GET /api/cluster/info`. */
 export const AVRO_JSON_MEMBERS = {
@@ -27,7 +28,6 @@ export const AVRO_JSON_MEMBERS = {
 /** The workflow-task responses registration flag whose descriptor promises maps in stored order (server#1794). */
 export const AVRO_JSON_RESPONSES_V2 = 'avro_json_workflow_task_responses_v2';
 
-const DISCOVERY_TTL_MS = 60_000;
 const DEFAULT_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_SCAN_DEPTH = 1024;
 
@@ -442,7 +442,6 @@ export function binaryEnvelopes(text: string): string {
 
 /** What one discovery read says about Avro JSON. */
 interface AvroJsonDiscovery {
-  readonly read: number;
   readonly members: ReadonlySet<string>;
   readonly responses: boolean;
   readonly payloadBytes: number;
@@ -451,40 +450,34 @@ interface AvroJsonDiscovery {
 
 /** The Avro JSON state one transport shares across its requests: discovery and the members refused since. */
 export class AvroJsonState {
-  #discovery: AvroJsonDiscovery | null = null;
-  #pending: Promise<AvroJsonDiscovery> | null = null;
+  readonly #discovery: Remembered<AvroJsonDiscovery>;
   #unavailable = new Set<string>();
-  readonly #now: () => number;
 
   constructor(now: () => number = Date.now) {
-    this.#now = now;
+    this.#discovery = new Remembered(now);
   }
 
   /**
-   * The discovery, read through `read` when missing or older than a minute.
-   * A failed read is remembered as advertising nothing until the next read.
+   * What is known of the Server. Once a minute, `read` asks it again beside
+   * the request. If the first read fails, it counts as advertising nothing
+   * until the next one.
    */
-  async discovery(read: () => Promise<Record<string, unknown>>): Promise<AvroJsonDiscovery> {
-    const now = this.#now();
-    const cached = this.#discovery;
-    if (cached !== null && now >= cached.read && now - cached.read < DISCOVERY_TTL_MS) {
-      return cached;
-    }
-    this.#pending ??= (async () => {
+  discovery(read: () => Promise<Record<string, unknown>>): Promise<AvroJsonDiscovery> {
+    return this.#discovery.known(async () => {
       let info: Record<string, unknown> = {};
       try {
         info = await read();
-      } catch {
-        info = {};
+      } catch (error) {
+        if (this.#discovery.value !== null) {
+          throw error;
+        }
       }
-      const discovery = this.#remember(info);
-      this.#pending = null;
-      return discovery;
-    })();
-    return this.#pending;
+      this.#unavailable = new Set();
+      return this.#parse(info);
+    });
   }
 
-  #remember(info: Record<string, unknown>): AvroJsonDiscovery {
+  #parse(info: Record<string, unknown>): AvroJsonDiscovery {
     const capabilities = record(info['capabilities']) ?? {};
     const members = new Set<string>();
     for (const member of Object.values(AVRO_JSON_MEMBERS)) {
@@ -496,16 +489,12 @@ export class AvroJsonState {
     const limits = record(info['limits']);
     const positive = (value: unknown, fallback: number): number => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback);
     const payloadBytes = positive(limits?.['max_payload_bytes'], DEFAULT_PAYLOAD_BYTES);
-    const discovery = Object.freeze({
-      read: this.#now(),
+    return Object.freeze({
       members,
       responses: advertised(worker[AVRO_JSON_RESPONSES_V2], 2),
       payloadBytes,
       completionBytes: positive(limits?.['max_workflow_task_completion_bytes'], payloadBytes),
     });
-    this.#discovery = discovery;
-    this.#unavailable = new Set();
-    return discovery;
   }
 
   /** Whether `member` is advertised and no Server refused it since the last read. */

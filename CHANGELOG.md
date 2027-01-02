@@ -8,6 +8,11 @@
   renewal, it noticed neither that a local activity had ended nor that its time limit was over. It also renewed the lease
   once more before it reported the end. If the worker stopped meanwhile, the result was lost and the activity ran again.
   Now the worker reports the end at once.
+- **No request waits any more while the SDK reads the Server's settings again.** The SDK reads the payload limits and the
+  external payload storage once a minute, and with `avroJson` also what the Server takes as JSON. The request that came
+  next waited for that, also the report of an activity that had ended. Now the SDK uses what it knows and reads the
+  settings beside the request. If that fails, they stay as they are. Only before the SDK refuses a value as too large
+  does it wait for the latest ones.
 - **A short outage of the Server no longer ends an activity that sends few heartbeats.** If a heartbeat got no answer,
   it was lost, and only the next one could count. An activity with a heartbeat every 6 seconds and a `heartbeatTimeout` of
   10 lost its attempt when the Server was away just as one was due. Now the worker sends the newest heartbeat again until the
