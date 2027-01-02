@@ -694,7 +694,7 @@ export class WorkflowTestEnvironment {
   #wireCommand(run: TestRun, command: Command, sequence: number | null): Command {
     const wire = toWireCommand(command) as Command;
     if (command.type === 'start_child_workflow') {
-      wire['workflow_id'] = command['workflow_id'] ?? `${run.workflowId}-child-${String(sequence)}`;
+      wire['workflow_id'] = command['workflow_id'] ?? this.#freeId(`${run.workflowId}-child-${String(sequence)}`);
     }
     if (sequence !== null) {
       run.commands.set(sequence, wire);
@@ -1276,6 +1276,15 @@ export class WorkflowTestEnvironment {
       child_workflow_run_id: child.run?.runId ?? 'mocked',
       child_workflow_type: child.run?.definition.name ?? child.command['workflow_type'],
     });
+  }
+
+  /** `id`, or with a number behind it if another run of the same workflow already gave it to a child. */
+  #freeId(id: string): string {
+    let free = id;
+    for (let number = 2; this.#current.has(free); number++) {
+      free = `${id}-${number}`;
+    }
+    return free;
   }
 
   /** Records a child's end in its parent, or runs it again under its retry policy. */

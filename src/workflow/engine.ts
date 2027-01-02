@@ -7427,6 +7427,8 @@ function failWorkflowCommand(error: unknown, interruption: 'cancellation' | 'tim
     if (classified.failure.details !== undefined) {
       command['details'] = wellFormed(classified.failure.details);
     }
+  } else if ((error instanceof ActivityFailure || error instanceof ChildWorkflowFailure) && error.nonRetryable) {
+    command['non_retryable'] = true; // the workflow didn't handle it, so a parent doesn't run this workflow again either
   }
   const boundary = failedActivityBoundary(error);
   if (boundary !== null) {
